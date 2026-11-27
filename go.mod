@@ -110,6 +110,7 @@ require (
 	google.golang.org/grpc v1.85.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 	mellium.im/sasl v0.3.2 // indirect
+	pgregory.net/rapid v1.3.0 // indirect
 )
 
 // LOCKSTEP VERSIONING. zeroid and its nested modules (pkg/authjwt,
