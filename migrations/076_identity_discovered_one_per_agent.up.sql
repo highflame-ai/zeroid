@@ -1,0 +1,127 @@
+-- 076_identity_discovered_one_per_agent.up.sql
+-- At most one discovered identity per (account_id, origin, external_id), in
+-- any project of the account (ADR 0009 Amendment 2 (b), INV-DSC-004).
+-- docs/identity-lifecycle.md ("One discovered row per agent") describes the
+-- behaviour; this file merges the duplicates that exist today and adds the
+-- partial unique index that keeps them from coming back.
+--
+-- MERGE RULE, per group of discovered rows sharing the key:
+--   * winner: the row refreshed most recently (updated_at DESC), then the
+--     oldest (created_at ASC), then the lowest id. It stays in its project;
+--     moving it to an organization inbox is the relocation endpoint's job.
+--   * each loser's live bindings (external_issuer_bindings) are re-pointed to
+--     the winner where the winner has none for the same (issuer_id,
+--     subject_key), and deleted where it has. A loser's bindings are all
+--     disabled (a discovered row's binding is never enabled), so no enabled
+--     binding changes.
+--   * one identity_audit_logs row per loser, action identity.merged, naming
+--     the winner. The loser's earlier audit rows are kept (identity_id is not
+--     a foreign key), and the delete itself is audited by the trigger.
+--   * the losers are deleted, as purge-source deletes discovered rows.
+--   * a loser holding any credential (an active service key, an unrevoked
+--     issued credential or refresh token, an OAuth client), which a
+--     discovered row should never have, is not merged: the migration aborts
+--     and names it, so a person looks. Recover with `migrate force 75`, fix
+--     or retire the row, and run it again.
+--
+-- LOCK POSTURE. golang-migrate sends the whole file as one statement batch,
+-- which PostgreSQL runs as one implicit transaction. It begins with
+-- LOCK TABLE identities IN SHARE ROW EXCLUSIVE MODE: reads go on, every
+-- write to identities waits until the file commits, so no pod on the old
+-- code can insert a duplicate between the merge and the index build. The
+-- mode conflicts with itself, so two runners serialize. The losers' rows are
+-- then locked FOR UPDATE before their credentials are checked: an insert
+-- into service_keys, oauth_clients, issued_credentials or refresh_tokens
+-- that names a loser takes a key-share lock on it, so it either committed
+-- before the check (and aborts the migration) or waits and then fails its
+-- foreign key. The data is small (48 groups on prod), so the lock is short.
+-- For a large identities table, build the index in a separate
+-- CREATE INDEX CONCURRENTLY step as docs/identity-tree.md describes.
+-- lock_timeout bounds the wait for the table lock. A timeout or an abort
+-- leaves (76, dirty): recover with `migrate force 75` and run it again.
+SET LOCAL lock_timeout = '3s';
+
+LOCK TABLE identities IN SHARE ROW EXCLUSIVE MODE;
+
+-- Every write below is attributed to the migration: the identity and binding
+-- audit triggers read zeroid.audit_actor (migration 066).
+SELECT set_config('zeroid.audit_actor', 'system:migration_076', true);
+
+CREATE TEMP TABLE identity_discovered_merge ON COMMIT DROP AS
+SELECT ranked.id AS loser_id, ranked.account_id, ranked.project_id, ranked.winner_id
+FROM (
+    SELECT i.id, i.account_id, i.project_id,
+           first_value(i.id) OVER w AS winner_id,
+           row_number() OVER w AS rn
+    FROM identities i
+    WHERE i.status = 'discovered'
+    WINDOW w AS (PARTITION BY i.account_id, i.origin, i.external_id
+                 ORDER BY i.updated_at DESC, i.created_at ASC, i.id ASC)
+) ranked
+WHERE ranked.rn > 1;
+
+DO $$
+DECLARE
+    bad RECORD;
+BEGIN
+    -- Hold the losers against a concurrent credential insert (LOCK POSTURE).
+    PERFORM 1 FROM identities i JOIN identity_discovered_merge m ON m.loser_id = i.id
+    ORDER BY i.id FOR UPDATE OF i;
+
+    SELECT m.loser_id, m.account_id, m.project_id, m.winner_id INTO bad
+    FROM identity_discovered_merge m
+    WHERE EXISTS (SELECT 1 FROM service_keys sk WHERE sk.identity_id = m.loser_id AND sk.state = 'active')
+       OR EXISTS (SELECT 1 FROM issued_credentials ic WHERE ic.identity_id = m.loser_id AND NOT ic.is_revoked)
+       OR EXISTS (SELECT 1 FROM refresh_tokens rt WHERE rt.identity_id = m.loser_id AND rt.state = 'active')
+       OR EXISTS (SELECT 1 FROM oauth_clients oc WHERE oc.identity_id = m.loser_id)
+    ORDER BY m.loser_id
+    LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'migration 076: discovered identity % (account %, project %) holds a credential and cannot be merged into %; a discovered identity should hold none, so retire or fix it and run the migration again',
+            bad.loser_id, bad.account_id, bad.project_id, bad.winner_id;
+    END IF;
+END $$;
+
+-- Bindings: one live binding per (winner, issuer, subject) survives. A
+-- loser's binding goes where the winner already has one for the same key,
+-- or where another loser of the group keeps an earlier one.
+WITH loser_bindings AS (
+    SELECT b.id,
+           row_number() OVER (PARTITION BY m.winner_id, b.issuer_id, b.subject_key
+                              ORDER BY b.created_at, b.id) AS rn,
+           EXISTS (SELECT 1 FROM external_issuer_bindings w
+                   WHERE w.identity_id = m.winner_id AND w.issuer_id = b.issuer_id
+                     AND w.subject_key = b.subject_key AND w.deleted_at IS NULL) AS winner_has
+    FROM external_issuer_bindings b
+    JOIN identity_discovered_merge m ON m.loser_id = b.identity_id
+    WHERE b.deleted_at IS NULL
+)
+DELETE FROM external_issuer_bindings b
+USING loser_bindings lb
+WHERE b.id = lb.id AND (lb.winner_has OR lb.rn > 1);
+
+UPDATE external_issuer_bindings b
+SET identity_id = m.winner_id, updated_by = 'system:migration_076', updated_at = now()
+FROM identity_discovered_merge m
+WHERE b.identity_id = m.loser_id AND b.deleted_at IS NULL;
+
+INSERT INTO identity_audit_logs (
+    account_id, project_id, caller_user_id, identity_id,
+    table_name, action, status, old_data, new_data, created_at
+)
+SELECT m.account_id, m.project_id, 'system:migration_076', m.loser_id::text,
+       'identities', 'identity.merged', 'SUCCESS',
+       NULL,
+       jsonb_build_object('merged_into', m.winner_id, 'winner_project_id', w.project_id, 'reason', 'migration_076'),
+       current_timestamp
+FROM identity_discovered_merge m
+JOIN identities w ON w.id = m.winner_id;
+
+-- The DELETE trigger records each loser's row, attributed to the migration
+-- through zeroid.audit_actor.
+
+DELETE FROM identities i USING identity_discovered_merge m WHERE i.id = m.loser_id;
+
+CREATE UNIQUE INDEX IF NOT EXISTS identities_discovered_account_origin_external_uq
+    ON identities (account_id, origin, external_id)
+    WHERE status = 'discovered';

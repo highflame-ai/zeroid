@@ -646,7 +646,8 @@ func (r *IdentityRepository) DeactivateIfActive(ctx context.Context, id, account
 }
 
 // DeactivateStaleDiscovered flips to 'deactivated' every still-`discovered`
-// identity from the given (origin, source_id) whose updated_at predates
+// identity of the account, in any project (ADR 0009 Amendment 2 (f)), from
+// the given (origin, source_id) whose updated_at predates
 // notSeenSince — the rows a connector sync no longer reported. It is a bulk
 // status flip (discovered rows hold no credential, so nothing to cascade); the
 // caller_name on the context stamps modified_by so the audit trigger records who
@@ -661,7 +662,7 @@ const notApprovalChannel = `identities.sub_type IS DISTINCT FROM 'approval_chann
 	AND NOT EXISTS (SELECT 1 FROM credential_policies cp
 		WHERE cp.id = identities.credential_policy_id AND 'ciba:approve' = ANY(cp.allowed_scopes))`
 
-func (r *IdentityRepository) DeactivateStaleDiscovered(ctx context.Context, accountID, projectID, origin, sourceID string, notSeenSince time.Time) (int, error) {
+func (r *IdentityRepository) DeactivateStaleDiscovered(ctx context.Context, accountID, origin, sourceID string, notSeenSince time.Time) (int, error) {
 	db := dbOrTx(ctx, r.db)
 	q := db.NewUpdate().
 		TableExpr("identities").
@@ -672,7 +673,6 @@ func (r *IdentityRepository) DeactivateStaleDiscovered(ctx context.Context, acco
 	}
 	res, err := q.
 		Where("account_id = ?", accountID).
-		Where("project_id = ?", projectID).
 		Where("origin = ?", origin).
 		Where("source_id = ?", sourceID).
 		Where("status = ?", string(domain.IdentityStatusDiscovered)).
@@ -690,7 +690,8 @@ func (r *IdentityRepository) DeactivateStaleDiscovered(ctx context.Context, acco
 }
 
 // ReleaseDiscoveredSource clears source_id on every still-`discovered` identity
-// belonging to (origin, source_id), returning the number of rows released.
+// of the account, in any project (ADR 0009 Amendment 2 (f)), belonging to
+// (origin, source_id), returning the number of rows released.
 //
 // Called when a discovery connector is deleted. Reconcile adopts a source_id
 // only onto a row that has none — it never overwrites one, so that a live
@@ -704,7 +705,7 @@ func (r *IdentityRepository) DeactivateStaleDiscovered(ctx context.Context, acco
 // Only `discovered` rows are touched. An adopted or dismissed identity keeps
 // its source_id as provenance — it is outside prune scope anyway, so a stale
 // pointer there is a historical record, not a leak.
-func (r *IdentityRepository) ReleaseDiscoveredSource(ctx context.Context, accountID, projectID, origin, sourceID string) (int, error) {
+func (r *IdentityRepository) ReleaseDiscoveredSource(ctx context.Context, accountID, origin, sourceID string) (int, error) {
 	db := dbOrTx(ctx, r.db)
 	q := db.NewUpdate().
 		TableExpr("identities").
@@ -715,7 +716,6 @@ func (r *IdentityRepository) ReleaseDiscoveredSource(ctx context.Context, accoun
 	}
 	res, err := q.
 		Where("account_id = ?", accountID).
-		Where("project_id = ?", projectID).
 		Where("origin = ?", origin).
 		Where("source_id = ?", sourceID).
 		Where("status = ?", string(domain.IdentityStatusDiscovered)).
@@ -731,8 +731,9 @@ func (r *IdentityRepository) ReleaseDiscoveredSource(ctx context.Context, accoun
 	return int(n), nil
 }
 
-// PurgeDiscoveredSource hard-deletes every still-`discovered` identity belonging
-// to (origin, source_id), returning the number of rows removed.
+// PurgeDiscoveredSource hard-deletes every still-`discovered` identity of the
+// account, in any project (ADR 0009 Amendment 2 (f)), belonging to (origin,
+// source_id), returning the number of rows removed.
 //
 // Called when a discovery connector is deleted: the agents it found are
 // inventory belonging to that connection, so removing the connection removes
@@ -755,7 +756,7 @@ func (r *IdentityRepository) ReleaseDiscoveredSource(ctx context.Context, accoun
 // reads OLD.modified_by on DELETE (see 012_identity_audit_trigger). Without it
 // the audit row attributes the removal to whoever last touched the identity
 // rather than to the purge. The audit log therefore survives the row.
-func (r *IdentityRepository) PurgeDiscoveredSource(ctx context.Context, accountID, projectID, origin, sourceID string) (int, error) {
+func (r *IdentityRepository) PurgeDiscoveredSource(ctx context.Context, accountID, origin, sourceID string) (int, error) {
 	db := dbOrTx(ctx, r.db)
 
 	// The stamp and the delete MUST match on exactly the same rows: a wider
@@ -765,7 +766,6 @@ func (r *IdentityRepository) PurgeDiscoveredSource(ctx context.Context, accountI
 	// from this one definition rather than from two lists kept in step by hand.
 	scope := func(qb bun.QueryBuilder) bun.QueryBuilder {
 		return qb.Where("account_id = ?", accountID).
-			Where("project_id = ?", projectID).
 			Where("origin = ?", origin).
 			Where("source_id = ?", sourceID).
 			Where("status = ?", string(domain.IdentityStatusDiscovered)).

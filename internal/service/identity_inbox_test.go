@@ -1,0 +1,139 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/highflame-ai/zeroid/domain"
+)
+
+func TestDiscoveredWinner(t *testing.T) {
+	now := time.Now()
+	row := func(id string, updated, created time.Time) *domain.Identity {
+		return &domain.Identity{ID: id, UpdatedAt: updated, CreatedAt: created}
+	}
+	t.Run("the most recently refreshed wins", func(t *testing.T) {
+		a := row("00000000-0000-4000-8000-000000000001", now.Add(-time.Minute), now.Add(-time.Hour))
+		b := row("00000000-0000-4000-8000-000000000002", now, now)
+		assert.Same(t, b, discoveredWinner([]*domain.Identity{a, b}))
+		assert.Same(t, b, discoveredWinner([]*domain.Identity{b, a}))
+	})
+	t.Run("then the oldest", func(t *testing.T) {
+		a := row("00000000-0000-4000-8000-000000000002", now, now.Add(-time.Hour))
+		b := row("00000000-0000-4000-8000-000000000001", now, now)
+		assert.Same(t, a, discoveredWinner([]*domain.Identity{b, a}))
+	})
+	t.Run("then the lowest id", func(t *testing.T) {
+		a := row("0a000000-0000-4000-8000-000000000000", now, now)
+		b := row("0B000000-0000-4000-8000-000000000000", now, now)
+		c := row("09000000-0000-4000-8000-000000000000", now, now)
+		assert.Same(t, c, discoveredWinner([]*domain.Identity{a, b, c}))
+	})
+	t.Run("none", func(t *testing.T) {
+		assert.Nil(t, discoveredWinner(nil))
+	})
+}
+
+func TestSameDiscoveredAgent(t *testing.T) {
+	base := &domain.Identity{AccountID: "a", Origin: "okta", ExternalID: "x", Status: domain.IdentityStatusPending}
+	other := func(mut func(*domain.Identity)) *domain.Identity {
+		o := &domain.Identity{AccountID: "a", Origin: "okta", ExternalID: "x", Status: domain.IdentityStatusDiscovered, ProjectID: "inbox"}
+		if mut != nil {
+			mut(o)
+		}
+		return o
+	}
+	assert.True(t, sameDiscoveredAgent(base, other(nil)))
+	assert.False(t, sameDiscoveredAgent(base, other(func(o *domain.Identity) { o.Origin = "entra" })), "another origin is another agent")
+	assert.False(t, sameDiscoveredAgent(base, other(func(o *domain.Identity) { o.Status = domain.IdentityStatusActive })), "only a discovered row is merged")
+	assert.False(t, sameDiscoveredAgent(base, other(func(o *domain.Identity) { o.AccountID = "b" })))
+}
+
+func TestValidMoveProject(t *testing.T) {
+	for name, tc := range map[string]struct {
+		project string
+		ok      bool
+	}{
+		"a project id":       {"proj-1_a.b", true},
+		"empty":              {"", false},
+		"blank":              {"  ", false},
+		"a slash":            {"a/b", false},
+		"too long":           {string(make([]byte, 256)), false},
+		"a non-ascii letter": {"projé", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := validMoveProject("project_id", tc.project)
+			if tc.ok {
+				assert.NoError(t, err)
+				return
+			}
+			var me *IdentityMoveError
+			require.True(t, errors.As(err, &me))
+			assert.Equal(t, 400, me.Status)
+			assert.Equal(t, MoveCodeInvalidField, me.Code)
+		})
+	}
+}
+
+// The input checks run before anything is read, so a refusal needs no store.
+func TestAdoptIntoProject_InputRefusals(t *testing.T) {
+	s := &IdentityService{}
+	ctx := context.Background()
+	for name, req := range map[string]AdoptIntoProjectRequest{
+		"no project":       {OwnerUserID: "u"},
+		"the same project": {ProjectID: "inbox", OwnerUserID: "u"},
+		"no owner":         {ProjectID: "proj-a"},
+		"a blank owner":    {ProjectID: "proj-a", OwnerUserID: " "},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := s.AdoptIntoProject(ctx, "id", "acct", "inbox", req)
+			var me *IdentityMoveError
+			require.True(t, errors.As(err, &me), "%v", err)
+			assert.Equal(t, 400, me.Status)
+			assert.Equal(t, MoveCodeInvalidField, me.Code)
+		})
+	}
+	t.Run("a calling identity", func(t *testing.T) {
+		_, err := s.AdoptIntoProject(WithCallerIdentity(ctx, CallerIdentity{IdentityID: "x"}), "id", "acct", "inbox",
+			AdoptIntoProjectRequest{ProjectID: "proj-a", OwnerUserID: "u"})
+		var me *IdentityMoveError
+		require.True(t, errors.As(err, &me))
+		assert.Equal(t, 403, me.Status)
+	})
+}
+
+func TestRelocateDiscovered_LimitBounds(t *testing.T) {
+	s := &IdentityService{}
+	for _, limit := range []int{-1, MaxRelocateLimit + 1} {
+		_, err := s.RelocateDiscovered(context.Background(), "acct", "inbox", false, limit)
+		var me *IdentityMoveError
+		require.True(t, errors.As(err, &me), "limit %d", limit)
+		assert.Equal(t, MoveCodeInvalidField, me.Code)
+	}
+}
+
+func TestLocateDiscovered_Validation(t *testing.T) {
+	s := &IdentityService{}
+	ctx := context.Background()
+	for name, tc := range map[string]struct {
+		origin domain.Origin
+		ids    []string
+	}{
+		"native":          {domain.OriginNative, []string{"x"}},
+		"an invalid one":  {"Okta", []string{"x"}},
+		"no ids":          {"okta", nil},
+		"more than a cap": {"okta", make([]string, MaxLocateExternalIDs+1)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := s.LocateDiscovered(ctx, "acct", tc.origin, tc.ids)
+			var me *IdentityMoveError
+			require.True(t, errors.As(err, &me))
+			assert.Equal(t, 400, me.Status)
+		})
+	}
+}

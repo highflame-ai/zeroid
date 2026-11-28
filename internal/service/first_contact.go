@@ -35,8 +35,9 @@ import (
 // the request; adopt registers it adopted under the row's mapping and serves
 // the request. With only a disabled binding, adopt applies the same mapping
 // to the agent's existing identity (standing adoption) when that identity is
-// still discovered, sits in the mapped project, is no approval channel, and
-// no person disabled the binding; discover leaves it as it is, already in
+// still discovered, in the row's account (moved into the mapped project
+// first when it sits in another, such as the deployer's inbox), is no
+// approval channel, and no person disabled the binding; discover leaves it as it is, already in
 // the adoption queue. An adopt row that names a credential policy assigns it
 // to every agent it adopts, either way, and adopts nothing while that policy
 // is missing or cannot be assigned.
@@ -45,7 +46,7 @@ import (
 // not already a row, never acts on a disabled row, and never overrides a
 // person's decision: an explicitly disabled binding, an identity a person has
 // taken on (pending), activated, suspended or dismissed, or an identity in
-// another project keeps today's behaviour.
+// another account keeps today's behaviour.
 
 // FirstContactActor is the audit actor of every row first contact writes,
 // and the created_by or updated_by it leaves on them. The system: prefix is
@@ -171,7 +172,9 @@ const (
 	// person has taken it on (pending), activated, suspended or dismissed it.
 	firstContactNotDiscovered firstContactOutcome = "not_discovered"
 	// firstContactOtherProject: the bound identity is not in the row's
-	// account and first_contact_project_id.
+	// account, or is discovered in another project of it and cannot be moved
+	// into first_contact_project_id (it holds a credential or has relatives
+	// in the registration tree).
 	firstContactOtherProject firstContactOutcome = "other_project"
 	// firstContactApprovalChannel: the bound identity is an approval channel,
 	// which only a person activates.
@@ -498,6 +501,21 @@ func (r *FirstContactRegistrar) adoptLocked(ctx context.Context, a firstContactA
 		return res, nil
 	}
 
+	if identity.ProjectID != fresh.FirstContactProjectID {
+		// A discovered identity elsewhere in the account (the inbox) moves
+		// into the mapped project in this transaction, before it is adopted
+		// there, as adopt-into-project moves one.
+		moved, outcome, err := r.identities.moveForStandingAdoption(ctx, identity, fresh.FirstContactProjectID)
+		if err != nil {
+			return firstContactResult{}, err
+		}
+		if outcome != "" {
+			res.outcome = outcome
+			return res, nil
+		}
+		identity = moved
+	}
+
 	labels, metadata, err := standingAdoptionMarkers(identity, a, fresh)
 	if err != nil {
 		return firstContactResult{}, err
@@ -618,8 +636,12 @@ func standingAdoptionBinding(existing []*domain.IssuerBinding) (*domain.IssuerBi
 // standingAdoptionRefusal says why row's standing mapping does not adopt
 // identity through binding, or "" when it does: the binding must still be
 // disabled and not explicitly, and the identity discovered, in the row's
-// account and first_contact_project_id. The approval-channel check, which
-// reads the identity's policy, is left to the caller.
+// account. A discovered identity in another project of the account (the
+// deployer's inbox) is adopted too: adoptLocked moves it into
+// first_contact_project_id first (ADR 0009 Amendment 2 (g)); only an
+// identity that is not discovered had to be in the mapped project, and the
+// status check already refuses it. The approval-channel check, which reads
+// the identity's policy, is left to the caller.
 func standingAdoptionRefusal(row *domain.ExternalIssuer, binding *domain.IssuerBinding, identity *domain.Identity) firstContactOutcome {
 	switch {
 	case binding.Enabled:
@@ -628,7 +650,7 @@ func standingAdoptionRefusal(row *domain.ExternalIssuer, binding *domain.IssuerB
 		return firstContactExplicitlyDisabled
 	case identity.Status != domain.IdentityStatusDiscovered:
 		return firstContactNotDiscovered
-	case identity.AccountID != row.AccountID || identity.ProjectID != row.FirstContactProjectID:
+	case identity.AccountID != row.AccountID:
 		return firstContactOtherProject
 	}
 	return ""
@@ -1049,8 +1071,8 @@ func jsonObject(raw json.RawMessage) (map[string]json.RawMessage, bool) {
 // second one being created.
 const IssuerBindingMetadataKey = "issuer_binding"
 
-// firstContactMatch returns the first-contact identity in req's tenant that
-// req's issuer_binding metadata names, or nil.
+// firstContactMatch returns the first-contact identity in req's account, in
+// any project, that req's issuer_binding metadata names, or nil.
 func (s *IdentityService) firstContactMatch(ctx context.Context, req DiscoveredIdentityRequest) (*domain.Identity, error) {
 	top, _ := jsonObject(req.Metadata)
 	raw, ok := top[IssuerBindingMetadataKey]
@@ -1072,7 +1094,10 @@ func (s *IdentityService) firstContactMatch(ctx context.Context, req DiscoveredI
 	if ref.Issuer != "" {
 		record["issuer"] = ref.Issuer
 	}
-	identity, err := s.repo.GetByOriginAndMetadata(ctx, req.AccountID, req.ProjectID, domain.OriginFirstContact,
+	// Anywhere in the account (ADR 0009 Amendment 2 (a)): a first-contact
+	// agent may sit in another project than the ingest names (the inbox, or
+	// the project an adopt row mapped it into).
+	identity, err := s.repo.GetByOriginAndMetadataInAccount(ctx, req.AccountID, domain.OriginFirstContact,
 		map[string]any{domain.FirstContactMetadataKey: record})
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil

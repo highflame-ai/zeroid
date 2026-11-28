@@ -510,10 +510,18 @@ type DiscoveredIdentityRequest struct {
 // UpsertDiscoveredIdentity idempotently ingests an identity observed in an
 // external IdP. It is the discovery service's write path into the one identity
 // registry (see docs/identity-lifecycle.md, "Reconciliation is structural"):
-// keyed on (account_id, project_id, external_id), a re-sync reconciles to the
-// SAME row rather than creating a duplicate or 409ing.
+// keyed on (account_id, origin, external_id) across every project of the
+// account (ADR 0009 Amendment 2 (a)), a re-sync reconciles to the SAME rows
+// rather than creating a duplicate or 409ing.
 //
-//   - new external_id              → create in the `discovered` state.
+//   - adopted anywhere in the account (any row not `discovered`) → every such
+//     row is refreshed, and the discovered one too if there is one; nothing
+//     is created. The latest adopted row is returned.
+//   - discovered somewhere in the account → that row is refreshed where it is.
+//   - otherwise today's per-project lookup by external_id, then an agent first
+//     contact registered for the same subject anywhere in the account.
+//   - new agent                    → create in the `discovered` state, in the
+//     request's project.
 //   - existing (still discovered)  → refresh the connector-sourced descriptive
 //     fields; lifecycle untouched.
 //   - existing (already adopted or dismissed) → refresh only non-authoritative
@@ -558,20 +566,44 @@ func (s *IdentityService) UpsertDiscoveredIdentity(ctx context.Context, req Disc
 		return nil, false, fmt.Errorf("%w: invalid trust_level for a discovered identity: %q", ErrInvalidIdentityField, req.TrustLevel)
 	}
 
+	for attempt := 1; ; attempt++ {
+		identity, created, err := s.upsertDiscoveredOnce(ctx, req)
+		if errors.Is(err, errDiscoveredRetry) {
+			if attempt < maxDiscoveredAttempts {
+				continue
+			}
+			return nil, false, fmt.Errorf("%w: concurrent writes to external_id %q", ErrIdentityChanged, req.ExternalID)
+		}
+		return identity, created, err
+	}
+}
+
+// upsertDiscoveredOnce is one lookup-then-write of UpsertDiscoveredIdentity.
+// It returns errDiscoveredRetry when a concurrent write moved or created a
+// row of the agent between its lookup and its write.
+func (s *IdentityService) upsertDiscoveredOnce(ctx context.Context, req DiscoveredIdentityRequest) (*domain.Identity, bool, error) {
+	// (a) steps 1-2: the agent anywhere in the account, by (origin,
+	// external_id). A native row never matches: its origin differs.
+	if identity, found, err := s.reconcileAcrossAccount(ctx, req); err != nil || found {
+		return identity, false, err
+	}
+	// (a) step 3: today's lookup by external_id in the request's project (any
+	// origin, so a native collision is still refused and an inventory record
+	// of another origin still merges), then an agent first contact already
+	// registered for the same runtime subject, anywhere in the account.
 	if existing, err := s.inventoryByExternalID(ctx, req); err != nil {
 		return nil, false, err
 	} else if existing != nil {
-		return s.reconcileDiscovered(ctx, existing, req)
+		return s.reconcileOne(ctx, existing, req)
 	}
-	// An agent first contact already registered, keyed on the same runtime
-	// subject: the inventory merges into it instead of adding a second one.
 	if existing, err := s.firstContactMatch(ctx, req); err != nil {
 		return nil, false, err
 	} else if existing != nil {
-		return s.reconcileDiscovered(ctx, existing, req)
+		return s.reconcileOne(ctx, existing, req)
 	}
 
-	// An ingest never claims a standing adoption that did not happen.
+	// (a) step 4: create in the request's project. An ingest never claims a
+	// standing adoption that did not happen.
 	ingested := &domain.Identity{Labels: req.Labels, Metadata: req.Metadata}
 	keepStandingAdoptionMarkers(ingested, nil, nil)
 	identity, err := s.RegisterIdentity(ctx, RegisterIdentityRequest{
@@ -595,26 +627,39 @@ func (s *IdentityService) UpsertDiscoveredIdentity(ctx context.Context, req Disc
 		CreatedBy:    req.CreatedBy,
 	})
 	if err != nil {
-		// A concurrent sync may have created the row between our lookup and
-		// Create. Fold any "already exists" signal (live duplicate or a
-		// soft-deleted/dismissed collision) back into the reconcile path so the
-		// upsert stays idempotent under races.
+		// A concurrent sync may have created the row (in this project, or a
+		// discovered row of the agent in another: the one-discovered-row
+		// index) between the lookup and Create. Fold any "already exists"
+		// signal back into the lookup so the upsert stays idempotent under
+		// races. Only a genuine "no row" result lets the original conflict
+		// error through; an operational DB failure surfaces as-is.
 		var deactErr *IdentityDeactivatedConflictError
 		if errors.Is(err, ErrIdentityAlreadyExists) || errors.As(err, &deactErr) {
-			existing, gerr := s.inventoryByExternalID(ctx, req)
-			// Only a genuine "no row" result lets us fall through to the
-			// original conflict error. An operational DB failure (connection
-			// loss, timeout) must surface as-is, not be masked as a 409.
+			rows, gerr := s.repo.ListByOriginExternalIDInAccount(ctx, req.AccountID, req.Origin, req.ExternalID)
 			if gerr != nil {
 				return nil, false, gerr
 			}
-			if existing != nil {
-				return s.reconcileDiscovered(ctx, existing, req)
+			existing, gerr := s.inventoryByExternalID(ctx, req)
+			if gerr != nil {
+				return nil, false, gerr
+			}
+			if len(rows) > 0 || existing != nil {
+				return nil, false, errDiscoveredRetry
 			}
 		}
 		return nil, false, err
 	}
 	return identity, true, nil
+}
+
+// reconcileOne reconciles one row found by the fallback lookups, asking for
+// another lookup when a concurrent write changed it first.
+func (s *IdentityService) reconcileOne(ctx context.Context, identity *domain.Identity, req DiscoveredIdentityRequest) (*domain.Identity, bool, error) {
+	reconciled, created, err := s.reconcileDiscovered(ctx, identity, req)
+	if errors.Is(err, ErrIdentityChanged) {
+		return nil, false, errDiscoveredRetry
+	}
+	return reconciled, created, err
 }
 
 // inventoryByExternalID returns the identity a discovered-identity ingest
@@ -818,10 +863,14 @@ func (s *IdentityService) BulkUpsertDiscoveredIdentities(ctx context.Context, re
 //     then calls prune).
 //
 // origin and sourceID are required, so a prune is always scoped to one source
-// and can never sweep the whole tenant. Discovered rows hold no credential, so
+// and can never sweep the whole tenant. It reaches the account's rows in every
+// project (ADR 0009 Amendment 2 (f)): after the inbox migration every
+// discovered row is in the inbox, and an older Discovery that still names its
+// old target project must not miss the rows already moved. source_id is the
+// connector's own id, so the widening reaches no other connector's rows. Discovered rows hold no credential, so
 // this is a plain bulk status flip (no cascade revoke). Returns the count
 // deactivated.
-func (s *IdentityService) PruneStaleDiscovered(ctx context.Context, accountID, projectID string, origin domain.Origin, sourceID string, notSeenSince time.Time) (int, error) {
+func (s *IdentityService) PruneStaleDiscovered(ctx context.Context, accountID string, origin domain.Origin, sourceID string, notSeenSince time.Time) (int, error) {
 	if !origin.IsExternal() {
 		return 0, fmt.Errorf("%w: prune requires an external origin (got %q)", ErrInvalidIdentityField, origin)
 	}
@@ -839,7 +888,7 @@ func (s *IdentityService) PruneStaleDiscovered(ctx context.Context, accountID, p
 		return 0, fmt.Errorf("%w: not_seen_since must not be in the future (got %s)", ErrInvalidIdentityField, notSeenSince.UTC().Format(time.RFC3339))
 	}
 	ctx = middleware.SetCallerName(ctx, middleware.SystemCallerPrefix+"discovery_prune")
-	n, err := s.repo.DeactivateStaleDiscovered(ctx, accountID, projectID, string(origin), sourceID, notSeenSince)
+	n, err := s.repo.DeactivateStaleDiscovered(ctx, accountID, string(origin), sourceID, notSeenSince)
 	if err != nil {
 		return 0, fmt.Errorf("prune stale discovered: %w", err)
 	}
@@ -870,7 +919,7 @@ func (s *IdentityService) PruneStaleDiscovered(ctx context.Context, accountID, p
 //
 // Scoped like prune: origin and sourceID are both required, so a release can
 // never unclaim a whole tenant's inventory.
-func (s *IdentityService) ReleaseDiscoveredSource(ctx context.Context, accountID, projectID string, origin domain.Origin, sourceID string) (int, error) {
+func (s *IdentityService) ReleaseDiscoveredSource(ctx context.Context, accountID string, origin domain.Origin, sourceID string) (int, error) {
 	if !origin.IsExternal() {
 		return 0, fmt.Errorf("%w: release requires an external origin (got %q)", ErrInvalidIdentityField, origin)
 	}
@@ -886,7 +935,7 @@ func (s *IdentityService) ReleaseDiscoveredSource(ctx context.Context, accountID
 		return 0, fmt.Errorf("%w: release requires a source_id (a release is always scoped to one discovery source)", ErrInvalidIdentityField)
 	}
 	ctx = middleware.SetCallerName(ctx, middleware.SystemCallerPrefix+"discovery_release_source")
-	n, err := s.repo.ReleaseDiscoveredSource(ctx, accountID, projectID, string(origin), sourceID)
+	n, err := s.repo.ReleaseDiscoveredSource(ctx, accountID, string(origin), sourceID)
 	if err != nil {
 		return 0, fmt.Errorf("release discovered source: %w", err)
 	}
@@ -920,7 +969,7 @@ func (s *IdentityService) ReleaseDiscoveredSource(ctx context.Context, accountID
 //
 // Scoped like prune and release: origin and sourceID are both required, so a
 // purge can never sweep a whole tenant's inventory.
-func (s *IdentityService) PurgeDiscoveredSource(ctx context.Context, accountID, projectID string, origin domain.Origin, sourceID string) (int, error) {
+func (s *IdentityService) PurgeDiscoveredSource(ctx context.Context, accountID string, origin domain.Origin, sourceID string) (int, error) {
 	if !origin.IsExternal() {
 		return 0, fmt.Errorf("%w: purge requires an external origin (got %q)", ErrInvalidIdentityField, origin)
 	}
@@ -935,7 +984,7 @@ func (s *IdentityService) PurgeDiscoveredSource(ctx context.Context, accountID, 
 	// matched rows immediately before deleting them; without it the audit entry
 	// would credit whoever last touched each identity rather than the purge.
 	ctx = middleware.SetCallerName(ctx, middleware.SystemCallerPrefix+"discovery_purge_source")
-	n, err := s.repo.PurgeDiscoveredSource(ctx, accountID, projectID, string(origin), sourceID)
+	n, err := s.repo.PurgeDiscoveredSource(ctx, accountID, string(origin), sourceID)
 	if err != nil {
 		return 0, fmt.Errorf("purge discovered source: %w", err)
 	}
@@ -1842,15 +1891,24 @@ func (s *IdentityService) AdoptIdentity(ctx context.Context, id, accountID, proj
 //
 //   - discovered → deactivated: an operator marks an externally-observed agent
 //     out of scope. The row is archived (audit-retained, never hard-deleted).
+//     returnToProjectID is ignored.
 //
 //   - pending → discovered: an operator reverts an adoption. The owner and
-//     credential policy are cleared and the identity returns to the adoption
-//     inbox so it can be re-adopted or dismissed later.
+//     adopted_at are cleared, the credential policy becomes the project's
+//     default, and the identity returns to the adoption inbox so it can be
+//     re-adopted or dismissed later. With returnToProjectID set and different
+//     from its project, the identity also moves there in the same transaction
+//     (ADR 0009 Amendment 2 (d)): its WIMSE URI is rebuilt and its policy is
+//     that project's default, and it is refused (IdentityMoveError) when it
+//     holds a credential, has relatives, or that project holds another
+//     identity with its external_id. Either way, another discovered row of
+//     the same agent anywhere in the account is merged into the returning
+//     one, which wins, so at most one discovered row per agent remains.
 //
 // Idempotent: an already-dismissed (deactivated) identity is a no-op success.
 // Active, suspended, or expired identities cannot be dismissed — use
 // DeactivateIdentity for those.
-func (s *IdentityService) DismissIdentity(ctx context.Context, id, accountID, projectID string) (*domain.Identity, error) {
+func (s *IdentityService) DismissIdentity(ctx context.Context, id, accountID, projectID, returnToProjectID string) (*domain.Identity, error) {
 	identity, err := s.repo.GetByID(ctx, id, accountID, projectID)
 	if err != nil {
 		return nil, err
@@ -1866,27 +1924,11 @@ func (s *IdentityService) DismissIdentity(ctx context.Context, id, accountID, pr
 		return s.UpdateIdentity(ctx, id, accountID, projectID, UpdateIdentityRequest{Status: &status})
 	}
 	if identity.Status.CanTransitionTo(domain.IdentityStatusDiscovered) {
-		// Revert the adoption: clear owner, restore the tenant default credential
-		// policy, and move back to discovered. Every discovered identity has the
-		// tenant default policy from birth (set by resolveIdentityPolicyID at
-		// ingest), so we restore that rather than clearing to NULL — which would
-		// produce a state that normal ingest never creates.
-		// UpdateIdentity cannot clear OwnerUserID (empty string is a no-op there),
-		// so we modify the domain struct directly and persist via the repo.
-		defaultPolicyID, err := s.resolveIdentityPolicyID(ctx, identity.AccountID, identity.ProjectID, "")
-		if err != nil {
-			return nil, fmt.Errorf("resolve default policy on dismiss: %w", err)
+		dest := identity.ProjectID
+		if returnToProjectID != "" {
+			dest = returnToProjectID
 		}
-		prior := identity.Status
-		identity.Status = domain.IdentityStatusDiscovered
-		identity.OwnerUserID = ""
-		identity.CredentialPolicyID = defaultPolicyID
-		identity.AdoptedAt = nil
-		identity.UpdatedAt = time.Now()
-		if err := s.repo.Update(ctx, identity, postgres.IdentityUpdate{PriorStatus: prior}); err != nil {
-			return nil, treeStoreError(err)
-		}
-		return identity, nil
+		return s.revertAdoption(ctx, identity, dest)
 	}
 	return nil, fmt.Errorf("%w: dismiss is only valid for discovered or pending identities (status=%s); use delete to deactivate a live identity", ErrInvalidIdentityField, identity.Status)
 }

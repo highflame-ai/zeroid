@@ -19,6 +19,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 
@@ -937,8 +938,20 @@ func TestFirstContact_DiscoveryMerge(t *testing.T) {
 		assert.Equal(t, fcID, out["identity"].(map[string]any)["id"])
 	})
 
-	t.Run("another project never merges", func(t *testing.T) {
+	// ADR 0009 Amendment 2 (a): the match is account-wide, so an ingest
+	// naming another project of the account (the deployer's inbox) merges
+	// into the same agent; another account never does.
+	t.Run("another project of the account merges too", func(t *testing.T) {
 		out := ingest(t, w.tn.headers, nil)
+		assert.Equal(t, false, out["created"])
+		got := out["identity"].(map[string]any)
+		assert.Equal(t, fcID, got["id"])
+		assert.Equal(t, w.tn.mapped, got["project_id"], "the agent stays where it is")
+	})
+
+	t.Run("another account never merges", func(t *testing.T) {
+		other := newFCTenant(t)
+		out := ingest(t, other.headers, nil)
 		assert.Equal(t, true, out["created"])
 		assert.NotEqual(t, fcID, out["identity"].(map[string]any)["id"])
 	})
@@ -1272,12 +1285,58 @@ func TestFirstContact_StandingAdoption(t *testing.T) {
 			assert.Equal(t, false, bindingsFor(t, w.f, w.tn.tiTenant, w.rowID, sub)[0]["enabled"])
 		})
 
-		t.Run("an agent in another project", func(t *testing.T) {
+		// ADR 0009 Amendment 2 (g): a discovered agent elsewhere in the
+		// account (the deployer's inbox) is moved into the mapped project by
+		// the transaction that adopts it.
+		t.Run("a discovered agent in another project is moved into the mapped project and adopted", func(t *testing.T) {
 			sub := newSA()
 			inv := inventoryAgent(t, w.f, w.tn, w.rowID, sub, w.tn.headers, nil)
+			resp := get(t, adminPath("/identities/"+inv.id), w.tn.headers)
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			before := decode(t, resp)
+
+			tr := w.clientCredentials(t, sub, nil)
+			require.Equal(t, http.StatusOK, tr.StatusCode, "body=%s", tr.RawBody)
+
+			resp = get(t, adminPath("/identities/"+inv.id), w.tn.headers)
+			assert.Equal(t, http.StatusNotFound, resp.StatusCode, "the agent left the project it was discovered in")
+			_ = resp.Body.Close()
+			id := w.tn.identity(t, inv.id)
+			assert.Equal(t, "active", id["status"])
+			assert.Equal(t, w.tn.mapped, id["project_id"])
+			assert.Equal(t, strings.Replace(before["wimse_uri"].(string), "/"+w.tn.project+"/", "/"+w.tn.mapped+"/", 1), id["wimse_uri"])
+			assert.Equal(t, "first_contact", id["labels"].(map[string]any)["adopted_via"])
+			claims := decodeJWTPayload(t, tr.AccessToken)
+			assert.Equal(t, id["wimse_uri"], claims["sub"])
+			assert.Equal(t, w.tn.mapped, claims["project_id"])
+
+			var moves []fcAuditRow
+			for _, r := range auditOf(t, inv.id) {
+				if r.Action == "identity.adopted" {
+					moves = append(moves, r)
+				}
+			}
+			require.Len(t, moves, 1, "one identity.adopted row records the move")
+			var doc map[string]any
+			require.NoError(t, json.Unmarshal(moves[0].NewData, &doc))
+			assert.Equal(t, w.tn.project, doc["from_project_id"])
+			assert.Equal(t, w.tn.mapped, doc["to_project_id"])
+			assert.Equal(t, fcActor, moves[0].Caller)
+		})
+
+		t.Run("a discovered agent in another project whose external_id the mapped project holds", func(t *testing.T) {
+			sub := newSA()
+			inv := inventoryAgent(t, w.f, w.tn, w.rowID, sub, w.tn.headers, nil)
+			resp := get(t, adminPath("/identities/"+inv.id), w.tn.headers)
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			ext := decode(t, resp)["external_id"].(string)
+			// A native identity in the mapped project already has the id.
+			resp = post(t, adminPath("/identities"), map[string]any{"external_id": ext, "name": "native", "owner_user_id": "someone"}, w.tn.mappedHeaders)
+			require.Equal(t, http.StatusCreated, resp.StatusCode)
+			_ = resp.Body.Close()
+
 			tr := w.clientCredentials(t, sub, nil)
 			requireRefused(t, tr, "invalid_grant")
-			assert.Contains(t, tr.RawBody, "agent identity is discovered")
 			requireUntouched(t, w.f, w.tn, w.tn.headers, w.rowID, sub, inv, "discovered")
 		})
 
