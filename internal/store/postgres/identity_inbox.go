@@ -144,14 +144,17 @@ func (r *IdentityRepository) HoldsCredential(ctx context.Context, identityID str
 }
 
 // HasRelatives reports whether the identity has a parent or any child in the
-// registration tree (docs/identity-tree.md). A tree lives in one project, so
-// an identity with relatives is never moved.
+// registration tree (docs/identity-tree.md). A tree lives in one project (a
+// child is registered in its parent's account and project), so children are
+// looked up there, by idx_identities_parent, and an identity with relatives
+// is never moved.
 func (r *IdentityRepository) HasRelatives(ctx context.Context, identity *domain.Identity) (bool, error) {
 	if identity.ParentIdentityID != "" {
 		return true, nil
 	}
 	n, err := dbOrTx(ctx, r.db).NewSelect().TableExpr("identities").
 		Where("account_id = ?", identity.AccountID).
+		Where("project_id = ?", identity.ProjectID).
 		Where("parent_identity_id = ?", identity.ID).
 		Limit(1).
 		Count(ctx)
@@ -324,6 +327,33 @@ func (r *IdentityRepository) LocateByOriginExternalIDs(ctx context.Context, acco
 		Scan(ctx, &out)
 	if err != nil {
 		return nil, fmt.Errorf("locate identities: %w", err)
+	}
+	return out, nil
+}
+
+// LocateAdoptedBySource returns every adopted identity of the account with
+// the given origin whose source_id is one of sourceIDs, in any project:
+// status pending, active or suspended, or any other status but discovered
+// with adopted_at set. Served by idx_identities_account_origin_source
+// (migration 076).
+func (r *IdentityRepository) LocateAdoptedBySource(ctx context.Context, accountID string, origin domain.Origin, sourceIDs []string) ([]LocatedIdentity, error) {
+	out := []LocatedIdentity{}
+	if len(sourceIDs) == 0 {
+		return out, nil
+	}
+	err := dbOrTx(ctx, r.db).NewSelect().TableExpr("identities").
+		ColumnExpr("id, external_id, project_id, status, COALESCE(source_id, '') AS source_id, adopted_at").
+		Where("account_id = ?", accountID).
+		Where("origin = ?", string(origin)).
+		Where("source_id IN (?)", bun.List(sourceIDs)).
+		Where("status <> ?", string(domain.IdentityStatusDiscovered)).
+		Where("(status IN (?) OR adopted_at IS NOT NULL)", bun.List([]string{
+			string(domain.IdentityStatusPending), string(domain.IdentityStatusActive), string(domain.IdentityStatusSuspended),
+		})).
+		OrderExpr("source_id, external_id, project_id, id").
+		Scan(ctx, &out)
+	if err != nil {
+		return nil, fmt.Errorf("locate adopted identities by source: %w", err)
 	}
 	return out, nil
 }

@@ -379,7 +379,8 @@ func (s *IdentityService) revertAdoption(ctx context.Context, before *domain.Ide
 	err = s.repo.RunInTx(ctx, func(ctx context.Context) error {
 		locked, err := s.lockForMove(ctx, before, before.ProjectID, before.Status)
 		if err != nil {
-			if !moving {
+			var me *IdentityMoveError
+			if !moving && errors.As(err, &me) && me.Code == MoveCodeIdentityChanged {
 				// The in-place revert has always answered a lost race as
 				// ErrIdentityChanged.
 				return fmt.Errorf("%w: the identity changed while it was dismissed", ErrIdentityChanged)
@@ -715,17 +716,35 @@ func compareUUID(a, b string) int {
 
 // ── Locate ───────────────────────────────────────────────────────────────────
 
-// MaxLocateExternalIDs caps one locate.
+// MaxLocateExternalIDs caps the external_ids, or the source_ids, of one
+// locate.
 const MaxLocateExternalIDs = 1000
 
-// LocateDiscovered returns every identity of the account with origin and one
-// of externalIDs, in any project and status: where each agent lives.
-func (s *IdentityService) LocateDiscovered(ctx context.Context, accountID string, origin domain.Origin, externalIDs []string) ([]postgres.LocatedIdentity, error) {
+// LocateDiscovered finds an agent's rows across the account, in one of two
+// modes (exactly one of externalIDs and sourceIDs is set):
+//
+//   - by external id: every identity of the account with origin and one of
+//     externalIDs, in any project and status: where each agent lives.
+//   - by source: every adopted identity of the account with origin whose
+//     source_id is one of sourceIDs, in any project: status pending, active
+//     or suspended, or any status with adopted_at set (never a discovered
+//     one). Discovery uses it to find the agents a connector's source no
+//     longer lists, which it suspends (ADR 0042 D9).
+func (s *IdentityService) LocateDiscovered(ctx context.Context, accountID string, origin domain.Origin, externalIDs, sourceIDs []string) ([]postgres.LocatedIdentity, error) {
 	if !origin.IsExternal() || !domain.ValidOrigin(string(origin)) {
 		return nil, moveInvalid("origin must be an external ecosystem identifier (e.g. okta, entra)")
 	}
+	switch {
+	case len(externalIDs) > 0 && len(sourceIDs) > 0:
+		return nil, moveInvalid("name either external_ids or source_ids, not both")
+	case len(sourceIDs) > 0:
+		if len(sourceIDs) > MaxLocateExternalIDs {
+			return nil, moveInvalid("source_ids must name between 1 and %d ids", MaxLocateExternalIDs)
+		}
+		return s.repo.LocateAdoptedBySource(ctx, accountID, origin, sourceIDs)
+	}
 	if len(externalIDs) == 0 || len(externalIDs) > MaxLocateExternalIDs {
-		return nil, moveInvalid("external_ids must name between 1 and %d ids", MaxLocateExternalIDs)
+		return nil, moveInvalid("external_ids (or source_ids) must name between 1 and %d ids", MaxLocateExternalIDs)
 	}
 	return s.repo.LocateByOriginExternalIDs(ctx, accountID, origin, externalIDs)
 }

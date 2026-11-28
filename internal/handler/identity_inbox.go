@@ -66,8 +66,8 @@ func registerIdentityInboxRoutes(api huma.API, a *API) {
 		OperationID: "locate-discovered-identities",
 		Method:      http.MethodPost,
 		Path:        "/identities/discovered/locate",
-		Summary:     "Find every identity of the account with an origin and one of some external ids",
-		Description: "Any project, any status. X-Project-ID is required by the management middleware and does not scope the result.",
+		Summary:     "Find an agent's identities across the account, by external id or by source",
+		Description: "Body {origin, external_ids} returns every identity of the account with that origin and one of the ids, in any project and status. Body {origin, source_ids} returns every adopted identity (pending, active or suspended, or adopted_at set; never discovered) of the account with that origin whose source_id is one of the ids. Exactly one of the two lists, 1 to 1000 ids (400 invalid_field otherwise). X-Project-ID is required by the management middleware and does not scope the result.",
 		Tags:        []string{"Identities"},
 	}, a.locateDiscoveredOp)
 }
@@ -145,7 +145,8 @@ func (a *API) relocateDiscoveredOp(ctx context.Context, input *RelocateDiscovere
 type LocateDiscoveredInput struct {
 	Body struct {
 		Origin      string   `json:"origin" required:"true" minLength:"1" doc:"External ecosystem (e.g. okta). Must not be 'native'."`
-		ExternalIDs []string `json:"external_ids" required:"true" minItems:"1" maxItems:"1000" doc:"External ids to locate"`
+		ExternalIDs []string `json:"external_ids,omitempty" doc:"External ids to locate (1 to 1000): every row of the account with the origin and one of them, any status. Exactly one of external_ids and source_ids (400 invalid_field otherwise)."`
+		SourceIDs   []string `json:"source_ids,omitempty" doc:"Source (connector) ids (1 to 1000): every adopted row of the account with the origin and one of them (status pending, active or suspended, or adopted_at set; never discovered)."`
 	}
 }
 
@@ -164,7 +165,7 @@ func (a *API) locateDiscoveredOp(ctx context.Context, input *LocateDiscoveredInp
 	if err != nil {
 		return nil, huma.Error401Unauthorized("missing tenant context")
 	}
-	items, err := a.identitySvc.LocateDiscovered(ctx, tenant.AccountID, domain.Origin(input.Body.Origin), input.Body.ExternalIDs)
+	items, err := a.identitySvc.LocateDiscovered(ctx, tenant.AccountID, domain.Origin(input.Body.Origin), input.Body.ExternalIDs, input.Body.SourceIDs)
 	if err != nil {
 		if herr := moveProblemFrom(err); herr != nil {
 			return nil, herr

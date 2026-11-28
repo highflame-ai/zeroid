@@ -121,16 +121,19 @@ func TestLocateDiscovered_Validation(t *testing.T) {
 	s := &IdentityService{}
 	ctx := context.Background()
 	for name, tc := range map[string]struct {
-		origin domain.Origin
-		ids    []string
+		origin  domain.Origin
+		ids     []string
+		sources []string
 	}{
-		"native":          {domain.OriginNative, []string{"x"}},
-		"an invalid one":  {"Okta", []string{"x"}},
-		"no ids":          {"okta", nil},
-		"more than a cap": {"okta", make([]string, MaxLocateExternalIDs+1)},
+		"native":                  {domain.OriginNative, []string{"x"}, nil},
+		"an invalid one":          {"Okta", []string{"x"}, nil},
+		"no ids":                  {"okta", nil, nil},
+		"more than a cap":         {"okta", make([]string, MaxLocateExternalIDs+1), nil},
+		"more sources than a cap": {"okta", nil, make([]string, MaxLocateExternalIDs+1)},
+		"both modes at once":      {"okta", []string{"x"}, []string{"conn-1"}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, err := s.LocateDiscovered(ctx, "acct", tc.origin, tc.ids)
+			_, err := s.LocateDiscovered(ctx, "acct", tc.origin, tc.ids, tc.sources)
 			var me *IdentityMoveError
 			require.True(t, errors.As(err, &me))
 			assert.Equal(t, 400, me.Status)

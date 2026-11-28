@@ -1,6 +1,8 @@
 -- 076_identity_discovered_one_per_agent.up.sql
 -- At most one discovered identity per (account_id, origin, external_id), in
--- any project of the account (ADR 0009 Amendment 2 (b), INV-DSC-004).
+-- any project of the account (ADR 0009 Amendment 2 (b), INV-DSC-004), and an
+-- account-wide index on (account_id, origin, source_id) for the source sweeps
+-- and locate, which now span the account's projects.
 -- docs/identity-lifecycle.md ("One discovered row per agent") describes the
 -- behaviour; this file merges the duplicates that exist today and adds the
 -- partial unique index that keeps them from coming back.
@@ -125,3 +127,10 @@ DELETE FROM identities i USING identity_discovered_merge m WHERE i.id = m.loser_
 CREATE UNIQUE INDEX IF NOT EXISTS identities_discovered_account_origin_external_uq
     ON identities (account_id, origin, external_id)
     WHERE status = 'discovered';
+
+-- Prune, release-source, purge-source and locate by source_id act across the
+-- account's projects, so they need an index without project_id in front
+-- (idx_identities_source, migration 036, leads with it).
+CREATE INDEX IF NOT EXISTS idx_identities_account_origin_source
+    ON identities (account_id, origin, source_id)
+    WHERE source_id IS NOT NULL;

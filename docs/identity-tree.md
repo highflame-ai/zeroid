@@ -548,18 +548,21 @@ it:
 
 1. Merge the duplicates with the migration's statements up to (not including)
    its `CREATE UNIQUE INDEX`, in one transaction.
-2. Build the index outside a transaction:
+2. Build the indexes outside a transaction:
 
    ```sql
    CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS identities_discovered_account_origin_external_uq
        ON identities (account_id, origin, external_id)
        WHERE status = 'discovered';
+   CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_identities_account_origin_source
+       ON identities (account_id, origin, source_id)
+       WHERE source_id IS NOT NULL;
    ```
 
    A duplicate written between the two steps makes the build fail and leaves
    an invalid index: drop it (`DROP INDEX CONCURRENTLY`), repeat step 1, and
    build it again.
-3. Deploy. 076 merges nothing and finds the index.
+3. Deploy. 076 merges nothing and finds both indexes.
 
 ### Rolling back
 

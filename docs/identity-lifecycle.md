@@ -296,10 +296,23 @@ With `dry_run` nothing is written and the counts are what would happen. Repeatin
 is safe: with nothing left outside the destination it answers zeros (and lists the skipped
 rows again).
 
-**`POST /identities/discovered/locate`**, body `{"origin", "external_ids": [...]}` (1 to
-1000 ids), returns every row of the account with that origin and one of those ids, in any
-project and status: `{"items": [{"id", "external_id", "project_id", "status",
-"source_id", "adopted_at"}]}`. `X-Project-ID` is required and does not scope it.
+**`POST /identities/discovered/locate`** finds an agent's rows across the account, in one
+of two modes, each with 1 to 1000 ids; naming both lists, or neither, is `400
+invalid_field`. `X-Project-ID` is required and does not scope it. The answer is
+`{"items": [{"id", "external_id", "project_id", "status", "source_id", "adopted_at"}]}`.
+
+- `{"origin", "external_ids": [...]}`: every row of the account with that origin and one
+  of those ids, in any project and status.
+- `{"origin", "source_ids": [...]}`: every **adopted** row of the account with that origin
+  whose `source_id` is one of those ids: status `pending`, `active` or `suspended`, or any
+  status but `discovered` with `adopted_at` set. A connector uses it to find the agents it
+  adopted that its source no longer lists, wherever they were adopted.
+
+No move and no reconcile ever clears `source_id`: adopt-into-project, dismiss,
+relocate and a standing adoption keep it, and a reconcile sets it only on a row that has
+none. Migration 076 also adds `idx_identities_account_origin_source ON identities
+(account_id, origin, source_id) WHERE source_id IS NOT NULL` for locate by source and
+the account-wide prune, release and purge.
 
 ## Ownership: relaxed for `discovered` only
 

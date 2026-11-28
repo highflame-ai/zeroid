@@ -983,3 +983,125 @@ func TestMigration076_DownDropsTheIndex(t *testing.T) {
 	_, err = tx.ExecContext(ctx, readMigration(t, "076_identity_discovered_one_per_agent.up.sql"))
 	require.NoError(t, err, "the up migration runs again after the down")
 }
+
+// ── Locate by source, and source_id kept through every move ──────────────────
+
+func TestDiscoveryInbox_LocateBySource(t *testing.T) {
+	tn := newInboxTenant(t)
+	// Adopted in project A from the inbox; the connector's source no longer
+	// lists its external id, which is what Discovery looks for.
+	gone := uid("gone")
+	goneID := tn.ingest(t, tn.inbox, gone, nil)["identity"].(map[string]any)["id"].(string)
+	status, _ := tn.adoptInto(t, tn.inbox, goneID, map[string]any{"project_id": tn.a, "owner_user_id": "u"})
+	require.Equal(t, http.StatusOK, status)
+	// Active in project B (adopted in place, then activated).
+	active := uid("active")
+	activeID := tn.ingest(t, tn.b, active, nil)["identity"].(map[string]any)["id"].(string)
+	resp := doRequest(t, http.MethodPatch, adminPath("/identities/"+activeID), map[string]any{"status": "active", "owner_user_id": "u"}, tn.headers(tn.b))
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	_ = resp.Body.Close()
+	// Never returned: still discovered, dismissed without adoption, another
+	// connector, another origin.
+	tn.ingest(t, tn.inbox, uid("still-discovered"), nil)
+	dismissedID := tn.ingest(t, tn.inbox, uid("dismissed"), nil)["identity"].(map[string]any)["id"].(string)
+	status, _ = tn.call(t, tn.inbox, "/identities/"+dismissedID+"/dismiss", nil)
+	require.Equal(t, http.StatusOK, status)
+	otherConn := tn.ingest(t, tn.inbox, uid("other-conn"), map[string]any{"source_id": "conn-2"})["identity"].(map[string]any)["id"].(string)
+	status, _ = tn.adoptInto(t, tn.inbox, otherConn, map[string]any{"project_id": tn.a, "owner_user_id": "u"})
+	require.Equal(t, http.StatusOK, status)
+	entraID := tn.ingest(t, tn.inbox, uid("entra"), map[string]any{"origin": "entra"})["identity"].(map[string]any)["id"].(string)
+	status, _ = tn.adoptInto(t, tn.inbox, entraID, map[string]any{"project_id": tn.a, "owner_user_id": "u"})
+	require.Equal(t, http.StatusOK, status)
+
+	status, body := tn.call(t, tn.inbox, "/identities/discovered/locate", map[string]any{"origin": "okta", "source_ids": []string{"conn-1"}})
+	require.Equal(t, http.StatusOK, status, "%v", body)
+	items := body["items"].([]any)
+	got := map[string]map[string]any{}
+	for _, it := range items {
+		m := it.(map[string]any)
+		got[m["id"].(string)] = m
+	}
+	require.Len(t, got, 2, "%v", items)
+	assert.Equal(t, gone, got[goneID]["external_id"])
+	assert.Equal(t, tn.a, got[goneID]["project_id"])
+	assert.Equal(t, "pending", got[goneID]["status"])
+	assert.Equal(t, "conn-1", got[goneID]["source_id"])
+	assert.Equal(t, tn.b, got[activeID]["project_id"])
+	assert.Equal(t, "active", got[activeID]["status"])
+
+	status, body = tn.call(t, tn.inbox, "/identities/discovered/locate", map[string]any{"origin": "okta", "source_ids": []string{"conn-1", "conn-2"}})
+	require.Equal(t, http.StatusOK, status)
+	assert.Len(t, body["items"], 3)
+
+	status, body = tn.call(t, tn.inbox, "/identities/discovered/locate", map[string]any{"origin": "okta", "source_ids": []string{"conn-1"}, "external_ids": []string{gone}})
+	assert.Equal(t, http.StatusBadRequest, status)
+	assert.Equal(t, "invalid_field", body["code"])
+	status, body = tn.call(t, tn.inbox, "/identities/discovered/locate", map[string]any{"origin": "okta"})
+	assert.Equal(t, http.StatusBadRequest, status)
+	assert.Equal(t, "invalid_field", body["code"])
+
+	other := newInboxTenant(t)
+	status, body = other.call(t, other.inbox, "/identities/discovered/locate", map[string]any{"origin": "okta", "source_ids": []string{"conn-1"}})
+	require.Equal(t, http.StatusOK, status)
+	assert.Empty(t, body["items"], "another account sees nothing")
+}
+
+// TestDiscoveryInbox_SourceIDKept pins that no move and no reconcile clears
+// source_id: governance keys on it.
+func TestDiscoveryInbox_SourceIDKept(t *testing.T) {
+	tn := newInboxTenant(t)
+	ext := uid("src")
+	id := tn.ingest(t, tn.inbox, ext, nil)["identity"].(map[string]any)["id"].(string)
+	requireSource := func(step string) {
+		t.Helper()
+		assert.Equal(t, "conn-1", onlyRow(t, tn.account, ext).SourceID, step)
+	}
+
+	status, got := tn.adoptInto(t, tn.inbox, id, map[string]any{"project_id": tn.a, "owner_user_id": "u"})
+	require.Equal(t, http.StatusOK, status)
+	assert.Equal(t, "conn-1", got["source_id"])
+	requireSource("adopt-into-project")
+
+	// A sync without a source_id, and one from another connector, change
+	// nothing about it.
+	tn.ingest(t, tn.inbox, ext, map[string]any{"source_id": ""})
+	requireSource("reconcile without a source")
+	tn.ingest(t, tn.inbox, ext, map[string]any{"source_id": "conn-2"})
+	requireSource("reconcile from another connector")
+
+	status, _ = tn.call(t, tn.a, "/identities/"+id+"/dismiss", map[string]any{"return_to_project_id": tn.inbox})
+	require.Equal(t, http.StatusOK, status)
+	requireSource("dismiss back to the inbox")
+
+	status, _ = tn.call(t, tn.inbox, "/identities/"+id+"/dismiss", nil)
+	require.Equal(t, http.StatusOK, status)
+	requireSource("dismissed")
+
+	moved := uid("src-moved")
+	tn.ingest(t, tn.a, moved, nil)
+	status, _ = tn.call(t, tn.inbox, "/identities/discovered/relocate", nil)
+	require.Equal(t, http.StatusOK, status)
+	row := onlyRow(t, tn.account, moved)
+	assert.Equal(t, tn.inbox, row.ProjectID)
+	assert.Equal(t, "conn-1", row.SourceID, "relocate")
+}
+
+// TestMigration076_SourceIndexServesAccountWideQueries checks the planner can
+// answer the account-wide source queries from the new index, with source_id
+// in its index condition.
+func TestMigration076_SourceIndexServesAccountWideQueries(t *testing.T) {
+	ctx := context.Background()
+	tx, err := testDB.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	// On a near-empty table the planner may pick 036's per-project source
+	// index with a filter; take it away to see the new one is usable.
+	_, err = tx.ExecContext(ctx, "SET LOCAL enable_seqscan = off; DROP INDEX idx_identities_source")
+	require.NoError(t, err)
+	var plan []string
+	require.NoError(t, tx.NewRaw(`EXPLAIN SELECT id FROM identities
+		WHERE account_id = 'a' AND origin = 'okta' AND source_id IN ('c1', 'c2') AND status <> 'discovered'`).Scan(ctx, &plan))
+	joined := strings.Join(plan, "\n")
+	assert.Contains(t, joined, "idx_identities_account_origin_source")
+	assert.Contains(t, joined, "source_id")
+}
