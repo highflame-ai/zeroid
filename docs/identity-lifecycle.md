@@ -18,11 +18,21 @@ the same store as a native agent, distinguished by two orthogonal fields:
   `first_contact` is on ([external-issuers.md](external-issuers.md#first-contact)). Such
   an identity enters `discovered` (`discover`), or `active` directly under the row's
   standing adoption mapping (`adopt`). An `adopt` row's mapping also activates an agent
-  an inventory sync already ingested as `discovered` in the mapped project, on its first
-  verified call ([standing adoption](external-issuers.md#standing-adoption)); such an
-  identity keeps its own `origin`.
+  an inventory sync already ingested as `discovered`, on its first verified call, moving
+  it into the mapped project first when it waits in another project of the account
+  ([standing adoption](external-issuers.md#standing-adoption)); such an identity keeps
+  its own `origin`.
 - **`status`** — lifecycle state, extending the existing `IdentityStatus` machine with one
   new state, `discovered`, that sits *below* the existing states.
+
+An external agent is one agent per **account**, keyed on `(account_id, origin,
+external_id)`: a re-sync reconciles every row the account holds for it, in any project,
+and the account holds **at most one `discovered` row** for it (see [One discovered row per
+agent](#one-discovered-row-per-agent)). Where that row sits is the caller's choice:
+Highflame keeps every unadopted agent of an organization in one hidden inbox project, and
+adoption moves the agent into the project an admin picks ([Adopting into a
+project](#adopting-into-a-project)). ZeroID knows nothing about inboxes; to it the inbox is
+a project like any other.
 
 ```
                           (no SDO state — ITIL/CMDB · CSA "Discovery" · Okta "Discover")
@@ -79,17 +89,22 @@ row in the same registry as native ones, but deliberately constrained:
   boundary is the `active`+credential gate, not table separation, so the worst an attacker-
   influenced discovered row can do is add noise to the inventory — it cannot impersonate,
   escalate, or obtain a token.
-- **It is tenant-scoped and write-validated.** Every row and query carries `account_id` +
-  `project_id`; discovery writes only through the validated identity APIs (with a guard that
-  refuses to overwrite a native identity sharing an `external_id`), never raw DB.
+- **It is tenant-scoped and write-validated.** Every row carries `account_id` +
+  `project_id`, and every call names both; discovery writes only through the validated
+  identity APIs (with a guard that refuses to overwrite a native identity sharing an
+  `external_id`), never raw DB. The discovery reconcile, prune, release, purge and the
+  moves below reach across the projects of the request's **account**, never beyond it,
+  and a move never changes `account_id`.
 
 **On the WIMSE/SPIFFE URI.** A discovered identity is assigned a WIMSE URI
 (`spiffe://{domain}/{account_id}/{project_id}/{identity_type}/{external_id}`) at ingestion,
-because it is the stable reconciliation key — the same agent arriving again (a re-sync, or later
-through a federated mint) resolves to the same row, and the identifier does not change when the
-identity is adopted or activated. The URI existing in the registry is **not** a trust grant: no
-SVID or token is ever issued for it while it is discovered or pending. The authentication
-boundary is the `active` state plus an enrolled credential, reached only via human adoption.
+in the project its caller keeps unadopted agents in. Adoption may move the identity to
+another project, and its URI is rebuilt for that project in the same transaction; after
+that it does not change when the identity is activated. A move is refused while the
+identity holds any credential, so a URI never changes under a live token. The URI existing
+in the registry is **not** a trust grant: no SVID or token is ever issued for it while it is
+discovered or pending. The authentication boundary is the `active` state plus an enrolled
+credential, reached only via human adoption.
 
 ## Why one registry (not a separate discovered store)
 
@@ -107,14 +122,14 @@ table) — was rejected on **standards** and **production** grounds:
   invariant has one place to enforce, not two), one audit/retention surface, one shape for
   every consumer (Cedar, Studio, SDK). A two-store design pushes a read-time merge into
   every consumer — which is what Studio does today and what this work removes.
-- **Reconciliation is structural, not bolted on.** A ZeroID identity is already keyed by
-  `(account_id, project_id, external_id)` with a stable WIMSE URI
+- **Reconciliation is structural, not bolted on.** A ZeroID identity is unique on
+  `(account_id, project_id, external_id)` with a WIMSE URI
   (`spiffe://{domain}/{account_id}/{project_id}/{identity_type}/{external_id}`). A
-  discovered agent's `external_id` is its IdP object id; the **same** agent arriving later
-  through enterprise-managed federation (EMA / ID-JAG) reconciles to the **same** row on
-  that key. A separate store would
-  have to re-implement this key and merge on every read, forever — the duplicate/
-  inconsistency bug class we are explicitly avoiding.
+  discovered agent's `external_id` is its IdP object id, and an ingest reconciles on
+  `(account_id, origin, external_id)` across the account, so the **same** agent arriving
+  again, or later through enterprise-managed federation (EMA / ID-JAG), reconciles to the
+  **same** rows. A separate store would have to re-implement this key and merge on every
+  read, forever — the duplicate/inconsistency bug class we are explicitly avoiding.
 - **Safety is already enforced by status, not by table separation.** `IsUsable()` is true
   **only for `active`** — a `discovered` or `pending` identity cannot authenticate or
   receive a token. The "keep untrusted external data away from crown-jewel credentialed
@@ -145,7 +160,10 @@ SDK / Cedar / DB contract for no functional gain).
 **Transitions** (extending `CanTransitionTo`):
 
 - `discovered → pending` — **adopt**: a human owner is assigned (CSA "Ownership
-  Assignment" / ISO "Enrolment").
+  Assignment" / ISO "Enrolment"). `POST /identities/{id}/adopt` adopts in place;
+  `POST /identities/{id}/adopt-into-project` also moves the identity into another project
+  of the account in the same transaction ([Adopting into a
+  project](#adopting-into-a-project)).
 - `discovered → deactivated` — **dismiss**: an operator marks a discovered agent
   out-of-scope (kept as an archived record for audit, never hard-deleted).
 - `discovered → active` — **direct activation**, permitted only when adoption *and*
@@ -154,6 +172,9 @@ SDK / Cedar / DB contract for no functional gain).
   this transition on the agent's first verified call, owned by the row's mapped owner
   ([external-issuers.md](external-issuers.md#standing-adoption)). (Otherwise go
   `discovered → pending → active`.)
+- `pending → discovered` — **un-adopt**, via dismiss: owner and `adopted_at` cleared, the
+  project's default policy. With `return_to_project_id` the identity also moves back to
+  that project (the inbox) in the same transaction.
 - Both adoption transitions stamp `adopted_at`; reverting an adoption (`pending →
   discovered`, via dismiss) clears it. Connector syncs never touch it, unlike
   `updated_at`, so inventory lists order by `COALESCE(adopted_at, created_at)`:
@@ -168,6 +189,117 @@ SDK / Cedar / DB contract for no functional gain).
   and none can be reactivated while one above it is not active. A request
   authenticated as an identity can lower its children's status but never
   raise it.
+
+## One discovered row per agent
+
+ADR 0009 Amendment 2 (highflame-architecture#503). A discovered-identity ingest
+(`POST /identities/discovered` and `/discovered/batch`) looks the agent up by `(account_id,
+origin, external_id)` in **every project of the account**, ignoring the request's project
+for the lookup:
+
+1. If the account has rows of the agent that are **not** `discovered` (`pending`, `active`,
+   `suspended`, `expired`, `deactivated`), every one of them is reconciled (descriptive
+   fields only: status, owner, policy and project never change, and a `deactivated` row
+   stays deactivated), and so is the `discovered` row if there is one. Nothing is created.
+   The single ingest returns `created: false` and the row with the latest `adopted_at`
+   (then the latest `created_at`); the batch counts the agent once, under `reconciled`.
+2. Otherwise, the agent's one `discovered` row is reconciled where it is.
+3. Otherwise the per-project lookup applies: a row with the `external_id` in the request's
+   project (any origin, so a native identity there is still refused with a 409 and an
+   inventory record of another origin still merges), then an identity first contact
+   registered for the subject in the ingest's `metadata.issuer_binding`, anywhere in the
+   account.
+4. Otherwise the agent is created as `discovered` **in the request's project**.
+
+A native row never matches steps 1 and 2: the key includes `origin`. Agents adopted in
+several projects before this rule existed stay valid, and every sync refreshes all of them.
+
+The partial unique index `identities_discovered_account_origin_external_uq ON identities
+(account_id, origin, external_id) WHERE status = 'discovered'` (migration 076) keeps the
+account to one discovered row per agent. Migration 076 first merges the duplicates that
+existed: per group, the row refreshed most recently wins (then the oldest, then the lowest
+id) and stays in its project; each loser's bindings move to the winner (or are deleted
+where the winner already has one for the same issuer and subject), an `identity.merged`
+audit row names the winner, and the loser is deleted. A loser holding any credential aborts
+the migration with its id. Its lock posture is in
+[identity-tree.md](identity-tree.md#migrations-that-lock-identities).
+
+Prune, release-source and purge-source (`POST /identities/discovered/{prune,release-source,
+purge-source}`) act on the account's `discovered` rows of `(origin, source_id)` in every
+project, still only `discovered` ones: an older caller that names an old project does not
+miss rows already moved. `source_id` is one connector's own id, so the widening reaches no
+other connector's rows.
+
+## Adopting into a project
+
+The caller keeps unadopted agents in one project (Highflame's inbox) and chooses the
+project at adoption. Every route below needs `X-Account-ID` and `X-Project-ID`; none is
+open to a request authenticated as an identity.
+
+**`POST /identities/{id}/adopt-into-project`**, `X-Project-ID` = the identity's current
+project, body `{"project_id", "owner_user_id", "credential_policy_id"?}`. Under a lock on
+every row of the account with the identity's `external_id`, it requires that the identity
+is `discovered`, holds no credential (no active service key, no unrevoked issued
+credential or refresh token, no OAuth client), has no parent and no children in the
+registration tree, and that the target project has no row with its `external_id`. Then, in
+one transaction: `project_id` := target; WIMSE URI rebuilt for it; `credential_policy_id`
+:= the given policy (an active, unexpired policy of the target) or the target's default;
+the owner; `pending`; `adopted_at`; and an `identity.adopted` audit row with
+`from_project_id` and `to_project_id`. `account_id`, `origin`, `source_id`, labels,
+metadata and bindings are unchanged; bindings stay disabled until activation. The caller
+checks that the target project belongs to the account: ZeroID does not know which
+projects an account owns, but never changes `account_id`.
+
+| Status | `code` | When |
+| --- | --- | --- |
+| 200 | | the identity, now in the target project |
+| 400 | `invalid_field` | `project_id` missing, the current project, or not a WIMSE path segment; `owner_user_id` missing |
+| 400 | `credential_policy_not_found` | `credential_policy_id` is not an active policy of the target |
+| 404 | `identity_not_found` | the identity is not in the request's account and project |
+| 409 | `identity_not_discovered` | it is not `discovered` |
+| 409 | `identity_has_credentials` | it holds a credential |
+| 409 | `identity_has_relatives` | it has a parent or children |
+| 409 | `external_id_taken` | the target already holds its `external_id` |
+| 409 | `identity_changed` | a concurrent write moved it or changed its status first |
+
+`POST /identities/{id}/adopt` still adopts in place.
+
+**Un-adopt.** `POST /identities/{id}/dismiss` takes an optional body
+`{"return_to_project_id"}`. On a `pending` identity with it set to another project, the
+revert (owner `""`, `adopted_at` null, `discovered`) and a move to that project (WIMSE URI
+rebuilt, that project's default policy) happen in one transaction, under the same
+preconditions and codes as adopt-into-project. Without the body the revert happens in
+place, as before; on a `discovered` identity the body is ignored and the identity is
+deactivated where it is. Either way another `discovered` row of the same agent in the
+account is merged into the returning one, which wins.
+
+**`POST /identities/discovered/relocate`**, `X-Project-ID` = the destination, body
+`{"dry_run": false, "limit": 500}` (`limit` at most 1000). It works through every
+`external_id` with a `discovered` row outside the destination, one transaction per
+`external_id`:
+
+- a `discovered` row whose agent has a row of the same origin that is not `discovered` is
+  **superseded**: deleted, with an `identity.superseded` audit row naming the adopted
+  row(s), its disabled bindings going with it;
+- otherwise the group's `discovered` rows, with any already in the destination, are merged
+  into a winner by migration 076's rule, which moves into the destination (WIMSE URI
+  rebuilt, the destination's default policy, everything else kept). The group may span
+  origins, because the destination's `UNIQUE (account_id, project_id, external_id)`
+  ignores origin.
+
+A row holding a credential or with relatives, and a group whose `external_id` the
+destination holds on a row that is not `discovered`, are left where they are and listed in
+`skipped: [{"id", "reason"}]`. The answer is `{"moved", "merged", "superseded",
+"remaining", "skipped"}`; `remaining` counts the groups beyond `limit`, so the caller
+repeats until it is 0. A group that only has skipped rows does not count towards `limit`.
+With `dry_run` nothing is written and the counts are what would happen. Repeating the call
+is safe: with nothing left outside the destination it answers zeros (and lists the skipped
+rows again).
+
+**`POST /identities/discovered/locate`**, body `{"origin", "external_ids": [...]}` (1 to
+1000 ids), returns every row of the account with that origin and one of those ids, in any
+project and status: `{"items": [{"id", "external_id", "project_id", "status",
+"source_id", "adopted_at"}]}`. `X-Project-ID` is required and does not scope it.
 
 ## Ownership: relaxed for `discovered` only
 
