@@ -485,6 +485,9 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 		issuerStore = service.IssuerStoreConfig
 	}
 	var externalIssuerRegistry *service.ExternalIssuerRegistry
+
+	var ssfReceiver *service.SSFReceiver
+
 	if issuerStore == service.IssuerStoreDB {
 		jwksOpts := slices.Clone(options.externalIssuerJWKSOpts)
 		if options.externalIssuerHTTPClient != nil {
@@ -499,6 +502,13 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 			RatePerMinute:           cfg.Federation.FirstContact.RatePerMinute,
 			MaxDiscoveredPerAccount: cfg.Federation.FirstContact.MaxDiscoveredPerAccount,
 		}))
+		// The SSF receiver turns an IdP's session-revoked signal into
+		// per-principal revocation. Database mode only, and not by choice: it
+		// resolves an issuer row to its JWKS through EntryForRow, which
+		// refuses a static registry. A config-mode deployment therefore
+		// registers no receiver and exposes no /ssf/events route.
+		ssfReceiver = service.NewSSFReceiver(externalIssuerRegistry, externalIssuerRepo, credentialSvc, cfg.Token.Issuer)
+
 		log.Info().Bool("allow_private_endpoints", cfg.Federation.AllowPrivateEndpoints).
 			Msg("Trusted issuers are per-account rows (federation.issuer_store=db)")
 	} else if len(cfg.ExternalIssuers) > 0 {
@@ -619,6 +629,7 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	// Validate() already rejected a malformed value; empty keeps the default.
 	apiHandler.SetRegistrationEndpoint(cfg.Token.RegistrationEndpoint)
 	apiHandler.SetTenantSettingsService(tenantSettingsSvc)
+	apiHandler.SetSSFReceiver(ssfReceiver)
 	apiHandler.SetExternalIssuerService(service.NewExternalIssuerService(externalIssuerRepo, identityRepo.GetByIDInAccounts, oauthClientSvc,
 		service.ExternalIssuerServiceConfig{
 			Store:                 issuerStore,
@@ -2542,6 +2553,9 @@ func oauthFormCompatMiddleware(next http.Handler) http.Handler {
 // arrives here still form-encoded and must be exempted explicitly.
 var nonJSONContentTypeExemptPaths = map[string]struct{}{
 	"/oauth2/authorize": {},
+	// RFC 8935 delivers a Security Event Token as a compact JWS with the
+	// media type application/secevent+jwt. It is never JSON.
+	"/ssf/events": {},
 }
 
 // requestValidationMiddleware limits request body size to 10 MiB and enforces
