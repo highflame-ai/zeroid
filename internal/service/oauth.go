@@ -1600,7 +1600,16 @@ func (s *OAuthService) tokenExchange(ctx context.Context, req TokenRequest) (*do
 	if len(issue.Actors) > domain.MaxActorChainDepth {
 		issue.Actors = issue.Actors[:domain.MaxActorChainDepth]
 	}
-	bindResourceOnIssue(&issue, req.Resource)
+	// A child may only narrow its parent's RFC 8707 binding, never widen or
+	// escape it. The ceiling is on the verified parent token, which is why
+	// this reads subjectParsed rather than a stored row: a token minted before
+	// any of this shipped still carries its binding as a claim.
+	childResources, err := narrowExchangeResources(subjectParsed, req.Resource)
+	if err != nil {
+		return nil, err
+	}
+
+	bindResourceOnIssue(&issue, childResources)
 
 	accessToken, _, err := s.credentialSvc.IssueCredential(ctx, issue)
 	if err != nil {
