@@ -162,6 +162,79 @@ func (r *CredentialRepository) RevokeAllActiveForOwner(ctx context.Context, owne
 	return rows, nil
 }
 
+// RevokeAllActiveForPrincipal revokes every non-expired, non-revoked credential
+// whose PRINCIPAL is (principalIss, principalSub) within accountID, and cascades
+// to every downstream delegated credential in the parent_jti chain. Implemented
+// via the revoke_credentials_by_principal DB function (migration 073).
+//
+// This is NOT RevokeAllActiveForOwner with different arguments, and the two are
+// not interchangeable. Owner revocation anchors on identities.owner_user_id —
+// the human who OWNS an agent. This anchors on the credential's `sub` — the
+// human a chain is ACTING FOR. A chain rooted in a person's own session has
+// that person as its principal and no owning identity, so owner revocation
+// misses it entirely. Offboarding needs both.
+//
+// The issuer is load-bearing: two IdPs' "alice" are different people. A caller
+// that cannot name the issuer must not reach this method.
+//
+// Credentials written before migration 048 carry NULL principal columns and are
+// unreachable here by construction. Owner revocation still covers them.
+//
+// Returns the affected credentials, one entry per revoked JTI, each stamped with
+// the revoked_at timestamp; len(result) is the total number revoked.
+func (r *CredentialRepository) RevokeAllActiveForPrincipal(
+	ctx context.Context, accountID, principalIss, principalSub, reason string,
+) ([]RevokedCredential, error) {
+	now := time.Now()
+	var rows []RevokedCredential
+	db := dbOrTx(ctx, r.db)
+	if err := db.NewRaw(
+		"SELECT jti, identity_id, account_id, project_id, expires_at FROM revoke_credentials_by_principal(?, ?, ?, ?, ?)",
+		accountID, principalIss, principalSub, now, reason,
+	).Scan(ctx, &rows); err != nil {
+		return nil, fmt.Errorf(
+			"failed to cascade-revoke credentials for principal %s in account %s: %w",
+			principalSub, accountID, err)
+	}
+	for i := range rows {
+		rows[i].RevokedAt = now
+	}
+	return rows, nil
+}
+
+// ListPrincipalIssuersForSubject returns the distinct principal_iss values that
+// live credentials carry for principalSub within accountID.
+//
+// It exists because one person can hold chains under MORE THAN ONE issuer.
+// resolvePrincipal (service/credential.go) gives a user subject the upstream
+// IdP\'s issuer when the grant is federated, and ZeroID\'s own issuer when ZeroID
+// resolved the user locally. So a person who signs in through Okta for some
+// sessions and locally for others has two issuers, and revoking only one leaves
+// the other alive. Offboarding has to enumerate rather than assume.
+//
+// Only live rows are considered: a revoked or expired credential cannot be
+// revoked again, so an issuer that appears only on dead rows is not returned.
+func (r *CredentialRepository) ListPrincipalIssuersForSubject(
+	ctx context.Context, accountID, principalSub string,
+) ([]string, error) {
+	var issuers []string
+	db := dbOrTx(ctx, r.db)
+	if err := db.NewSelect().
+		Model((*domain.IssuedCredential)(nil)).
+		ColumnExpr("DISTINCT principal_iss").
+		Where("account_id = ?", accountID).
+		Where("principal_sub = ?", principalSub).
+		Where("principal_iss IS NOT NULL").
+		Where("is_revoked = FALSE").
+		Where("expires_at > ?", time.Now()).
+		Scan(ctx, &issuers); err != nil {
+		return nil, fmt.Errorf(
+			"failed to list principal issuers for subject in account %s: %w", accountID, err)
+	}
+
+	return issuers, nil
+}
+
 // Revoke marks a credential as revoked and cascades the revocation to every
 // downstream delegated credential in the parent_jti chain (RFC 8693 descendants).
 // account_id and project_id are enforced on the anchor as tenant-safety guards.

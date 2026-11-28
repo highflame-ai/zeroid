@@ -26,14 +26,17 @@ import (
 
 // CredentialService handles JWT issuance, rotation, and revocation.
 type CredentialService struct {
-	reserved        *ReservedScopes
-	repo            *postgres.CredentialRepository
-	jwksSvc         *signing.JWKSService
-	policySvc       *CredentialPolicyService
-	attestationRepo *postgres.AttestationRepository
-	issuer          string
-	defaultTTL      int
-	maxTTL          int
+	reserved *ReservedScopes
+	repo     *postgres.CredentialRepository
+	// principalRefreshRevoker revokes a principal's refresh families during
+	// per-principal revocation. Optional; see SetPrincipalRefreshRevoker.
+	principalRefreshRevoker PrincipalRefreshRevoker
+	jwksSvc                 *signing.JWKSService
+	policySvc               *CredentialPolicyService
+	attestationRepo         *postgres.AttestationRepository
+	issuer                  string
+	defaultTTL              int
+	maxTTL                  int
 	// auditRetention is how long past expiry an issued_credentials row
 	// stays queryable (the evidence clock the cleanup worker prunes on),
 	// so the delegation graph survives token expiry. From
@@ -1573,7 +1576,147 @@ func (s *CredentialService) RevokeAllActiveForOwner(ctx context.Context, ownerUs
 	return int64(len(revoked)), nil
 }
 
-// dispatchRevocations maps the repository's affected-row projection into
+// PrincipalRefreshRevoker revokes the refresh families a principal holds.
+// *postgres.RefreshTokenRepository satisfies it. It is optional: when no
+// revoker is attached, per-principal revocation kills access tokens only, and
+// says so in its log line rather than reporting a complete revocation.
+type PrincipalRefreshRevoker interface {
+	RevokeAllActiveForPrincipal(ctx context.Context, accountID, principalIss, principalSub string) ([]*domain.RefreshToken, error)
+}
+
+// SetPrincipalRefreshRevoker attaches the refresh-family revoker used by
+// per-principal revocation. Set after construction, like the revocation
+// dispatcher, so neither NewCredentialService nor NewIdentityService changes
+// shape for deployers who do not use it.
+//
+// Attach it. Revoking a person\'s access tokens while their refresh families
+// live is not a revocation: the client simply refreshes and carries on, and the
+// offboarding looks successful.
+func (s *CredentialService) SetPrincipalRefreshRevoker(r PrincipalRefreshRevoker) {
+	s.principalRefreshRevoker = r
+}
+
+// RevokeAllActiveForPrincipal revokes every live credential whose PRINCIPAL is
+// (principalIss, principalSub) in accountID, cascading through parent_jti, and
+// revokes that principal\'s refresh families when a revoker is attached.
+//
+// This is the "revoke everything acting for this person" primitive. It is NOT
+// RevokeAllActiveForOwner with different arguments: that one anchors on the
+// human who OWNS an agent, this one on the human a chain ACTS FOR. A chain
+// rooted in a person\'s own session has no owning identity at all, which is why
+// owner revocation alone never reached it.
+//
+// The issuer is REQUIRED and the match is exact. Subjects are not globally
+// unique: SubjectOverride carries an EXTERNAL user id on some grants, so two
+// issuers\' subjects can collide inside one account. Dropping the issuer here
+// would let one person\'s offboarding revoke another\'s chains. Callers that
+// must cover every issuer a person holds use RevokeAllActiveForPrincipalSubject,
+// which enumerates them instead of guessing.
+//
+// Returns the number of credentials revoked. Fires one RevocationNotifier event
+// per affected JTI, like the owner and identity cascades.
+func (s *CredentialService) RevokeAllActiveForPrincipal(
+	ctx context.Context, accountID, principalIss, principalSub, reason string,
+) (int64, error) {
+	// Trim-aware, mirroring RevokeAllActiveForOwner: a padded or whitespace
+	// subject matches no stored row, so the revocation would "succeed" with
+	// zero rows and a broken offboarding integration would look healthy. An
+	// empty issuer would widen the match across issuers, which is the exact
+	// cross-person hazard this signature exists to prevent. Both fail loudly.
+	for name, v := range map[string]string{
+		"account_id": accountID, "principal_iss": principalIss, "principal_sub": principalSub,
+	} {
+		if strings.TrimSpace(v) == "" || strings.TrimSpace(v) != v {
+			return 0, fmt.Errorf(
+				"%w: RevokeAllActiveForPrincipal requires a trimmed, non-empty %s (got %q): "+
+					"an empty issuer matches across issuers and a padded value silently matches nothing",
+				ErrInvalidOwnerArgument, name, v)
+		}
+	}
+
+	if reason == "" {
+		reason = "principal_revoked"
+	}
+
+	revoked, err := s.repo.RevokeAllActiveForPrincipal(ctx, accountID, principalIss, principalSub, reason)
+	if err != nil {
+		return 0, err
+	}
+
+	s.dispatchRevocations(ctx, revoked, reason)
+
+	// Refresh families after the access tokens, not before: if this fails, the
+	// access tokens are already dead and the caller retries an idempotent call.
+	// The reverse order would leave live access tokens behind on a failure.
+	if s.principalRefreshRevoker != nil {
+		families, ferr := s.principalRefreshRevoker.RevokeAllActiveForPrincipal(ctx, accountID, principalIss, principalSub)
+		if ferr != nil {
+			return int64(len(revoked)), fmt.Errorf(
+				"revoked %d credentials for principal, but refresh families survive (retry, idempotent): %w",
+				len(revoked), ferr)
+		}
+
+		log.Info().
+			Str("account_id", accountID).
+			Str("principal_iss", principalIss).
+			Int("credentials_revoked", len(revoked)).
+			Int("refresh_families_revoked", len(families)).
+			Msg("revoked every chain acting for principal")
+	} else {
+		log.Warn().
+			Str("account_id", accountID).
+			Str("principal_iss", principalIss).
+			Int("credentials_revoked", len(revoked)).
+			Msg("revoked access tokens for principal, but no refresh revoker is attached: refresh families survive")
+	}
+
+	return int64(len(revoked)), nil
+}
+
+// RevokeAllActiveForPrincipalSubject revokes every chain acting for
+// principalSub in accountID, under EVERY issuer that subject currently holds
+// live credentials under. It enumerates the issuers and calls
+// RevokeAllActiveForPrincipal once per issuer, so the exact-match guarantee
+// holds on each call.
+//
+// Why enumerate: one person can have chains under more than one issuer — their
+// IdP\'s for federated sessions, ZeroID\'s own for locally resolved ones (see
+// resolvePrincipal). Revoking a single issuer leaves the rest alive.
+//
+// CAVEAT, and it is the reason this is a separate method rather than the
+// default: if two issuers\' subjects collide inside one account, this revokes
+// both people\'s chains. That is acceptable for offboarding, which is explicit,
+// account-scoped and admin-initiated, and far less harmful than leaving a
+// departed person\'s chains alive. It is NOT acceptable for an automatic path.
+// Automatic callers name the issuer.
+//
+// Returns the total revoked and the issuers it touched, so the caller can log
+// and report what it actually covered.
+func (s *CredentialService) RevokeAllActiveForPrincipalSubject(
+	ctx context.Context, accountID, principalSub, reason string,
+) (int64, []string, error) {
+	issuers, err := s.repo.ListPrincipalIssuersForSubject(ctx, accountID, principalSub)
+	if err != nil {
+		return 0, nil, err
+	}
+
+	var total int64
+
+	for _, iss := range issuers {
+		n, rerr := s.RevokeAllActiveForPrincipal(ctx, accountID, iss, principalSub, reason)
+		total += n
+
+		if rerr != nil {
+			// Partial: report what was revoked so far alongside the error. The
+			// whole operation is idempotent, so the caller retries.
+			return total, issuers, fmt.Errorf("revoking chains for principal under issuer %q: %w", iss, rerr)
+		}
+	}
+
+	return total, issuers, nil
+}
+
+// dispatchRevocations maps the repository\'s affected-row projection into
 // RevocationEvents and hands them to the shared dispatcher. The dispatcher
 // itself owns the async/sync decision, the notifier-installed check, and the
 // detached-goroutine lifecycle (mirroring the backchannel notifier). No-op when

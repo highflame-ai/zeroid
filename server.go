@@ -350,6 +350,11 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	credentialPolicySvc := service.NewCredentialPolicyService(credentialPolicyRepo)
 	tenantSettingsSvc := service.NewTenantSettingsService(tenantSettingsRepo)
 	credentialSvc := service.NewCredentialService(credentialRepo, jwksSvc, credentialPolicySvc, attestationRepo, cfg.Token.Issuer, cfg.Token.DefaultTTL, cfg.Token.MaxTTL, cfg.Token.AuditRetentionDays)
+	// Per-principal revocation must kill refresh families as well as access
+	// tokens. Without this, revoking everything acting for a person leaves the
+	// refresh families alive, the client refreshes, and the offboarding reports
+	// success while the chains keep running.
+	credentialSvc.SetPrincipalRefreshRevoker(refreshTokenRepo)
 	// The token profile decides the claim shape of every token, so the
 	// issuance chokepoint reads it (human-rooted delegation, phase 1).
 	credentialSvc.SetTenantSettingsService(tenantSettingsSvc)
