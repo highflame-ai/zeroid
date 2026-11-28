@@ -1685,7 +1685,7 @@ type OffboardResult struct {
 	ChainsRevokedActingFor int64
 	// PrincipalIssuers lists the issuers the per-principal cascade covered, in
 	// the order it revoked them. One person can hold chains under several
-	// issuers (their IdP\'s for federated sessions, ZeroID\'s own for locally
+	// issuers (their IdP's for federated sessions, ZeroID's own for locally
 	// resolved ones), so this records what was actually reached. Empty means
 	// the person held no live chains, not that the cascade was skipped.
 	PrincipalIssuers []string
@@ -1786,15 +1786,15 @@ func (s *IdentityService) OffboardOwner(ctx context.Context, ownerUserID, accoun
 
 	// The owner cascade above covers agents this person OWNS. It does not
 	// cover chains that were ACTING FOR this person: those are rooted in the
-	// person\'s own session and have no owning identity, so nothing above
+	// person's own session and have no owning identity, so nothing above
 	// reaches them. Before this, offboarding Alice left every chain acting as
 	// Alice running until its natural TTL. That is the bug this second cascade
 	// closes, and it is the one that matters when somebody leaves.
 	//
 	// ownerUserID is used as the principal SUBJECT here. That is correct when
-	// the deployer\'s user ids and its token subjects are the same identifier
+	// the deployer's user ids and its token subjects are the same identifier
 	// space, which is the normal case: the six person-minting grants set
-	// `sub` from the deployer\'s own user id. A deployment whose subjects are
+	// `sub` from the deployer's own user id. A deployment whose subjects are
 	// external ids that differ from its owner ids will not match here, and must
 	// revoke those chains through CredentialService.RevokeAllActiveForPrincipal
 	// with the issuer named.

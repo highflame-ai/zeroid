@@ -207,7 +207,7 @@ func (r *CredentialRepository) RevokeAllActiveForPrincipal(
 //
 // It exists because one person can hold chains under MORE THAN ONE issuer.
 // resolvePrincipal (service/credential.go) gives a user subject the upstream
-// IdP\'s issuer when the grant is federated, and ZeroID\'s own issuer when ZeroID
+// IdP's issuer when the grant is federated, and ZeroID's own issuer when ZeroID
 // resolved the user locally. So a person who signs in through Okta for some
 // sessions and locally for others has two issuers, and revoking only one leaves
 // the other alive. Offboarding has to enumerate rather than assume.

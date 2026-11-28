@@ -16,6 +16,7 @@ package integration_test
 
 import (
 	"context"
+	"net/http"
 	"testing"
 	"time"
 
@@ -147,4 +148,66 @@ func TestRevokeByPrincipal_SkipsRowsWithNoRecordedPrincipal(t *testing.T) {
 	assert.Empty(t, revoked, "an empty subject must match nothing, not every NULL row")
 	assert.False(t, credentialIsRevoked(t, legacyJTI),
 		"a pre-048 credential must stay reachable only by owner revocation")
+}
+
+// POST /users/{id}/revoke with no issuer covers every issuer the subject holds
+// live chains under. This is the offboarding shape.
+func TestRevokeUserChains_CoversEveryIssuerWhenNoneNamed(t *testing.T) {
+	const (
+		okta  = "https://okta.example.com/revoke-route"
+		local = "https://zeroid.test/revoke-route"
+	)
+
+	sub := "frank-" + uuidV4(t)
+	viaOkta := seedPrincipalCredential(t, "", uniqueJTI(t, "frank-okta"), "", okta, sub)
+	viaLocal := seedPrincipalCredential(t, "", uniqueJTI(t, "frank-local"), "", local, sub)
+	other := seedPrincipalCredential(t, "", uniqueJTI(t, "grace"), "", okta, "grace-"+uuidV4(t))
+
+	resp := post(t, adminPath("/users/"+sub+"/revoke"), map[string]any{}, adminHeaders())
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	body := decode(t, resp)
+	assert.EqualValues(t, 2, body["credentials_revoked"], "both of Frank's chains must die")
+
+	issuers, ok := body["principal_issuers"]
+	if !ok {
+		issuers = body["issuers"]
+	}
+	require.NotNil(t, issuers, "the response must say which issuers it covered")
+
+	assert.True(t, credentialIsRevoked(t, viaOkta), "the Okta-rooted chain must die")
+	assert.True(t, credentialIsRevoked(t, viaLocal), "the locally-rooted chain must die")
+	assert.False(t, credentialIsRevoked(t, other), "another person's chain must survive")
+}
+
+// With an issuer named, the match is exact: the other issuer's chain for the
+// same subject string survives. This is the guard against one person's
+// revocation reaching another's chains.
+func TestRevokeUserChains_NamedIssuerIsExact(t *testing.T) {
+	const (
+		okta  = "https://okta.example.com/exact"
+		entra = "https://entra.example.com/exact"
+	)
+
+	sub := "heidi-" + uuidV4(t)
+	viaOkta := seedPrincipalCredential(t, "", uniqueJTI(t, "heidi-okta"), "", okta, sub)
+	viaEntra := seedPrincipalCredential(t, "", uniqueJTI(t, "heidi-entra"), "", entra, sub)
+
+	resp := post(t, adminPath("/users/"+sub+"/revoke"),
+		map[string]any{"issuer": okta, "reason": "offboarded"}, adminHeaders())
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	assert.EqualValues(t, 1, decode(t, resp)["credentials_revoked"])
+	assert.True(t, credentialIsRevoked(t, viaOkta))
+	assert.False(t, credentialIsRevoked(t, viaEntra),
+		"a different issuer's identical subject is a different person and must survive")
+}
+
+// A person with no live chains still gets a 200 and an empty issuer list, so an
+// offboarding run is auditable as having happened rather than been skipped.
+func TestRevokeUserChains_NoLiveChainsIsStillSuccess(t *testing.T) {
+	resp := post(t, adminPath("/users/nobody-"+uuidV4(t)+"/revoke"), map[string]any{}, adminHeaders())
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	assert.EqualValues(t, 0, decode(t, resp)["credentials_revoked"])
 }

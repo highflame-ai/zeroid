@@ -204,3 +204,47 @@ func (d *RevocationDispatcher) Dispatch(_ context.Context, events []RevocationEv
 	}
 	go deliver()
 }
+
+// PrincipalSubject is an RFC 9493 `iss_sub` subject identifier, the shape a
+// CAEP `session-revoked` Security Event Token names its subject with.
+//
+// It is the OUTBOUND counterpart of subject_identifier.go, which parses the
+// inbound form. Kept separate on purpose: inbound has to decide which issuer a
+// subject belongs to and refuse an IdP naming a subject in another's
+// namespace. Outbound has already made that decision — the pair came from a
+// credential this server minted — so it only has to render it.
+type PrincipalSubject struct {
+	// Format is always "iss_sub". Present so the value can be marshalled
+	// straight into a SET without the deployer re-adding it.
+	Format string `json:"format"`
+	Iss    string `json:"iss"`
+	Sub    string `json:"sub"`
+}
+
+// PrincipalRevocationEvent reports that every chain acting for one person has
+// been revoked. One event per person, in contrast to RevocationEvent, which
+// fires once per revoked JTI.
+//
+// Both fire. A subscriber maintaining a JTI deny-set wants the per-JTI stream;
+// a subscriber speaking CAEP wants this, because a `session-revoked` SET names
+// a subject, not a list of token identifiers.
+type PrincipalRevocationEvent struct {
+	AccountID string
+	// Subject is the person whose chains were revoked.
+	Subject PrincipalSubject
+	// Reason is the audit reason recorded on the revocations.
+	Reason string
+	// RevokedAt is when the revocation committed.
+	RevokedAt time.Time
+	// CredentialsRevoked and RefreshFamiliesRevoked say how much this call
+	// actually killed. Zero for either is normal: a person with no live
+	// sessions still produces an event, so an offboarding is auditable as
+	// having run rather than having been skipped.
+	CredentialsRevoked     int
+	RefreshFamiliesRevoked int
+}
+
+// PrincipalRevocationNotifierFunc is the service-local alias for the public
+// zeroid.PrincipalRevocationNotifier signature, mirroring
+// RevocationNotifierFunc.
+type PrincipalRevocationNotifierFunc func(ctx context.Context, e PrincipalRevocationEvent) error

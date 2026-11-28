@@ -247,9 +247,9 @@ func (r *RefreshTokenRepository) RevokeFamily(ctx context.Context, familyID stri
 // RevokeAllActiveForPrincipal revokes every active refresh token whose family
 // belongs to (principalIss, principalSub) within accountID. Migration 048 added
 // refresh_tokens.principal_iss precisely so that a family is revoked by
-// (issuer, user) and "two IdPs\' alice never collide"; migration 073 indexes it.
+// (issuer, user) and "two IdPs' alice never collide"; migration 073 indexes it.
 //
-// COLUMN MAPPING, because it is not obvious: a refresh family\'s subject is
+// COLUMN MAPPING, because it is not obvious: a refresh family's subject is
 // stored in user_id, not in a principal_sub column. principalSub is therefore
 // matched against user_id. Passing a principal subject to a user_id parameter
 // elsewhere, or the reverse, is a cross-tenant hazard; the signature names the

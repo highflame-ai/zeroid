@@ -1522,6 +1522,32 @@ func (s *Server) SetBackchannelNotifier(fn BackchannelNotifier) {
 // Can be called any time after NewServer; safe to call concurrently. Passing
 // nil clears the notifier. When unset (the default), revocation behaviour is
 // unchanged — no new required config.
+// SetPrincipalRevocationNotifier installs the per-person revocation notifier.
+// See PrincipalRevocationNotifier for the contract. Passing nil clears it, and
+// with none installed, revocation behaviour is unchanged.
+func (s *Server) SetPrincipalRevocationNotifier(fn PrincipalRevocationNotifier) {
+	if s.credentialSvc == nil {
+		return
+	}
+
+	if fn == nil {
+		s.credentialSvc.SetPrincipalRevocationNotifier(nil)
+
+		return
+	}
+
+	s.credentialSvc.SetPrincipalRevocationNotifier(func(ctx context.Context, e service.PrincipalRevocationEvent) error {
+		return fn(ctx, PrincipalRevocationEvent{
+			AccountID:              e.AccountID,
+			Subject:                e.Subject,
+			Reason:                 e.Reason,
+			RevokedAt:              e.RevokedAt,
+			CredentialsRevoked:     e.CredentialsRevoked,
+			RefreshFamiliesRevoked: e.RefreshFamiliesRevoked,
+		})
+	})
+}
+
 func (s *Server) SetRevocationNotifier(fn RevocationNotifier) {
 	if s.revocationDispatcher == nil {
 		return
