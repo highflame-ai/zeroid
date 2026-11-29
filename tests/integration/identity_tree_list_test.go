@@ -66,7 +66,12 @@ func TestIdentityTree_CallerListStaysInsideItsChildren(t *testing.T) {
 	require.Equal(t, http.StatusOK, status)
 	assert.Equal(t, []string{child.ID}, ids, "direct children only, not the grandchild %s", grandchild.ID)
 
-	status, ids = treeListAs(t, adminPath("/agents/registry?search="+stranger.ID), "agents", tn.as(orch.ID))
+	search := adminPath("/agents/registry?search=" + stranger.ExternalID)
+	status, ids = treeListAs(t, search, "agents", tn.headers())
+	require.Equal(t, http.StatusOK, status)
+	require.Equal(t, []string{stranger.ID}, ids, "precondition: the search finds the stranger for an admin")
+
+	status, ids = treeListAs(t, search, "agents", tn.as(orch.ID))
 	require.Equal(t, http.StatusOK, status)
 	assert.Empty(t, ids, "a search cannot reach outside the caller's children")
 

@@ -62,6 +62,7 @@ func (tn treeTenant) asWith(id string, scopes ...string) map[string]string {
 // treeIdentity is the part of an identity these tests read back.
 type treeIdentity struct {
 	ID                 string   `json:"id"`
+	ExternalID         string   `json:"external_id"`
 	WIMSEURI           string   `json:"wimse_uri"`
 	Status             string   `json:"status"`
 	OwnerUserID        string   `json:"owner_user_id"`

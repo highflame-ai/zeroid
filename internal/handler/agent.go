@@ -223,11 +223,19 @@ func (a *API) listParentFilter(ctx context.Context, accountID, projectID, raw st
 // unmarked request always may; a request marked with a calling identity only
 // for an identity that caller registered (its direct child, under an active
 // chain). Callers answer false with a 404, as if the identity did not exist.
-// The error is a 500 for a parent check that could not run.
+// The caller is first resolved as a list resolves it, so a caller the list
+// refuses (inactive, or presenting a revoked key) is refused here too. The
+// error is a 500 for a parent check that could not run.
 func (a *API) callerMayRead(ctx context.Context, identityID, accountID, projectID string) (bool, error) {
 	caller := callerIdentity(ctx)
 	if caller == nil {
 		return true, nil
+	}
+	if _, err := a.identitySvc.CallerIdentityID(ctx, *caller, accountID, projectID); err != nil {
+		if herr := treeWriteError(err); herr != nil {
+			return false, herr
+		}
+		return false, mapErr(err)
 	}
 	ok, err := a.identitySvc.IsRegisteredBy(ctx, identityID, *caller, accountID, projectID)
 	if err != nil {

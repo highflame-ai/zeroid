@@ -278,8 +278,10 @@ purge-source) are refused outright with `403` for a marked request.
 `CallerIdentity` is consulted on the identity and agent registry routes
 listed above and nowhere else. The routes that create or revoke API keys,
 issue, rotate or revoke credentials, create or edit credential policies,
-submit or verify attestations, or ingest signals do not consult it: on those
-a marked request is treated as any other admin request. The embedder must not
+submit or verify attestations, or ingest signals do not consult it, and
+neither do the tenant-wide reads: the credential list, signals,
+`/expiring-soon`, the identity audit logs and the delegation graph. On those a
+marked request is treated as any other admin request. The embedder must not
 let an identity's own token reach those routes. Mark only the routes an
 identity may use to manage its children, and send everything else through the
 embedder's own authorization.
