@@ -323,6 +323,32 @@ func TestIdentityTree_OwnerAndCreatedByInherited(t *testing.T) {
 	assert.Equal(t, "owner-alice", body["user_id"], "the bootstrap key's creator is the inherited owner")
 }
 
+// TestIdentityTree_OwnerlessParentRefused verifies that an active identity with
+// no owner_user_id cannot register a child: a child takes its parent's owner,
+// so there is none to inherit. Registration now requires an owner, so the row
+// is cleared directly, as an identity created before that rule could be.
+func TestIdentityTree_OwnerlessParentRefused(t *testing.T) {
+	tn := newTreeTenant()
+	parent := mustTreeIdentity(t, tn.headers(), map[string]any{"owner_user_id": "owner-alice"})
+
+	res, err := testDB.NewUpdate().
+		TableExpr("identities").
+		Set("owner_user_id = ''").
+		Where("id = ?", parent.ID).
+		Exec(context.Background())
+	require.NoError(t, err)
+	n, err := res.RowsAffected()
+	require.NoError(t, err)
+	require.EqualValues(t, 1, n)
+
+	status, raw := postTreeIdentity(t, tn.as(parent.ID), map[string]any{})
+	assert.Equal(t, http.StatusForbidden, status, "%s", raw)
+	assert.Contains(t, string(raw), "no owner_user_id")
+
+	_, raw = postTreeIdentity(t, tn.as(parent.ID), map[string]any{"owner_user_id": "owner-mallory"})
+	assert.Contains(t, string(raw), "no owner_user_id", "an owner in the body does not stand in for the parent's")
+}
+
 // TestIdentityTree_ScopeCeiling verifies that a child can hold no scope its
 // parent does not, on registration and on update, and that the refusal names
 // the scope.
