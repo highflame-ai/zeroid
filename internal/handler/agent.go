@@ -192,6 +192,33 @@ func parentFilter(v string) (string, error) {
 	return id.String(), nil
 }
 
+// listParentFilter is the parent_identity_id filter a registry list applies.
+// A request made by a calling identity (zeroid.WithCallerIdentity) lists only
+// the identities that identity registered: with no filter it gets its own
+// children, and a filter naming any other parent is refused with 403, never
+// widened. Every other request keeps the filter it sent.
+func (a *API) listParentFilter(ctx context.Context, accountID, projectID, raw string) (string, error) {
+	parentID, herr := parentFilter(raw)
+	if herr != nil {
+		return "", herr
+	}
+	caller := callerIdentity(ctx)
+	if caller == nil {
+		return parentID, nil
+	}
+	self, err := a.identitySvc.CallerIdentityID(ctx, *caller, accountID, projectID)
+	if err != nil {
+		if herr := treeWriteError(err); herr != nil {
+			return "", herr
+		}
+		return "", mapErr(err)
+	}
+	if parentID != "" && parentID != self {
+		return "", huma.Error403Forbidden(service.ErrParentIdentityRefused.Error() + ": a calling identity lists only the identities it registered")
+	}
+	return self, nil
+}
+
 type ListAgentsInput struct {
 	AgentType      string   `query:"agent_type" doc:"Filter by agent type"`
 	IdentityType   []string `query:"identity_type,explode" doc:"Filter by identity type. Repeat or comma-separate for multiple (e.g. agent,application)."`
@@ -578,9 +605,15 @@ func (a *API) listAgentsOp(ctx context.Context, input *ListAgentsInput) (*ListAg
 	if input.Ownerless != "" && input.Ownerless != "true" && input.Ownerless != "false" {
 		return nil, huma.Error400BadRequest("invalid ownerless filter: must be true or false")
 	}
-	parentID, herr := parentFilter(input.ParentID)
+	parentID, herr := a.listParentFilter(ctx, tenant.AccountID, tenant.ProjectID, input.ParentID)
 	if herr != nil {
 		return nil, herr
+	}
+	// include_parents nests by the parent_external_id a registrant writes into
+	// metadata, so a calling identity's child could name any agent in the
+	// tenant and pull its record into the response.
+	if input.IncludeParents && callerIdentity(ctx) != nil {
+		return nil, huma.Error403Forbidden(service.ErrParentIdentityRefused.Error() + ": include_parents is not open to a calling identity")
 	}
 
 	resp, err := a.agentSvc.ListAgents(ctx, tenant.AccountID, tenant.ProjectID, identityTypes, input.Label, trustLevels, input.IsActive, input.Search, input.Metadata, input.IdentityClass, input.Origin, statuses, input.OwnerUserID, input.Ownerless, parentID, input.Limit, input.Offset, input.IncludeParents)
@@ -597,6 +630,10 @@ func (a *API) agentFacetsOp(ctx context.Context, input *struct{}) (*AgentFacetsO
 		return nil, huma.Error401Unauthorized("missing tenant context")
 	}
 
+	// Facets count the whole tenant, which a calling identity may not see.
+	if err := refuseCallerIdentity(ctx); err != nil {
+		return nil, err
+	}
 	facets, err := a.agentSvc.GetIdentityFacets(ctx, tenant.AccountID, tenant.ProjectID)
 	if err != nil {
 		return nil, mapErr(err)

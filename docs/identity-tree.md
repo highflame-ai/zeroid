@@ -440,6 +440,14 @@ refused with the same `409` when the parent is full.
 - `GET /identities?parent_identity_id={id}` and
   `GET /agents/registry?parent_identity_id={id}` list an identity's children.
   The filter must be an identity id; anything else is a `400`.
+- A calling identity lists only its own children. On `GET /identities` and
+  `GET /agents/registry`, a request the embedder marks with
+  `zeroid.WithCallerIdentity` gets the identities that caller registered,
+  with or without the filter. A filter naming any other parent is a `403`,
+  as is a caller that is not an active identity in the tenant.
+  `GET /agents/registry/facets` counts the whole tenant, and `include_parents`
+  follows the `parent_external_id` a registrant writes into metadata, so both
+  are a `403` for a calling identity.
 - `Server.IsRegisteredBy(ctx, identityID, zeroid.CallerIdentity{...}, accountID, projectID)`
   reports whether the named identity is `identityID`'s parent and that parent,
   and every identity above it, is active and unexpired. Only the direct parent

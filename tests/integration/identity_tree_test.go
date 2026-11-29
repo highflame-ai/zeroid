@@ -155,7 +155,14 @@ func mustAPIKeyToken(t *testing.T, apiKey string) string {
 // list) and returns the ids it found.
 func treeList(t *testing.T, path, key string, tn treeTenant) (int, []string) {
 	t.Helper()
-	status, raw := treeRequest(t, http.MethodGet, path, nil, tn.headers())
+	return treeListAs(t, path, key, tn.headers())
+}
+
+// treeListAs is treeList with the request's headers given, so it can be made
+// as a calling identity.
+func treeListAs(t *testing.T, path, key string, headers map[string]string) (int, []string) {
+	t.Helper()
+	status, raw := treeRequest(t, http.MethodGet, path, nil, headers)
 	if status != http.StatusOK {
 		return status, nil
 	}
