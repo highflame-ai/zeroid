@@ -49,3 +49,63 @@ func TestIdentityTree_CallerListsOnlyItsChildren(t *testing.T) {
 	status, _ = treeListAs(t, adminPath("/agents/registry"), "agents", ghost)
 	assert.Equal(t, http.StatusForbidden, status, "a caller that is not an identity in the tenant is refused")
 }
+
+// TestIdentityTree_CallerListStaysInsideItsChildren verifies that the other
+// list filters only narrow a calling identity's children: a grandchild, a
+// sibling's child and a search for a stranger's name stay out, and a caller
+// named by its WIMSE URI gets the same list.
+func TestIdentityTree_CallerListStaysInsideItsChildren(t *testing.T) {
+	tn := newTreeTenant()
+	orch := mustTreeIdentity(t, tn.headers(), map[string]any{"owner_user_id": "owner-alice"})
+	other := mustTreeIdentity(t, tn.headers(), map[string]any{"owner_user_id": "owner-bob"})
+	child, _ := mustTreeAgent(t, tn.as(orch.ID), map[string]any{})
+	grandchild, _ := mustTreeAgent(t, tn.as(child.ID), map[string]any{})
+	stranger, _ := mustTreeAgent(t, tn.as(other.ID), map[string]any{})
+
+	status, ids := treeListAs(t, adminPath("/agents/registry"), "agents", tn.as(orch.ID))
+	require.Equal(t, http.StatusOK, status)
+	assert.Equal(t, []string{child.ID}, ids, "direct children only, not the grandchild %s", grandchild.ID)
+
+	status, ids = treeListAs(t, adminPath("/agents/registry?search="+stranger.ID), "agents", tn.as(orch.ID))
+	require.Equal(t, http.StatusOK, status)
+	assert.Empty(t, ids, "a search cannot reach outside the caller's children")
+
+	byURI := tn.headers()
+	byURI[testCallerWIMSEHeader] = orch.WIMSEURI
+	status, ids = treeListAs(t, adminPath("/identities"), "identities", byURI)
+	require.Equal(t, http.StatusOK, status)
+	assert.Equal(t, []string{child.ID}, ids, "a caller named by WIMSE URI lists the same children")
+}
+
+// TestIdentityTree_CallerReadsOnlyItsChildren verifies that a calling identity
+// reads one identity only when it registered it, on every single-identity
+// read, and cannot use the identity OAuth-client routes at all.
+func TestIdentityTree_CallerReadsOnlyItsChildren(t *testing.T) {
+	tn := newTreeTenant()
+	orch := mustTreeIdentity(t, tn.headers(), map[string]any{"owner_user_id": "owner-alice"})
+	other := mustTreeIdentity(t, tn.headers(), map[string]any{"owner_user_id": "owner-bob"})
+	child, _ := mustTreeAgent(t, tn.as(orch.ID), map[string]any{})
+	stranger, _ := mustTreeAgent(t, tn.as(other.ID), map[string]any{})
+
+	for _, path := range []string{"/agents/registry/", "/identities/"} {
+		status, _ := treeRequest(t, http.MethodGet, adminPath(path+child.ID), nil, tn.as(orch.ID))
+		assert.Equal(t, http.StatusOK, status, "%s its own child", path)
+
+		status, _ = treeRequest(t, http.MethodGet, adminPath(path+stranger.ID), nil, tn.as(orch.ID))
+		assert.Equal(t, http.StatusNotFound, status, "%s another identity's child reads as missing", path)
+
+		status, _ = treeRequest(t, http.MethodGet, adminPath(path+orch.ID), nil, tn.as(orch.ID))
+		assert.Equal(t, http.StatusNotFound, status, "%s not even itself: it is nobody's child here", path)
+
+		status, _ = treeRequest(t, http.MethodGet, adminPath(path+stranger.ID), nil, tn.headers())
+		assert.Equal(t, http.StatusOK, status, "%s without a caller is unchanged", path)
+	}
+
+	status, _ := treeRequest(t, http.MethodGet, adminPath("/identities/by-wimse?uri="+child.WIMSEURI), nil, tn.as(orch.ID))
+	assert.Equal(t, http.StatusOK, status)
+	status, _ = treeRequest(t, http.MethodGet, adminPath("/identities/by-wimse?uri="+stranger.WIMSEURI), nil, tn.as(orch.ID))
+	assert.Equal(t, http.StatusNotFound, status)
+
+	status, _ = treeRequest(t, http.MethodGet, adminPath("/identities/"+child.ID+"/oauth-clients"), nil, tn.as(orch.ID))
+	assert.Equal(t, http.StatusForbidden, status, "the OAuth-client routes are not a calling identity's")
+}

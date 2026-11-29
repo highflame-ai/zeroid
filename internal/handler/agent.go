@@ -219,6 +219,24 @@ func (a *API) listParentFilter(ctx context.Context, accountID, projectID, raw st
 	return self, nil
 }
 
+// callerMayRead reports whether a read of one identity may proceed. An
+// unmarked request always may; a request marked with a calling identity only
+// for an identity that caller registered (its direct child, under an active
+// chain). Callers answer false with a 404, as if the identity did not exist.
+// The error is a 500 for a parent check that could not run.
+func (a *API) callerMayRead(ctx context.Context, identityID, accountID, projectID string) (bool, error) {
+	caller := callerIdentity(ctx)
+	if caller == nil {
+		return true, nil
+	}
+	ok, err := a.identitySvc.IsRegisteredBy(ctx, identityID, *caller, accountID, projectID)
+	if err != nil {
+		log.Error().Err(err).Str("identity_id", identityID).Msg("calling identity read: parent check failed")
+		return false, huma.Error500InternalServerError("cannot verify the identity's parent")
+	}
+	return ok, nil
+}
+
 type ListAgentsInput struct {
 	AgentType      string   `query:"agent_type" doc:"Filter by agent type"`
 	IdentityType   []string `query:"identity_type,explode" doc:"Filter by identity type. Repeat or comma-separate for multiple (e.g. agent,application)."`
@@ -564,6 +582,13 @@ func (a *API) getAgentOp(ctx context.Context, input *GetAgentInput) (*GetAgentOu
 	tenant, err := internalMiddleware.GetTenant(ctx)
 	if err != nil {
 		return nil, huma.Error401Unauthorized("missing tenant context")
+	}
+
+	if ok, err := a.callerMayRead(ctx, input.ID, tenant.AccountID, tenant.ProjectID); err != nil || !ok {
+		if err != nil {
+			return nil, err
+		}
+		return nil, huma.Error404NotFound("resource not found")
 	}
 
 	resp, err := a.agentSvc.GetAgent(ctx, input.ID, tenant.AccountID, tenant.ProjectID)

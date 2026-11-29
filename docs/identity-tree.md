@@ -448,6 +448,11 @@ refused with the same `409` when the parent is full.
   `GET /agents/registry/facets` counts the whole tenant, and `include_parents`
   follows the `parent_external_id` a registrant writes into metadata, so both
   are a `403` for a calling identity.
+- A calling identity reads one identity only when it registered it:
+  `GET /agents/registry/{id}`, `GET /identities/{id}` and
+  `GET /identities/by-wimse` answer `404` for any other identity, itself
+  included. The identity OAuth-client routes (`/identities/{id}/oauth-clients`)
+  are a `403` for a calling identity.
 - `Server.IsRegisteredBy(ctx, identityID, zeroid.CallerIdentity{...}, accountID, projectID)`
   reports whether the named identity is `identityID`'s parent and that parent,
   and every identity above it, is active and unexpired. Only the direct parent
