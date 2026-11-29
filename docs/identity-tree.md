@@ -540,8 +540,19 @@ service key, OAuth client, token or refresh token naming one either commits
 before the credential check (and aborts the migration, which names the row)
 or waits and then fails its foreign key. The merge touches only duplicated
 discovered rows (a few dozen groups in practice) and the unique index is
-partial, so the lock is short; `lock_timeout` is 3 seconds. A timeout or an
-abort leaves `(76, dirty)`: `migrate force 75` and run it again.
+partial, so the lock is short; `lock_timeout` is 3 seconds and
+`statement_timeout` 60 seconds, so a table too large for an in-place build
+aborts the migration instead of holding writes up. A timeout or an abort
+leaves `(76, dirty)`: `migrate force 75` and run it again. It refuses to
+finish on an INVALID index of the same name (a failed hand-built
+`CONCURRENTLY`). Run it with discovery syncs paused: a transaction that holds
+a duplicate's row lock and then writes `identities` deadlocks with it, and
+PostgreSQL aborts one of the two.
+
+During the rollout, a pod on the previous release that ingests an agent
+already discovered in another project of the account gets a unique violation
+and answers 409 for that agent until it is replaced. Rolling the application
+back past this release means running 076 down first.
 
 On a large `identities` table, build the index by hand first and let 076 find
 it:

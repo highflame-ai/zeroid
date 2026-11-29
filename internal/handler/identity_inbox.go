@@ -109,7 +109,7 @@ func (a *API) adoptIdentityIntoProjectOp(ctx context.Context, input *AdoptIntoPr
 type RelocateDiscoveredInput struct {
 	Body *struct {
 		DryRun bool `json:"dry_run,omitempty" doc:"Write nothing; return what would happen."`
-		Limit  int  `json:"limit,omitempty" minimum:"0" maximum:"1000" doc:"Groups (external_ids) to change in this call. Default 500, at most 1000."`
+		Limit  int  `json:"limit,omitempty" doc:"Groups (external_ids) to change in this call. Default 500 (also for 0), at most 1000; outside 0 to 1000 is 400 invalid_field."`
 	}
 }
 
@@ -144,7 +144,7 @@ func (a *API) relocateDiscoveredOp(ctx context.Context, input *RelocateDiscovere
 // LocateDiscoveredInput is POST /identities/discovered/locate.
 type LocateDiscoveredInput struct {
 	Body struct {
-		Origin      string   `json:"origin" required:"true" minLength:"1" doc:"External ecosystem (e.g. okta). Must not be 'native'."`
+		Origin      string   `json:"origin" required:"false" doc:"External ecosystem (e.g. okta). Must not be 'native'. Required (400 invalid_field when missing)."`
 		ExternalIDs []string `json:"external_ids,omitempty" doc:"External ids to locate (1 to 1000): every row of the account with the origin and one of them, any status. Exactly one of external_ids and source_ids (400 invalid_field otherwise)."`
 		SourceIDs   []string `json:"source_ids,omitempty" doc:"Source (connector) ids (1 to 1000): every adopted row of the account with the origin and one of them (status pending, active or suspended, or adopted_at set; never discovered)."`
 	}

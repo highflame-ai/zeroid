@@ -220,8 +220,9 @@ account to one discovered row per agent. Migration 076 first merges the duplicat
 existed: per group, the row refreshed most recently wins (then the oldest, then the lowest
 id) and stays in its project; each loser's bindings move to the winner (or are deleted
 where the winner already has one for the same issuer and subject), an `identity.merged`
-audit row names the winner, and the loser is deleted. A loser holding any credential aborts
-the migration with its id. Its lock posture is in
+audit row names the winner, and the loser is deleted. A loser holding any credential, or
+with an enabled binding or children in the registration tree, aborts the migration with
+its id. Its lock posture is in
 [identity-tree.md](identity-tree.md#migrations-that-lock-identities).
 
 Prune, release-source and purge-source (`POST /identities/discovered/{prune,release-source,
@@ -268,10 +269,14 @@ projects an account owns, but never changes `account_id`.
 `{"return_to_project_id"}`. On a `pending` identity with it set to another project, the
 revert (owner `""`, `adopted_at` null, `discovered`) and a move to that project (WIMSE URI
 rebuilt, that project's default policy) happen in one transaction, under the same
-preconditions and codes as adopt-into-project. Without the body the revert happens in
+preconditions and codes as adopt-into-project, with an `identity.moved` audit row naming
+both projects. Without the body the revert happens in
 place, as before; on a `discovered` identity the body is ignored and the identity is
 deactivated where it is. Either way another `discovered` row of the same agent in the
-account is merged into the returning one, which wins.
+account is merged into the returning one, which wins; one that holds a credential or has
+relatives refuses the dismiss (409 `identity_has_credentials` or
+`identity_has_relatives`), and a request authenticated as an identity that would merge one
+is refused (403).
 
 **`POST /identities/discovered/relocate`**, `X-Project-ID` = the destination, body
 `{"dry_run": false, "limit": 500}` (`limit` at most 1000). It works through every
@@ -283,9 +288,12 @@ account is merged into the returning one, which wins.
   row(s), its disabled bindings going with it;
 - otherwise the group's `discovered` rows, with any already in the destination, are merged
   into a winner by migration 076's rule, which moves into the destination (WIMSE URI
-  rebuilt, the destination's default policy, everything else kept). The group may span
-  origins, because the destination's `UNIQUE (account_id, project_id, external_id)`
-  ignores origin.
+  rebuilt, the destination's default policy, everything else kept) with an
+  `identity.moved` audit row naming both projects and, as `requested_by`, the caller. The
+  group may span origins, because the destination's `UNIQUE (account_id, project_id,
+  external_id)` ignores origin; a merged row of another origin than the winner's loses
+  its bindings instead of handing them to the winner, since its subjects are another
+  IdP's.
 
 A row holding a credential or with relatives, and a group whose `external_id` the
 destination holds on a row that is not `discovered`, are left where they are and listed in
@@ -299,7 +307,9 @@ rows again).
 **`POST /identities/discovered/locate`** finds an agent's rows across the account, in one
 of two modes, each with 1 to 1000 ids; naming both lists, or neither, is `400
 invalid_field`. `X-Project-ID` is required and does not scope it. The answer is
-`{"items": [{"id", "external_id", "project_id", "status", "source_id", "adopted_at"}]}`.
+`{"items": [{"id", "account_id", "origin", "external_id", "project_id", "status",
+"source_id", "adopted_at"}]}`; `account_id` and `origin` let the caller drop any row that
+is not of the account and origin it asked about.
 
 - `{"origin", "external_ids": [...]}`: every row of the account with that origin and one
   of those ids, in any project and status.

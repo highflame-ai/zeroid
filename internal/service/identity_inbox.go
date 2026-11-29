@@ -398,12 +398,24 @@ func (s *IdentityService) revertAdoption(ctx context.Context, before *domain.Ide
 			if !sameDiscoveredAgent(&next, other) {
 				continue
 			}
+			// A calling identity reverts only its own child, in its own
+			// project: it never deletes a row elsewhere in the account.
+			if _, byIdentity := CallerIdentityFromContext(ctx); byIdentity {
+				return moveError(403, MoveCodeCallerIdentityNotAllowed, "a calling identity cannot revert an adoption that merges another discovered identity of the agent")
+			}
 			holds, err := s.repo.HoldsCredential(ctx, other.ID)
 			if err != nil {
 				return err
 			}
 			if holds {
-				return moveConflict(MoveCodeIdentityHasCredentials, "another discovered identity of the same agent (%s) holds a credential and cannot be merged", other.ID)
+				return moveConflict(MoveCodeIdentityHasCredentials, "another discovered identity of the same agent holds a credential and cannot be merged")
+			}
+			related, err := s.repo.HasRelatives(ctx, other)
+			if err != nil {
+				return err
+			}
+			if related {
+				return moveConflict(MoveCodeIdentityHasRelatives, "another discovered identity of the same agent has relatives in the registration tree and cannot be merged")
 			}
 			if err := s.repo.MergeDiscoveredInto(ctx, &next, other, "unadopted"); err != nil {
 				return err
@@ -425,6 +437,15 @@ func (s *IdentityService) revertAdoption(ctx context.Context, before *domain.Ide
 				return fmt.Errorf("%w: the identity changed while it was dismissed", ErrIdentityChanged)
 			}
 			return err
+		}
+		if moving {
+			if err := s.repo.InsertIdentityAudit(ctx, &next, dest, postgres.AuditActionIdentityMoved, map[string]any{
+				"from_project_id": identity.ProjectID,
+				"to_project_id":   dest,
+				"reason":          "unadopted",
+			}); err != nil {
+				return err
+			}
 		}
 		reverted = &next
 		return nil
@@ -458,6 +479,18 @@ type RelocateResult struct {
 	Skipped    []RelocateSkip `json:"skipped"`
 }
 
+type relocateRequesterKey struct{}
+
+func withRelocateRequester(ctx context.Context, caller string) context.Context {
+	return context.WithValue(ctx, relocateRequesterKey{}, caller)
+}
+
+// relocateRequester is the caller that asked for a relocation.
+func relocateRequester(ctx context.Context) string {
+	caller, _ := ctx.Value(relocateRequesterKey{}).(string)
+	return caller
+}
+
 // errRelocateDryRun rolls a dry-run group's transaction back.
 var errRelocateDryRun = errors.New("relocate dry run")
 
@@ -484,7 +517,10 @@ func (s *IdentityService) RelocateDiscovered(ctx context.Context, accountID, des
 	case limit < 0 || limit > MaxRelocateLimit:
 		return nil, moveInvalid("limit must be between 1 and %d", MaxRelocateLimit)
 	}
-	ctx = middleware.SetCallerName(ctx, middleware.SystemCallerPrefix+"discovery_relocate")
+	// The rows' modified_by and the audit actor name the relocation; the
+	// identity.moved rows also name who asked for it.
+	requestedBy := middleware.GetCallerName(ctx)
+	ctx = withRelocateRequester(middleware.SetCallerName(ctx, middleware.SystemCallerPrefix+"discovery_relocate"), requestedBy)
 
 	keys, err := s.repo.ListDiscoveredExternalIDsOutside(ctx, accountID, dest)
 	if err != nil {
@@ -567,7 +603,15 @@ func (s *IdentityService) relocateGroup(ctx context.Context, accountID, dest, ex
 			return err
 		}
 		next.CredentialPolicyID = policyID
-		return s.moveRow(ctx, &next, from, domain.IdentityStatusDiscovered)
+		if err := s.moveRow(ctx, &next, from, domain.IdentityStatusDiscovered); err != nil {
+			return err
+		}
+		return s.repo.InsertIdentityAudit(ctx, &next, dest, postgres.AuditActionIdentityMoved, map[string]any{
+			"from_project_id": from,
+			"to_project_id":   dest,
+			"reason":          "relocated",
+			"requested_by":    relocateRequester(ctx),
+		})
 	})
 	if err != nil && !errors.Is(err, errRelocateDryRun) {
 		return nil, err

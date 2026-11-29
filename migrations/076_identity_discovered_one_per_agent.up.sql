@@ -23,8 +23,16 @@
 --   * a loser holding any credential (an active service key, an unrevoked
 --     issued credential or refresh token, an OAuth client), which a
 --     discovered row should never have, is not merged: the migration aborts
---     and names it, so a person looks. Recover with `migrate force 75`, fix
---     or retire the row, and run it again.
+--     and names it, so a person looks. So does a loser with an enabled
+--     binding or with children in the registration tree, which a discovered
+--     row should never have either: deleting it would drop a binding that
+--     authenticates traffic, or orphan the children (parent_identity_id has
+--     no foreign key). Recover with `migrate force 75`, fix or retire the
+--     row, and run it again.
+--   * what else goes with a loser: revoked service keys, proof tokens and
+--     attestation records cascade away (the service key trigger audits the
+--     keys); revoked issued credentials, refresh tokens and CAE signals keep
+--     their rows with identity_id set to NULL.
 --
 -- LOCK POSTURE. golang-migrate sends the whole file as one statement batch,
 -- which PostgreSQL runs as one implicit transaction. It begins with
@@ -39,9 +47,19 @@
 -- foreign key. The data is small (48 groups on prod), so the lock is short.
 -- For a large identities table, build the index in a separate
 -- CREATE INDEX CONCURRENTLY step as docs/identity-tree.md describes.
--- lock_timeout bounds the wait for the table lock. A timeout or an abort
+-- lock_timeout bounds the wait for the table lock, and statement_timeout how
+-- long any one statement holds writes up once it has it: on a table too
+-- large for that, the migration aborts instead of stalling writes, and the
+-- by-hand path in docs/identity-tree.md applies. A timeout or an abort
 -- leaves (76, dirty): recover with `migrate force 75` and run it again.
+--
+-- ROLLOUT. Once the index exists, a pod on the previous release that ingests
+-- an agent already discovered in another project of the account gets a
+-- unique violation and answers 409 for that agent (it used to create a
+-- duplicate) until it is replaced. Rolling the application back past this
+-- release means running this migration down first.
 SET LOCAL lock_timeout = '3s';
+SET LOCAL statement_timeout = '60s';
 
 LOCK TABLE identities IN SHARE ROW EXCLUSIVE MODE;
 
@@ -80,6 +98,20 @@ BEGIN
     LIMIT 1;
     IF FOUND THEN
         RAISE EXCEPTION 'migration 076: discovered identity % (account %, project %) holds a credential and cannot be merged into %; a discovered identity should hold none, so retire or fix it and run the migration again',
+            bad.loser_id, bad.account_id, bad.project_id, bad.winner_id;
+    END IF;
+
+    SELECT m.loser_id, m.account_id, m.project_id, m.winner_id INTO bad
+    FROM identity_discovered_merge m
+    WHERE EXISTS (SELECT 1 FROM external_issuer_bindings b
+                  WHERE b.identity_id = m.loser_id AND b.enabled AND b.deleted_at IS NULL)
+       OR EXISTS (SELECT 1 FROM identities c
+                  WHERE c.account_id = m.account_id AND c.project_id = m.project_id
+                    AND c.parent_identity_id = m.loser_id)
+    ORDER BY m.loser_id
+    LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'migration 076: discovered identity % (account %, project %) has an enabled binding or children in the registration tree and cannot be merged into %; a discovered identity should have neither, so fix it and run the migration again',
             bad.loser_id, bad.account_id, bad.project_id, bad.winner_id;
     END IF;
 END $$;
@@ -134,3 +166,16 @@ CREATE UNIQUE INDEX IF NOT EXISTS identities_discovered_account_origin_external_
 CREATE INDEX IF NOT EXISTS idx_identities_account_origin_source
     ON identities (account_id, origin, source_id)
     WHERE source_id IS NOT NULL;
+
+-- An index someone built by hand with CONCURRENTLY and that failed is left
+-- INVALID, and IF NOT EXISTS would accept it: refuse to finish on one.
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+        WHERE c.relname IN ('identities_discovered_account_origin_external_uq', 'idx_identities_account_origin_source')
+          AND NOT i.indisvalid
+    ) THEN
+        RAISE EXCEPTION 'migration 076: an index it needs exists but is INVALID (a failed CREATE INDEX CONCURRENTLY); drop it and run the migration again';
+    END IF;
+END $$;

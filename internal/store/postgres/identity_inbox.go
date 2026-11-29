@@ -26,7 +26,9 @@ const (
 	AuditActionIdentityAdopted    = "identity.adopted"
 	AuditActionIdentityMerged     = "identity.merged"
 	AuditActionIdentitySuperseded = "identity.superseded"
-	AuditActionIdentityMoved      = "identity.moved"
+	// AuditActionIdentityMoved records a move that is not an adoption: a
+	// relocation, or an un-adopted identity returned to a project.
+	AuditActionIdentityMoved = "identity.moved"
 )
 
 // RunInTx runs fn in a transaction attached to its context (WithTx). When
@@ -214,7 +216,8 @@ func (r *IdentityRepository) InsertIdentityAudit(ctx context.Context, identity *
 // MergeDiscoveredInto merges the discovered identity loser into winner, in
 // the caller's transaction (migration 076 applies the same rule in SQL):
 // loser's live bindings are re-pointed to winner where winner has none for
-// the same (issuer_id, subject_key) and deleted where it has, one
+// the same (issuer_id, subject_key) and deleted where it has (all of them
+// are deleted when loser has another origin), one
 // identity.merged audit row names winner, and loser is deleted (the trigger
 // audits the delete). The caller has locked both rows and checked that loser
 // holds no credential.
@@ -239,7 +242,15 @@ func (r *IdentityRepository) MergeDiscoveredInto(ctx context.Context, winner, lo
 		loser.ID, winner.ID).Exec(ctx); err != nil {
 		return fmt.Errorf("merge: delete bindings the winner already has: %w", err)
 	}
-	if _, err := db.NewRaw(`UPDATE external_issuer_bindings
+	if loser.Origin != winner.Origin {
+		// A loser of another origin is another IdP's record that only
+		// shares the external_id (a relocation group spans origins): its
+		// subjects are not the winner's, so its bindings go with it rather
+		// than map another agent's subject to the winner.
+		if _, err := db.NewRaw(`DELETE FROM external_issuer_bindings WHERE identity_id = ?`, loser.ID).Exec(ctx); err != nil {
+			return fmt.Errorf("merge: delete another origin's bindings: %w", err)
+		}
+	} else if _, err := db.NewRaw(`UPDATE external_issuer_bindings
 		SET identity_id = ?, updated_by = ?, updated_at = now()
 		WHERE identity_id = ? AND deleted_at IS NULL`,
 		winner.ID, actor, loser.ID).Exec(ctx); err != nil {
@@ -304,6 +315,8 @@ func (r *IdentityRepository) ListDiscoveredExternalIDsOutside(ctx context.Contex
 // LocatedIdentity is one row of a locate: where an agent lives in the account.
 type LocatedIdentity struct {
 	ID         string     `bun:"id"          json:"id"`
+	AccountID  string     `bun:"account_id"  json:"account_id"`
+	Origin     string     `bun:"origin"      json:"origin"`
 	ExternalID string     `bun:"external_id" json:"external_id"`
 	ProjectID  string     `bun:"project_id"  json:"project_id"`
 	Status     string     `bun:"status"      json:"status"`
@@ -319,7 +332,7 @@ func (r *IdentityRepository) LocateByOriginExternalIDs(ctx context.Context, acco
 		return out, nil
 	}
 	err := dbOrTx(ctx, r.db).NewSelect().TableExpr("identities").
-		ColumnExpr("id, external_id, project_id, status, COALESCE(source_id, '') AS source_id, adopted_at").
+		ColumnExpr("id, account_id, origin, external_id, project_id, status, COALESCE(source_id, '') AS source_id, adopted_at").
 		Where("account_id = ?", accountID).
 		Where("origin = ?", string(origin)).
 		Where("external_id IN (?)", bun.List(externalIDs)).
@@ -342,7 +355,7 @@ func (r *IdentityRepository) LocateAdoptedBySource(ctx context.Context, accountI
 		return out, nil
 	}
 	err := dbOrTx(ctx, r.db).NewSelect().TableExpr("identities").
-		ColumnExpr("id, external_id, project_id, status, COALESCE(source_id, '') AS source_id, adopted_at").
+		ColumnExpr("id, account_id, origin, external_id, project_id, status, COALESCE(source_id, '') AS source_id, adopted_at").
 		Where("account_id = ?", accountID).
 		Where("origin = ?", string(origin)).
 		Where("source_id IN (?)", bun.List(sourceIDs)).
