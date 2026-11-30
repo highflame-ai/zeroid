@@ -41,10 +41,16 @@ func isPolicyScopeViolation(err error) bool {
 var ErrPolicyNameConflict = errors.New("credential policy with this name already exists")
 
 // ErrPolicyInUse is returned by DeletePolicy when the policy is still
-// referenced by one or more service keys, or by the first-contact mapping of
-// an issuer row. Maps to 409 Conflict at the HTTP boundary — the delete is
-// refused, the policy is left intact.
+// referenced by one or more service keys, by the first-contact mapping of an
+// issuer row, or by one or more identities. Maps to 409 Conflict at the HTTP
+// boundary — the delete is refused, the policy is left intact.
 var ErrPolicyInUse = errors.New("credential policy is still in use")
+
+// ErrPolicyInUseByIdentity is returned by DeletePolicy, wrapped with
+// ErrPolicyInUse, when the reference is an identity's credential_policy_id.
+// Deleting the policy would move those identities onto the tenant default
+// policy, so it is refused until they are assigned another one.
+var ErrPolicyInUseByIdentity = errors.New("credential policy is the identity policy of an identity")
 
 // ErrPolicyInUseByFirstContact is returned by DeletePolicy, wrapped with
 // ErrPolicyInUse, when the reference is an adopt issuer row's
@@ -404,12 +410,13 @@ func (s *CredentialPolicyService) UpdatePolicy(ctx context.Context, id, accountI
 }
 
 // DeletePolicy deletes a credential policy if nothing references it: no
-// service key, and no adopt issuer row's first-contact mapping.
+// service key, no adopt issuer row's first-contact mapping, and no identity.
 // It translates the store-layer sentinels into the service-layer sentinels the
 // handler maps to HTTP status codes:
 //   - ErrPolicyInUse     → still referenced by at least one service key, or
 //     (also wrapping ErrPolicyInUseByFirstContact) by the first-contact
-//     mapping of an issuer row (409)
+//     mapping of an issuer row, or (also wrapping ErrPolicyInUseByIdentity)
+//     by at least one identity (409)
 //   - ErrPolicyNotFound  → no policy with this id in the tenant (404)
 func (s *CredentialPolicyService) DeletePolicy(ctx context.Context, id, accountID, projectID string) error {
 	defer memoForget(ctx)
@@ -426,6 +433,8 @@ func policyDeleteError(err error) error {
 		return nil
 	case errors.Is(err, postgres.ErrCredentialPolicyFirstContactReference):
 		return fmt.Errorf("%w: %w: %w", ErrPolicyInUse, ErrPolicyInUseByFirstContact, err)
+	case errors.Is(err, postgres.ErrCredentialPolicyIdentityReference):
+		return fmt.Errorf("%w: %w: %w", ErrPolicyInUse, ErrPolicyInUseByIdentity, err)
 	case errors.Is(err, postgres.ErrCredentialPolicyInUse):
 		return fmt.Errorf("%w: %w", ErrPolicyInUse, err)
 	case errors.Is(err, postgres.ErrCredentialPolicyNotFound):

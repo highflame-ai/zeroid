@@ -18,9 +18,14 @@ import (
 var ErrCredentialPolicyNotFound = errors.New("credential policy not found")
 
 // ErrCredentialPolicyInUse is returned by Delete when one or more service keys,
-// or the first-contact mapping of a live issuer row, still reference the
-// policy. The policy is left intact.
+// the first-contact mapping of a live issuer row, or one or more identities
+// still reference the policy. The policy is left intact.
 var ErrCredentialPolicyInUse = errors.New("credential policy is still referenced")
+
+// ErrCredentialPolicyIdentityReference is returned by Delete, wrapped with
+// ErrCredentialPolicyInUse, when the reference is an identity's
+// credential_policy_id: the policy is that identity's own.
+var ErrCredentialPolicyIdentityReference = errors.New("credential policy is the identity policy of an identity")
 
 // ErrCredentialPolicyFirstContactReference is returned by Delete, wrapped with
 // ErrCredentialPolicyInUse, when the reference is an adopt issuer row's
@@ -177,7 +182,9 @@ func (r *CredentialPolicyRepository) GetDefaultByTenant(ctx context.Context, acc
 // service key, or as the first_contact_credential_policy_id of a live adopt
 // issuer row in the policy's tenant, the row's account and
 // first_contact_project_id (wrapped with
-// ErrCredentialPolicyFirstContactReference too). It reports
+// ErrCredentialPolicyFirstContactReference too), or as the credential_policy_id
+// of any identity in the tenant, whatever its status (wrapped with
+// ErrCredentialPolicyIdentityReference too). It reports
 // ErrCredentialPolicyNotFound when no policy matches the id within the tenant.
 //
 // The policy is locked before the references are counted, in a transaction
@@ -245,6 +252,30 @@ func (r *CredentialPolicyRepository) Delete(ctx context.Context, id, accountID, 
 	if rows > 0 {
 		return fmt.Errorf("%w: %w: named by the first-contact mapping of %d issuer row(s)",
 			ErrCredentialPolicyInUse, ErrCredentialPolicyFirstContactReference, rows)
+	}
+
+	// identities.credential_policy_id is ON DELETE SET NULL (009), and an
+	// identity with no policy is governed by the tenant default policy. A
+	// delete would so move every identity that names this policy onto the
+	// default, which is permissive unless the tenant narrowed it: a silent
+	// widening of their authority. Refuse it, as for a service key. Every
+	// status counts: a deactivated identity can be activated again, and it
+	// would come back on the default. The foreign key also makes this safe
+	// against a concurrent writer: an insert or update that names the policy
+	// holds a key-share lock on the policy row, which the FOR UPDATE above
+	// waits for, so this count sees that writer's row once it commits.
+	held, err := db.NewSelect().
+		Model((*domain.Identity)(nil)).
+		Where("credential_policy_id = ?", id).
+		Where("account_id = ?", accountID).
+		Where("project_id = ?", projectID).
+		Count(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to check policy references: %w", err)
+	}
+	if held > 0 {
+		return fmt.Errorf("%w: %w: the identity policy of %d identit(ies)",
+			ErrCredentialPolicyInUse, ErrCredentialPolicyIdentityReference, held)
 	}
 
 	res, err := db.NewDelete().
