@@ -217,11 +217,17 @@ func (s *OAuthService) mintFederatedClientCredentials(
 	// row ceilings are the only bound. With neither set, refuse: the
 	// registered client_credentials path refuses a client with no scopes for
 	// the same reason, and grantScopes would otherwise grant whatever the
-	// request names, nhi:manage included (highflame-authn#317).
+	// request names, nhi:manage included (highflame-authn#317). With
+	// token.scope_rules=enforce, rules A and B bound it instead: a request
+	// that names no scope is issued an identity-only token, and a named scope
+	// that no ceiling lists is refused.
 	policyScopes, rowScopes := identityScopeCeilings(policy, identity)
 	if len(policyScopes) == 0 && !identity.ScopeCeilingRestricts() {
-		return nil, oauthBadRequest(oautherror.InvalidScope,
+		refusal := oauthBadRequest(oautherror.InvalidScope,
 			"the agent has no scope limit: set allowed_scopes on its identity or credential policy")
+		if !trace.issuesNoScopeLimit(refusal) {
+			return nil, refusal
+		}
 	}
 	trace.ceiling(policyCeilingName(ownerIdentity, false), policyScopes)
 	trace.identityCeiling(ceilingIdentityScopes, identity)
