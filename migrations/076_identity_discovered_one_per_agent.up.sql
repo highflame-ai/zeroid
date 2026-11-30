@@ -63,6 +63,23 @@ SET LOCAL statement_timeout = '60s';
 
 LOCK TABLE identities IN SHARE ROW EXCLUSIVE MODE;
 
+-- An index someone built by hand with CONCURRENTLY and that failed is left
+-- INVALID, and IF NOT EXISTS below would accept it: refuse to start on one,
+-- before anything is merged.
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM pg_index i
+        JOIN pg_class c ON c.oid = i.indexrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = current_schema()
+          AND c.relname IN ('identities_discovered_account_origin_external_uq', 'idx_identities_account_origin_source')
+          AND NOT i.indisvalid
+    ) THEN
+        RAISE EXCEPTION 'migration 076: an index it needs exists but is INVALID (a failed CREATE INDEX CONCURRENTLY); drop it and run the migration again';
+    END IF;
+END $$;
+
 -- Every write below is attributed to the migration: the identity and binding
 -- audit triggers read zeroid.audit_actor (migration 066).
 SELECT set_config('zeroid.audit_actor', 'system:migration_076', true);
@@ -166,16 +183,3 @@ CREATE UNIQUE INDEX IF NOT EXISTS identities_discovered_account_origin_external_
 CREATE INDEX IF NOT EXISTS idx_identities_account_origin_source
     ON identities (account_id, origin, source_id)
     WHERE source_id IS NOT NULL;
-
--- An index someone built by hand with CONCURRENTLY and that failed is left
--- INVALID, and IF NOT EXISTS would accept it: refuse to finish on one.
-DO $$
-BEGIN
-    IF EXISTS (
-        SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
-        WHERE c.relname IN ('identities_discovered_account_origin_external_uq', 'idx_identities_account_origin_source')
-          AND NOT i.indisvalid
-    ) THEN
-        RAISE EXCEPTION 'migration 076: an index it needs exists but is INVALID (a failed CREATE INDEX CONCURRENTLY); drop it and run the migration again';
-    END IF;
-END $$;

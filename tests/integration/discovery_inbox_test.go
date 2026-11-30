@@ -444,12 +444,32 @@ func TestDiscoveryInbox_AdoptIntoProject(t *testing.T) {
 			assert.Equal(t, "external_id_taken", body["code"])
 		})
 
+		t.Run("an approval-channel policy needs a trusted write", func(t *testing.T) {
+			aid, aext := ingest()
+			trusted := tn.headers(tn.a)
+			trusted[testApprovalChannelWriteHeader] = "1"
+			policyID := createRichCredentialPolicy(t, map[string]any{
+				"name": uid("approver"), "max_ttl_seconds": 3600,
+				"allowed_grant_types": []string{"client_credentials"}, "allowed_scopes": []string{"ciba:approve"},
+			}, trusted)
+			status, body := tn.adoptInto(t, tn.inbox, aid, map[string]any{"project_id": tn.a, "owner_user_id": "u", "credential_policy_id": policyID})
+			assert.Equal(t, http.StatusForbidden, status, "%v", body)
+			assert.Equal(t, tn.inbox, onlyRow(t, tn.account, aext).ProjectID)
+		})
+
 		t.Run("a calling identity may not move identities", func(t *testing.T) {
 			h := tn.headers(tn.inbox)
 			h[testCallerIdentityIDHeader] = newUUID(t)
-			resp := post(t, adminPath("/identities/"+id+"/adopt-into-project"), map[string]any{"project_id": tn.a, "owner_user_id": "u"}, h)
-			assert.Equal(t, http.StatusForbidden, resp.StatusCode)
-			_ = resp.Body.Close()
+			for path, body := range map[string]any{
+				"/identities/" + id + "/adopt-into-project": map[string]any{"project_id": tn.a, "owner_user_id": "u"},
+				"/identities/discovered/relocate":           map[string]any{},
+				"/identities/discovered/locate":             map[string]any{"origin": "okta", "external_ids": []string{ext}},
+			} {
+				resp := post(t, adminPath(path), body, h)
+				out := decode(t, resp)
+				assert.Equal(t, http.StatusForbidden, resp.StatusCode, path)
+				assert.Equal(t, "caller_identity_not_allowed", out["code"], path)
+			}
 		})
 	})
 }
@@ -1223,7 +1243,12 @@ func TestDiscoveryInbox_AdoptIntoProjectIdentityChanged(t *testing.T) {
 	}()
 
 	// Let the adoption read the row and wait on its lock, then win the row.
-	time.Sleep(500 * time.Millisecond)
+	require.Eventually(t, func() bool {
+		var waiting int
+		err := testDB.NewRaw(`SELECT count(*) FROM pg_stat_activity
+			WHERE wait_event_type = 'Lock' AND query LIKE '%FOR UPDATE%' AND query LIKE ?`, "%"+ext+"%").Scan(ctx, &waiting)
+		return err == nil && waiting > 0
+	}, 10*time.Second, 20*time.Millisecond, "the adoption waits on the row lock")
 	_, err = tx.ExecContext(ctx, "UPDATE identities SET status = 'pending', owner_user_id = 'someone-else', adopted_at = now() WHERE id = ?", id)
 	require.NoError(t, err)
 	require.NoError(t, tx.Commit())
@@ -1238,4 +1263,65 @@ func TestDiscoveryInbox_AdoptIntoProjectIdentityChanged(t *testing.T) {
 	row := onlyRow(t, tn.account, ext)
 	assert.Equal(t, tn.inbox, row.ProjectID, "the concurrent write stands")
 	assert.Equal(t, "someone-else", row.OwnerUserID)
+}
+
+// TestDiscoveryInbox_MergeRefusesEnabledBinding: a discovered row of the
+// agent with an enabled binding (which authenticates traffic) is never merged
+// away: relocate skips it and a dismiss that would merge it answers 409.
+func TestDiscoveryInbox_MergeRefusesEnabledBinding(t *testing.T) {
+	ctx := context.Background()
+	enable := func(t *testing.T, account, identityID string) {
+		t.Helper()
+		_, err := testDB.ExecContext(ctx, `INSERT INTO external_issuer_bindings (account_id, issuer_id, subject_key, identity_id, enabled) VALUES (?, ?, ?, ?, true)`,
+			account, seedIssuer(t, ctx, testDB, account), uid("sub"), identityID)
+		require.NoError(t, err)
+	}
+
+	t.Run("relocate skips it", func(t *testing.T) {
+		tn := newInboxTenant(t)
+		ext := uid("enabled")
+		id := tn.ingest(t, tn.a, ext, nil)["identity"].(map[string]any)["id"].(string)
+		enable(t, tn.account, id)
+		status, res := tn.call(t, tn.inbox, "/identities/discovered/relocate", nil)
+		require.Equal(t, http.StatusOK, status, "%v", res)
+		assert.Equal(t, []any{map[string]any{"id": id, "reason": "identity_has_enabled_binding"}}, res["skipped"])
+		assert.Equal(t, tn.a, onlyRow(t, tn.account, ext).ProjectID)
+	})
+
+	t.Run("dismiss that would merge it answers 409", func(t *testing.T) {
+		tn := newInboxTenant(t)
+		ext := uid("enabled")
+		id := tn.ingest(t, tn.inbox, ext, nil)["identity"].(map[string]any)["id"].(string)
+		status, _ := tn.adoptInto(t, tn.inbox, id, map[string]any{"project_id": tn.a, "owner_user_id": "u"})
+		require.Equal(t, http.StatusOK, status)
+		stale := cloneInto(t, id, tn.inbox, domain.IdentityStatusDiscovered)
+		enable(t, tn.account, stale.ID)
+		status, body := tn.call(t, tn.a, "/identities/"+id+"/dismiss", map[string]any{"return_to_project_id": tn.inbox})
+		assert.Equal(t, http.StatusConflict, status)
+		assert.Equal(t, "identity_has_enabled_binding", body["code"])
+		assert.Len(t, agentRows(t, tn.account, ext), 2)
+	})
+}
+
+// TestDiscoveryInbox_CallerIdentityRevertNeedingMergeRefused: a request
+// authenticated as an identity may revert its own pending child in place,
+// but not when that would merge (delete) a discovered row of the agent
+// elsewhere in the account.
+func TestDiscoveryInbox_CallerIdentityRevertNeedingMergeRefused(t *testing.T) {
+	tn := newTreeTenant()
+	parent := mustTreeIdentity(t, tn.headers(), map[string]any{"owner_user_id": "owner-alice"})
+	child := mustTreeIdentity(t, tn.as(parent.ID), map[string]any{})
+	ctx := context.Background()
+	_, err := testDB.NewUpdate().Table("identities").Set("status = 'pending'").Where("id = ?", child.ID).Exec(ctx)
+	require.NoError(t, err)
+	other := uid("proj-other")
+	stale := cloneInto(t, child.ID, other, domain.IdentityStatusDiscovered)
+
+	status, raw := treeRequest(t, http.MethodPost, adminPath("/identities/"+child.ID+"/dismiss"), nil, tn.as(parent.ID))
+	assert.Equal(t, http.StatusForbidden, status, "%s", raw)
+	assert.Contains(t, string(raw), "caller_identity_not_allowed")
+	n, err := testDB.NewSelect().Table("identities").Where("id = ?", stale.ID).Count(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 1, n, "the other project's row is untouched")
+	assert.Equal(t, "pending", getTreeIdentity(t, tn, child.ID).Status)
 }

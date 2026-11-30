@@ -31,6 +31,7 @@ const (
 	MoveCodeIdentityNotDiscovered    = "identity_not_discovered"
 	MoveCodeIdentityHasCredentials   = "identity_has_credentials"
 	MoveCodeIdentityHasRelatives     = "identity_has_relatives"
+	MoveCodeIdentityHasEnabledBind   = "identity_has_enabled_binding"
 	MoveCodeExternalIDTaken          = "external_id_taken"
 	MoveCodeIdentityChanged          = "identity_changed"
 	MoveCodeCallerIdentityNotAllowed = "caller_identity_not_allowed"
@@ -75,8 +76,10 @@ func validMoveProject(field, projectID string) error {
 }
 
 // refuseMoveByCallerIdentity refuses an inbox operation on a request
-// authenticated as an identity: moving identities between projects is the
-// deployer's decision, never an agent's.
+// authenticated as an identity, with 403 caller_identity_not_allowed: moving
+// identities between projects, and reading an agent's rows across the
+// account, are the deployer's, never an agent's. Every inbox operation calls
+// it first, so the coded refusal is what the routes answer.
 func refuseMoveByCallerIdentity(ctx context.Context) error {
 	if _, byIdentity := CallerIdentityFromContext(ctx); byIdentity {
 		return moveError(403, MoveCodeCallerIdentityNotAllowed, "a calling identity cannot move identities between projects")
@@ -417,6 +420,13 @@ func (s *IdentityService) revertAdoption(ctx context.Context, before *domain.Ide
 			if related {
 				return moveConflict(MoveCodeIdentityHasRelatives, "another discovered identity of the same agent has relatives in the registration tree and cannot be merged")
 			}
+			enabled, err := s.repo.HasEnabledBinding(ctx, other.ID)
+			if err != nil {
+				return err
+			}
+			if enabled {
+				return moveConflict(MoveCodeIdentityHasEnabledBind, "another discovered identity of the same agent has an enabled issuer binding and cannot be merged")
+			}
 			if err := s.repo.MergeDiscoveredInto(ctx, &next, other, "unadopted"); err != nil {
 				return err
 			}
@@ -520,6 +530,12 @@ func (s *IdentityService) RelocateDiscovered(ctx context.Context, accountID, des
 	// The rows' modified_by and the audit actor name the relocation; the
 	// identity.moved rows also name who asked for it.
 	requestedBy := middleware.GetCallerName(ctx)
+	if requestedBy == "" {
+		requestedBy = "unknown"
+	}
+	if len(requestedBy) > 255 {
+		requestedBy = requestedBy[:255]
+	}
 	ctx = withRelocateRequester(middleware.SetCallerName(ctx, middleware.SystemCallerPrefix+"discovery_relocate"), requestedBy)
 
 	keys, err := s.repo.ListDiscoveredExternalIDsOutside(ctx, accountID, dest)
@@ -726,6 +742,13 @@ func (s *IdentityService) relocatable(ctx context.Context, row *domain.Identity)
 	if related {
 		return false, MoveCodeIdentityHasRelatives, nil
 	}
+	enabled, err := s.repo.HasEnabledBinding(ctx, row.ID)
+	if err != nil {
+		return false, "", err
+	}
+	if enabled {
+		return false, MoveCodeIdentityHasEnabledBind, nil
+	}
 	return true, "", nil
 }
 
@@ -775,6 +798,9 @@ const MaxLocateExternalIDs = 1000
 //     one). Discovery uses it to find the agents a connector's source no
 //     longer lists, which it suspends (ADR 0042 D9).
 func (s *IdentityService) LocateDiscovered(ctx context.Context, accountID string, origin domain.Origin, externalIDs, sourceIDs []string) ([]postgres.LocatedIdentity, error) {
+	if err := refuseMoveByCallerIdentity(ctx); err != nil {
+		return nil, err
+	}
 	if !origin.IsExternal() || !domain.ValidOrigin(string(origin)) {
 		return nil, moveInvalid("origin must be an external ecosystem identifier (e.g. okta, entra)")
 	}

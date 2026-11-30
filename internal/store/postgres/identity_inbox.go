@@ -145,6 +145,23 @@ func (r *IdentityRepository) HoldsCredential(ctx context.Context, identityID str
 	return holds, nil
 }
 
+// HasEnabledBinding reports whether the identity has an enabled, live
+// issuer binding: a subject that authenticates as it. A discovered identity
+// never has one; one that does is never merged away (migration 076 aborts on
+// it the same way).
+func (r *IdentityRepository) HasEnabledBinding(ctx context.Context, identityID string) (bool, error) {
+	n, err := dbOrTx(ctx, r.db).NewSelect().TableExpr("external_issuer_bindings").
+		Where("identity_id = ?", identityID).
+		Where("enabled").
+		Where("deleted_at IS NULL").
+		Limit(1).
+		Count(ctx)
+	if err != nil {
+		return false, fmt.Errorf("check the identity's enabled bindings: %w", err)
+	}
+	return n > 0, nil
+}
+
 // HasRelatives reports whether the identity has a parent or any child in the
 // registration tree (docs/identity-tree.md). A tree lives in one project (a
 // child is registered in its parent's account and project), so children are

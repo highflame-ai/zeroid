@@ -235,7 +235,7 @@ other connector's rows.
 
 The caller keeps unadopted agents in one project (Highflame's inbox) and chooses the
 project at adoption. Every route below needs `X-Account-ID` and `X-Project-ID`; none is
-open to a request authenticated as an identity.
+open to a request authenticated as an identity (403 `caller_identity_not_allowed`).
 
 **`POST /identities/{id}/adopt-into-project`**, `X-Project-ID` = the identity's current
 project, body `{"project_id", "owner_user_id", "credential_policy_id"?}`. Under a lock on
@@ -273,10 +273,10 @@ preconditions and codes as adopt-into-project, with an `identity.moved` audit ro
 both projects. Without the body the revert happens in
 place, as before; on a `discovered` identity the body is ignored and the identity is
 deactivated where it is. Either way another `discovered` row of the same agent in the
-account is merged into the returning one, which wins; one that holds a credential or has
-relatives refuses the dismiss (409 `identity_has_credentials` or
-`identity_has_relatives`), and a request authenticated as an identity that would merge one
-is refused (403).
+account is merged into the returning one, which wins; one that holds a credential, has
+relatives or has an enabled binding refuses the dismiss (409 `identity_has_credentials`,
+`identity_has_relatives` or `identity_has_enabled_binding`), and a request authenticated
+as an identity that would merge one is refused (403 `caller_identity_not_allowed`).
 
 **`POST /identities/discovered/relocate`**, `X-Project-ID` = the destination, body
 `{"dry_run": false, "limit": 500}` (`limit` at most 1000). It works through every
@@ -295,9 +295,11 @@ is refused (403).
   its bindings instead of handing them to the winner, since its subjects are another
   IdP's.
 
-A row holding a credential or with relatives, and a group whose `external_id` the
-destination holds on a row that is not `discovered`, are left where they are and listed in
-`skipped: [{"id", "reason"}]`. The answer is `{"moved", "merged", "superseded",
+A row holding a credential (`identity_has_credentials`), with relatives
+(`identity_has_relatives`) or with an enabled binding (`identity_has_enabled_binding`),
+and a group whose `external_id` the destination holds on a row that is not `discovered`
+(`external_id_taken`), are left where they are and listed in `skipped: [{"id",
+"reason"}]`. The answer is `{"moved", "merged", "superseded",
 "remaining", "skipped"}`; `remaining` counts the groups beyond `limit`, so the caller
 repeats until it is 0. A group that only has skipped rows does not count towards `limit`.
 With `dry_run` nothing is written and the counts are what would happen. Repeating the call

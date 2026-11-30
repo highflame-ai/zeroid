@@ -83,9 +83,6 @@ type AdoptIntoProjectInput struct {
 }
 
 func (a *API) adoptIdentityIntoProjectOp(ctx context.Context, input *AdoptIntoProjectInput) (*IdentityOutput, error) {
-	if err := refuseCallerIdentity(ctx); err != nil {
-		return nil, err
-	}
 	tenant, err := internalMiddleware.GetTenant(ctx)
 	if err != nil {
 		return nil, huma.Error401Unauthorized("missing tenant context")
@@ -119,9 +116,6 @@ type RelocateDiscoveredOutput struct {
 }
 
 func (a *API) relocateDiscoveredOp(ctx context.Context, input *RelocateDiscoveredInput) (*RelocateDiscoveredOutput, error) {
-	if err := refuseCallerIdentity(ctx); err != nil {
-		return nil, err
-	}
 	tenant, err := internalMiddleware.GetTenant(ctx)
 	if err != nil {
 		return nil, huma.Error401Unauthorized("missing tenant context")
@@ -158,9 +152,6 @@ type LocateDiscoveredOutput struct {
 }
 
 func (a *API) locateDiscoveredOp(ctx context.Context, input *LocateDiscoveredInput) (*LocateDiscoveredOutput, error) {
-	if err := refuseCallerIdentity(ctx); err != nil {
-		return nil, err
-	}
 	tenant, err := internalMiddleware.GetTenant(ctx)
 	if err != nil {
 		return nil, huma.Error401Unauthorized("missing tenant context")
