@@ -708,7 +708,7 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	var aauthProvider *aauth.Provider
 	if cfg.AAuth.Enabled {
 		provider, err := aauth.New(aauth.Config{
-			Issuer:                 cfg.Token.Issuer,
+			Issuer:                 cfg.AAuthIssuer(),
 			SigningKeyPath:         cfg.AAuth.SigningKeyPath,
 			SigningKeyID:           cfg.AAuth.SigningKeyID,
 			RetiredSigningKeyPaths: cfg.AAuth.RetiredSigningKeyPaths,

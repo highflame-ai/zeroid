@@ -104,7 +104,16 @@ type Config struct {
 // through a credential policy's allowed_grant_types: aauth_agent to bootstrap,
 // and aauth_bridge as well to exchange agent tokens for OAuth tokens.
 type AAuthConfig struct {
+	// Enabled turns the Agent Provider on (default off). Even on, it issues
+	// nothing until a credential policy lists aauth_agent.
 	Enabled bool `koanf:"enabled"`
+	// Issuer is the Agent Provider's issuer: the iss of the agent tokens it
+	// issues, the domain of their agent identifiers, and where it publishes
+	// /.well-known/aauth-agent.json. An AAuth server identifier (https, host
+	// only, lower case). Empty means token.issuer, which must then be one;
+	// set it when ZeroID's OAuth issuer has a port or a path, and route that
+	// host to ZeroID.
+	Issuer string `koanf:"issuer"`
 	// SigningKeyPath is a PKCS#8 PEM Ed25519 private key that signs agent
 	// tokens and nothing else. Required when enabled; there is no ephemeral
 	// fallback.
@@ -1081,8 +1090,12 @@ func (c *Config) Validate() error {
 	}
 
 	if c.AAuth.Enabled {
-		if _, err := aauth.ServerIdentifierHost(c.Token.Issuer); err != nil {
-			return fmt.Errorf("aauth.enabled needs token.issuer to be an AAuth server identifier (https, host only, lower case), got %q: %w", c.Token.Issuer, err)
+		if c.AAuth.Issuer != "" {
+			if _, err := aauth.ServerIdentifierHost(c.AAuth.Issuer); err != nil {
+				return fmt.Errorf("aauth.issuer must be an AAuth server identifier (https, host only, lower case), got %q: %w", c.AAuth.Issuer, err)
+			}
+		} else if _, err := aauth.ServerIdentifierHost(c.Token.Issuer); err != nil {
+			return fmt.Errorf("aauth.enabled needs an AAuth server identifier (https, host only, lower case) as its issuer: token.issuer %q is not one (%v); set aauth.issuer", c.Token.Issuer, err)
 		}
 		if c.AAuth.SigningKeyPath == "" {
 			return fmt.Errorf("aauth.signing_key_path is required when aauth.enabled is true")
@@ -1606,6 +1619,7 @@ var envMapping = map[string]string{
 	"ZEROID_AAUTH_SIGNING_KEY_ID":               "aauth.signing_key_id",
 	"ZEROID_AAUTH_AGENT_TOKEN_TTL_SECONDS":      "aauth.agent_token_ttl_seconds",
 	"ZEROID_AAUTH_NAME":                         "aauth.name",
+	"ZEROID_AAUTH_ISSUER":                       "aauth.issuer",
 	"ZEROID_AAUTH_RETIRED_SIGNING_KEY_PATHS":    "aauth.retired_signing_key_paths",
 	"ZEROID_AAUTH_RETIRED_SIGNING_KEY_IDS":      "aauth.retired_signing_key_ids",
 	"ZEROID_AAUTH_ENROLLMENT_TTL_SECONDS":       "aauth.enrollment_ttl_seconds",
@@ -1728,4 +1742,13 @@ func buildDatabaseURL(db *DatabaseConfig) string {
 		url += "?sslmode=" + db.SSLMode
 	}
 	return url
+}
+
+// AAuthIssuer is the Agent Provider's issuer: aauth.issuer, else
+// token.issuer.
+func (c *Config) AAuthIssuer() string {
+	if c.AAuth.Issuer != "" {
+		return c.AAuth.Issuer
+	}
+	return c.Token.Issuer
 }

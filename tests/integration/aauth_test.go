@@ -1602,3 +1602,36 @@ func TestAAuthSharedWorkloadIssuer(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, stranger.status)
 	assert.Equal(t, "the attestation was not accepted", stranger.body["detail"])
 }
+
+// TestAAuthSeparateIssuer: with aauth.issuer, the Agent Provider has its own
+// host while ZeroID's OAuth issuer stays as it is. A workload mints its
+// platform token for the Agent Provider, enrolls at that host, gets an agent
+// token under that issuer, and bridges at the OAuth token endpoint.
+func TestAAuthSeparateIssuer(t *testing.T) {
+	const apHost = "agents.zeroid.test"
+	const apIssuer = "https://" + apHost
+	a := newAAuthFedWith(t, func(c *zeroid.Config) { c.AAuth.Issuer = apIssuer }, "aauth_agent", "aauth_bridge")
+	status, body := a.f.call(t, http.MethodPatch, "/external-issuers/"+a.rowID,
+		map[string]any{"audiences": []string{federationIssuer, apIssuer}}, a.tn.headers)
+	require.Equal(t, http.StatusOK, status, "the row trusts the Agent Provider's issuer as an audience: %v", body)
+
+	k := newAgentKey(t)
+	platform := a.assertion(t, map[string]any{"aud": apIssuer})
+	res := a.do(t, a.signedBootstrap(t, k, `{"attestation":"`+platform+`"}`, apHost, time.Now()))
+	require.Equal(t, http.StatusOK, res.status, "body=%v", res.body)
+	claims := decodeJWTPayload(t, res.body["agent_token"].(string))
+	assert.Equal(t, apIssuer, claims["iss"])
+	assert.Equal(t, "aauth:"+a.agent+"@"+apHost, claims["sub"], "the agent identifier's domain is the Agent Provider's")
+
+	meta := a.getJSON(t, "/.well-known/aauth-agent.json")
+	assert.Equal(t, apIssuer, meta["issuer"])
+	assert.Equal(t, apIssuer+"/ap/jwks.json", meta["jwks_uri"])
+
+	// Signed for ZeroID's OAuth host, the request names the wrong Agent
+	// Provider.
+	wrongHost := a.do(t, a.signedBootstrap(t, newAgentKey(t), `{"attestation":"`+a.assertion(t, map[string]any{"aud": apIssuer})+`"}`, aauthHost, time.Now()))
+	assert.Equal(t, http.StatusUnauthorized, wrongHost.status)
+
+	bridged := a.bridge(t, res.body["agent_token"].(string), &k, nil)
+	assert.Equal(t, http.StatusOK, bridged.status, "the bridge at the OAuth token endpoint takes the agent token: %v", bridged.body)
+}

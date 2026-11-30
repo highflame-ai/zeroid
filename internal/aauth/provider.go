@@ -362,7 +362,9 @@ func (p *Provider) bootstrap(ctx context.Context, attestation string, key JWK) (
 	if !ok {
 		return "", 0, notAccepted(errors.New("the attestation's issuer is not a workload issuer"))
 	}
-	wa, err := p.oauth.VerifyWorkloadAssertion(ctx, attestation, entry, "attestation", nil)
+	// The Agent Provider's own issuer names this server too, when it has its
+	// own host (aauth.issuer): a workload mints its platform token for it.
+	wa, err := p.oauth.VerifyWorkloadAssertion(ctx, attestation, entry, "attestation", nil, p.cfg.Issuer)
 	if err != nil {
 		if failure := refusalOrFailure(err); !isRefusal(failure) {
 			return "", 0, failure

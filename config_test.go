@@ -1302,3 +1302,55 @@ func TestLoadAAuthRetiredKeysEmptyEnv(t *testing.T) {
 		t.Fatalf("an empty value is no retired key, got %q", cfg.AAuth.RetiredSigningKeyPaths)
 	}
 }
+
+func TestValidateAAuthIssuer(t *testing.T) {
+	base := func(t *testing.T) Config {
+		cfg := baseValidConfig(t)
+		cfg.Federation.IssuerStore = "db"
+		cfg.AAuth = AAuthConfig{Enabled: true, SigningKeyPath: "/keys/aauth.pem"}
+		return cfg
+	}
+
+	cfg := base(t)
+	if err := cfg.Validate(); err != nil || cfg.AAuthIssuer() != cfg.Token.Issuer {
+		t.Fatalf("a valid token.issuer serves as the AAuth issuer: err %v, issuer %q", err, cfg.AAuthIssuer())
+	}
+
+	cfg = base(t)
+	cfg.Token.Issuer = "https://auth.example.com/zeroid" // a path: not an AAuth server identifier
+	err := cfg.Validate()
+	if err == nil || !strings.Contains(err.Error(), "set aauth.issuer") {
+		t.Fatalf("an unusable token.issuer and no aauth.issuer: got %v", err)
+	}
+	cfg.AAuth.Issuer = "https://agents.example.com"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("aauth.issuer gives the Agent Provider its own issuer: %v", err)
+	}
+	if cfg.AAuthIssuer() != "https://agents.example.com" {
+		t.Fatalf("AAuthIssuer = %q", cfg.AAuthIssuer())
+	}
+
+	cfg = base(t)
+	cfg.AAuth.Issuer = "https://agents.example.com:8443"
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "aauth.issuer must be an AAuth server identifier") {
+		t.Fatalf("an aauth.issuer with a port: got %v", err)
+	}
+
+	cfg = base(t)
+	cfg.AAuth.Enabled = false
+	cfg.Token.Issuer = "http://localhost:8899"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("off, the issuer is not checked: %v", err)
+	}
+}
+
+func TestLoadAAuthIssuerFromEnv(t *testing.T) {
+	t.Setenv("ZEROID_AAUTH_ISSUER", "https://agents.example.com")
+	cfg, err := LoadConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AAuth.Issuer != "https://agents.example.com" {
+		t.Fatalf("aauth.issuer from env: %q", cfg.AAuth.Issuer)
+	}
+}

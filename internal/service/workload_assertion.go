@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/lestrrat-go/jwx/v4/jws"
@@ -95,8 +96,12 @@ func (s *OAuthService) LookupWorkloadIssuer(ctx context.Context, assertion strin
 // been checked and before the lifetime is; it lets a caller keep its own
 // checks in the order it has always made them. field names the request
 // parameter in error descriptions.
+//
+// extraAudiences are further values that name this server, accepted as aud
+// beside its issuer and token endpoint: the AAuth Agent Provider's issuer,
+// when it has its own host.
 func (s *OAuthService) VerifyWorkloadAssertion(ctx context.Context, assertion string, entry *ExternalIssuerEntry,
-	field string, afterAudience func(sub string) error,
+	field string, afterAudience func(sub string) error, extraAudiences ...string,
 ) (*WorkloadAssertion, error) {
 	if entry == nil || entry.Row == nil {
 		return nil, oauthServerError("no workload issuer row to verify against", nil)
@@ -139,7 +144,7 @@ func (s *OAuthService) VerifyWorkloadAssertion(ctx context.Context, assertion st
 	if len(aud) != 1 {
 		return nil, oauthUnauthorized(field+" aud must name exactly one audience", nil)
 	}
-	if !s.acceptedClientAssertionAudiences()[aud[0]] {
+	if !s.acceptedClientAssertionAudiences()[aud[0]] && !slices.Contains(extraAudiences, aud[0]) {
 		return nil, oauthUnauthorized(field+" aud must be this server's issuer or token endpoint", nil)
 	}
 
