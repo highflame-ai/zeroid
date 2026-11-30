@@ -299,7 +299,11 @@ func newEnv(t *testing.T) *env {
 	// discovery, person servers) use it too. The hosts are mapped before any
 	// request is made.
 	addrs := map[string]string{}
-	roots := ca.pool.Clone()
+	// The system roots too: the live AWS test fetches the account's token
+	// issuer keys from AWS.
+	roots, err := x509.SystemCertPool()
+	require.NoError(t, err)
+	roots.AddCert(ca.cert)
 	roots.AddCert(idpSrv.Certificate())
 	client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{
 		TLSClientConfig: &tls.Config{RootCAs: roots},
