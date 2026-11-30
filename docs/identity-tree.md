@@ -278,8 +278,10 @@ purge-source) are refused outright with `403` for a marked request.
 `CallerIdentity` is consulted on the identity and agent registry routes
 listed above and nowhere else. The routes that create or revoke API keys,
 issue, rotate or revoke credentials, create or edit credential policies,
-submit or verify attestations, or ingest signals do not consult it: on those
-a marked request is treated as any other admin request. The embedder must not
+submit or verify attestations, or ingest signals do not consult it, and
+neither do the tenant-wide reads: the credential list, signals,
+`/expiring-soon`, the identity audit logs and the delegation graph. On those a
+marked request is treated as any other admin request. The embedder must not
 let an identity's own token reach those routes. Mark only the routes an
 identity may use to manage its children, and send everything else through the
 embedder's own authorization.
@@ -440,6 +442,19 @@ refused with the same `409` when the parent is full.
 - `GET /identities?parent_identity_id={id}` and
   `GET /agents/registry?parent_identity_id={id}` list an identity's children.
   The filter must be an identity id; anything else is a `400`.
+- A calling identity lists only its own children. On `GET /identities` and
+  `GET /agents/registry`, a request the embedder marks with
+  `zeroid.WithCallerIdentity` gets the identities that caller registered,
+  with or without the filter. A filter naming any other parent is a `403`,
+  as is a caller that is not an active identity in the tenant.
+  `GET /agents/registry/facets` counts the whole tenant, and `include_parents`
+  follows the `parent_external_id` a registrant writes into metadata, so both
+  are a `403` for a calling identity.
+- A calling identity reads one identity only when it registered it:
+  `GET /agents/registry/{id}`, `GET /identities/{id}` and
+  `GET /identities/by-wimse` answer `404` for any other identity, itself
+  included. The identity OAuth-client routes (`/identities/{id}/oauth-clients`)
+  are a `403` for a calling identity.
 - `Server.IsRegisteredBy(ctx, identityID, zeroid.CallerIdentity{...}, accountID, projectID)`
   reports whether the named identity is `identityID`'s parent and that parent,
   and every identity above it, is active and unexpired. Only the direct parent
