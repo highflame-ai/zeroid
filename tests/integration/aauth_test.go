@@ -1172,18 +1172,18 @@ func TestAAuthPersonServer(t *testing.T) {
 		assert.Contains(t, revoked, jti, "an agent whose ancestor stopped is revoked at its person server")
 	})
 
-	t.Run("a chain marked stopped but active again by the time it is sent is not revoked", func(t *testing.T) {
+	t.Run("a token marked due but active again by the time it is sent is not revoked", func(t *testing.T) {
 		_, token := enroll(t)
 		jti := decodeJWTPayload(t, token)["jti"].(string)
 		// As if an ancestor was suspended (the mark) and resumed before the send.
-		_, err := testDB.NewUpdate().TableExpr("aauth_ps_revocations").Set("chain_stopped = TRUE").
+		_, err := testDB.NewUpdate().TableExpr("aauth_ps_revocations").Set("due = TRUE").
 			Where("jti = ?", jti).Exec(context.Background())
 		require.NoError(t, err)
 		pass(t)
 		revoked, _, _, _ := ps.state()
 		assert.NotContains(t, revoked, jti, "the token is active again: a revocation would be permanent")
 		var stopped bool
-		require.NoError(t, testDB.NewSelect().TableExpr("aauth_ps_revocations").Column("chain_stopped").
+		require.NoError(t, testDB.NewSelect().TableExpr("aauth_ps_revocations").Column("due").
 			Where("jti = ?", jti).Scan(context.Background(), &stopped))
 		assert.False(t, stopped, "the mark is cleared")
 	})

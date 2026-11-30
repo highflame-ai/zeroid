@@ -31,33 +31,32 @@ CREATE INDEX IF NOT EXISTS idx_aauth_bootstrap_redemptions_expires_at
 -- agent tokens. NULL for agents with no person server.
 ALTER TABLE credential_policies ADD COLUMN IF NOT EXISTS aauth_person_server TEXT;
 
--- One row per agent or sub-agent token issued with a ps claim. Once ZeroID
--- treats the token as inactive (its credential revoked, its identity no
--- longer active, or an identity above it in the registration tree stopped),
--- a worker revokes it at the person server, the only recipient of an agent
--- token revocation (protocol draft, "Who Revokes What"), until it succeeds,
--- the person server says it takes none, or the token expires.
+-- One row per agent or sub-agent token issued with a ps claim. A worker
+-- checks each live one at most every next_check_at interval and marks it due
+-- once ZeroID treats it as inactive (its credential revoked, its identity no
+-- longer active or gone, or an identity above it in the registration tree
+-- stopped). It then revokes it at the person server, the only recipient of
+-- an agent token revocation (protocol draft, "Who Revokes What"), until it
+-- succeeds, the person server says it takes none, or the token expires.
 CREATE TABLE IF NOT EXISTS aauth_ps_revocations (
     jti             VARCHAR(255) PRIMARY KEY,
     person_server   TEXT         NOT NULL,
     expires_at      TIMESTAMPTZ  NOT NULL,
+    next_check_at   TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    due             BOOLEAN      NOT NULL DEFAULT FALSE,
     -- notified_at: a terminal outcome was reached (outcome says which).
     notified_at     TIMESTAMPTZ,
     outcome         VARCHAR(32),
     attempts        INTEGER      NOT NULL DEFAULT 0,
     next_attempt_at TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
     last_error      TEXT,
-    -- A live token's identity chain is re-checked at most every
-    -- next_check_at interval; chain_stopped records a stopped one.
-    next_check_at   TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
-    chain_stopped   BOOLEAN      NOT NULL DEFAULT FALSE,
     created_at      TIMESTAMPTZ  NOT NULL DEFAULT NOW()
 );
 
-CREATE INDEX IF NOT EXISTS idx_aauth_ps_revocations_pending
-    ON aauth_ps_revocations (next_attempt_at) WHERE notified_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_aauth_ps_revocations_check
-    ON aauth_ps_revocations (next_check_at) WHERE notified_at IS NULL AND NOT chain_stopped;
+    ON aauth_ps_revocations (next_check_at) WHERE notified_at IS NULL AND NOT due;
+CREATE INDEX IF NOT EXISTS idx_aauth_ps_revocations_due
+    ON aauth_ps_revocations (next_attempt_at) WHERE notified_at IS NULL AND due;
 CREATE INDEX IF NOT EXISTS idx_aauth_ps_revocations_expires_at
     ON aauth_ps_revocations (expires_at);
 

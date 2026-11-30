@@ -18,7 +18,6 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 
-	"github.com/highflame-ai/zeroid/domain"
 	"github.com/highflame-ai/zeroid/internal/attestation"
 	"github.com/highflame-ai/zeroid/internal/telemetry"
 )
@@ -109,10 +108,6 @@ type pendingPSRevocation struct {
 	PersonServer string    `bun:"person_server"`
 	ExpiresAt    time.Time `bun:"expires_at"`
 	Attempts     int       `bun:"attempts"`
-	// ChainStopped: claimed because an identity above the token's stopped,
-	// which can be undone (a suspension lifted), so it is re-checked
-	// right before the revocation is sent.
-	ChainStopped bool `bun:"chain_stopped"`
 }
 
 // psLease is how long a pass holds the rows it claimed: another replica
@@ -134,11 +129,9 @@ const (
 	psServerBudget = time.Minute
 )
 
-// psCheckInterval is how often a live tracked token's identity chain is
-// re-checked, and psChecksPerPass how many one pass checks.
-//
-// ponytail: one introspection per live tracked token per minute; a
-// tree-walk in SQL, or a hook on ancestor stops, if that gets heavy.
+// psCheckInterval is how often a live tracked token is checked, which
+// bounds how long a revocation takes to reach its person server, and
+// psChecksPerPass how many one pass checks.
 const (
 	psCheckInterval       = time.Minute
 	psChecksPerPass       = 500
@@ -150,8 +143,8 @@ const (
 // active, and which is due, and revokes each at its person server. It
 // returns how many reached a terminal outcome.
 func (p *Provider) SendPersonServerRevocations(ctx context.Context) (int, error) {
-	if err := p.markStoppedChains(ctx); err != nil {
-		log.Warn().Err(err).Msg("aauth: could not re-check the identity chains of tracked agent tokens")
+	if err := p.markDue(ctx); err != nil {
+		log.Warn().Err(err).Msg("aauth: could not check tracked agent tokens")
 	}
 	ctx, cancel := context.WithTimeout(ctx, psPassBudget)
 	defer cancel()
@@ -159,18 +152,15 @@ func (p *Provider) SendPersonServerRevocations(ctx context.Context) (int, error)
 	var due []pendingPSRevocation
 	err := p.db.NewRaw(`UPDATE aauth_ps_revocations SET next_attempt_at = ?
 		WHERE jti IN (
-			SELECT r.jti FROM aauth_ps_revocations r
-			JOIN issued_credentials ic ON ic.jti = r.jti
-			LEFT JOIN identities i ON i.id = ic.identity_id
-			WHERE r.notified_at IS NULL AND r.next_attempt_at <= ? AND r.expires_at > ?
-			  AND (ic.is_revoked OR i.id IS NULL OR i.status <> ? OR r.chain_stopped)
-			ORDER BY r.next_attempt_at
+			SELECT jti FROM aauth_ps_revocations
+			WHERE notified_at IS NULL AND due AND next_attempt_at <= ? AND expires_at > ?
+			ORDER BY next_attempt_at
 			LIMIT 100
-			FOR UPDATE OF r SKIP LOCKED)
-		RETURNING jti, person_server, expires_at, attempts, chain_stopped`,
-		now.Add(psLease), now, now, string(domain.IdentityStatusActive)).Scan(ctx, &due)
+			FOR UPDATE SKIP LOCKED)
+		RETURNING jti, person_server, expires_at, attempts`,
+		now.Add(psLease), now, now).Scan(ctx, &due)
 	if err != nil {
-		return 0, fmt.Errorf("claiming pending person-server revocations: %w", err)
+		return 0, fmt.Errorf("claiming due person-server revocations: %w", err)
 	}
 	byPS := map[string][]pendingPSRevocation{}
 	for _, r := range due {
@@ -203,47 +193,64 @@ func (p *Provider) SendPersonServerRevocations(ctx context.Context) (int, error)
 	return done, firstErr
 }
 
-// markStoppedChains finds live tracked tokens that ZeroID nonetheless
-// treats as inactive (an identity above theirs in the registration tree
-// stopped, which revokes nothing and leaves their own identity active), and
-// marks them for revocation at their person server.
-func (p *Provider) markStoppedChains(ctx context.Context) error {
+// markDue checks the tracked tokens due a check, claimed so replicas take
+// different ones, and marks due those ZeroID treats as inactive: revoked, an
+// identity no longer active or gone, or an identity above it in the
+// registration tree stopped (IntrospectToken, the test introspection
+// applies). A token that cannot be read is checked again later, behind the
+// others; one still live is next checked after psCheckInterval.
+//
+// ponytail: one introspection per live tracked token per interval; a
+// set-based tree walk in SQL if that gets heavy.
+func (p *Provider) markDue(ctx context.Context) error {
 	now := p.now()
 	var jtis []string
-	err := p.db.NewRaw(`SELECT r.jti FROM aauth_ps_revocations r
-		JOIN issued_credentials ic ON ic.jti = r.jti
-		WHERE r.notified_at IS NULL AND NOT r.chain_stopped AND NOT ic.is_revoked
-		  AND r.expires_at > ? AND r.next_check_at <= ?
-		ORDER BY r.next_check_at
-		LIMIT ?`, now, now, psChecksPerPass).Scan(ctx, &jtis)
+	err := p.db.NewRaw(`UPDATE aauth_ps_revocations SET next_check_at = ?
+		WHERE jti IN (
+			SELECT jti FROM aauth_ps_revocations
+			WHERE notified_at IS NULL AND NOT due AND expires_at > ? AND next_check_at <= ?
+			ORDER BY next_check_at
+			LIMIT ?
+			FOR UPDATE SKIP LOCKED)
+		RETURNING jti`, now.Add(psCheckInterval), now, now, psChecksPerPass).Scan(ctx, &jtis)
 	if err != nil {
 		return err
 	}
+	var inactive, unread []string
 	for _, jti := range jtis {
-		cred, active, err := p.creds.IntrospectToken(ctx, jti)
-		if err != nil || cred == nil {
-			// A failed read (IntrospectToken reports one as an inactive token
-			// with no credential) is not a stopped chain: marking it would
-			// revoke a live token at its person server, permanently. Checked
-			// again later, behind the others, so rows that keep failing do
-			// not take every pass's slots.
-			if _, uErr := p.db.NewRaw(`UPDATE aauth_ps_revocations SET next_check_at = ? WHERE jti = ?`,
-				now.Add(psCheckFailureBackoff), jti).Exec(ctx); uErr != nil {
-				return uErr
-			}
-			continue
+		switch active, ok := p.tokenActive(ctx, jti); {
+		case !ok:
+			unread = append(unread, jti)
+		case !active:
+			inactive = append(inactive, jti)
 		}
-		q := `UPDATE aauth_ps_revocations SET next_check_at = ? WHERE jti = ?`
-		args := []any{now.Add(psCheckInterval), jti}
-		if !active {
-			q = `UPDATE aauth_ps_revocations SET chain_stopped = TRUE WHERE jti = ?`
-			args = []any{jti}
+	}
+	if len(inactive) > 0 {
+		if _, err := p.db.NewRaw(`UPDATE aauth_ps_revocations SET due = TRUE, next_attempt_at = ? WHERE jti IN (?)`,
+			now, bun.List(inactive)).Exec(ctx); err != nil {
+			return err
 		}
-		if _, err := p.db.NewRaw(q, args...).Exec(ctx); err != nil {
+	}
+	if len(unread) > 0 {
+		if _, err := p.db.NewRaw(`UPDATE aauth_ps_revocations SET next_check_at = ? WHERE jti IN (?)`,
+			now.Add(psCheckFailureBackoff), bun.List(unread)).Exec(ctx); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// tokenActive reports whether ZeroID treats the agent token jti as active,
+// and ok false when that could not be read: a failed read is never taken for
+// an inactive token, which would revoke a live one at its person server,
+// permanently. An agent token whose identity is gone (its row deleted, the
+// link nulled) is inactive.
+func (p *Provider) tokenActive(ctx context.Context, jti string) (active, ok bool) {
+	cred, active, err := p.creds.IntrospectToken(ctx, jti)
+	if err != nil || cred == nil {
+		return false, false
+	}
+	return active && cred.IdentityID != nil, true
 }
 
 // sendToPersonServer revokes rows, all for ps, discovering its
@@ -266,25 +273,23 @@ func (p *Provider) sendToPersonServer(ctx context.Context, ps string, rows []pen
 		if ctx.Err() != nil {
 			return done, p.releasePS(wctx, rows[i:])
 		}
-		if r.ChainStopped {
-			// A stopped chain can be restarted (a suspension lifted), and a
-			// revocation at the person server cannot be undone: send it only
-			// if ZeroID still treats the token as inactive now.
-			cred, active, iErr := p.creds.IntrospectToken(ctx, r.JTI)
-			if iErr != nil || cred == nil {
-				if rErr := p.releasePS(wctx, []pendingPSRevocation{r}); rErr != nil {
-					return done, rErr
-				}
-				continue
+		// A revocation at the person server cannot be undone, and some stops
+		// can (a suspension lifted): send it only if ZeroID still treats the
+		// token as inactive now.
+		active, ok := p.tokenActive(ctx, r.JTI)
+		if !ok {
+			if rErr := p.releasePS(wctx, []pendingPSRevocation{r}); rErr != nil {
+				return done, rErr
 			}
-			if active {
-				if _, uErr := p.db.NewRaw(`UPDATE aauth_ps_revocations
-					SET chain_stopped = FALSE, next_attempt_at = ?, next_check_at = ?
-					WHERE jti = ? AND notified_at IS NULL`, p.now(), p.now().Add(psCheckInterval), r.JTI).Exec(wctx); uErr != nil {
-					return done, uErr
-				}
-				continue
+			continue
+		}
+		if active {
+			if _, uErr := p.db.NewRaw(`UPDATE aauth_ps_revocations
+				SET due = FALSE, next_check_at = ?
+				WHERE jti = ? AND notified_at IS NULL`, p.now().Add(psCheckInterval), r.JTI).Exec(wctx); uErr != nil {
+				return done, uErr
 			}
+			continue
 		}
 		var outcome string
 		var rErr error
