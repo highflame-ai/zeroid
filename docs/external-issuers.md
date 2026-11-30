@@ -89,7 +89,7 @@ Every Entra token carries its tenant's own issuer, `https://login.microsoftonlin
 A customer with several Entra tenants adds each tenant's issuer as its own (customer-unique) row.
 
 `federation.shared_issuers` replaces it, as a list of `{issuer, pin_claim, workload_pin_claim}`; ZeroID refuses to start if an entry lacks a pinning claim, pins `iss`, `aud`, `exp`, `iat`, `nbf` or `jti`, or is not https (http is admitted only with `federation.allow_private_endpoints`, for a local mock IdP).
-`workload_pin_claim`, when set, is what workload rows on that issuer pin instead of `pin_claim`. Google needs it: a person's Google ID token names the customer in `hd`, which a service account's does not carry. A list that names Google without it leaves Google workload rows pinned on `hd`, which no service-account token matches.
+`workload_pin_claim`, when set, is what workload rows on that issuer pin instead of `pin_claim`. Google needs it: a person's Google ID token names the customer in `hd`, which a service account's does not carry. A list that names Google without it gets `email` filled in. On any shared issuer, a row that does not constrain its pinning claim matches no token.
 
 Every row refuses a templated issuer (`{tenantid}`) and Entra's multi-tenant endpoints, which name no single tenant.
 A person row also refuses an issuer that only issues workload tokens (GitHub Actions, `https://token.actions.githubusercontent.com`).

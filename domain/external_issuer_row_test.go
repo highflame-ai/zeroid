@@ -514,9 +514,9 @@ func TestGCPWorkloadIssuer(t *testing.T) {
 	if !ok || pin != "email" {
 		t.Fatalf("a Google workload row pins email, got %q %v", pin, ok)
 	}
-	operatorList := []SharedIssuer{{Issuer: GoogleIssuer, PinClaim: "hd"}} // configured before workload_pin_claim existed
+	operatorList := WithWorkloadPins([]SharedIssuer{{Issuer: GoogleIssuer, PinClaim: "hd"}}) // configured before workload_pin_claim existed
 	if pin, _ := SharedPin(operatorList, GoogleIssuer, IssuerKindWorkload); pin != "email" {
-		t.Fatalf("a Google workload row pins email whatever the configured list says, got %q", pin)
+		t.Fatalf("a list configured before workload_pin_claim still pins email for Google workload rows, got %q", pin)
 	}
 	if pin, _ := SharedPin(DefaultSharedIssuers, GoogleIssuer, IssuerKindPerson); pin != "hd" {
 		t.Fatalf("a Google person row still pins hd, got %q", pin)
@@ -609,5 +609,21 @@ func TestGoogleWorkloadTokenCheck(t *testing.T) {
 	}
 	if ValidateSharedIssuers([]SharedIssuer{{Issuer: "https://x", PinClaim: "hd", WorkloadPinClaim: " email"}}, false) == nil {
 		t.Fatal("a padded workload_pin_claim was accepted")
+	}
+}
+
+// TestConstraintsMatchRequiresThePin: a row on a shared issuer that does not
+// constrain its pinning claim matches no token.
+func TestConstraintsMatchRequiresThePin(t *testing.T) {
+	legacy := &ExternalIssuer{ClaimConstraints: map[string][]string{"hd": {"corp.com"}}}
+	if legacy.ConstraintsMatch(map[string]any{"hd": "corp.com", "email": "alice@corp.com"}, "email") {
+		t.Fatal("a row that does not constrain its pin matched")
+	}
+	pinned := &ExternalIssuer{ClaimConstraints: map[string][]string{"email": {"agent@p.iam.gserviceaccount.com"}}}
+	if !pinned.ConstraintsMatch(map[string]any{"email": "agent@p.iam.gserviceaccount.com"}, "email") {
+		t.Fatal("a pinned row did not match its own value")
+	}
+	if !(&ExternalIssuer{}).ConstraintsMatch(map[string]any{}, "") {
+		t.Fatal("an unshared issuer's row with no constraints must match")
 	}
 }

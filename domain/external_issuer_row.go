@@ -466,8 +466,14 @@ func (e *ExternalIssuer) UniquenessKey(pin string) string {
 // claim is present and equals one of the listed values (or, for an array
 // claim, contains one). The pinning claim pin, when set, must be a single
 // string: an array naming several customers' values would match each of
-// their rows.
+// their rows. A row on a shared issuer that does not constrain its pinning
+// claim matches nothing: it names no customer. Validate refuses such a row;
+// this covers one written before its pin was what it is now (a Google
+// workload row pinned on hd, written before workload rows pinned email).
 func (e *ExternalIssuer) ConstraintsMatch(claims map[string]any, pin string) bool {
+	if pin != "" && len(e.ClaimConstraints[pin]) == 0 {
+		return false
+	}
 	for claim, allowed := range e.ClaimConstraints {
 		if claim == pin {
 			if s, ok := claims[claim].(string); !ok || !slices.Contains(allowed, s) {
@@ -598,11 +604,6 @@ func SharedPin(list []SharedIssuer, iss string, kind IssuerKind) (string, bool) 
 	canon := CanonicalIssuer(iss)
 	for _, sh := range list {
 		if CanonicalIssuer(sh.Issuer) == canon {
-			// Google's workload tokens name no hd, whatever a deployment's
-			// own list says: its workload rows pin service accounts by email.
-			if kind == IssuerKindWorkload && canon == CanonicalIssuer(GoogleIssuer) {
-				return "email", true
-			}
 			if kind == IssuerKindWorkload && sh.WorkloadPinClaim != "" {
 				return sh.WorkloadPinClaim, true
 			}
@@ -691,4 +692,18 @@ func (e *ExternalIssuer) MarkHeld(now time.Time) {
 	if e.Enabled && e.HeldSince == nil {
 		e.HeldSince = &now
 	}
+}
+
+// WithWorkloadPins returns list with the workload pin filled in where a list
+// leaves it out and the issuer needs one: email for Google, whose
+// service-account tokens carry no hd. A list configured before
+// workload_pin_claim existed keeps working.
+func WithWorkloadPins(list []SharedIssuer) []SharedIssuer {
+	out := slices.Clone(list)
+	for i := range out {
+		if out[i].WorkloadPinClaim == "" && CanonicalIssuer(out[i].Issuer) == CanonicalIssuer(GoogleIssuer) {
+			out[i].WorkloadPinClaim = "email"
+		}
+	}
+	return out
 }

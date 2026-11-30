@@ -1071,6 +1071,7 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("token.refresh_reuse_grace_seconds must be between 0 and %d, got %d: it is how long after a refresh token is rotated a second presentation of it is refused as a concurrent retry instead of revoking the family (0 = no grace, strict RFC 9700)", domain.MaxRefreshTokenReuseGraceSeconds, *g)
 	}
 
+	c.Federation.SharedIssuers = domain.WithWorkloadPins(c.Federation.SharedIssuers)
 	if err := domain.ValidateSharedIssuers(c.Federation.SharedIssuers, c.Federation.AllowPrivateEndpoints); err != nil {
 		return fmt.Errorf("federation.%w", err)
 	}
