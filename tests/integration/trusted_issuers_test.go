@@ -1594,7 +1594,7 @@ func TestTrustedIssuers_DroppedFromSharedList(t *testing.T) {
 	status, body = call(map[string]any{"enabled": false})
 	assert.Equal(t, http.StatusOK, status, "%v", body)
 	status, body = call(map[string]any{"audiences": []string{"x"}})
-	assert.Equal(t, http.StatusConflict, status, "a substantive change re-checks uniqueness: %v", body)
+	assert.Equal(t, http.StatusOK, status, "a disabled row holds nothing, so changing it conflicts with nothing: %v", body)
 	status, body = call(map[string]any{"enabled": true})
 	assert.Equal(t, http.StatusConflict, status, "re-enabling a stranded conflicting row is refused: %v", body)
 	assert.Equal(t, "issuer_already_trusted", body["code"])
@@ -1653,4 +1653,27 @@ func TestTrustedIssuers_ConditionalEnable(t *testing.T) {
 			assert.False(t, enabled, "round %d: an admin's disable must stand", round)
 		}
 	}
+}
+
+// TestTrustedIssuers_DisabledRowsHoldNothing: only an enabled row holds an
+// issuer. An account that writes a disabled row naming someone else's
+// issuer, and cannot prove control of it, blocks no one: the rightful
+// account enables its own, and the first one's enable is then refused.
+func TestTrustedIssuers_DisabledRowsHoldNothing(t *testing.T) {
+	f := newDBFederation(t)
+	squatter, owner := newTITenant(t), newTITenant(t)
+	body := func(enabled bool) map[string]any {
+		return map[string]any{"kind": "workload", "display_name": "cluster", "issuer": f.idp.K8sIssuer(),
+			"audiences": []string{federationIssuer}, "enabled": enabled}
+	}
+
+	status, got := f.call(t, http.MethodPost, "/external-issuers", body(false), squatter.headers)
+	require.Equal(t, http.StatusCreated, status, "a disabled row: %v", got)
+	squatterRow := got["id"].(string)
+
+	status, got = f.call(t, http.MethodPost, "/external-issuers", body(true), owner.headers)
+	require.Equal(t, http.StatusCreated, status, "another account's disabled row holds nothing: %v", got)
+
+	status, got = f.call(t, http.MethodPatch, "/external-issuers/"+squatterRow, map[string]any{"enabled": true}, squatter.headers)
+	assert.Equal(t, http.StatusConflict, status, "enabling is what claims the issuer: %v", got)
 }

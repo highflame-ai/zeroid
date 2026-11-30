@@ -66,12 +66,14 @@ A row (`external_issuers`, migration 056) belongs to one account and holds:
   Pinning only on the configured claim stops a first row on a near-universal claim (GitHub `event_name`, Entra `ver`) from blocking every other account, and array claims (`groups`) from making grants ambiguous.
 - Constraints on claims every token carries (`iss`, `aud`, `exp`, `iat`, `nbf`, `jti`) are refused: they pin nothing.
 - An issuer has at most one row per kind in its account, so an Entra tenant can be both the account's `person` issuer and its `workload` issuer.
+- **Only enabled rows hold an issuer.** A disabled row matches no token, so these rules ignore it: any number of accounts may have a disabled row naming the same issuer or pinned values, and enabling a row is what claims them, refused (`issuer_already_trusted`) while another account's enabled row holds them.
 - The Microsoft personal-account tenant (`9188040d-6c67-4c5b-b112-36a304b66dad`) belongs to no customer and cannot be trusted by any account.
 
 Issuers are compared without trailing slashes, so `https://acme.okta.com/` and `https://acme.okta.com` are one issuer; a token's `iss` is still matched against the row exactly.
-Writers check these rules under a per-issuer Postgres advisory lock (on the canonical issuer), backed by a unique index on `(rtrim(issuer, '/'), kind, constraints_key)`; `constraints_key` is empty for a customer-unique issuer and a hash of the pinning claim's values for a shared one.
+Writers check these rules under a per-issuer Postgres advisory lock (on the canonical issuer), backed by a unique index on `(rtrim(issuer, '/'), kind, constraints_key)` over enabled rows; `constraints_key` is empty for a customer-unique issuer and a hash of the pinning claim's values for a shared one.
 
-**Known limitation.** ZeroID itself does not prove that an account owns the values it pins (`hd`, `tid`, `repository_owner_id`) or a customer-unique issuer it adds: the first account to claim them holds them (ADR 0042 open question 8).
+**Known limitation.** ZeroID itself does not prove that an account owns the values it pins (`hd`, `tid`, `repository_owner_id`, a Google service account's `email`) or a customer-unique issuer it adds: the first account to *enable* a row on them holds them (ADR 0042 open question 8).
+Because a disabled row holds nothing, a deployer that writes rows disabled and enables them only once control is proven (below) leaves an account that cannot prove control unable to block the rightful one.
 For `person` rows the deployer closes the impersonation half with an ownership proof built on two routes, [`GET /external-issuers/{id}/discovery`](#get-external-issuersiddiscovery--200) and [`POST /external-issuers/{id}/verify-id-token`](#post-external-issuersidverify-id-token--200): the account's owner signs in through the issuer, ZeroID verifies the ID token as the ID-token exchange would, and the deployer (in SaaS, Admin) refuses person resolution through a row it has not verified.
 For `workload` rows the deployer closes it with a challenge, [`POST /external-issuers/{id}/verify-workload-token`](#post-external-issuersidverify-workload-token--200): it writes the row disabled, hands the account a one-time audience, and enables the row only once ZeroID verifies a token the issuer minted for that audience under the row.
 

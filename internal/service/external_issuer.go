@@ -324,9 +324,9 @@ func (s *ExternalIssuerService) Create(ctx context.Context, accountID, actor str
 }
 
 // warnWorkloadIssuerConflict logs a refused workload issuer: the first
-// account to add an issuer holds it, so a 409 here can be a rightful customer
-// blocked by a squatter's row (ADR 0042 open question 8), which an operator
-// resolves. The other account is not named; operators find it by issuer.
+// account to enable an issuer holds it, so a 409 here can be a rightful
+// customer blocked by another account's enabled row (ADR 0042 open question
+// 8), which an operator resolves. The other account is not named; operators find it by issuer.
 func warnWorkloadIssuerConflict(row *domain.ExternalIssuer, accountID, actor string) {
 	if row.Kind != domain.IssuerKindWorkload {
 		return
@@ -347,9 +347,19 @@ func warnWorkloadIssuerConflict(row *domain.ExternalIssuer, accountID, actor str
 //     intersect. The token's pinning claim must be a single string, so
 //     disjoint values cannot both match; other constraints only narrow a
 //     row and play no part here.
+//
+// Only enabled rows hold an issuer (ADR 0042 open question 8): a disabled
+// row matches no token, so it conflicts with nothing, and an enable is
+// checked against the enabled rows. An account that writes a row naming
+// someone else's issuer or service account, and cannot prove control of it,
+// leaves it disabled and blocks no one; a deployer creates rows disabled and
+// enables them once control is proven.
 func uniquenessConflict(existing []*domain.ExternalIssuer, row *domain.ExternalIssuer, pin string) bool {
+	if !row.Enabled {
+		return false
+	}
 	for _, e := range existing {
-		if e.ID == row.ID {
+		if e.ID == row.ID || !e.Enabled {
 			continue
 		}
 		if pin == "" && e.AccountID != row.AccountID {
