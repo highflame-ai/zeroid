@@ -440,6 +440,8 @@ func TestTrustedIssuers_AdminAPI(t *testing.T) {
 			"audiences": []string{"a"}, "claim_mapping": map[string]string{"user_id": "sub", "privilege_scope": "scp"}}, 400, "claim_mapping_reserved"},
 		"role in a preset's claim_mapping": {map[string]any{"kind": "person", "preset": "okta", "issuer": "https://rs.okta.com",
 			"claim_mapping": map[string]string{"role": "groups"}}, 400, "claim_mapping_reserved"},
+		// Reaches the preset (past the request's enum), which makes only workload rows.
+		"gcp preset on a person row": {map[string]any{"kind": "person", "preset": "gcp", "issuer": "https://accounts.google.com"}, 400, "invalid_preset"},
 	} {
 		t.Run("refused: "+name, func(t *testing.T) {
 			status, body := f.call(t, http.MethodPost, "/external-issuers", tc.body, a.headers)

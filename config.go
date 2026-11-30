@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -120,13 +121,14 @@ type AAuthConfig struct {
 	// SigningKeyID is the key's kid in /ap/jwks.json. Empty means its RFC 7638
 	// thumbprint.
 	SigningKeyID string `koanf:"signing_key_id"`
-	// RetiredSigningKeyPaths are earlier signing keys (PKCS#8 private or PKIX
-	// public PEM): still published at /ap/jwks.json and accepted, never used
-	// to sign. To rotate, move the current key here and set a new
-	// signing_key_path; drop the old key once the longest agent token it
-	// signed has expired. RetiredSigningKeyIDs are their kids in the same
-	// order (empty: the key's thumbprint), and must be the kids they signed
-	// with.
+	// RetiredSigningKeyPaths are keys (PKCS#8 private or PKIX public PEM)
+	// published at /ap/jwks.json and accepted, never used to sign. To rotate
+	// with no token refused: list the new key here first, and once every
+	// replica serves it and five minutes (the JWKS cache lifetime) have
+	// passed, make it signing_key_path and move the old key here; drop the
+	// old key once the longest agent token it signed has expired.
+	// RetiredSigningKeyIDs are their kids in the same order (empty: the key's
+	// thumbprint), and must be the kids they sign or signed with.
 	RetiredSigningKeyPaths []string `koanf:"retired_signing_key_paths"`
 	RetiredSigningKeyIDs   []string `koanf:"retired_signing_key_ids"`
 	// AgentTokenTTLSeconds is the agent token's lifetime, held to the
@@ -143,8 +145,10 @@ type AAuthConfig struct {
 	// before it must enroll again. 0 means 28800 (8 hours).
 	EnrollmentTTLSeconds int `koanf:"enrollment_ttl_seconds"`
 	// RequestsPerMinute bounds one workload subject's /ap/token requests,
-	// one parent agent's /ap/subagent requests and one enrolled key's
-	// /ap/refresh requests, per ZeroID instance. 0 means 60.
+	// one parent agent token's /ap/subagent requests and one enrolled key's
+	// /ap/refresh requests, per ZeroID instance. 0 means 60. Every replica of
+	// a workload presents the same subject and shares its /ap/token budget:
+	// raise this for a large fleet that enrolls at once.
 	RequestsPerMinute int `koanf:"requests_per_minute"`
 	// Optional display members of /.well-known/aauth-agent.json. A person
 	// server shows the name and logo when a person approves an agent. URLs
@@ -1103,6 +1107,11 @@ func (c *Config) Validate() error {
 		if len(c.AAuth.RetiredSigningKeyIDs) > len(c.AAuth.RetiredSigningKeyPaths) {
 			return fmt.Errorf("aauth.retired_signing_key_ids has more entries than aauth.retired_signing_key_paths")
 		}
+		if slices.Contains(c.AAuth.RetiredSigningKeyPaths, "") {
+			// Kids pair with paths by position, so a dropped entry would
+			// publish the keys after it under the wrong kids.
+			return fmt.Errorf("aauth.retired_signing_key_paths has an empty entry")
+		}
 		if c.Federation.IssuerStore != "db" {
 			return fmt.Errorf("aauth.enabled needs federation.issuer_store=db: agents bootstrap from workload issuer rows and bindings")
 		}
@@ -1697,18 +1706,13 @@ func loadEnvVars(k *koanf.Koanf) error {
 			}
 		case strings.HasSuffix(configPath, ".retired_signing_key_paths") ||
 			strings.HasSuffix(configPath, ".retired_signing_key_ids"):
-			// Comma-separated, in the same order for paths and kids; an empty
-			// kid (a,,c) means that key's thumbprint.
-			// An empty value is no list. Empty paths are dropped; an empty kid
-			// is kept, since it means that key's thumbprint.
+			// Comma-separated, paired by position: an empty kid (a,,c) means
+			// that key's thumbprint. Empty entries are kept so the pairing
+			// holds; Validate refuses an empty path. An empty value is no list.
 			var parts []string
 			if strings.TrimSpace(value) != "" {
 				for _, part := range strings.Split(value, ",") {
-					part = strings.TrimSpace(part)
-					if part == "" && strings.HasSuffix(configPath, ".retired_signing_key_paths") {
-						continue
-					}
-					parts = append(parts, part)
+					parts = append(parts, strings.TrimSpace(part))
 				}
 			}
 			if err := k.Set(configPath, parts); err != nil {

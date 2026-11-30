@@ -50,7 +50,7 @@ func TestAAuthLiveGCP(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()
 	row := e.admin(t, http.MethodPost, "/external-issuers", map[string]any{
-		"kind": "workload", "preset": "gcp", "display_name": "GCP", "audiences": []string{issuer},
+		"kind": "workload", "preset": "gcp", "issuer": "https://accounts.google.com", "display_name": "GCP", "audiences": []string{issuer},
 		"claim_constraints": map[string]any{"email": []string{email}},
 	}, http.StatusCreated)
 	assert.EqualValues(t, 3600, row["max_token_age_seconds"], "the gcp preset")

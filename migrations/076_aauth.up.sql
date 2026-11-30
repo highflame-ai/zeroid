@@ -77,6 +77,9 @@ CREATE TABLE IF NOT EXISTS aauth_enrollments (
     issuer_id   UUID         NOT NULL,
     subject     TEXT         NOT NULL,
     root_jti    VARCHAR(255) NOT NULL,
+    -- The platform token's verified claims: a refresh re-checks them
+    -- against the issuer row's constraints as they are now.
+    claims      JSONB        NOT NULL DEFAULT '{}'::jsonb,
     enrolled_at TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
     expires_at  TIMESTAMPTZ  NOT NULL
 );

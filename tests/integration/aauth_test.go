@@ -1226,6 +1226,27 @@ func TestAAuthRateLimits(t *testing.T) {
 		res := a.bootstrap(t, newAgentKey(t), a.assertion(t, map[string]any{"sub": other}))
 		assert.Equal(t, http.StatusOK, res.status, "body=%v", res.body)
 	})
+
+	t.Run("sub-agents are limited per parent agent token, not per identity", func(t *testing.T) {
+		parentToken := func(sub string) (agentKey, string) {
+			status, body := a.f.bind(t, a.tn, a.rowID, sub, a.agent, false)
+			require.Equal(t, http.StatusCreated, status, "bind: %v", body)
+			k := newAgentKey(t)
+			res := a.bootstrap(t, k, a.assertion(t, map[string]any{"sub": sub}))
+			require.Equal(t, http.StatusOK, res.status, "body=%v", res.body)
+			return k, res.body["agent_token"].(string)
+		}
+		// Two replicas of one agent: different workload subjects, one identity.
+		k1, p1 := parentToken("system:serviceaccount:agents:" + uid("r1"))
+		k2, p2 := parentToken("system:serviceaccount:agents:" + uid("r2"))
+		var last apResponse
+		for i := 0; i < 4; i++ {
+			last = a.subagent(t, k1, p1, newAgentKey(t), fmt.Sprintf("c%d", i))
+		}
+		assert.Equal(t, http.StatusTooManyRequests, last.status, "body=%v", last.body)
+		res := a.subagent(t, k2, p2, newAgentKey(t), "c0")
+		assert.Equal(t, http.StatusOK, res.status, "the other replica has its own budget: body=%v", res.body)
+	})
 }
 
 // namingJWT is a jkt-jwt naming JWT: durable delegates to ephemeral until
@@ -1370,6 +1391,20 @@ func TestAAuthRefresh(t *testing.T) {
 		eph := newAgentKey(t)
 		res := a.refresh(t, eph, namingJWT(t, durable, eph, time.Now().Add(5*time.Minute)))
 		assert.Equal(t, http.StatusForbidden, res.status, "a refresh re-checks what the platform token proved")
+	})
+
+	t.Run("narrowing the issuer row's constraints stops refresh", func(t *testing.T) {
+		n := newAAuthFed(t, "aauth_agent", "aauth_refresh")
+		durable, _ := enroll(t, n, "")
+		first := newAgentKey(t)
+		require.Equal(t, http.StatusOK, n.refresh(t, first, namingJWT(t, durable, first, time.Now().Add(5*time.Minute))).status)
+		// The row now requires a claim the enrolling platform token lacked.
+		status, body := n.f.call(t, http.MethodPatch, "/external-issuers/"+n.rowID,
+			map[string]any{"claim_constraints": map[string]any{"team": []string{"payments"}}}, n.tn.headers)
+		require.Equal(t, http.StatusOK, status, "%v", body)
+		eph := newAgentKey(t)
+		res := n.refresh(t, eph, namingJWT(t, durable, eph, time.Now().Add(5*time.Minute)))
+		assert.Equal(t, http.StatusForbidden, res.status, "body=%v", res.body)
 	})
 
 	t.Run("a policy that does not list aauth_refresh enrolls no key", func(t *testing.T) {

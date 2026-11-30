@@ -1292,6 +1292,27 @@ func TestLoadAAuthRetiredKeysFromEnv(t *testing.T) {
 	}
 }
 
+// TestAAuthRetiredKeysEmptyPathRefused: a stray comma in the paths must not
+// shift the kids paired with the paths after it.
+func TestAAuthRetiredKeysEmptyPathRefused(t *testing.T) {
+	t.Setenv("ZEROID_AAUTH_RETIRED_SIGNING_KEY_PATHS", "/keys/a.pem,,/keys/b.pem")
+	t.Setenv("ZEROID_AAUTH_RETIRED_SIGNING_KEY_IDS", "key-a,key-b")
+	cfg, err := LoadConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.AAuth.RetiredSigningKeyPaths; len(got) != 3 || got[1] != "" {
+		t.Fatalf("retired paths: %q", got)
+	}
+	valid := baseValidConfig(t)
+	valid.Federation.IssuerStore = "db"
+	valid.AAuth = cfg.AAuth
+	valid.AAuth.Enabled, valid.AAuth.SigningKeyPath = true, "/keys/current.pem"
+	if err := valid.Validate(); err == nil || !strings.Contains(err.Error(), "empty entry") {
+		t.Fatalf("want the empty path refused, got %v", err)
+	}
+}
+
 func TestLoadAAuthRetiredKeysEmptyEnv(t *testing.T) {
 	t.Setenv("ZEROID_AAUTH_RETIRED_SIGNING_KEY_PATHS", "")
 	cfg, err := LoadConfig("")

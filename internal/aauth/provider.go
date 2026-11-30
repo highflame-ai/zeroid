@@ -88,8 +88,8 @@ type Config struct {
 	// DefaultEnrollmentTTL.
 	EnrollmentTTL time.Duration
 	// RequestsPerMinute bounds one workload subject's /ap/token requests,
-	// one parent's /ap/subagent requests and one enrolled key's /ap/refresh
-	// requests. Zero means DefaultRequestsPerMinute.
+	// one parent agent token's /ap/subagent requests and one enrolled key's
+	// /ap/refresh requests. Zero means DefaultRequestsPerMinute.
 	RequestsPerMinute int
 	// Display are the optional display members of the metadata document,
 	// validated by the caller. Empty values are left out.
@@ -140,7 +140,7 @@ type Provider struct {
 func New(cfg Config, deps Deps) (*Provider, error) {
 	host, err := domain.ValidateServerIdentifier(cfg.Issuer)
 	if err != nil {
-		return nil, fmt.Errorf("aauth: token.issuer %q is not an AAuth server identifier: %w", cfg.Issuer, err)
+		return nil, fmt.Errorf("aauth: the Agent Provider issuer %q (aauth.issuer, else token.issuer) is not an AAuth server identifier: %w", cfg.Issuer, err)
 	}
 	if cfg.SigningKeyPath == "" {
 		return nil, errors.New("aauth: signing_key_path is required")

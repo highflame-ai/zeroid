@@ -278,10 +278,18 @@ func (s *OAuthService) ResolveWorkloadPolicy(ctx context.Context, identity *doma
 // maps subject to under row, as ResolveWorkloadAgent does for a verified
 // assertion, but with no first contact: it re-checks an enrollment made
 // earlier with a platform token (the AAuth two-key refresh), which must not
-// register anything. A disabled row refuses.
-func (s *OAuthService) ResolveBoundWorkloadAgent(ctx context.Context, row *domain.ExternalIssuer, subject, grant string) (*domain.Identity, error) {
+// register anything. claims are that token's verified claims, checked
+// against the row's constraints as they are now. A disabled row refuses.
+func (s *OAuthService) ResolveBoundWorkloadAgent(ctx context.Context, row *domain.ExternalIssuer, subject string, claims map[string]any, grant string) (*domain.Identity, error) {
 	if row == nil || !row.Enabled {
 		return nil, oauthBadRequest(oautherror.InvalidGrant, "the agent's workload issuer is no longer enabled")
+	}
+	pin := ""
+	if s.externalIssuerRegistry != nil {
+		pin, _ = domain.SharedPin(s.externalIssuerRegistry.shared, row.Issuer, row.Kind)
+	}
+	if !row.ConstraintsMatch(claims, pin) || row.RefusesGoogleWorkloadToken(claims) {
+		return nil, oauthBadRequest(oautherror.InvalidGrant, "the agent's workload issuer no longer admits the platform token it enrolled with")
 	}
 	return s.bindFederatedAgent(ctx, row, subject, nil, grant, nil)
 }

@@ -174,14 +174,15 @@ func (p *Provider) handleRefresh(w http.ResponseWriter, r *http.Request) {
 
 // enrollment is an aauth_enrollments row.
 type enrollment struct {
-	DurableJKT string    `bun:"durable_jkt"`
-	IdentityID string    `bun:"identity_id"`
-	AccountID  string    `bun:"account_id"`
-	ProjectID  string    `bun:"project_id"`
-	IssuerID   string    `bun:"issuer_id"`
-	Subject    string    `bun:"subject"`
-	RootJTI    string    `bun:"root_jti"`
-	ExpiresAt  time.Time `bun:"expires_at"`
+	DurableJKT string         `bun:"durable_jkt"`
+	IdentityID string         `bun:"identity_id"`
+	AccountID  string         `bun:"account_id"`
+	ProjectID  string         `bun:"project_id"`
+	IssuerID   string         `bun:"issuer_id"`
+	Subject    string         `bun:"subject"`
+	RootJTI    string         `bun:"root_jti"`
+	Claims     map[string]any `bun:"claims,type:jsonb"`
+	ExpiresAt  time.Time      `bun:"expires_at"`
 }
 
 // notEnrolled is the one answer for every reason an enrollment cannot
@@ -196,7 +197,7 @@ func notEnrolled(reason string) error {
 // enrollment.
 func (p *Provider) refresh(ctx context.Context, d *delegation, now time.Time) (string, int, error) {
 	var e enrollment
-	err := p.db.NewRaw(`SELECT durable_jkt, identity_id, account_id, project_id, issuer_id, subject, root_jti, expires_at
+	err := p.db.NewRaw(`SELECT durable_jkt, identity_id, account_id, project_id, issuer_id, subject, root_jti, claims, expires_at
 		FROM aauth_enrollments WHERE durable_jkt = ?`, d.durableJKT).Scan(ctx, &e)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
@@ -218,8 +219,9 @@ func (p *Provider) refresh(ctx context.Context, d *delegation, now time.Time) (s
 	}
 
 	// Everything the platform token proved, except the token: the issuer row
-	// is enabled, and an enabled binding maps the subject to the same active
-	// identity (no first contact: a refresh registers nothing).
+	// is enabled and still admits the token's claims, and an enabled binding
+	// maps the subject to the same active identity (no first contact: a
+	// refresh registers nothing).
 	var row domain.ExternalIssuer
 	err = p.db.NewSelect().Model(&row).Where("id = ? AND account_id = ?", e.IssuerID, e.AccountID).Scan(ctx)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -228,7 +230,7 @@ func (p *Provider) refresh(ctx context.Context, d *delegation, now time.Time) (s
 	if err != nil {
 		return "", 0, fmt.Errorf("reading the enrollment's issuer row: %w", err)
 	}
-	identity, err := p.oauth.ResolveBoundWorkloadAgent(ctx, &row, e.Subject, string(domain.GrantTypeAAuthRefresh))
+	identity, err := p.oauth.ResolveBoundWorkloadAgent(ctx, &row, e.Subject, e.Claims, string(domain.GrantTypeAAuthRefresh))
 	if err != nil {
 		if failure := refusalOrFailure(err); !isRefusal(failure) {
 			return "", 0, failure
@@ -334,15 +336,21 @@ func (p *Provider) enroll(ctx context.Context, jkt string, wa *service.WorkloadA
 	if policy == nil || root == nil || !slices.Contains(policy.AllowedGrantTypes, string(domain.GrantTypeAAuthRefresh)) {
 		return
 	}
+	claims, err := json.Marshal(wa.Claims)
+	if err != nil {
+		log.Warn().Err(err).Str("identity_id", identity.ID).Msg("aauth: could not record the enrollment; this key cannot refresh")
+		return
+	}
 	now := p.now()
-	_, err := p.db.NewRaw(`INSERT INTO aauth_enrollments
-		(durable_jkt, identity_id, account_id, project_id, issuer_id, subject, root_jti, enrolled_at, expires_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+	_, err = p.db.NewRaw(`INSERT INTO aauth_enrollments
+		(durable_jkt, identity_id, account_id, project_id, issuer_id, subject, root_jti, claims, enrolled_at, expires_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (durable_jkt) DO UPDATE SET identity_id = EXCLUDED.identity_id, account_id = EXCLUDED.account_id,
 			project_id = EXCLUDED.project_id, issuer_id = EXCLUDED.issuer_id, subject = EXCLUDED.subject,
-			root_jti = EXCLUDED.root_jti, enrolled_at = EXCLUDED.enrolled_at, expires_at = EXCLUDED.expires_at`,
+			root_jti = EXCLUDED.root_jti, claims = EXCLUDED.claims, enrolled_at = EXCLUDED.enrolled_at,
+			expires_at = EXCLUDED.expires_at`,
 		jkt, identity.ID, identity.AccountID, identity.ProjectID, wa.Entry.Row.ID, wa.Subject, root.JTI,
-		now, now.Add(p.cfg.EnrollmentTTL)).Exec(ctx)
+		string(claims), now, now.Add(p.cfg.EnrollmentTTL)).Exec(ctx)
 	if err != nil {
 		log.Warn().Err(err).Str("identity_id", identity.ID).Msg("aauth: could not record the enrollment; this key cannot refresh")
 	}

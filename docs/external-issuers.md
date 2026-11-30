@@ -193,7 +193,7 @@ A workload on Google Cloud (a VM, Cloud Run, Cloud Functions, or GKE through the
 A row for it uses the `gcp` preset and pins the customer's own service accounts in `claim_constraints.email`; bindings map each service account's `sub` to an agent:
 
 ```json
-{"kind": "workload", "preset": "gcp", "display_name": "GCP prod",
+{"kind": "workload", "preset": "gcp", "issuer": "https://accounts.google.com", "display_name": "GCP prod",
  "audiences": ["https://auth.example.com"],
  "claim_constraints": {"email": ["planner@prod-proj.iam.gserviceaccount.com"]}}
 ```

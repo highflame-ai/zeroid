@@ -85,7 +85,10 @@ func (p *Provider) subagent(ctx context.Context, parent *agentClaims, body []byt
 	if parent.ParentAgent != "" {
 		return "", 0, &refusal{code: "denied", description: "a sub-agent may not have sub-agents"}
 	}
-	if ok, wait := p.limits.allow("subagent:" + parent.Subject); !ok {
+	// Per parent agent token: every agent of one identity shares its agent
+	// identifier, so keying on that would make the replicas of a workload
+	// share one budget.
+	if ok, wait := p.limits.allow("subagent:" + parent.JTI); !ok {
 		return "", 0, rateLimited(wait)
 	}
 	// The row, not only the signature: a revoked or unknown parent is
