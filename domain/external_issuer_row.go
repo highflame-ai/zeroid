@@ -408,7 +408,7 @@ func (e *ExternalIssuer) Validate(v IssuerValidation) error {
 	// Google ID tokens are people's as well as service accounts'. A workload
 	// row on Google trusts service accounts only: a person's token is never
 	// a workload's.
-	if e.Kind == IssuerKindWorkload && CanonicalIssuer(e.Issuer) == CanonicalIssuer(GoogleIssuer) {
+	if e.IsGoogleWorkload() {
 		emails := e.ClaimConstraints["email"]
 		if len(emails) == 0 || slices.ContainsFunc(emails, func(m string) bool { return !isGoogleServiceAccount(m) }) {
 			return issuerInvalid("invalid_claim_constraints",
@@ -612,10 +612,30 @@ const GoogleIssuer = "https://accounts.google.com"
 const googleServiceAccountDomain = ".gserviceaccount.com"
 
 // isGoogleServiceAccount reports whether email names a Google service
-// account, not a person.
+// account, not a person, spelled as Google issues it: one @, lower case.
 func isGoogleServiceAccount(email string) bool {
 	at := strings.LastIndexByte(email, '@')
-	return at > 0 && strings.HasSuffix(strings.ToLower(email[at:]), googleServiceAccountDomain)
+	return at > 0 && strings.Count(email, "@") == 1 && email == strings.ToLower(email) &&
+		strings.HasSuffix(email[at:], googleServiceAccountDomain)
+}
+
+// IsGoogleWorkload reports whether e is a workload row on Google's issuer,
+// where every token must be one of the service accounts e pins.
+func (e *ExternalIssuer) IsGoogleWorkload() bool {
+	return e.Kind == IssuerKindWorkload && CanonicalIssuer(e.Issuer) == CanonicalIssuer(GoogleIssuer)
+}
+
+// RefusesGoogleWorkloadToken reports whether claims, verified under the
+// Google workload row e, are not a service account's that e pins. Checked
+// when a token is verified as well as when the row is written: a row written
+// before workload rows on Google pinned email (on hd, say) would otherwise
+// take a person's Google ID token as a workload's.
+func (e *ExternalIssuer) RefusesGoogleWorkloadToken(claims map[string]any) bool {
+	if !e.IsGoogleWorkload() {
+		return false
+	}
+	email, _ := claims["email"].(string)
+	return !isGoogleServiceAccount(email) || !slices.Contains(e.ClaimConstraints["email"], email)
 }
 
 // ValidateSharedIssuers checks a configured shared-issuer list. allowHTTP
@@ -629,7 +649,7 @@ func ValidateSharedIssuers(list []SharedIssuer, allowHTTP bool) error {
 		if sh.PinClaim == "" || slices.Contains(unpinnableClaims, sh.PinClaim) {
 			return fmt.Errorf("shared_issuers[%d].pin_claim must name a claim that identifies the customer (not iss, aud, exp, iat, nbf or jti)", i)
 		}
-		if slices.Contains(unpinnableClaims, sh.WorkloadPinClaim) {
+		if strings.TrimSpace(sh.WorkloadPinClaim) != sh.WorkloadPinClaim || slices.Contains(unpinnableClaims, sh.WorkloadPinClaim) {
 			return fmt.Errorf("shared_issuers[%d].workload_pin_claim must name a claim that identifies the customer (not iss, aud, exp, iat, nbf or jti)", i)
 		}
 	}

@@ -567,3 +567,42 @@ func TestGCPWorkloadIssuer(t *testing.T) {
 		}
 	})
 }
+
+func TestGoogleWorkloadTokenCheck(t *testing.T) {
+	const sa = "agent@proj.iam.gserviceaccount.com"
+	legacy := &ExternalIssuer{Kind: IssuerKindWorkload, Issuer: GoogleIssuer,
+		ClaimConstraints: map[string][]string{"hd": {"corp.com"}}} // written before email was the workload pin
+	pinned := &ExternalIssuer{Kind: IssuerKindWorkload, Issuer: GoogleIssuer,
+		ClaimConstraints: map[string][]string{"email": {sa}}}
+	person := map[string]any{"email": "alice@corp.com", "hd": "corp.com"}
+
+	if !legacy.RefusesGoogleWorkloadToken(person) {
+		t.Fatal("a legacy hd row took a person's token as a workload's")
+	}
+	if !legacy.RefusesGoogleWorkloadToken(map[string]any{"email": sa}) {
+		t.Fatal("a row that pins no service account took one")
+	}
+	if pinned.RefusesGoogleWorkloadToken(map[string]any{"email": sa}) {
+		t.Fatal("a pinned service account was refused")
+	}
+	for _, claims := range []map[string]any{person, {"email": "other@proj.iam.gserviceaccount.com"}, {}} {
+		if !pinned.RefusesGoogleWorkloadToken(claims) {
+			t.Fatalf("%v was taken", claims)
+		}
+	}
+	notGoogle := &ExternalIssuer{Kind: IssuerKindWorkload, Issuer: "https://oidc.eks.example"}
+	if notGoogle.RefusesGoogleWorkloadToken(person) {
+		t.Fatal("the check applies to Google's issuer only")
+	}
+	for _, bad := range []string{"Agent@proj.iam.gserviceaccount.com", "a@b@proj.iam.gserviceaccount.com"} {
+		e := &ExternalIssuer{AccountID: "acct-1", Kind: IssuerKindWorkload, Issuer: GoogleIssuer, Audiences: []string{"https://zeroid.example.com"},
+			JWKSURI: "https://www.googleapis.com/oauth2/v3/certs", ClaimConstraints: map[string][]string{"email": {bad}}}
+		e.Normalize()
+		if issuerCode(e.Validate(IssuerValidation{PinClaim: "email"})) != "invalid_claim_constraints" {
+			t.Fatalf("%q was accepted: Google issues service-account emails lower case, with one @", bad)
+		}
+	}
+	if ValidateSharedIssuers([]SharedIssuer{{Issuer: "https://x", PinClaim: "hd", WorkloadPinClaim: " email"}}, false) == nil {
+		t.Fatal("a padded workload_pin_claim was accepted")
+	}
+}

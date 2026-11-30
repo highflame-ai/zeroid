@@ -123,6 +123,14 @@ func (s *OAuthService) VerifyWorkloadAssertion(ctx context.Context, assertion st
 		return nil, refuseUnverifiedWorkload(row, errorDescription(err), err)
 	}
 
+	// A workload row on Google takes only the service accounts it pins: a
+	// row written before email was Google's workload pin would otherwise
+	// take a person's Google ID token. The generic refusal, as before
+	// verification: the reason names which accounts a row trusts.
+	if row.RefusesGoogleWorkloadToken(tokenClaimsAsMap(verified)) {
+		return nil, refuseUnverifiedWorkload(row, "not a service account this Google workload row pins", nil)
+	}
+
 	// D8: aud is single-valued and names this server: its issuer or its
 	// token endpoint (RFC 7523 §3). STS lets one token carry up to ten
 	// audiences, and a token minted for several servers, or for a broad

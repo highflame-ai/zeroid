@@ -20,7 +20,7 @@ ZeroID refuses to start with `issuer_store: db` and a non-empty `external_issuer
 federation:
   issuer_store: db                 # Env: ZEROID_FEDERATION_ISSUER_STORE
   allow_private_endpoints: false   # Env: ZEROID_FEDERATION_ALLOW_PRIVATE_ENDPOINTS
-  shared_issuers: []               # [{issuer, pin_claim}]; empty = the built-in list below
+  shared_issuers: []               # [{issuer, pin_claim, workload_pin_claim}]; empty = the built-in list below
   first_contact:                   # bounds on first contact (below)
     rate_per_minute: 10            # Env: ZEROID_FEDERATION_FIRST_CONTACT_RATE_PER_MINUTE
     max_discovered_per_account: 500  # Env: ZEROID_FEDERATION_FIRST_CONTACT_MAX_DISCOVERED_PER_ACCOUNT
@@ -77,16 +77,17 @@ For `workload` rows the deployer closes it with a challenge, [`POST /external-is
 
 The built-in shared list (used when `federation.shared_issuers` is empty):
 
-| Issuer | Pinning claim |
-|---|---|
-| `https://accounts.google.com` | `hd` |
-| `https://token.actions.githubusercontent.com` (workload only) | `repository_owner_id` |
+| Issuer | Pinning claim | Workload rows pin instead |
+|---|---|---|
+| `https://accounts.google.com` | `hd` | `email`: the customer's service accounts |
+| `https://token.actions.githubusercontent.com` (workload only) | `repository_owner_id` | |
 
 Entra is not on it.
 Every Entra token carries its tenant's own issuer, `https://login.microsoftonline.com/<tenant-id>/v2.0`, and the multi-tenant endpoints (`common`, `organizations`, `consumers`) publish a templated issuer (`…/{tenantid}/v2.0`) in discovery, so a row on one could never pass the exact discovery match; they are refused for every kind.
 A customer with several Entra tenants adds each tenant's issuer as its own (customer-unique) row.
 
-`federation.shared_issuers` replaces it, as a list of `{issuer, pin_claim}`; ZeroID refuses to start if an entry lacks a pinning claim, pins `iss`, `aud`, `exp`, `iat`, `nbf` or `jti`, or is not https (http is admitted only with `federation.allow_private_endpoints`, for a local mock IdP).
+`federation.shared_issuers` replaces it, as a list of `{issuer, pin_claim, workload_pin_claim}`; ZeroID refuses to start if an entry lacks a pinning claim, pins `iss`, `aud`, `exp`, `iat`, `nbf` or `jti`, or is not https (http is admitted only with `federation.allow_private_endpoints`, for a local mock IdP).
+`workload_pin_claim`, when set, is what workload rows on that issuer pin instead of `pin_claim`. Google needs it: a person's Google ID token names the customer in `hd`, which a service account's does not carry. A list that names Google without it leaves Google workload rows pinned on `hd`, which no service-account token matches.
 
 Every row refuses a templated issuer (`{tenantid}`) and Entra's multi-tenant endpoints, which name no single tenant.
 A person row also refuses an issuer that only issues workload tokens (GitHub Actions, `https://token.actions.githubusercontent.com`).
@@ -99,6 +100,7 @@ A person row also refuses an issuer that only issues workload tokens (GitHub Act
 |---|---|---|
 | `entra` | `https://login.microsoftonline.com/<tenant-guid>/v2.0` | `algorithms` RS256, `claim_mapping` `user_id: oid`, `email`, `email_verified: xms_edov`, `name`, `groups`, and the constraint `tid: [<tid>]` |
 | `okta` | `https://<org>.okta.com` or `.../oauth2/<server-id>` | `algorithms` RS256, `claim_mapping` `user_id: sub`, `email`, `email_verified`, `name`, `groups` |
+| `gcp` (workload rows) | `https://accounts.google.com` (filled when absent) | `algorithms` RS256 and `max_token_age_seconds` 3600; see [Google Cloud service accounts](#google-cloud-service-accounts) |
 | `generic` or absent | any | nothing |
 
 The user key is `oid` for Entra because Entra's `sub` is pairwise per application, so one person would carry a different `sub` in every agent's app.
@@ -144,7 +146,7 @@ Until then the mint refuses it as not adopted (D7), naming the state.
 
 ## The workload path: federated client assertions
 
-An agent acting as itself, with no person behind it, gets a token with `grant_type=client_credentials` and a `client_assertion` that its platform signed for it (ADR 0042 D8, path P2): an AWS STS web identity token, a Kubernetes service account token, or a SPIFFE JWT-SVID. The agent holds no secret and registers no OAuth client. Entra app-only tokens are not accepted yet: they carry `uti` rather than `jti`, and live far longer than the age cap allows.
+An agent acting as itself, with no person behind it, gets a token with `grant_type=client_credentials` and a `client_assertion` that its platform signed for it (ADR 0042 D8, path P2): an AWS STS web identity token, a Kubernetes service account token, a Google Cloud service account's ID token, or a SPIFFE JWT-SVID. The agent holds no secret and registers no OAuth client. Entra app-only and managed identity tokens are not accepted yet: they live far longer than the age cap allows.
 
 ```
 POST /oauth2/token
@@ -168,8 +170,8 @@ When the assertion's `iss` names a `workload` row in database mode, ZeroID takes
 
    Every refusal up to here is the generic `invalid client credentials`, with the reason in the log: until the signature verifies, a distinct answer would tell an unsigned probe which issuers and claim values an account trusts.
 4. `aud` is exactly one value. It must be ZeroID's issuer or its token endpoint (RFC 7523 §3), and also one of the row's `audiences`. STS can put several audiences in one token, and a token minted for several servers, or for a broad audience such as a cluster's API server, could be replayed at each of them.
-5. `jti` is present, and the lifetime from `iat` to `exp` is at most the row's `max_token_age_seconds` (600 by default). That fits STS's 300-second default and Kubernetes' 600-second minimum, and refuses a long-lived token at any point in its life. A `client_id`, if sent, must be `sub` (RFC 7523 §3), `<iss>#<sub>`, or `iss`.
-6. The `jti` is recorded for single use, keyed on `(iss, sub, jti)` because a Kubernetes subject repeats across clusters. It is spent here, before the binding is read, so a captured assertion cannot replay binding refusals. If minting then fails on the server side (5xx) and nothing was issued, the `jti` is released, so retrying the same platform token works: a Kubernetes or STS token can't be re-signed on demand. A refusal (4xx) keeps it spent.
+5. The lifetime from `iat` to `exp` is at most the row's `max_token_age_seconds` (600 by default; a Google ID token needs 3600). That fits STS's 300-second default and Kubernetes' 600-second minimum, and refuses a long-lived token at any point in its life. A `client_id`, if sent, must be `sub` (RFC 7523 §3), `<iss>#<sub>`, or `iss`.
+6. The token is recorded for single use, keyed on `(iss, sub, jti)` because a Kubernetes subject repeats across clusters. A token with no `jti` (a Google service-account ID token, a SPIFFE JWT-SVID) is keyed on a hash of its signed claims instead: not of the token string, because an ECDSA signature is malleable and base64 can be spelled more than one way, so the same claims could otherwise be presented as a second, different-looking token. It is spent here, before the binding is read, so a captured assertion cannot replay binding refusals. If minting then fails on the server side (5xx) and nothing was issued, the `jti` is released, so retrying the same platform token works: a Kubernetes or STS token can't be re-signed on demand. A refusal (4xx) keeps it spent.
 7. An enabled binding maps `(row, sub)` to an `active` identity (D6, D7). The tenant is that identity's, and a request that names another tenant is refused (D5).
    With no enabled binding, the row's `first_contact` may first register the agent, or adopt it under the row's standing mapping ([First contact](#first-contact)).
 
@@ -177,10 +179,26 @@ The token is for the bound identity. Scopes are the request narrowed by the iden
 
 A token with `client_auth=federated_assertion` cannot enroll a key through `POST /agents/self/public-key`. The token is held by whatever runs the agent's credential provider, such as an AgentCore token vault or a gateway, and the agent was meant to hold no secret.
 
-Failures before the binding is read are `invalid_client` (401): those in steps 1–3 with the generic answer, and a multi-valued or foreign `aud`, an over-long assertion, a missing `jti`, a mismatched `client_id` or a replay with their reason. A missing, disabled or unadopted binding is `invalid_grant`, with the same unmatched-agent and not-adopted events as the person grants.
+Failures before the binding is read are `invalid_client` (401): those in steps 1–3 with the generic answer, and a multi-valued or foreign `aud`, an over-long assertion, a mismatched `client_id` or a replay with their reason. A missing, disabled or unadopted binding is `invalid_grant`, with the same unmatched-agent and not-adopted events as the person grants.
 A server-side failure while verifying, such as an issuer whose JWKS cannot be fetched, keeps its 5xx status (`server_error`) but answers with the generic `client authentication is temporarily unavailable`; the detail, which names the issuer, goes to the log.
 
 The agent cannot revoke its own token at `POST /oauth2/token/revoke`. It has no registered client to authenticate as, so presenting the federated assertion, or `<iss>#<sub>` as `client_id`, is refused with `invalid_client` (401). A revocation with no client authentication is refused the same way unless `token.allow_unauthenticated_token_inspection` is set, which production never allows. The token lives 15 minutes, or less if the identity's credential policy sets a shorter `max_ttl_seconds`, unless an administrator revokes it through `POST /credentials/{id}/revoke`. Disabling the binding or the row stops new tokens but does not revoke ones already issued, so 15 minutes is how long a token can outlive that change.
+
+### Google Cloud service accounts
+
+A workload on Google Cloud (a VM, Cloud Run, Cloud Functions, or GKE through the metadata server) asks the metadata server for an ID token with ZeroID's issuer as the audience. The token's issuer is `https://accounts.google.com`, shared by every Google customer; its `sub` is the service account's numeric unique id and its `email` the service account's address.
+
+A row for it uses the `gcp` preset and pins the customer's own service accounts in `claim_constraints.email`; bindings map each service account's `sub` to an agent:
+
+```json
+{"kind": "workload", "preset": "gcp", "display_name": "GCP prod",
+ "audiences": ["https://auth.example.com"],
+ "claim_constraints": {"email": ["planner@prod-proj.iam.gserviceaccount.com"]}}
+```
+
+- A workload row on Google pins service accounts only (`*.gserviceaccount.com`, lower case): a person's Google ID token is never a workload's. This is checked when the row is written and again for every token, so a row written before email was Google's workload pin still refuses a person's token.
+- An ID token minted by impersonation or `generateIdToken` carries `email` only when asked (`gcloud auth print-identity-token --include-email`, `includeEmail: true`); without it the token matches no row.
+- The token has no `jti`, so it is single use by its signed claims. Google's client libraries cache an ID token and hand the same one to every caller until it nears expiry, and two fetches in the same second can return byte-identical tokens. At the federated `client_credentials` grant the second use of the same token is a replay; fetch a fresh one. At the AAuth Agent Provider (`POST /ap/token`) the key that redeemed it may redeem it again, so the workers of one pod sharing one agent key are unaffected.
 
 ## The person grants with issuer rows
 
