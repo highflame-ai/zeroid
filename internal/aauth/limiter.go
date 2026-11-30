@@ -68,11 +68,11 @@ func (l *limiter) allow(key string) (bool, time.Duration) {
 
 // rateLimited is the refusal past the limit: 429 rate_limited with
 // Retry-After (protocol draft, error codes).
-func rateLimited(wait time.Duration) *bootstrapRefusal {
+func rateLimited(wait time.Duration) *refusal {
 	secs := int((wait + time.Second - 1) / time.Second)
 	if secs < 1 {
 		secs = 1
 	}
-	return &bootstrapRefusal{code: "rate_limited", status: 429, retryAfter: secs,
+	return &refusal{code: "rate_limited", status: 429, retryAfter: secs,
 		description: "too many requests for this agent; retry later"}
 }

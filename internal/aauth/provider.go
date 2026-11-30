@@ -5,9 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -254,66 +254,23 @@ type bootstrapRequest struct {
 // handleToken is POST /ap/token: an hwk-signed request carrying a platform
 // token in "attestation" returns an agent token bound to the hwk key.
 func (p *Provider) handleToken(w http.ResponseWriter, r *http.Request) {
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxBootstrapBody+1))
-	if err != nil || len(body) > maxBootstrapBody {
-		writeError(w, http.StatusBadRequest, "invalid_request", "the request body is unreadable or too large")
+	body, key, ok := p.verifySigned(w, r, maxBootstrapBody, "hwk", ResolveHWK)
+	if !ok {
 		return
 	}
-
-	authority := requestAuthority(r)
-	if authority != p.authority {
-		WriteSigError(w, sigErr(ErrCodeInvalidSignature, "this Agent Provider is %s", p.authority))
-		return
-	}
-	verified, err := VerifyRequest(r, body, VerifyOptions{
-		Now:                 p.now(),
-		Authority:           authority,
-		RequireBodyCoverage: true,
-		Schemes:             []string{"hwk"},
-		ResolveKey: func(_ string, params map[string]any) (JWK, error) {
-			return ResolveHWK(params)
-		},
-	})
-	if err != nil {
-		var se *SigError
-		if !errors.As(err, &se) {
-			se = sigErr(ErrCodeInvalidSignature, "%v", err)
-		}
-		WriteSigError(w, se)
-		return
-	}
-
 	var req bootstrapRequest
 	if err := json.Unmarshal(body, &req); err != nil || req.Attestation == "" {
 		writeError(w, http.StatusBadRequest, "invalid_request", `the body must be {"attestation": "<platform token>"}`)
 		return
 	}
-
-	agentToken, ttl, err := p.bootstrap(r.Context(), req.Attestation, verified.Key)
-	if err != nil {
-		var refusal *bootstrapRefusal
-		if errors.As(err, &refusal) {
-			// After the signature verified, so 403 and no Signature-Error.
-			status := http.StatusForbidden
-			if refusal.status != 0 {
-				status = refusal.status
-			}
-			if refusal.retryAfter > 0 {
-				w.Header().Set("Retry-After", fmt.Sprint(refusal.retryAfter))
-			}
-			writeError(w, status, refusal.code, refusal.description)
-			return
-		}
-		log.Error().Err(err).Msg("aauth: bootstrap failed")
-		writeError(w, http.StatusServiceUnavailable, "temporarily_unavailable", "agent token issuance is temporarily unavailable")
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"agent_token": agentToken, "expires_in": ttl})
+	token, ttl, err := p.bootstrap(r.Context(), req.Attestation, key)
+	respondIssued(w, token, ttl, err, failure{http.StatusServiceUnavailable, "temporarily_unavailable",
+		"agent token issuance is temporarily unavailable", "bootstrap"})
 }
 
-// bootstrapRefusal is a request refused for what it carries, not a server
+// refusal is a request refused for what it carries, not a server
 // failure.
-type bootstrapRefusal struct {
+type refusal struct {
 	code, description string
 	cause             error
 	// status overrides the default 403; retryAfter, when set, is sent as
@@ -321,8 +278,21 @@ type bootstrapRefusal struct {
 	status, retryAfter int
 }
 
-func (e *bootstrapRefusal) Error() string { return e.code + ": " + e.description }
-func (e *bootstrapRefusal) Unwrap() error { return e.cause }
+func (e *refusal) Error() string { return e.code + ": " + e.description }
+
+// write answers the refusal: after the signature verified, so its status
+// (403 by default) and never Signature-Error, with Retry-After when set.
+func (e *refusal) write(w http.ResponseWriter) {
+	status := http.StatusForbidden
+	if e.status != 0 {
+		status = e.status
+	}
+	if e.retryAfter > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(e.retryAfter))
+	}
+	writeError(w, status, e.code, e.description)
+}
+func (e *refusal) Unwrap() error { return e.cause }
 
 // notAccepted is the one answer for every refusal before the assertion's
 // signature has verified, whatever the reason: a distinct answer would tell
@@ -330,7 +300,7 @@ func (e *bootstrapRefusal) Unwrap() error { return e.cause }
 // reason goes to the log. (The hwk signature proves only that the caller
 // holds a key it generated, which anyone can.)
 func notAccepted(cause error) error {
-	return &bootstrapRefusal{code: "access_denied", description: "the attestation was not accepted", cause: cause}
+	return &refusal{code: "access_denied", description: "the attestation was not accepted", cause: cause}
 }
 
 // refusalOrFailure keeps an OAuth error's 4xx as a refusal with its own code
@@ -338,7 +308,7 @@ func notAccepted(cause error) error {
 func refusalOrFailure(err error) error {
 	var oe *service.OAuthError
 	if errors.As(err, &oe) && oe.HTTPStatus < http.StatusInternalServerError {
-		return &bootstrapRefusal{code: oe.Code, description: oe.Description, cause: err}
+		return &refusal{code: oe.Code, description: oe.Description, cause: err}
 	}
 	return err
 }
@@ -349,7 +319,7 @@ func refusalOrFailure(err error) error {
 func (p *Provider) bootstrap(ctx context.Context, attestation string, key JWK) (string, int, error) {
 	jkt, err := key.Thumbprint()
 	if err != nil {
-		return "", 0, &bootstrapRefusal{code: "invalid_request", description: "the signing key has no thumbprint", cause: err}
+		return "", 0, &refusal{code: "invalid_request", description: "the signing key has no thumbprint", cause: err}
 	}
 
 	entry, ok, err := p.oauth.LookupWorkloadIssuer(ctx, attestation)
@@ -390,23 +360,23 @@ func (p *Provider) bootstrap(ctx context.Context, attestation string, key JWK) (
 	}
 	switch claim {
 	case claimRefused:
-		return "", 0, &bootstrapRefusal{code: "invalid_grant", description: "the attestation was already redeemed by another key"}
+		return "", 0, &refusal{code: "invalid_grant", description: "the attestation was already redeemed by another key"}
 	case claimPending:
 		if age < pendingStale {
 			// The first request is still running: it will mint (a retry then
 			// repeats) or be refused or cleaned up (a retry is told so).
-			return "", 0, &bootstrapRefusal{code: "temporarily_unavailable", status: http.StatusServiceUnavailable, retryAfter: 1,
+			return "", 0, &refusal{code: "temporarily_unavailable", status: http.StatusServiceUnavailable, retryAfter: 1,
 				description: "a redemption of this attestation by this key is still in progress; retry"}
 		}
 		// Far longer than any request runs: its bookkeeping failed or its
 		// process died. Final, so no client loops on it.
-		return "", 0, &bootstrapRefusal{code: "invalid_grant",
+		return "", 0, &refusal{code: "invalid_grant",
 			description: "an earlier redemption of this attestation by this key did not complete; retry with a fresh platform token"}
 	case claimRefusedEarlier:
-		return "", 0, &bootstrapRefusal{code: "invalid_grant",
+		return "", 0, &refusal{code: "invalid_grant",
 			description: "an earlier redemption of this attestation by this key was refused; retry with a fresh platform token"}
 	case claimExpired:
-		return "", 0, &bootstrapRefusal{code: "invalid_grant", description: "the attestation has expired"}
+		return "", 0, &refusal{code: "invalid_grant", description: "the attestation has expired"}
 	case claimFresh:
 		if err := p.oauth.SpendWorkloadAssertion(ctx, wa); err != nil {
 			if errors.Is(err, dpop.ErrReplay) {
@@ -418,7 +388,7 @@ func (p *Provider) bootstrap(ctx context.Context, attestation string, key JWK) (
 				if mErr != nil {
 					log.Warn().Err(mErr).Msg("aauth: could not record a refused redemption")
 				}
-				return "", 0, &bootstrapRefusal{code: "invalid_grant", description: "the attestation has already been used"}
+				return "", 0, &refusal{code: "invalid_grant", description: "the attestation has already been used"}
 			}
 			bctx, cancel := bookkeeping()
 			p.forget(bctx, wa)
@@ -472,7 +442,7 @@ func (p *Provider) bootstrap(ctx context.Context, attestation string, key JWK) (
 		// of five minutes or less is due for refresh as it is issued, and the
 		// agent would loop on /ap/token. A refusal keeps the attestation
 		// spent, as every refusal does.
-		return "", 0, refused(&bootstrapRefusal{code: "access_denied",
+		return "", 0, refused(&refusal{code: "access_denied",
 			description: fmt.Sprintf("the identity's credential policy allows tokens of at most %ds; an agent token needs over %ds", ttl, minAgentTokenTTL)})
 	}
 	sub := "aauth:" + identity.ID + "@" + p.authority
@@ -501,7 +471,7 @@ func (p *Provider) bootstrap(ctx context.Context, attestation string, key JWK) (
 		if !errors.Is(err, service.ErrIdentityTreeUnavailable) &&
 			(errors.Is(err, service.ErrPolicyViolation) || errors.Is(err, service.ErrScopesNotAllowed) ||
 				errors.Is(err, domain.ErrIdentityNotUsable) || errors.Is(err, domain.ErrIdentityExpired)) {
-			return "", 0, refused(&bootstrapRefusal{code: "access_denied", description: err.Error(), cause: err})
+			return "", 0, refused(&refusal{code: "access_denied", description: err.Error(), cause: err})
 		}
 		cleanup()
 		return "", 0, fmt.Errorf("issuing the agent token: %w", err)
@@ -519,7 +489,7 @@ func (p *Provider) bootstrap(ctx context.Context, attestation string, key JWK) (
 		// let another key mint from the same platform token), and the client
 		// is told it needs a fresh one rather than to retry.
 		log.Error().Err(err).Str("jti", issuedRow.JTI).Msg("aauth: an agent token is live but neither tracked nor revoked")
-		return "", 0, refused(&bootstrapRefusal{code: "invalid_grant", cause: err,
+		return "", 0, refused(&refusal{code: "invalid_grant", cause: err,
 			description: "the agent token could not be completed; retry with a fresh platform token"})
 	}
 	p.enroll(ictx, jkt, wa, identity, policy, issuedRow)
@@ -541,7 +511,7 @@ func (p *Provider) bootstrap(ctx context.Context, attestation string, key JWK) (
 }
 
 func isRefusal(err error) bool {
-	var r *bootstrapRefusal
+	var r *refusal
 	return errors.As(err, &r)
 }
 

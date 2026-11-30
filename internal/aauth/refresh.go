@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -148,72 +147,29 @@ func verifyNamingJWT(raw string, now time.Time) (*delegation, error) {
 
 // handleRefresh is POST /ap/refresh.
 func (p *Provider) handleRefresh(w http.ResponseWriter, r *http.Request) {
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxBootstrapBody+1))
-	if err != nil || len(body) > maxBootstrapBody {
-		writeError(w, http.StatusBadRequest, "invalid_request", "the request body is unreadable or too large")
-		return
-	}
-	authority := requestAuthority(r)
-	if authority != p.authority {
-		WriteSigError(w, sigErr(ErrCodeInvalidSignature, "this Agent Provider is %s", p.authority))
-		return
-	}
 	now := p.now()
 	var d *delegation
-	_, err = VerifyRequest(r, body, VerifyOptions{
-		Now:                 now,
-		Authority:           authority,
-		RequireBodyCoverage: true,
-		Schemes:             []string{"jkt-jwt"},
-		ResolveKey: func(_ string, params map[string]any) (JWK, error) {
-			raw, _ := params["jwt"].(string)
-			if raw == "" {
-				return JWK{}, sigErr(ErrCodeInvalidJWT, "the jkt-jwt scheme needs a jwt parameter")
-			}
-			got, err := verifyNamingJWT(raw, now)
-			if errors.Is(err, errAgentTokenExpired) {
-				return JWK{}, sigErr(ErrCodeExpiredJWT, "the naming JWT has expired")
-			}
-			if err != nil {
-				return JWK{}, sigErr(ErrCodeInvalidJWT, "naming JWT: %v", err)
-			}
-			d = got
-			return got.ephemeral, nil
-		},
+	_, _, ok := p.verifySigned(w, r, maxBootstrapBody, "jkt-jwt", func(params map[string]any) (JWK, error) {
+		raw, err := jwtParam(params, "jkt-jwt")
+		if err != nil {
+			return JWK{}, err
+		}
+		got, err := verifyNamingJWT(raw, now)
+		if errors.Is(err, errAgentTokenExpired) {
+			return JWK{}, sigErr(ErrCodeExpiredJWT, "the naming JWT has expired")
+		}
+		if err != nil {
+			return JWK{}, sigErr(ErrCodeInvalidJWT, "naming JWT: %v", err)
+		}
+		d = got
+		return got.ephemeral, nil
 	})
-	if err != nil {
-		var se *SigError
-		if !errors.As(err, &se) {
-			se = sigErr(ErrCodeInvalidSignature, "%v", err)
-		}
-		WriteSigError(w, se)
+	if !ok {
 		return
 	}
-
 	token, ttl, err := p.refresh(r.Context(), d, now)
-	if err != nil {
-		var se *SigError
-		if errors.As(err, &se) {
-			WriteSigError(w, se)
-			return
-		}
-		var refusal *bootstrapRefusal
-		if errors.As(err, &refusal) {
-			status := http.StatusForbidden
-			if refusal.status != 0 {
-				status = refusal.status
-			}
-			if refusal.retryAfter > 0 {
-				w.Header().Set("Retry-After", fmt.Sprint(refusal.retryAfter))
-			}
-			writeError(w, status, refusal.code, refusal.description)
-			return
-		}
-		log.Error().Err(err).Msg("aauth: refresh failed")
-		writeError(w, http.StatusInternalServerError, "server_error", "agent token refresh failed")
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"agent_token": token, "expires_in": ttl})
+	respondIssued(w, token, ttl, err, failure{http.StatusInternalServerError, "server_error",
+		"agent token refresh failed", "refresh"})
 }
 
 // enrollment is an aauth_enrollments row.
@@ -233,7 +189,7 @@ type enrollment struct {
 // which keys are enrolled. The reason goes to the log.
 func notEnrolled(reason string) error {
 	log.Info().Str("reason", reason).Msg("aauth: refresh refused")
-	return &bootstrapRefusal{code: "denied", description: "this key cannot refresh; enroll again with a platform token"}
+	return &refusal{code: "denied", description: "this key cannot refresh; enroll again with a platform token"}
 }
 
 // refresh issues an agent token for d's ephemeral key on its durable key's
@@ -304,7 +260,7 @@ func (p *Provider) refresh(ctx context.Context, d *delegation, now time.Time) (s
 		ttl = policy.MaxTTLSeconds
 	}
 	if ttl <= minAgentTokenTTL {
-		return "", 0, &bootstrapRefusal{code: "denied",
+		return "", 0, &refusal{code: "denied",
 			description: fmt.Sprintf("the identity's credential policy allows tokens of at most %ds; an agent token needs over %ds", ttl, minAgentTokenTTL)}
 	}
 	ephemeralJKT, err := d.ephemeral.Thumbprint()
@@ -334,7 +290,7 @@ func (p *Provider) refresh(ctx context.Context, d *delegation, now time.Time) (s
 		if errors.Is(err, service.ErrPolicyViolation) || errors.Is(err, service.ErrScopesNotAllowed) ||
 			errors.Is(err, domain.ErrIdentityNotUsable) || errors.Is(err, domain.ErrIdentityExpired) ||
 			errors.Is(err, domain.ErrCredentialExpired) {
-			return "", 0, &bootstrapRefusal{code: "denied", description: err.Error(), cause: err}
+			return "", 0, &refusal{code: "denied", description: err.Error(), cause: err}
 		}
 		return "", 0, fmt.Errorf("issuing the refreshed agent token: %w", err)
 	}

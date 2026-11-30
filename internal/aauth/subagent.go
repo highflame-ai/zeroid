@@ -8,13 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"regexp"
 	"strings"
 	"time"
-
-	"github.com/rs/zerolog/log"
 
 	"github.com/highflame-ai/zeroid/domain"
 	"github.com/highflame-ai/zeroid/internal/service"
@@ -54,73 +51,29 @@ type subagentRequest struct {
 // parent's. It is the parent's child (parent_jti), so revoking the parent
 // revokes it. A sub-agent cannot have sub-agents.
 func (p *Provider) handleSubagent(w http.ResponseWriter, r *http.Request) {
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxSubagentBody+1))
-	if err != nil || len(body) > maxSubagentBody {
-		writeError(w, http.StatusBadRequest, "invalid_request", "the request body is unreadable or too large")
-		return
-	}
-	authority := requestAuthority(r)
-	if authority != p.authority {
-		WriteSigError(w, sigErr(ErrCodeInvalidSignature, "this Agent Provider is %s", p.authority))
-		return
-	}
-
 	now := p.now()
 	var parent *agentClaims
-	_, err = VerifyRequest(r, body, VerifyOptions{
-		Now:                 now,
-		Authority:           authority,
-		RequireBodyCoverage: true,
-		Schemes:             []string{"jwt"},
-		ResolveKey: func(_ string, params map[string]any) (JWK, error) {
-			raw, _ := params["jwt"].(string)
-			if raw == "" {
-				return JWK{}, sigErr(ErrCodeInvalidJWT, "the jwt scheme needs a jwt parameter")
-			}
-			claims, err := p.key.verify(raw, p.cfg.Issuer, now)
-			if errors.Is(err, errAgentTokenExpired) {
-				return JWK{}, sigErr(ErrCodeExpiredJWT, "the parent's agent token has expired")
-			}
-			if err != nil {
-				return JWK{}, sigErr(ErrCodeInvalidJWT, "not an agent token from this Agent Provider: %v", err)
-			}
-			parent = claims
-			return claims.Cnf, nil
-		},
+	body, _, ok := p.verifySigned(w, r, maxSubagentBody, "jwt", func(params map[string]any) (JWK, error) {
+		raw, err := jwtParam(params, "jwt")
+		if err != nil {
+			return JWK{}, err
+		}
+		claims, err := p.key.verify(raw, p.cfg.Issuer, now)
+		if errors.Is(err, errAgentTokenExpired) {
+			return JWK{}, sigErr(ErrCodeExpiredJWT, "the parent's agent token has expired")
+		}
+		if err != nil {
+			return JWK{}, sigErr(ErrCodeInvalidJWT, "not an agent token from this Agent Provider: %v", err)
+		}
+		parent = claims
+		return claims.Cnf, nil
 	})
-	if err != nil {
-		var se *SigError
-		if !errors.As(err, &se) {
-			se = sigErr(ErrCodeInvalidSignature, "%v", err)
-		}
-		WriteSigError(w, se)
+	if !ok {
 		return
 	}
-
 	token, ttl, err := p.subagent(r.Context(), parent, body, now)
-	if err != nil {
-		var se *SigError
-		if errors.As(err, &se) {
-			WriteSigError(w, se)
-			return
-		}
-		var refusal *bootstrapRefusal
-		if errors.As(err, &refusal) {
-			status := http.StatusForbidden
-			if refusal.status != 0 {
-				status = refusal.status
-			}
-			if refusal.retryAfter > 0 {
-				w.Header().Set("Retry-After", fmt.Sprint(refusal.retryAfter))
-			}
-			writeError(w, status, refusal.code, refusal.description)
-			return
-		}
-		log.Error().Err(err).Msg("aauth: sub-agent issuance failed")
-		writeError(w, http.StatusInternalServerError, "server_error", "sub-agent token issuance failed")
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"agent_token": token, "expires_in": ttl})
+	respondIssued(w, token, ttl, err, failure{http.StatusInternalServerError, "server_error",
+		"sub-agent token issuance failed", "sub-agent issuance"})
 }
 
 // subagent issues a sub-agent token to the verified parent.
@@ -130,7 +83,7 @@ func (p *Provider) subagent(ctx context.Context, parent *agentClaims, body []byt
 	// authoritative marker, not the row's lineage (a refreshed agent token
 	// also has a parent row).
 	if parent.ParentAgent != "" {
-		return "", 0, &bootstrapRefusal{code: "denied", description: "a sub-agent may not have sub-agents"}
+		return "", 0, &refusal{code: "denied", description: "a sub-agent may not have sub-agents"}
 	}
 	if ok, wait := p.limits.allow("subagent:" + parent.Subject); !ok {
 		return "", 0, rateLimited(wait)
@@ -151,20 +104,20 @@ func (p *Provider) subagent(ctx context.Context, parent *agentClaims, body []byt
 
 	var req subagentRequest
 	if err := json.Unmarshal(body, &req); err != nil || req.JWK == nil {
-		return "", 0, &bootstrapRefusal{code: "invalid_request", status: http.StatusBadRequest,
+		return "", 0, &refusal{code: "invalid_request", status: http.StatusBadRequest,
 			description: `the body must be {"jwk": <the sub-agent's public key>, "discriminator": <optional>}`}
 	}
 	child := *req.JWK
 	if _, err := child.PublicKey(); err != nil || !isSupportedAlg(child.Alg) {
-		return "", 0, &bootstrapRefusal{code: "invalid_request", status: http.StatusBadRequest,
+		return "", 0, &refusal{code: "invalid_request", status: http.StatusBadRequest,
 			description: "jwk must be an Ed25519 or ES256 public key with its alg"}
 	}
 	childJKT, err := child.Thumbprint()
 	if err != nil {
-		return "", 0, &bootstrapRefusal{code: "invalid_request", status: http.StatusBadRequest, description: "jwk has no thumbprint"}
+		return "", 0, &refusal{code: "invalid_request", status: http.StatusBadRequest, description: "jwk has no thumbprint"}
 	}
 	if parentJKT, err := parent.Cnf.Thumbprint(); err != nil || parentJKT == childJKT {
-		return "", 0, &bootstrapRefusal{code: "invalid_request", status: http.StatusBadRequest,
+		return "", 0, &refusal{code: "invalid_request", status: http.StatusBadRequest,
 			description: "a sub-agent holds its own key, never its parent's"}
 	}
 	disc := req.Discriminator
@@ -176,7 +129,7 @@ func (p *Provider) subagent(ctx context.Context, parent *agentClaims, body []byt
 		disc = base64.RawURLEncoding.EncodeToString(b)
 	}
 	if !discriminatorPattern.MatchString(disc) {
-		return "", 0, &bootstrapRefusal{code: "invalid_request", status: http.StatusBadRequest,
+		return "", 0, &refusal{code: "invalid_request", status: http.StatusBadRequest,
 			description: "discriminator must be 1 to 64 letters, digits, '.', '_' or '-'"}
 	}
 	local, domainPart, ok := strings.Cut(strings.TrimPrefix(parent.Subject, "aauth:"), "@")
@@ -194,13 +147,13 @@ func (p *Provider) subagent(ctx context.Context, parent *agentClaims, body []byt
 		return "", 0, err
 	}
 	if live >= p.cfg.MaxLiveSubagents {
-		return "", 0, &bootstrapRefusal{code: "denied",
+		return "", 0, &refusal{code: "denied",
 			description: fmt.Sprintf("this agent already has %d live sub-agents, the most it may have", live)}
 	}
 
 	identity, err := p.identities.GetIdentity(ctx, *row.IdentityID, row.AccountID, row.ProjectID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", 0, &bootstrapRefusal{code: "denied", description: "the parent's identity no longer exists"}
+		return "", 0, &refusal{code: "denied", description: "the parent's identity no longer exists"}
 	}
 	if err != nil {
 		return "", 0, fmt.Errorf("loading the parent's identity: %w", err)
@@ -220,7 +173,7 @@ func (p *Provider) subagent(ctx context.Context, parent *agentClaims, body []byt
 		ttl = left
 	}
 	if ttl <= minAgentTokenTTL {
-		return "", 0, &bootstrapRefusal{code: "denied",
+		return "", 0, &refusal{code: "denied",
 			description: fmt.Sprintf("a sub-agent token would last %ds; refresh the parent's agent token first", ttl)}
 	}
 	parentExp := parent.ExpiresAt
@@ -248,7 +201,7 @@ func (p *Provider) subagent(ctx context.Context, parent *agentClaims, body []byt
 		if errors.Is(err, service.ErrPolicyViolation) || errors.Is(err, service.ErrScopesNotAllowed) ||
 			errors.Is(err, domain.ErrIdentityNotUsable) || errors.Is(err, domain.ErrIdentityExpired) ||
 			errors.Is(err, domain.ErrCredentialExpired) {
-			return "", 0, &bootstrapRefusal{code: "denied", description: err.Error(), cause: err}
+			return "", 0, &refusal{code: "denied", description: err.Error(), cause: err}
 		}
 		return "", 0, fmt.Errorf("issuing the sub-agent token: %w", err)
 	}
