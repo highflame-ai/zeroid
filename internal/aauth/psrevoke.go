@@ -62,33 +62,25 @@ type errPSRetry struct {
 func (e *errPSRetry) Error() string { return e.err.Error() }
 func (e *errPSRetry) Unwrap() error { return e.err }
 
-// trackForPersonServer records an issued agent token with a ps claim, so its
-// revocation reaches the person server. A token that cannot be tracked is
-// revoked here and the issuance fails: a revocation that could never be sent
-// would leave the person server honouring it until it expires.
-func (p *Provider) trackForPersonServer(ctx context.Context, row *domain.IssuedCredential, ps string) error {
-	if ps == "" || row == nil {
-		return nil
+// signTracked wraps an agent token signer so that a token with a ps claim is
+// recorded for revocation at its person server before it is signed. A
+// record that fails fails the issuance, so no token is ever issued
+// untracked. A record whose issuance then fails is inert: the worker only
+// reads records joined to an issued credential, and the cleanup worker drops
+// it at its expiry.
+func (p *Provider) signTracked(ctx context.Context, ps string,
+	sign func(jti string, iat, exp time.Time) (string, error),
+) func(jti string, iat, exp time.Time) (string, error) {
+	return func(jti string, iat, exp time.Time) (string, error) {
+		if ps != "" {
+			if _, err := p.db.NewRaw(`INSERT INTO aauth_ps_revocations (jti, person_server, expires_at)
+				VALUES (?, ?, ?) ON CONFLICT (jti) DO NOTHING`, jti, ps, exp).Exec(ctx); err != nil {
+				return "", fmt.Errorf("recording the agent token for its person server: %w", err)
+			}
+		}
+		return sign(jti, iat, exp)
 	}
-	_, err := p.db.NewRaw(`INSERT INTO aauth_ps_revocations (jti, person_server, expires_at)
-		VALUES (?, ?, ?) ON CONFLICT (jti) DO NOTHING`, row.JTI, ps, row.ExpiresAt).Exec(ctx)
-	if err == nil {
-		return nil
-	}
-	recordErr := fmt.Errorf("recording the agent token for its person server: %w", err)
-	if rErr := p.revokeInternal(ctx, row, "could not record the agent token for revocation at its person server"); rErr != nil {
-		return &untrackedLive{err: recordErr}
-	}
-	return recordErr
 }
-
-// untrackedLive is trackForPersonServer's error when the token could be
-// neither recorded nor revoked: it is live, so whatever minted it must stay
-// spent.
-type untrackedLive struct{ err error }
-
-func (e *untrackedLive) Error() string { return e.err.Error() + " (and it could not be revoked)" }
-func (e *untrackedLive) Unwrap() error { return e.err }
 
 // RunPersonServerRevocations sends pending person-server revocations every
 // interval until ctx ends. Zero means DefaultPSRevocationInterval.
@@ -525,26 +517,4 @@ func truncate(s string, n int) string {
 		return s[:n]
 	}
 	return s
-}
-
-// revokeInternal revokes a credential the Agent Provider issued and must not
-// leave live (it fails closed), retrying a few times: a failure is logged
-// only once every attempt has failed. reason is prefixed internalRevocation.
-func (p *Provider) revokeInternal(ctx context.Context, row *domain.IssuedCredential, reason string) error {
-	var err error
-	for attempt := 0; attempt < 3; attempt++ {
-		if attempt > 0 {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(time.Duration(attempt) * 200 * time.Millisecond):
-			}
-		}
-		if err = p.creds.RevokeCredential(ctx, row.ID, row.AccountID, row.ProjectID, internalRevocation+reason); err == nil {
-			return nil
-		}
-	}
-	log.Error().Err(err).Str("jti", row.JTI).Str("reason", reason).
-		Msg("aauth: could not revoke a credential that must not stay live")
-	return err
 }

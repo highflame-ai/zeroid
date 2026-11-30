@@ -189,37 +189,29 @@ func (p *Provider) subagent(ctx context.Context, parent *agentClaims, body []byt
 		MissionID:           row.MissionID,
 		CredentialExpiresAt: &parentExp,
 		DPoPKeyThumbprint:   childJKT,
-		AgentTokenSigner: func(jti string, iat, exp time.Time) (string, error) {
+		AgentTokenSigner: p.signTracked(ictx, parent.PS, func(jti string, iat, exp time.Time) (string, error) {
 			return p.key.sign(p.cfg.Issuer, sub, child, jti, iat, exp,
 				tokenExtras{PS: parent.PS, ParentAgent: parent.Subject}) // ps copied from the parent
-		},
+		}),
 	})
 	if err != nil {
-		if errors.Is(err, service.ErrIdentityTreeUnavailable) {
-			return "", 0, fmt.Errorf("issuing: %w", err) // a passing server failure, not a refusal
-		}
-		if errors.Is(err, service.ErrPolicyViolation) || errors.Is(err, service.ErrScopesNotAllowed) ||
-			errors.Is(err, domain.ErrIdentityNotUsable) || errors.Is(err, domain.ErrIdentityExpired) ||
-			errors.Is(err, domain.ErrCredentialExpired) {
+		if service.IsIssuanceRefusal(err) {
 			return "", 0, &refusal{code: "denied", description: err.Error(), cause: err}
 		}
 		return "", 0, fmt.Errorf("issuing the sub-agent token: %w", err)
 	}
 
-	// The parent may have been revoked after the check above and before the
-	// child row was written, which the revoke's cascade then missed. Re-check
-	// and revoke the child unless the parent is confirmed live, fail closed.
-	bctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	again, err := p.creds.CredentialByJTI(bctx, parent.JTI)
-	if err != nil || again.IsRevoked {
-		_ = p.revokeInternal(bctx, issuedRow, "parent agent token not confirmed live after sub-agent issuance")
-		if err != nil {
-			return "", 0, fmt.Errorf("re-checking the parent's agent token: %w", err)
-		}
-		return "", 0, sigErr(ErrCodeRevokedJWT, "the parent's agent token was revoked during issuance")
-	}
-	if err := p.trackForPersonServer(bctx, issuedRow, parent.PS); err != nil {
+	if err := p.confirmParent(ctx, issuedRow, "parent agent token not confirmed live after sub-agent issuance", false,
+		func(ctx context.Context) error {
+			again, err := p.creds.CredentialByJTI(ctx, parent.JTI)
+			if err != nil {
+				return fmt.Errorf("re-checking the parent's agent token: %w", err)
+			}
+			if again.IsRevoked {
+				return sigErr(ErrCodeRevokedJWT, "the parent's agent token was revoked during issuance")
+			}
+			return nil
+		}); err != nil {
 		return "", 0, err
 	}
 	return issued.AccessToken, issued.ExpiresIn, nil

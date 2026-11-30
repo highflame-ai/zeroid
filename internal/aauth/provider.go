@@ -461,36 +461,18 @@ func (p *Provider) bootstrap(ctx context.Context, attestation string, key JWK) (
 		GrantType:        domain.GrantTypeAAuthAgent,
 		// Recorded on the row as the key the token is bound to (its cnf.jwk).
 		DPoPKeyThumbprint: jkt,
-		AgentTokenSigner: func(jti string, iat, exp time.Time) (string, error) {
+		AgentTokenSigner: p.signTracked(ictx, ps, func(jti string, iat, exp time.Time) (string, error) {
 			return p.key.sign(p.cfg.Issuer, sub, key, jti, iat, exp, tokenExtras{PS: ps})
-		},
+		}),
 	})
 	if err != nil {
-		// A tree that could not be read is a passing server failure, not a
-		// stopped identity: release the attestation so a retry works.
-		if !errors.Is(err, service.ErrIdentityTreeUnavailable) &&
-			(errors.Is(err, service.ErrPolicyViolation) || errors.Is(err, service.ErrScopesNotAllowed) ||
-				errors.Is(err, domain.ErrIdentityNotUsable) || errors.Is(err, domain.ErrIdentityExpired)) {
+		// Anything but a refusal (a tree that could not be read included) is
+		// a passing server failure: release the attestation so a retry works.
+		if service.IsIssuanceRefusal(err) {
 			return "", 0, refused(&refusal{code: "access_denied", description: err.Error(), cause: err})
 		}
 		cleanup()
 		return "", 0, fmt.Errorf("issuing the agent token: %w", err)
-	}
-	if err := p.trackForPersonServer(ictx, issuedRow, ps); err != nil {
-		var live *untrackedLive
-		if !errors.As(err, &live) {
-			// The token was revoked, so nothing live came of the
-			// attestation: release it, and the client's retry works.
-			cleanup()
-			return "", 0, err
-		}
-		// A live token was minted and could not be revoked, so the
-		// attestation stays spent and its claim refused (releasing it would
-		// let another key mint from the same platform token), and the client
-		// is told it needs a fresh one rather than to retry.
-		log.Error().Err(err).Str("jti", issuedRow.JTI).Msg("aauth: an agent token is live but neither tracked nor revoked")
-		return "", 0, refused(&refusal{code: "invalid_grant", cause: err,
-			description: "the agent token could not be completed; retry with a fresh platform token"})
 	}
 	p.enroll(ictx, jkt, wa, identity, policy, issuedRow)
 	if issued.ExpiresIn <= minAgentTokenTTL {

@@ -279,45 +279,25 @@ func (p *Provider) refresh(ctx context.Context, d *delegation, now time.Time) (s
 		ParentJTI:         e.RootJTI,      // revoking the first token while it lives revokes every refresh
 		MissionID:         root.MissionID, // every refresh stays in the enrollment's delegation tree
 		DPoPKeyThumbprint: ephemeralJKT,
-		AgentTokenSigner: func(jti string, iat, exp time.Time) (string, error) {
+		AgentTokenSigner: p.signTracked(ictx, ps, func(jti string, iat, exp time.Time) (string, error) {
 			return p.key.sign(p.cfg.Issuer, sub, d.ephemeral, jti, iat, exp, tokenExtras{PS: ps})
-		},
+		}),
 	})
 	if err != nil {
-		if errors.Is(err, service.ErrIdentityTreeUnavailable) {
-			return "", 0, fmt.Errorf("issuing: %w", err) // a passing server failure, not a refusal
-		}
-		if errors.Is(err, service.ErrPolicyViolation) || errors.Is(err, service.ErrScopesNotAllowed) ||
-			errors.Is(err, domain.ErrIdentityNotUsable) || errors.Is(err, domain.ErrIdentityExpired) ||
-			errors.Is(err, domain.ErrCredentialExpired) {
+		if service.IsIssuanceRefusal(err) {
 			return "", 0, &refusal{code: "denied", description: err.Error(), cause: err}
 		}
 		return "", 0, fmt.Errorf("issuing the refreshed agent token: %w", err)
 	}
 
-	// The root may have been revoked after the check above and before this
-	// row was written, which the revoke's cascade then missed: re-check, and
-	// revoke the new token unless the root is confirmed live, fail closed.
-	// As an internal revocation, so a re-check that failed on a database
-	// error does not itself cut off the durable key.
-	bctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	if _, err := p.rootLive(bctx, e.RootJTI); err != nil {
-		_ = p.revokeInternal(bctx, issuedRow, "enrollment not confirmed live after refresh")
-		return "", 0, err
-	}
-	if err := p.trackForPersonServer(bctx, issuedRow, ps); err != nil {
+	if err := p.confirmParent(ctx, issuedRow, "enrollment revoked during refresh", true, func(ctx context.Context) error {
+		_, err := p.rootLive(ctx, e.RootJTI)
+		return err
+	}); err != nil {
 		return "", 0, err
 	}
 	return issued.AccessToken, issued.ExpiresIn, nil
 }
-
-// internalRevocation prefixes the reason of every revocation the Agent
-// Provider makes on its own to fail closed (a token issued while a re-check
-// or a write failed). rootLive ignores those: only a revocation someone
-// asked for cuts off a durable key, so a passing database error cannot lock
-// an enrolled workload out.
-const internalRevocation = "aauth-internal: "
 
 // rootLive refuses an enrollment once its first agent token, or any agent
 // token refreshed from it, has been revoked, and fails closed on a storage
@@ -334,7 +314,6 @@ func (p *Provider) rootLive(ctx context.Context, rootJTI string) (*domain.Issued
 	}
 	revoked, err := p.db.NewSelect().Table("issued_credentials").
 		Where("is_revoked").
-		Where("(revoke_reason IS NULL OR revoke_reason NOT LIKE ?)", internalRevocation+"%").
 		WhereGroup(" AND ", func(q *bun.SelectQuery) *bun.SelectQuery {
 			return q.Where("jti = ?", rootJTI).
 				WhereOr("parent_jti = ? AND grant_type = ?", rootJTI, string(domain.GrantTypeAAuthAgent))

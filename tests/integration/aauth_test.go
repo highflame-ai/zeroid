@@ -1356,22 +1356,6 @@ func TestAAuthRefresh(t *testing.T) {
 		assert.Equal(t, http.StatusOK, a.refresh(t, eph3, namingJWT(t, durable, eph3, time.Now().Add(5*time.Minute))).status)
 	})
 
-	t.Run("ZeroID's own fail-closed revocations do not cut off the durable key", func(t *testing.T) {
-		durable, _ := enroll(t, a, "")
-		eph := newAgentKey(t)
-		res := a.refresh(t, eph, namingJWT(t, durable, eph, time.Now().Add(5*time.Minute)))
-		require.Equal(t, http.StatusOK, res.status)
-		// As when a re-check after issuance hit a database error.
-		row := a.credential(t, decodeJWTPayload(t, res.body["agent_token"].(string))["jti"].(string))
-		status, body := a.f.call(t, http.MethodPost, "/credentials/"+row["id"].(string)+"/revoke",
-			map[string]any{"reason": "aauth-internal: enrollment not confirmed live after refresh"}, a.tn.headers)
-		require.Contains(t, []int{http.StatusOK, http.StatusNoContent}, status, "revoke: %v", body)
-
-		eph2 := newAgentKey(t)
-		again := a.refresh(t, eph2, namingJWT(t, durable, eph2, time.Now().Add(5*time.Minute)))
-		assert.Equal(t, http.StatusOK, again.status, "body=%v", again.body)
-	})
-
 	t.Run("disabling the binding stops refresh", func(t *testing.T) {
 		sub := "system:serviceaccount:agents:" + uid("sa")
 		status, b := a.f.bind(t, a.tn, a.rowID, sub, a.agent, false)
@@ -1634,4 +1618,45 @@ func TestAAuthSeparateIssuer(t *testing.T) {
 
 	bridged := a.bridge(t, res.body["agent_token"].(string), &k, nil)
 	assert.Equal(t, http.StatusOK, bridged.status, "the bridge at the OAuth token endpoint takes the agent token: %v", bridged.body)
+}
+
+// TestAAuthTrackingFailure: a token with a ps claim is recorded for its
+// person server before it is signed, so a record that fails fails the
+// issuance: nothing is issued, the platform token is released, and the same
+// key's retry succeeds once recording works again.
+func TestAAuthTrackingFailure(t *testing.T) {
+	a := newAAuthFed(t, "aauth_agent")
+	const ps = "https://blocked.zeroid.test"
+	status, body := a.f.call(t, http.MethodPatch, "/credential-policies/"+a.policy,
+		map[string]any{"aauth_person_server": ps}, a.tn.headers)
+	require.Equal(t, http.StatusOK, status, "%v", body)
+
+	constraint := "zz_block_" + strings.ReplaceAll(uid("c"), "-", "_")
+	_, err := testDB.ExecContext(context.Background(), "ALTER TABLE aauth_ps_revocations ADD CONSTRAINT "+constraint+
+		" CHECK (person_server <> '"+ps+"')")
+	require.NoError(t, err)
+	unblock := func() {
+		_, _ = testDB.ExecContext(context.Background(), "ALTER TABLE aauth_ps_revocations DROP CONSTRAINT IF EXISTS "+constraint)
+	}
+	t.Cleanup(unblock)
+
+	k := newAgentKey(t)
+	platform := a.assertion(t, nil)
+	res := a.bootstrap(t, k, platform)
+	assert.Equal(t, http.StatusServiceUnavailable, res.status, "body=%v", res.body)
+	assert.Equal(t, "temporarily_unavailable", res.body["error"])
+
+	unblock()
+	res = a.bootstrap(t, k, platform)
+	require.Equal(t, http.StatusOK, res.status, "the platform token was released, so the retry works: %v", res.body)
+
+	status, body = a.f.call(t, http.MethodGet, "/credentials?identity_id="+a.agent, nil, a.tn.headers)
+	require.Equal(t, http.StatusOK, status, "%v", body)
+	agentTokens := 0
+	for _, c := range body["credentials"].([]any) {
+		if c.(map[string]any)["grant_type"] == "aauth_agent" {
+			agentTokens++
+		}
+	}
+	assert.Equal(t, 1, agentTokens, "the failed attempt issued nothing")
 }

@@ -134,35 +134,29 @@ func (p *Provider) bridgeGrant(ctx context.Context, req service.TokenRequest) (*
 	service.BindResourceOnIssue(&issue, req.Resource)
 	token, child, err := p.creds.IssueCredential(ctx, issue)
 	if err != nil {
+		// RFC 6749 token-endpoint codes for a refusal (the shared handler
+		// would answer insufficient_scope and policy_violation); anything
+		// else, a tree that could not be read included, is a server error.
 		var oe *service.OAuthError
 		switch {
 		case errors.As(err, &oe):
 			return nil, err
-		case errors.Is(err, service.ErrIdentityTreeUnavailable):
-			return nil, service.NewOAuthError(oautherror.ServerError, "the exchange could not be completed; retry", http.StatusInternalServerError)
-		case errors.Is(err, service.ErrScopesNotAllowed):
+		case errors.Is(err, service.ErrScopesNotAllowed) && service.IsIssuanceRefusal(err):
 			return nil, bridgeRefusal(oautherror.InvalidScope, err.Error())
-		case errors.Is(err, service.ErrPolicyViolation) ||
-			errors.Is(err, domain.ErrIdentityNotUsable) || errors.Is(err, domain.ErrIdentityExpired):
+		case service.IsIssuanceRefusal(err):
 			return nil, bridgeRefusal(oautherror.InvalidGrant, err.Error())
 		}
-		return nil, err
+		return nil, service.NewOAuthError(oautherror.ServerError, "the exchange could not be completed; retry", http.StatusInternalServerError)
 	}
 
-	// The agent token may have been revoked after the check above and before
-	// the child row was written, which the revoke's cascade then missed.
-	// Re-check, and revoke the child unless the parent is confirmed live:
-	// fail closed, on a detached context, so neither a database error nor a
-	// client disconnect leaves a revoked parent with a live child.
-	bctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	if _, err := p.liveAgentRow(bctx, agent.JTI, p.now()); err != nil {
-		_ = p.revokeInternal(bctx, child, "parent agent token not confirmed live after exchange")
-		var oe *service.OAuthError
-		if errors.As(err, &oe) && oe.HTTPStatus >= http.StatusInternalServerError {
-			return nil, service.NewOAuthError(oautherror.ServerError, "the exchange could not be completed; retry", http.StatusInternalServerError)
+	if err := p.confirmParent(ctx, child, "agent token not confirmed live after the exchange", false, func(ctx context.Context) error {
+		_, err := p.liveAgentRow(ctx, agent.JTI, p.now())
+		return err
+	}); err != nil {
+		if parentDead(err) {
+			return nil, bridgeRefusal(oautherror.InvalidGrant, "the agent token was revoked during the exchange")
 		}
-		return nil, bridgeRefusal(oautherror.InvalidGrant, "the agent token was revoked during the exchange")
+		return nil, service.NewOAuthError(oautherror.ServerError, "the exchange could not be completed; retry", http.StatusInternalServerError)
 	}
 	return token, nil
 }
