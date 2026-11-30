@@ -328,6 +328,9 @@ func (p *Provider) refresh(ctx context.Context, d *delegation, now time.Time) (s
 		},
 	})
 	if err != nil {
+		if errors.Is(err, service.ErrIdentityTreeUnavailable) {
+			return "", 0, fmt.Errorf("issuing: %w", err) // a passing server failure, not a refusal
+		}
 		if errors.Is(err, service.ErrPolicyViolation) || errors.Is(err, service.ErrScopesNotAllowed) ||
 			errors.Is(err, domain.ErrIdentityNotUsable) || errors.Is(err, domain.ErrIdentityExpired) ||
 			errors.Is(err, domain.ErrCredentialExpired) {

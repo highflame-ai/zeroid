@@ -75,9 +75,20 @@ func (p *Provider) trackForPersonServer(ctx context.Context, row *domain.IssuedC
 	if err == nil {
 		return nil
 	}
-	_ = p.revokeInternal(ctx, row, "could not record the agent token for revocation at its person server")
-	return fmt.Errorf("recording the agent token for its person server: %w", err)
+	recordErr := fmt.Errorf("recording the agent token for its person server: %w", err)
+	if rErr := p.revokeInternal(ctx, row, "could not record the agent token for revocation at its person server"); rErr != nil {
+		return &untrackedLive{err: recordErr}
+	}
+	return recordErr
 }
+
+// untrackedLive is trackForPersonServer's error when the token could be
+// neither recorded nor revoked: it is live, so whatever minted it must stay
+// spent.
+type untrackedLive struct{ err error }
+
+func (e *untrackedLive) Error() string { return e.err.Error() + " (and it could not be revoked)" }
+func (e *untrackedLive) Unwrap() error { return e.err }
 
 // RunPersonServerRevocations sends pending person-server revocations every
 // interval until ctx ends. Zero means DefaultPSRevocationInterval.
@@ -106,6 +117,10 @@ type pendingPSRevocation struct {
 	PersonServer string    `bun:"person_server"`
 	ExpiresAt    time.Time `bun:"expires_at"`
 	Attempts     int       `bun:"attempts"`
+	// ChainStopped: claimed because an identity above the token's stopped,
+	// which can be undone (a suspension lifted), so it is re-checked
+	// right before the revocation is sent.
+	ChainStopped bool `bun:"chain_stopped"`
 }
 
 // psLease is how long a pass holds the rows it claimed: another replica
@@ -133,8 +148,9 @@ const (
 // ponytail: one introspection per live tracked token per minute; a
 // tree-walk in SQL, or a hook on ancestor stops, if that gets heavy.
 const (
-	psCheckInterval = time.Minute
-	psChecksPerPass = 500
+	psCheckInterval       = time.Minute
+	psChecksPerPass       = 500
+	psCheckFailureBackoff = 5 * time.Minute
 )
 
 // SendPersonServerRevocations runs one pass: it claims every tracked,
@@ -159,7 +175,7 @@ func (p *Provider) SendPersonServerRevocations(ctx context.Context) (int, error)
 			ORDER BY r.next_attempt_at
 			LIMIT 100
 			FOR UPDATE OF r SKIP LOCKED)
-		RETURNING jti, person_server, expires_at, attempts`,
+		RETURNING jti, person_server, expires_at, attempts, chain_stopped`,
 		now.Add(psLease), now, now, string(domain.IdentityStatusActive)).Scan(ctx, &due)
 	if err != nil {
 		return 0, fmt.Errorf("claiming pending person-server revocations: %w", err)
@@ -217,7 +233,12 @@ func (p *Provider) markStoppedChains(ctx context.Context) error {
 			// A failed read (IntrospectToken reports one as an inactive token
 			// with no credential) is not a stopped chain: marking it would
 			// revoke a live token at its person server, permanently. Checked
-			// again next pass.
+			// again later, behind the others, so rows that keep failing do
+			// not take every pass's slots.
+			if _, uErr := p.db.NewRaw(`UPDATE aauth_ps_revocations SET next_check_at = ? WHERE jti = ?`,
+				now.Add(psCheckFailureBackoff), jti).Exec(ctx); uErr != nil {
+				return uErr
+			}
 			continue
 		}
 		q := `UPDATE aauth_ps_revocations SET next_check_at = ? WHERE jti = ?`
@@ -252,6 +273,26 @@ func (p *Provider) sendToPersonServer(ctx context.Context, ps string, rows []pen
 	for i, r := range rows {
 		if ctx.Err() != nil {
 			return done, p.releasePS(wctx, rows[i:])
+		}
+		if r.ChainStopped {
+			// A stopped chain can be restarted (a suspension lifted), and a
+			// revocation at the person server cannot be undone: send it only
+			// if ZeroID still treats the token as inactive now.
+			cred, active, iErr := p.creds.IntrospectToken(ctx, r.JTI)
+			if iErr != nil || cred == nil {
+				if rErr := p.releasePS(wctx, []pendingPSRevocation{r}); rErr != nil {
+					return done, rErr
+				}
+				continue
+			}
+			if active {
+				if _, uErr := p.db.NewRaw(`UPDATE aauth_ps_revocations
+					SET chain_stopped = FALSE, next_attempt_at = ?, next_check_at = ?
+					WHERE jti = ? AND notified_at IS NULL`, p.now(), p.now().Add(psCheckInterval), r.JTI).Exec(wctx); uErr != nil {
+					return done, uErr
+				}
+				continue
+			}
 		}
 		var outcome string
 		var rErr error

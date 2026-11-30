@@ -1697,3 +1697,23 @@ func TestTrustedIssuers_DisablingKeepsTheIssuer(t *testing.T) {
 	status, got = f.call(t, http.MethodPatch, "/external-issuers/"+id, map[string]any{"enabled": true}, owner.headers)
 	assert.Equal(t, http.StatusOK, status, "the owner enables it again: %v", got)
 }
+
+// TestTrustedIssuers_EnabledLaterKeepsTheIssuer: the deployer's flow writes a
+// row disabled and enables it once control is proven. From that enable it
+// holds the issuer, and keeps it when disabled again.
+func TestTrustedIssuers_EnabledLaterKeepsTheIssuer(t *testing.T) {
+	f := newDBFederation(t)
+	owner, other := newTITenant(t), newTITenant(t)
+	body := map[string]any{"kind": "workload", "display_name": "cluster", "issuer": f.idp.K8sIssuer(),
+		"audiences": []string{federationIssuer}, "enabled": false}
+	status, got := f.call(t, http.MethodPost, "/external-issuers", body, owner.headers)
+	require.Equal(t, http.StatusCreated, status, "%v", got)
+	id := got["id"].(string)
+	for _, enabled := range []bool{true, false} {
+		status, got = f.call(t, http.MethodPatch, "/external-issuers/"+id, map[string]any{"enabled": enabled}, owner.headers)
+		require.Equal(t, http.StatusOK, status, "enabled=%v: %v", enabled, got)
+	}
+	body["enabled"] = true
+	status, got = f.call(t, http.MethodPost, "/external-issuers", body, other.headers)
+	assert.Equal(t, http.StatusConflict, status, "enabled once, it still holds the issuer while disabled: %v", got)
+}

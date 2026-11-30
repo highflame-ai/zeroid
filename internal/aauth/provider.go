@@ -494,25 +494,31 @@ func (p *Provider) bootstrap(ctx context.Context, attestation string, key JWK) (
 		},
 	})
 	if err != nil {
-		if errors.Is(err, service.ErrPolicyViolation) || errors.Is(err, service.ErrScopesNotAllowed) ||
-			errors.Is(err, domain.ErrIdentityNotUsable) || errors.Is(err, domain.ErrIdentityExpired) {
+		// A tree that could not be read is a passing server failure, not a
+		// stopped identity: release the attestation so a retry works.
+		if !errors.Is(err, service.ErrIdentityTreeUnavailable) &&
+			(errors.Is(err, service.ErrPolicyViolation) || errors.Is(err, service.ErrScopesNotAllowed) ||
+				errors.Is(err, domain.ErrIdentityNotUsable) || errors.Is(err, domain.ErrIdentityExpired)) {
 			return "", 0, refused(&bootstrapRefusal{code: "access_denied", description: err.Error(), cause: err})
 		}
 		cleanup()
 		return "", 0, fmt.Errorf("issuing the agent token: %w", err)
 	}
 	if err := p.trackForPersonServer(ictx, issuedRow, ps); err != nil {
-		// A token was minted (and revoked by trackForPersonServer), so the
-		// attestation stays spent and its claim is refused: releasing it
-		// would let another key mint from the same platform token.
-		if fresh {
-			bctx, cancel := bookkeeping()
-			if rErr := p.redemptions.refuse(bctx, wa.ReplayKey); rErr != nil {
-				log.Warn().Err(rErr).Msg("aauth: could not record a refused redemption")
-			}
-			cancel()
+		var live *untrackedLive
+		if !errors.As(err, &live) {
+			// The token was revoked, so nothing live came of the
+			// attestation: release it, and the client's retry works.
+			cleanup()
+			return "", 0, err
 		}
-		return "", 0, err
+		// A live token was minted and could not be revoked, so the
+		// attestation stays spent and its claim refused (releasing it would
+		// let another key mint from the same platform token), and the client
+		// is told it needs a fresh one rather than to retry.
+		log.Error().Err(err).Str("jti", issuedRow.JTI).Msg("aauth: an agent token is live but neither tracked nor revoked")
+		return "", 0, refused(&bootstrapRefusal{code: "invalid_grant", cause: err,
+			description: "the agent token could not be completed; retry with a fresh platform token"})
 	}
 	p.enroll(ictx, jkt, wa, identity, policy, issuedRow)
 	if issued.ExpiresIn <= minAgentTokenTTL {

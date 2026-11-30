@@ -83,6 +83,13 @@ func (s *CredentialService) SetIdentityTree(t identityTreeReader) {
 // deactivation walk reaches the identities below. One statement of at most
 // postgres.MaxTreeDepth primary-key lookups, run only for an identity that
 // has a parent; any failure to read the chain refuses.
+// ErrIdentityTreeUnavailable marks an issuance refused because the
+// identities above the subject, or the delegation chain, could not be read:
+// a server-side failure, not a stopped identity. It accompanies
+// domain.ErrIdentityNotUsable, so callers that refuse on that keep doing so;
+// one that must not treat a passing failure as final checks for this first.
+var ErrIdentityTreeUnavailable = errors.New("the identity tree could not be read")
+
 func (s *CredentialService) checkAncestorsUsable(ctx context.Context, identity *domain.Identity) error {
 	if identity.ParentIdentityID == "" {
 		return nil
@@ -93,7 +100,7 @@ func (s *CredentialService) checkAncestorsUsable(ctx context.Context, identity *
 	chain, err := s.tree.AncestorChain(ctx, identity.ParentIdentityID, identity.AccountID, identity.ProjectID)
 	if err != nil {
 		log.Warn().Err(err).Str("identity_id", identity.ID).Msg("issuance: could not read the registration tree above the identity; refusing")
-		return fmt.Errorf("%w: the registration tree above it could not be read", domain.ErrIdentityNotUsable)
+		return fmt.Errorf("%w: the registration tree above it could not be read: %w", domain.ErrIdentityNotUsable, ErrIdentityTreeUnavailable)
 	}
 	if err := usableChain(chain); err != nil {
 		return fmt.Errorf("%w: %w, above it in the registration tree", domain.ErrIdentityNotUsable, err)
@@ -154,7 +161,7 @@ func (s *CredentialService) checkLineageUsable(ctx context.Context, parentJTI st
 	reason, err := s.lineageRefusal(ctx, parentJTI)
 	if err != nil {
 		log.Warn().Err(err).Str("parent_jti", parentJTI).Msg("issuance: could not read the identities the delegation chain speaks for; refusing")
-		return fmt.Errorf("%w: the delegation chain could not be checked", domain.ErrIdentityNotUsable)
+		return fmt.Errorf("%w: the delegation chain could not be checked: %w", domain.ErrIdentityNotUsable, ErrIdentityTreeUnavailable)
 	}
 	if reason != "" {
 		return fmt.Errorf("%w: the token it is delegated from speaks for or acts as a stopped identity: %s", domain.ErrIdentityNotUsable, reason)

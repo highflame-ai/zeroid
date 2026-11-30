@@ -138,6 +138,8 @@ func (p *Provider) bridgeGrant(ctx context.Context, req service.TokenRequest) (*
 		switch {
 		case errors.As(err, &oe):
 			return nil, err
+		case errors.Is(err, service.ErrIdentityTreeUnavailable):
+			return nil, service.NewOAuthError(oautherror.ServerError, "the exchange could not be completed; retry", http.StatusInternalServerError)
 		case errors.Is(err, service.ErrScopesNotAllowed):
 			return nil, bridgeRefusal(oautherror.InvalidScope, err.Error())
 		case errors.Is(err, service.ErrPolicyViolation) ||
