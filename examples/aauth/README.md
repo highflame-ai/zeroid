@@ -71,7 +71,8 @@ resource can trust it. ZeroID connects the two.
 | AWS | STS web identity token for the agent's IAM role | Works; tested with real AWS tokens |
 | Kubernetes (EKS, GKE, AKS, self-managed) | Projected service account token | Works; this demo uses a mock cluster |
 | SPIFFE / SPIRE | JWT-SVID | Coming |
-| Google Cloud, Azure | Workload identity token | Coming |
+| Google Cloud (VMs, Cloud Run, Cloud Functions) | The service account's ID token from the metadata server, with the `gcp` issuer preset | Supported |
+| Azure (managed identity) | Managed identity token | Coming; on AKS today, use the Kubernetes path |
 
 ## How it works
 

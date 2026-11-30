@@ -29,6 +29,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -42,6 +43,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	zeroid "github.com/highflame-ai/zeroid"
+	"github.com/highflame-ai/zeroid/domain"
 	aauthpkg "github.com/highflame-ai/zeroid/internal/aauth"
 	"github.com/highflame-ai/zeroid/internal/mockidp"
 	"github.com/highflame-ai/zeroid/pkg/authjwt"
@@ -358,7 +360,6 @@ func TestAAuthAgentProvider(t *testing.T) {
 		for name, platform := range map[string]string{
 			"an untrusted issuer":     untrusted,
 			"a token for another aud": a.assertion(t, map[string]any{"aud": "https://elsewhere.example"}),
-			"a token with no jti":     a.assertion(t, map[string]any{"jti": nil}),
 			"not a JWT":               "not-a-jwt",
 			"a tampered signature":    a.assertion(t, nil) + "x",
 		} {
@@ -367,6 +368,17 @@ func TestAAuthAgentProvider(t *testing.T) {
 			assert.Equal(t, "access_denied", res.body["error"], name)
 			assert.Equal(t, "the attestation was not accepted", res.body["detail"], name)
 		}
+	})
+
+	t.Run("a platform token with no jti is single use by its claims", func(t *testing.T) {
+		k := newAgentKey(t)
+		platform := a.assertion(t, map[string]any{"jti": nil})
+		res := a.bootstrap(t, k, platform)
+		require.Equal(t, http.StatusOK, res.status, "body=%v", res.body)
+		assert.Equal(t, http.StatusOK, a.bootstrap(t, k, platform).status, "the same key may redeem it again")
+		thief := a.bootstrap(t, newAgentKey(t), platform)
+		assert.Equal(t, http.StatusForbidden, thief.status)
+		assert.Equal(t, "the attestation was already redeemed by another key", thief.body["detail"])
 	})
 
 	t.Run("a bound subject the tenant has not adopted, or an unbound one, is refused", func(t *testing.T) {
@@ -1481,4 +1493,96 @@ func TestAAuthConcurrency(t *testing.T) {
 	for i, s := range statuses {
 		assert.Equal(t, http.StatusOK, s, "sub-agent %d", i)
 	}
+}
+
+// TestAAuthSharedWorkloadIssuer: a workload issuer shaped like Google's
+// (shared by every customer, its person tokens pinned on hd, its
+// service-account ID tokens pinned on email, with no jti and an hour's
+// life). Each customer's row pins its own service accounts; a token resolves
+// to the row that pins its email, and is single use by its claims.
+func TestAAuthSharedWorkloadIssuer(t *testing.T) {
+	idp, err := mockidp.New("https://placeholder")
+	require.NoError(t, err)
+	idpSrv := httptest.NewTLSServer(idp.Handler())
+	t.Cleanup(idpSrv.Close)
+	idp.SetBaseURL(idpSrv.URL)
+	f := &dbFederation{idp: idp, idpSrv: idpSrv, members: map[string]string{}}
+	f.srv, f.http = newAAuthServer(t, func(c *zeroid.Config) {
+		c.Federation.SharedIssuers = append(slices.Clone(domain.DefaultSharedIssuers),
+			domain.SharedIssuer{Issuer: idp.K8sIssuer(), PinClaim: "hd", WorkloadPinClaim: "email"})
+	})
+
+	// Two customers on the one issuer, each with its own service account.
+	type customer struct {
+		a     *aauthFed
+		email string
+		sub   string
+	}
+	newCustomer := func(t *testing.T) customer {
+		t.Helper()
+		w := &workloadFed{f: f, tn: newTITenant(t)}
+		w.policy = createRichCredentialPolicy(t, map[string]any{
+			"name": uid("gcp-policy"), "allowed_grant_types": []string{"aauth_agent"},
+			"allowed_scopes": []string{"tools:read"}, "max_ttl_seconds": 3600,
+		}, w.tn.headers)
+		resp := post(t, adminPath("/identities"), map[string]any{
+			"external_id": uid("gcp-agent"), "identity_type": "agent", "trust_level": "unverified",
+			"owner_user_id": "user-test-owner", "credential_policy_id": w.policy,
+		}, w.tn.headers)
+		require.Equal(t, http.StatusCreated, resp.StatusCode)
+		w.agent = decode(t, resp)["id"].(string)
+		_ = resp.Body.Close()
+		email := uid("agent") + "@" + uid("proj") + ".iam.gserviceaccount.com"
+
+		// A row without the email pin is refused: the issuer is shared.
+		status, body := f.call(t, http.MethodPost, "/external-issuers", map[string]any{
+			"kind": "workload", "display_name": "GCP", "issuer": idp.K8sIssuer(), "audiences": []string{federationIssuer},
+			"max_token_age_seconds": 3600,
+		}, w.tn.headers)
+		require.Equal(t, http.StatusUnprocessableEntity, status, "%v", body)
+		assert.Contains(t, fmt.Sprint(body), "claim_constraints.email")
+
+		status, body = f.call(t, http.MethodPost, "/external-issuers", map[string]any{
+			"kind": "workload", "display_name": "GCP", "issuer": idp.K8sIssuer(), "audiences": []string{federationIssuer},
+			"max_token_age_seconds": 3600, "claim_constraints": map[string]any{"email": []string{email}},
+		}, w.tn.headers)
+		require.Equal(t, http.StatusCreated, status, "%v", body)
+		w.rowID = body["id"].(string)
+		w.sub = fmt.Sprintf("1%020d", time.Now().UnixNano()) // a service account's numeric unique id
+		status, body = f.bind(t, w.tn, w.rowID, w.sub, w.agent, false)
+		require.Equal(t, http.StatusCreated, status, "bind: %v", body)
+		return customer{a: &aauthFed{workloadFed: w}, email: email, sub: w.sub}
+	}
+	one, two := newCustomer(t), newCustomer(t)
+
+	// A service-account ID token: no jti, an hour's life.
+	idToken := func(c customer, email string) string {
+		now := time.Now()
+		return f.mint(t, mockidp.ProfileK8sServiceAccount, map[string]any{
+			"sub": c.sub, "email": email, "email_verified": true, "aud": federationIssuer,
+			"jti": nil, "iat": now.Unix(), "exp": now.Add(time.Hour).Unix(),
+		})
+	}
+
+	for name, c := range map[string]customer{"one": one, "two": two} {
+		k := newAgentKey(t)
+		token := idToken(c, c.email)
+		res := c.a.bootstrap(t, k, token)
+		require.Equal(t, http.StatusOK, res.status, "customer %s: %v", name, res.body)
+		assert.Equal(t, "aauth:"+c.a.agent+"@"+aauthHost, decodeJWTPayload(t, res.body["agent_token"].(string))["sub"],
+			"customer %s's token resolves to its own row and agent", name)
+		thief := c.a.bootstrap(t, newAgentKey(t), token)
+		assert.Equal(t, http.StatusForbidden, thief.status, "single use by its claims, though it has no jti")
+	}
+
+	// Customer one's service account presenting customer two's email is a
+	// different token, and resolves to customer two's row, where customer
+	// one's sub has no binding.
+	cross := one.a.bootstrap(t, newAgentKey(t), idToken(one, two.email))
+	assert.Equal(t, http.StatusForbidden, cross.status, "%v", cross.body)
+
+	// An email no row pins matches no row.
+	stranger := one.a.bootstrap(t, newAgentKey(t), idToken(one, "someone@elsewhere.iam.gserviceaccount.com"))
+	assert.Equal(t, http.StatusForbidden, stranger.status)
+	assert.Equal(t, "the attestation was not accepted", stranger.body["detail"])
 }

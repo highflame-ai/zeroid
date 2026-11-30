@@ -137,9 +137,10 @@ func NewExternalIssuerService(repo *postgres.ExternalIssuerRepository, identityL
 // Store reports where this deployment reads issuers from.
 func (s *ExternalIssuerService) Store() IssuerStore { return s.cfg.Store }
 
-// sharedPin returns iss's pinning claim, or "" for a customer-unique issuer.
-func (s *ExternalIssuerService) sharedPin(iss string) string {
-	pin, _ := domain.SharedPin(s.cfg.SharedIssuers, iss)
+// sharedPin returns iss's pinning claim for a row of kind, or "" for a
+// customer-unique issuer.
+func (s *ExternalIssuerService) sharedPin(iss string, kind domain.IssuerKind) string {
+	pin, _ := domain.SharedPin(s.cfg.SharedIssuers, iss, kind)
 	return pin
 }
 
@@ -245,7 +246,7 @@ func (s *ExternalIssuerService) Create(ctx context.Context, accountID, actor str
 		return nil, nil, issuerErr(http.StatusUnprocessableEntity, "issuer_is_self",
 			"this is ZeroID's own issuer; it cannot be trusted as an external issuer")
 	}
-	pin := s.sharedPin(row.Issuer)
+	pin := s.sharedPin(row.Issuer, row.Kind)
 	if err := row.Validate(domain.IssuerValidation{AllowHTTP: s.cfg.AllowPrivateEndpoints, PinClaim: pin, JWKSURIPending: true}); err != nil {
 		return nil, nil, validationToAPIError(err)
 	}
@@ -470,7 +471,7 @@ func (s *ExternalIssuerService) Update(ctx context.Context, accountID, id, actor
 		// issuer dropped from the shared list leaves rows in several
 		// accounts); the first-contact fields are still checked on their own.
 		if !p.onlyNameFirstContactOrDisable() {
-			pin := s.sharedPin(r.Issuer)
+			pin := s.sharedPin(r.Issuer, r.Kind)
 			if err := r.Validate(domain.IssuerValidation{AllowHTTP: s.cfg.AllowPrivateEndpoints, PinClaim: pin}); err != nil {
 				return validationToAPIError(err)
 			}

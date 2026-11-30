@@ -2,11 +2,14 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/http"
 	"time"
 
+	"github.com/lestrrat-go/jwx/v4/jws"
 	"github.com/lestrrat-go/jwx/v4/jwt"
 	"github.com/rs/zerolog/log"
 
@@ -152,11 +155,21 @@ func (s *OAuthService) VerifyWorkloadAssertion(ctx context.Context, assertion st
 		return nil, oauthUnauthorized(fmt.Sprintf(
 			"%s lifetime exceeds the issuer's %s", field, maxLifetime), nil)
 	}
+	// The single-use key is the jti when the token has one, else the token's
+	// signed claims: a Google service-account ID token, an Entra token or a
+	// SPIFFE JWT-SVID may carry no jti. The claims, not the token string: an
+	// ECDSA signature is malleable, so anyone can make a second valid token
+	// string from the same claims without the key, and the base64 of a part
+	// can be spelled more than one way. A token is spent once either way.
 	jti, ok := verified.JwtID()
 	if !ok || jti == "" {
-		return nil, oauthUnauthorized(field+" missing required jti claim", nil)
-	}
-	if len(jti) > maxClientAssertionJTILength {
+		msg, err := jws.Parse([]byte(assertion))
+		if err != nil {
+			return nil, oauthUnauthorized(field+" is not a compact JWS", err)
+		}
+		sum := sha256.Sum256(msg.Payload())
+		jti = "claims-sha256:" + base64.RawURLEncoding.EncodeToString(sum[:])
+	} else if len(jti) > maxClientAssertionJTILength {
 		return nil, oauthUnauthorized(fmt.Sprintf(
 			"%s jti exceeds %d characters", field, maxClientAssertionJTILength), nil)
 	}

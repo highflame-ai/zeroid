@@ -405,6 +405,16 @@ func (e *ExternalIssuer) Validate(v IssuerValidation) error {
 			return issuerInvalid("invalid_claim_constraints", "claim_constraints.%s must list at least one non-empty value", claim)
 		}
 	}
+	// Google ID tokens are people's as well as service accounts'. A workload
+	// row on Google trusts service accounts only: a person's token is never
+	// a workload's.
+	if e.Kind == IssuerKindWorkload && CanonicalIssuer(e.Issuer) == CanonicalIssuer(GoogleIssuer) {
+		emails := e.ClaimConstraints["email"]
+		if len(emails) == 0 || slices.ContainsFunc(emails, func(m string) bool { return !isGoogleServiceAccount(m) }) {
+			return issuerInvalid("invalid_claim_constraints",
+				"a Google workload issuer pins claim_constraints.email to the customer's service accounts (name@project.iam.gserviceaccount.com)")
+		}
+	}
 	if v.PinClaim != "" && len(e.ClaimConstraints[v.PinClaim]) == 0 {
 		return &IssuerValidationError{Code: "shared_issuer_requires_constraints",
 			Message: fmt.Sprintf("issuer %q is shared by many customers; pin it to yours with claim_constraints.%s", e.Issuer, v.PinClaim)}
@@ -561,24 +571,51 @@ func CanonicalIssuer(iss string) string {
 type SharedIssuer struct {
 	Issuer   string `koanf:"issuer"    json:"issuer"`
 	PinClaim string `koanf:"pin_claim" json:"pin_claim"`
+	// WorkloadPinClaim, when set, is the pinning claim for workload rows on
+	// the issuer instead of PinClaim: Google's person tokens name the
+	// customer in hd, which its service-account ID tokens do not carry.
+	WorkloadPinClaim string `koanf:"workload_pin_claim" json:"workload_pin_claim,omitempty"`
 }
 
 // DefaultSharedIssuers is the platform's shared-issuer list when the
 // deployment configures none.
 var DefaultSharedIssuers = []SharedIssuer{
-	{Issuer: "https://accounts.google.com", PinClaim: "hd"},
+	// A service account's email (name@project.iam.gserviceaccount.com) is
+	// Google-signed and globally unique, so a workload row pins the
+	// customer's own service accounts.
+	{Issuer: GoogleIssuer, PinClaim: "hd", WorkloadPinClaim: "email"},
 	{Issuer: "https://token.actions.githubusercontent.com", PinClaim: "repository_owner_id"},
 }
 
-// SharedPin returns iss's pinning claim when iss is on list.
-func SharedPin(list []SharedIssuer, iss string) (string, bool) {
+// SharedPin returns iss's pinning claim for a row of kind when iss is on
+// list.
+func SharedPin(list []SharedIssuer, iss string, kind IssuerKind) (string, bool) {
 	canon := CanonicalIssuer(iss)
 	for _, sh := range list {
 		if CanonicalIssuer(sh.Issuer) == canon {
+			if kind == IssuerKindWorkload && sh.WorkloadPinClaim != "" {
+				return sh.WorkloadPinClaim, true
+			}
 			return sh.PinClaim, true
 		}
 	}
 	return "", false
+}
+
+// GoogleIssuer is the issuer of Google ID tokens, people's and service
+// accounts' alike.
+const GoogleIssuer = "https://accounts.google.com"
+
+// googleServiceAccountDomain ends the email of every Google service account:
+// name@project.iam.gserviceaccount.com, and the default ones under
+// developer. and appspot.gserviceaccount.com.
+const googleServiceAccountDomain = ".gserviceaccount.com"
+
+// isGoogleServiceAccount reports whether email names a Google service
+// account, not a person.
+func isGoogleServiceAccount(email string) bool {
+	at := strings.LastIndexByte(email, '@')
+	return at > 0 && strings.HasSuffix(strings.ToLower(email[at:]), googleServiceAccountDomain)
 }
 
 // ValidateSharedIssuers checks a configured shared-issuer list. allowHTTP
@@ -591,6 +628,9 @@ func ValidateSharedIssuers(list []SharedIssuer, allowHTTP bool) error {
 		}
 		if sh.PinClaim == "" || slices.Contains(unpinnableClaims, sh.PinClaim) {
 			return fmt.Errorf("shared_issuers[%d].pin_claim must name a claim that identifies the customer (not iss, aud, exp, iat, nbf or jti)", i)
+		}
+		if slices.Contains(unpinnableClaims, sh.WorkloadPinClaim) {
+			return fmt.Errorf("shared_issuers[%d].workload_pin_claim must name a claim that identifies the customer (not iss, aud, exp, iat, nbf or jti)", i)
 		}
 	}
 	return nil

@@ -103,7 +103,7 @@ func (s *ExternalIssuerService) verifyWorkloadTokenForRow(ctx context.Context, r
 	// cap), and a token carries one. A proof with one value must not stand
 	// for a row that also pins another customer's, so such a row is proven
 	// only when it pins exactly one.
-	if pin := s.sharedPin(row.Issuer); pin != "" && len(row.ClaimConstraints[pin]) != 1 {
+	if pin := s.sharedPin(row.Issuer, row.Kind); pin != "" && len(row.ClaimConstraints[pin]) != 1 {
 		return nil, issuerErr(http.StatusUnprocessableEntity, "pin_not_single",
 			fmt.Sprintf("a shared issuer's workload row is proven only when it pins exactly one %s value", pin))
 	}

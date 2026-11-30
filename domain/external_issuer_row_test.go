@@ -499,4 +499,71 @@ func TestExternalIssuerValidate_FirstContactPolicy(t *testing.T) {
 			}
 		})
 	}
+
+func TestGCPWorkloadIssuer(t *testing.T) {
+	gcpRow := func(emails ...string) *ExternalIssuer {
+		e := &ExternalIssuer{AccountID: "acct-1", Kind: IssuerKindWorkload, Audiences: []string{"https://zeroid.example.com"},
+			JWKSURI: "https://www.googleapis.com/oauth2/v3/certs"}
+		if len(emails) > 0 {
+			e.ClaimConstraints = map[string][]string{"email": emails}
+		}
+		return e
+	}
+	pin, ok := SharedPin(DefaultSharedIssuers, GoogleIssuer, IssuerKindWorkload)
+	if !ok || pin != "email" {
+		t.Fatalf("a Google workload row pins email, got %q %v", pin, ok)
+	}
+	if pin, _ := SharedPin(DefaultSharedIssuers, GoogleIssuer, IssuerKindPerson); pin != "hd" {
+		t.Fatalf("a Google person row still pins hd, got %q", pin)
+	}
+
+	t.Run("the preset fills the issuer, RS256 and an hour's token age", func(t *testing.T) {
+		e := gcpRow("agent@proj.iam.gserviceaccount.com")
+		if err := ApplyIssuerPreset(e, IssuerPresetGCP); err != nil {
+			t.Fatal(err)
+		}
+		e.Normalize()
+		if e.Issuer != GoogleIssuer || e.MaxTokenAgeSeconds != 3600 || len(e.Algorithms) != 1 || e.Algorithms[0] != "RS256" {
+			t.Fatalf("got issuer %q, age %d, algs %v", e.Issuer, e.MaxTokenAgeSeconds, e.Algorithms)
+		}
+		if err := e.Validate(IssuerValidation{PinClaim: "email"}); err != nil {
+			t.Fatalf("a GCP row pinning a service account: %v", err)
+		}
+	})
+	t.Run("the preset refuses a person row or another issuer", func(t *testing.T) {
+		person := gcpRow()
+		person.Kind = IssuerKindPerson
+		if ApplyIssuerPreset(person, IssuerPresetGCP) == nil {
+			t.Fatal("a person row took the gcp preset")
+		}
+		other := gcpRow()
+		other.Issuer = "https://elsewhere.example"
+		if ApplyIssuerPreset(other, IssuerPresetGCP) == nil {
+			t.Fatal("the gcp preset took another issuer")
+		}
+	})
+	t.Run("a Google workload row pins service accounts only", func(t *testing.T) {
+		for _, emails := range [][]string{nil, {"alice@example.com"}, {"agent@proj.iam.gserviceaccount.com", "bob@gmail.com"}} {
+			e := gcpRow(emails...)
+			e.Issuer = GoogleIssuer
+			e.MaxTokenAgeSeconds = 3600
+			e.Normalize()
+			if issuerCode(e.Validate(IssuerValidation{PinClaim: "email"})) != "invalid_claim_constraints" {
+				t.Fatalf("emails %v were accepted", emails)
+			}
+		}
+		for _, sa := range []string{"agent@proj.iam.gserviceaccount.com", "123-compute@developer.gserviceaccount.com", "proj@appspot.gserviceaccount.com"} {
+			e := gcpRow(sa)
+			e.Issuer = GoogleIssuer
+			e.Normalize()
+			if err := e.Validate(IssuerValidation{PinClaim: "email"}); err != nil {
+				t.Fatalf("%s: %v", sa, err)
+			}
+		}
+	})
+	t.Run("a workload pin must name a customer claim", func(t *testing.T) {
+		if ValidateSharedIssuers([]SharedIssuer{{Issuer: "https://x", PinClaim: "hd", WorkloadPinClaim: "aud"}}, false) == nil {
+			t.Fatal("workload_pin_claim aud was accepted")
+		}
+	})
 }
