@@ -36,6 +36,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -71,6 +72,8 @@ type env struct {
 	srv       *zeroid.Server
 	policyID  string
 	psStore   *personserver.MemoryStore // aauth-go's person server at ps.test
+	ca        *testCA
+	addrs     *sync.Map // host:port -> local listener, for the client
 	client    *http.Client
 	idp       *mockidp.IdP
 	headers   map[string]string
@@ -298,7 +301,7 @@ func newEnv(t *testing.T) *env {
 	// cluster under its own certificate. ZeroID's outbound requests (issuer
 	// discovery, person servers) use it too. The hosts are mapped before any
 	// request is made.
-	addrs := map[string]string{}
+	addrs := &sync.Map{}
 	// The system roots too: the live AWS test fetches the account's token
 	// issuer keys from AWS.
 	roots, err := x509.SystemCertPool()
@@ -308,8 +311,8 @@ func newEnv(t *testing.T) *env {
 	client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{
 		TLSClientConfig: &tls.Config{RootCAs: roots},
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			if mapped, ok := addrs[addr]; ok {
-				addr = mapped
+			if mapped, ok := addrs.Load(addr); ok {
+				addr = mapped.(string)
 			}
 			return (&net.Dialer{}).DialContext(ctx, network, addr)
 		},
@@ -318,7 +321,7 @@ func newEnv(t *testing.T) *env {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = srv.Shutdown(ctx) })
 	zeroidSrv := ca.serve(t, zeroidHost, srv.Router())
-	addrs[zeroidHost+":443"] = zeroidSrv.Listener.Addr().String()
+	addrs.Store(zeroidHost+":443", zeroidSrv.Listener.Addr().String())
 
 	// aauth-go's person server, which receives ZeroID's revocations.
 	_, psKey, err := ed25519.GenerateKey(rand.Reader)
@@ -332,14 +335,14 @@ func newEnv(t *testing.T) *env {
 	})
 	require.NoError(t, err)
 	psSrv := ca.serve(t, psHost, ps)
-	addrs[psHost+":443"] = psSrv.Listener.Addr().String()
+	addrs.Store(psHost+":443", psSrv.Listener.Addr().String())
 
 	res, err := demo.NewResource(demo.ResourceConfig{Resource: resource, AgentProviders: []string{issuer}, ZeroIDIssuer: issuer, HTTPClient: client})
 	require.NoError(t, err)
 	resourceSrv := ca.serve(t, resourceHost, res)
-	addrs[resourceHost+":443"] = resourceSrv.Listener.Addr().String()
+	addrs.Store(resourceHost+":443", resourceSrv.Listener.Addr().String())
 
-	e := &env{zeroidURL: issuer, srv: srv, psStore: psStore, client: client, idp: idp,
+	e := &env{zeroidURL: issuer, srv: srv, psStore: psStore, ca: ca, addrs: addrs, client: client, idp: idp,
 		headers: map[string]string{"X-Account-ID": "acct-interop", "X-Project-ID": "proj-interop"},
 		sub:     "system:serviceaccount:agents:planner"}
 	e.seed(t)
@@ -525,4 +528,11 @@ func writeEd25519Key(t *testing.T, dir string) string {
 
 func base64URLDecode(s string) ([]byte, error) {
 	return base64.RawURLEncoding.DecodeString(s)
+}
+
+// serveHost serves h over verified TLS as host, and routes the client there.
+func (e *env) serveHost(t *testing.T, host string, h http.Handler) {
+	t.Helper()
+	srv := e.ca.serve(t, host, h)
+	e.addrs.Store(host+":443", srv.Listener.Addr().String())
 }
