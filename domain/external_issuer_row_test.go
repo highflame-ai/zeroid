@@ -499,6 +499,7 @@ func TestExternalIssuerValidate_FirstContactPolicy(t *testing.T) {
 			}
 		})
 	}
+}
 
 func TestGCPWorkloadIssuer(t *testing.T) {
 	gcpRow := func(emails ...string) *ExternalIssuer {
