@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"fmt"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/dunglas/httpsfv"
@@ -72,9 +71,5 @@ func (k *signingKey) signAsServer(req *http.Request, body []byte, issuer string,
 // outboundAuthority is @authority for a request this server sends: the
 // target's host, lower case, without the https default port.
 func outboundAuthority(req *http.Request) string {
-	host := strings.ToLower(req.URL.Host)
-	if h, port, ok := strings.Cut(host, ":"); ok && port == "443" {
-		host = h
-	}
-	return host
+	return normalizeAuthority(req.URL.Host)
 }

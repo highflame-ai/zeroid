@@ -206,19 +206,6 @@ func refuseUnverifiedWorkload(row *domain.ExternalIssuer, reason string, cause e
 	return oauthUnauthorized("invalid client credentials", cause)
 }
 
-// SpendWorkloadAssertion records wa as used in the shared single-use store.
-// A second spend of the same assertion, at either endpoint, returns
-// dpop.ErrReplay; any other error is the store's.
-func (s *OAuthService) SpendWorkloadAssertion(ctx context.Context, wa *WorkloadAssertion) error {
-	if wa == nil {
-		return oauthServerError("no workload assertion to spend", nil)
-	}
-	if s.clientAssertionReplay == nil {
-		return oauthServerError("client assertion replay store is not configured", nil)
-	}
-	return s.clientAssertionReplay.Insert(ctx, wa.ReplayKey, wa.ExpiresAt.Add(clientAssertionClockSkew))
-}
-
 // ReleaseWorkloadAssertion forgets a spent assertion after a server-side
 // failure minted nothing, so a retry with the same platform token works: a
 // Kubernetes or STS token can't be re-signed on demand. Best effort.
@@ -257,9 +244,9 @@ type WorkloadGrant struct {
 // ceilings. With neither set it refuses: a workload with no scope limit would
 // otherwise be issued whatever the request names, nhi:manage included.
 func (s *OAuthService) ResolveWorkloadGrant(ctx context.Context, identity *domain.Identity, requestedScope string) (*WorkloadGrant, error) {
-	policy, err := s.identitySvc.ResolveCredentialPolicy(ctx, identity)
+	policy, err := s.ResolveWorkloadPolicy(ctx, identity)
 	if err != nil {
-		return nil, oauthServerError("failed to resolve identity credential policy", err)
+		return nil, err
 	}
 	policyScopes, rowScopes := identityScopeCeilings(policy, identity)
 	if len(policyScopes) == 0 && !identity.ScopeCeilingRestricts() {
@@ -299,8 +286,13 @@ func (s *OAuthService) ResolveBoundWorkloadAgent(ctx context.Context, row *domai
 	return s.bindFederatedAgent(ctx, row, subject, nil, grant, nil)
 }
 
+// SingleUseSkew is how long the shared single-use store keeps a key past the
+// expiresAt it is spent with.
+const SingleUseSkew = clientAssertionClockSkew
+
 // SpendSingleUse records key as used until expiresAt in the shared
-// single-use store. A second spend returns dpop.ErrReplay.
+// single-use store. A second spend, at any endpoint, returns dpop.ErrReplay;
+// any other error is the store's.
 func (s *OAuthService) SpendSingleUse(ctx context.Context, key string, expiresAt time.Time) error {
 	if s.clientAssertionReplay == nil {
 		return oauthServerError("client assertion replay store is not configured", nil)

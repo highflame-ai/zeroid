@@ -21,13 +21,9 @@ func TestObservedClassifiesResponses(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			out := httptest.NewRecorder()
-			rec := &responseRecorder{ResponseWriter: out, status: http.StatusOK}
-			tc.write(rec)
-			if outcome, code := classify(rec); outcome != tc.outcome || code != tc.code {
+			tc.write(out)
+			if outcome, code := classify(out.Code, out.Header(), out.Body.Bytes()); outcome != tc.outcome || code != tc.code {
 				t.Fatalf("got %s/%q, want %s/%q", outcome, code, tc.outcome, tc.code)
-			}
-			if out.Code != rec.status || out.Body.Len() == 0 {
-				t.Fatalf("the response was not written through: %d %q", out.Code, out.Body.String())
 			}
 		})
 	}

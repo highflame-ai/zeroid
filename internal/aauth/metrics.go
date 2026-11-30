@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/go-chi/chi/v5/middleware"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 
@@ -17,9 +18,13 @@ import (
 // itself so no handler path can be missed.
 func observed(endpoint string, h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		rec := &responseRecorder{ResponseWriter: w, status: http.StatusOK}
-		h(rec, r)
-		outcome, code := classify(rec)
+		// Every Agent Provider response is a few KB at most: a token or an
+		// error body.
+		var body bytes.Buffer
+		ww := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
+		ww.Tee(&body)
+		h(ww, r)
+		outcome, code := classify(ww.Status(), ww.Header(), body.Bytes())
 		telemetry.AAuthRequests.Add(r.Context(), 1, metric.WithAttributes(
 			attribute.String("endpoint", endpoint),
 			attribute.String("outcome", outcome),
@@ -28,47 +33,27 @@ func observed(endpoint string, h http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func classify(rec *responseRecorder) (outcome, code string) {
-	switch rec.status {
-	case http.StatusOK:
+func classify(status int, header http.Header, body []byte) (outcome, code string) {
+	switch status {
+	case 0, http.StatusOK:
 		return "issued", ""
 	case http.StatusUnauthorized:
 		// Signature-Error: error=<code>[, ...]
-		v := rec.Header().Get(HeaderSignatureError)
+		v := header.Get(HeaderSignatureError)
 		if _, after, ok := strings.Cut(v, "error="); ok {
 			code, _, _ = strings.Cut(after, ",")
 		}
 		return "signature_error", strings.TrimSpace(code)
 	}
-	var body struct {
+	var e struct {
 		Error string `json:"error"`
 	}
-	_ = json.Unmarshal(rec.body.Bytes(), &body)
+	_ = json.Unmarshal(body, &e)
 	switch {
-	case rec.status == http.StatusTooManyRequests:
-		return "rate_limited", body.Error
-	case rec.status >= 500:
-		return "error", body.Error
+	case status == http.StatusTooManyRequests:
+		return "rate_limited", e.Error
+	case status >= 500:
+		return "error", e.Error
 	}
-	return "refused", body.Error
-}
-
-// responseRecorder keeps the status and the start of the body (an error
-// body is a few hundred bytes) while writing through.
-type responseRecorder struct {
-	http.ResponseWriter
-	status int
-	body   bytes.Buffer
-}
-
-func (r *responseRecorder) WriteHeader(status int) {
-	r.status = status
-	r.ResponseWriter.WriteHeader(status)
-}
-
-func (r *responseRecorder) Write(b []byte) (int, error) {
-	if room := 4096 - r.body.Len(); room > 0 {
-		r.body.Write(b[:min(len(b), room)])
-	}
-	return r.ResponseWriter.Write(b)
+	return "refused", e.Error
 }

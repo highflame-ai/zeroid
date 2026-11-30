@@ -21,7 +21,6 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/highflame-ai/zeroid/domain"
-	"github.com/highflame-ai/zeroid/internal/aauth"
 	"github.com/highflame-ai/zeroid/internal/service"
 	"github.com/highflame-ai/zeroid/internal/store/postgres"
 )
@@ -93,8 +92,8 @@ type Config struct {
 	Federation FederationConfig `koanf:"federation"`
 
 	// AAuth turns on the AAuth Agent Provider (internal/aauth): POST
-	// /ap/token, /ap/jwks.json and /.well-known/aauth-agent.json. Off by
-	// default.
+	// /ap/token, /ap/subagent and /ap/refresh, /ap/jwks.json and
+	// /.well-known/aauth-agent.json. Off by default.
 	AAuth AAuthConfig `koanf:"aauth"`
 }
 
@@ -143,9 +142,9 @@ type AAuthConfig struct {
 	// token may refresh at /ap/refresh (policies opt in with aauth_refresh)
 	// before it must enroll again. 0 means 28800 (8 hours).
 	EnrollmentTTLSeconds int `koanf:"enrollment_ttl_seconds"`
-	// RequestsPerMinute bounds one workload subject's /ap/token requests and
-	// one parent agent's /ap/subagent requests, per ZeroID instance. 0 means
-	// 60.
+	// RequestsPerMinute bounds one workload subject's /ap/token requests,
+	// one parent agent's /ap/subagent requests and one enrolled key's
+	// /ap/refresh requests, per ZeroID instance. 0 means 60.
 	RequestsPerMinute int `koanf:"requests_per_minute"`
 	// Optional display members of /.well-known/aauth-agent.json. A person
 	// server shows the name and logo when a person approves an agent. URLs
@@ -1092,10 +1091,10 @@ func (c *Config) Validate() error {
 
 	if c.AAuth.Enabled {
 		if c.AAuth.Issuer != "" {
-			if _, err := aauth.ServerIdentifierHost(c.AAuth.Issuer); err != nil {
+			if _, err := domain.ValidateServerIdentifier(c.AAuth.Issuer); err != nil {
 				return fmt.Errorf("aauth.issuer must be an AAuth server identifier (https, host only, lower case), got %q: %w", c.AAuth.Issuer, err)
 			}
-		} else if _, err := aauth.ServerIdentifierHost(c.Token.Issuer); err != nil {
+		} else if _, err := domain.ValidateServerIdentifier(c.Token.Issuer); err != nil {
 			return fmt.Errorf("aauth.enabled needs an AAuth server identifier (https, host only, lower case) as its issuer: token.issuer %q is not one (%v); set aauth.issuer", c.Token.Issuer, err)
 		}
 		if c.AAuth.SigningKeyPath == "" {

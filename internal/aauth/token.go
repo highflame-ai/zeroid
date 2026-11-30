@@ -36,21 +36,9 @@ type signingKey struct {
 // loadSigningKey reads a PKCS#8 PEM Ed25519 private key. kid defaults to the
 // key's RFC 7638 thumbprint.
 func loadSigningKey(path, kid string) (*signingKey, error) {
-	raw, err := os.ReadFile(path)
+	priv, _, err := readEd25519PEM(path, "the AAuth signing key", false)
 	if err != nil {
-		return nil, fmt.Errorf("reading the AAuth signing key: %w", err)
-	}
-	block, _ := pem.Decode(raw)
-	if block == nil {
-		return nil, errors.New("the AAuth signing key is not PEM")
-	}
-	parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
-	if err != nil {
-		return nil, fmt.Errorf("parsing the AAuth signing key: %w", err)
-	}
-	priv, ok := parsed.(ed25519.PrivateKey)
-	if !ok {
-		return nil, fmt.Errorf("the AAuth signing key is %T, not Ed25519", parsed)
+		return nil, err
 	}
 	jwk, err := publishedJWK(priv.Public().(ed25519.PublicKey), kid)
 	if err != nil {
@@ -64,41 +52,51 @@ func loadSigningKey(path, kid string) (*signingKey, error) {
 // kept). kid defaults to its RFC 7638 thumbprint, and must be the kid the
 // key signed with.
 func (k *signingKey) addRetired(path, kid string) error {
-	raw, err := os.ReadFile(path)
+	_, pub, err := readEd25519PEM(path, "the retired AAuth signing key "+path, true)
 	if err != nil {
-		return fmt.Errorf("reading the retired AAuth signing key %s: %w", path, err)
-	}
-	block, _ := pem.Decode(raw)
-	if block == nil {
-		return fmt.Errorf("the retired AAuth signing key %s is not PEM", path)
-	}
-	var pub ed25519.PublicKey
-	if parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes); err == nil {
-		priv, ok := parsed.(ed25519.PrivateKey)
-		if !ok {
-			return fmt.Errorf("the retired AAuth signing key %s is %T, not Ed25519", path, parsed)
-		}
-		pub = priv.Public().(ed25519.PublicKey)
-	} else if parsed, err := x509.ParsePKIXPublicKey(block.Bytes); err == nil {
-		p, ok := parsed.(ed25519.PublicKey)
-		if !ok {
-			return fmt.Errorf("the retired AAuth signing key %s is %T, not Ed25519", path, parsed)
-		}
-		pub = p
-	} else {
-		return fmt.Errorf("the retired AAuth signing key %s is neither a PKCS#8 private nor a PKIX public key", path)
+		return err
 	}
 	jwk, err := publishedJWK(pub, kid)
 	if err != nil {
 		return err
 	}
-	for _, have := range append([]JWK{k.jwk}, k.retired...) {
+	for _, have := range k.published() {
 		if have.Kid == jwk.Kid || have.X == jwk.X {
 			return fmt.Errorf("the retired AAuth signing key %s repeats a published key or kid %q", path, jwk.Kid)
 		}
 	}
 	k.retired = append(k.retired, jwk)
 	return nil
+}
+
+// readEd25519PEM reads an Ed25519 key from a PEM file: a PKCS#8 private key,
+// or with allowPublic a PKIX public key (priv is then nil). what names the
+// key in errors.
+func readEd25519PEM(path, what string, allowPublic bool) (ed25519.PrivateKey, ed25519.PublicKey, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, nil, fmt.Errorf("reading %s: %w", what, err)
+	}
+	block, _ := pem.Decode(raw)
+	if block == nil {
+		return nil, nil, fmt.Errorf("%s is not PEM", what)
+	}
+	parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	if err != nil && allowPublic {
+		if pub, perr := x509.ParsePKIXPublicKey(block.Bytes); perr == nil {
+			parsed, err = pub, nil
+		}
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("parsing %s: %w", what, err)
+	}
+	switch key := parsed.(type) {
+	case ed25519.PrivateKey:
+		return key, key.Public().(ed25519.PublicKey), nil
+	case ed25519.PublicKey:
+		return nil, key, nil
+	}
+	return nil, nil, fmt.Errorf("%s is %T, not Ed25519", what, parsed)
 }
 
 func publishedJWK(pub ed25519.PublicKey, kid string) (JWK, error) {
@@ -117,12 +115,15 @@ func publishedJWK(pub ed25519.PublicKey, kid string) (JWK, error) {
 // retired ones. Every key carries alg, as the profile requires of a JWKS
 // AAuth reads.
 func (k *signingKey) jwks() map[string]any {
-	return map[string]any{"keys": append([]JWK{k.jwk}, k.retired...)}
+	return map[string]any{"keys": k.published()}
 }
+
+// published is the current key, then the retired ones.
+func (k *signingKey) published() []JWK { return append([]JWK{k.jwk}, k.retired...) }
 
 // publicKeyFor returns the published key a token's kid names.
 func (k *signingKey) publicKeyFor(kid string) (ed25519.PublicKey, bool) {
-	for _, j := range append([]JWK{k.jwk}, k.retired...) {
+	for _, j := range k.published() {
 		if j.Kid == kid {
 			pub, err := j.PublicKey()
 			if err != nil {

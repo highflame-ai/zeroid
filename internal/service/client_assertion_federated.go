@@ -79,7 +79,7 @@ func (s *OAuthService) federatedClientCredentials(ctx context.Context, req Token
 	// Single use, spent once the assertion itself has passed every check and
 	// before the binding is read, so a captured assertion cannot replay the
 	// binding and adoption refusals (and their events) over and over.
-	if err := s.SpendWorkloadAssertion(ctx, wa); err != nil {
+	if err := s.SpendSingleUse(ctx, wa.ReplayKey, wa.ExpiresAt); err != nil {
 		if errors.Is(err, dpop.ErrReplay) {
 			return nil, oauthUnauthorized("client_assertion has already been used (replay)", nil)
 		}

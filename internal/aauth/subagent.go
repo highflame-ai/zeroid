@@ -108,7 +108,7 @@ func (p *Provider) subagent(ctx context.Context, parent *agentClaims, body []byt
 			description: `the body must be {"jwk": <the sub-agent's public key>, "discriminator": <optional>}`}
 	}
 	child := *req.JWK
-	if _, err := child.PublicKey(); err != nil || !isSupportedAlg(child.Alg) {
+	if _, err := child.PublicKey(); err != nil {
 		return "", 0, &refusal{code: "invalid_request", status: http.StatusBadRequest,
 			description: "jwk must be an Ed25519 or ES256 public key with its alg"}
 	}
@@ -136,7 +136,7 @@ func (p *Provider) subagent(ctx context.Context, parent *agentClaims, body []byt
 	if !ok || domainPart != p.authority || strings.Contains(local, "+") {
 		return "", 0, sigErr(ErrCodeInvalidJWT, "the parent's agent identifier is not this Agent Provider's")
 	}
-	sub := "aauth:" + local + "+" + disc + "@" + p.authority
+	sub := p.agentID(local + "+" + disc)
 
 	// ponytail: best effort. Count then issue, so a burst of concurrent
 	// requests can pass the cap by its concurrency (the per-parent rate limit
@@ -162,10 +162,7 @@ func (p *Provider) subagent(ctx context.Context, parent *agentClaims, body []byt
 	if err != nil {
 		return "", 0, err
 	}
-	ttl := int(p.cfg.AgentTokenTTL / time.Second)
-	if policy != nil && policy.MaxTTLSeconds > 0 && policy.MaxTTLSeconds < ttl {
-		ttl = policy.MaxTTLSeconds
-	}
+	ttl := p.agentTokenTTL(policy)
 	// Never past the parent's exp. A parent refreshes its own token when
 	// fewer than five minutes remain, so a parent this close to its exp is
 	// told to refresh first rather than given a token due for refresh at once.
@@ -178,7 +175,7 @@ func (p *Provider) subagent(ctx context.Context, parent *agentClaims, body []byt
 	}
 	parentExp := parent.ExpiresAt
 
-	ictx, icancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	ictx, icancel := detached(ctx, 10*time.Second)
 	defer icancel()
 	issued, issuedRow, err := p.creds.IssueCredential(ictx, service.IssueRequest{
 		Identity:            identity,
@@ -229,13 +226,4 @@ func (p *Provider) liveSubagents(ctx context.Context, parentJTI string, now time
 		return 0, fmt.Errorf("counting live sub-agents: %w", err)
 	}
 	return n, nil
-}
-
-func isSupportedAlg(alg string) bool {
-	for _, a := range SupportedAlgs {
-		if a == alg {
-			return true
-		}
-	}
-	return false
 }

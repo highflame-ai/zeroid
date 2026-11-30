@@ -714,13 +714,12 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 			RetiredSigningKeyPaths: cfg.AAuth.RetiredSigningKeyPaths,
 			RetiredSigningKeyIDs:   cfg.AAuth.RetiredSigningKeyIDs,
 			AgentTokenTTL:          time.Duration(cfg.AAuth.AgentTokenTTLSeconds) * time.Second,
-			Name:                   cfg.AAuth.Name,
 			MaxLiveSubagents:       cfg.AAuth.MaxLiveSubagents,
 			RequestsPerMinute:      cfg.AAuth.RequestsPerMinute,
 			EnrollmentTTL:          time.Duration(cfg.AAuth.EnrollmentTTLSeconds) * time.Second,
-			Metadata: map[string]string{
-				"description": cfg.AAuth.Description, "logo_uri": cfg.AAuth.LogoURI, "logo_dark_uri": cfg.AAuth.LogoDarkURI,
-				"documentation_uri": cfg.AAuth.DocumentationURI, "tos_uri": cfg.AAuth.TOSURI, "policy_uri": cfg.AAuth.PolicyURI,
+			Display: aauth.DisplayMetadata{
+				Name: cfg.AAuth.Name, Description: cfg.AAuth.Description, LogoURI: cfg.AAuth.LogoURI, LogoDarkURI: cfg.AAuth.LogoDarkURI,
+				DocumentationURI: cfg.AAuth.DocumentationURI, TOSURI: cfg.AAuth.TOSURI, PolicyURI: cfg.AAuth.PolicyURI,
 			},
 		}, aauth.Deps{OAuth: oauthSvc, Credentials: credentialSvc, Identities: identitySvc, DB: db,
 			// Person servers are tenant-configured URLs: SSRF-guarded unless
@@ -731,7 +730,7 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 		}
 		provider.Mount(r)
 		aauthProvider = provider
-		log.Info().Str("issuer", cfg.Token.Issuer).Msg("AAuth Agent Provider enabled")
+		log.Info().Str("issuer", cfg.AAuthIssuer()).Msg("AAuth Agent Provider enabled")
 	}
 
 	// AgentAuthMiddleware config — verifies an agent's own ZeroID-issued ES256
@@ -884,7 +883,7 @@ func (s *Server) Start() error {
 	s.workerCancel = workerCancel
 	go s.cleanupWorker.Run(workerCtx)
 	if s.aauthProvider != nil {
-		go s.aauthProvider.RunPersonServerRevocations(workerCtx, 0)
+		go s.aauthProvider.RunPersonServerRevocations(workerCtx)
 	}
 
 	// Start HTTP server.

@@ -85,7 +85,7 @@ func verifyNamingJWT(raw string, now time.Time) (*delegation, error) {
 		return nil, fmt.Errorf("typ is %q, not %s", hdr.Typ, namingJWTType)
 	}
 	durable := *hdr.JWK
-	if hdr.Alg != durable.Alg || !isSupportedAlg(hdr.Alg) {
+	if hdr.Alg != durable.Alg || !slices.Contains(SupportedAlgs, hdr.Alg) {
 		return nil, fmt.Errorf("alg %q must be the jwk's, and Ed25519 or ES256", hdr.Alg)
 	}
 	pub, err := durable.PublicKey()
@@ -136,7 +136,7 @@ func verifyNamingJWT(raw string, now time.Time) (*delegation, error) {
 		return nil, errors.New("iat is ahead of this server's clock")
 	}
 	ephemeral := *claims.Cnf.JWK
-	if _, err := ephemeral.PublicKey(); err != nil || !isSupportedAlg(ephemeral.Alg) {
+	if _, err := ephemeral.PublicKey(); err != nil {
 		return nil, errors.New("cnf.jwk must be an Ed25519 or ES256 public key with its alg")
 	}
 	if ej, err := ephemeral.Thumbprint(); err != nil || ej == durableJKT {
@@ -255,10 +255,7 @@ func (p *Provider) refresh(ctx context.Context, d *delegation, now time.Time) (s
 		return "", 0, fmt.Errorf("spending the naming JWT: %w", err)
 	}
 
-	ttl := int(p.cfg.AgentTokenTTL / time.Second)
-	if policy.MaxTTLSeconds > 0 && policy.MaxTTLSeconds < ttl {
-		ttl = policy.MaxTTLSeconds
-	}
+	ttl := p.agentTokenTTL(policy)
 	if ttl <= minAgentTokenTTL {
 		return "", 0, &refusal{code: "denied",
 			description: fmt.Sprintf("the identity's credential policy allows tokens of at most %ds; an agent token needs over %ds", ttl, minAgentTokenTTL)}
@@ -267,9 +264,9 @@ func (p *Provider) refresh(ctx context.Context, d *delegation, now time.Time) (s
 	if err != nil {
 		return "", 0, err
 	}
-	sub := "aauth:" + identity.ID + "@" + p.authority
+	sub := p.agentID(identity.ID)
 	ps := policy.AAuthPersonServer
-	ictx, icancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	ictx, icancel := detached(ctx, 10*time.Second)
 	defer icancel()
 	issued, issuedRow, err := p.creds.IssueCredential(ictx, service.IssueRequest{
 		Identity:          identity,

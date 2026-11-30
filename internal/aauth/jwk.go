@@ -18,10 +18,13 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+
+	"github.com/lestrrat-go/jwx/v4/jwk"
+
+	"github.com/highflame-ai/zeroid/pkg/dpop"
 )
 
 // Algorithm identifiers (fully specified, per the AAuth signature profile).
@@ -48,8 +51,9 @@ type JWK struct {
 	Use string `json:"use,omitempty"`
 }
 
-// errUnsupportedAlg and errKeyMismatch distinguish the two key failures the
-// signature profile names separately: unsupported_algorithm and invalid_key.
+// errUnsupportedAlg marks an alg the profile does not support, answered
+// unsupported_algorithm; any other key failure, errKeyMismatch included, is
+// invalid_key.
 var (
 	errUnsupportedAlg = fmt.Errorf("unsupported algorithm")
 	errKeyMismatch    = fmt.Errorf("key does not match its alg")
@@ -94,30 +98,23 @@ func (k JWK) PublicKey() (crypto.PublicKey, error) {
 // kid and use never change it: the same key has the same thumbprint in
 // cnf.jwk, in a DPoP proof and in an hwk header.
 func (k JWK) Thumbprint() (string, error) {
-	var members any
-	switch k.Kty {
-	case "OKP":
-		members = struct {
-			Crv string `json:"crv"`
-			Kty string `json:"kty"`
-			X   string `json:"x"`
-		}{k.Crv, k.Kty, k.X}
-	case "EC":
-		members = struct {
-			Crv string `json:"crv"`
-			Kty string `json:"kty"`
-			X   string `json:"x"`
-			Y   string `json:"y"`
-		}{k.Crv, k.Kty, k.X, k.Y}
-	default:
-		return "", fmt.Errorf("%w: kty %q", errUnsupportedAlg, k.Kty)
-	}
-	b, err := json.Marshal(members)
+	// The key's own members only (RFC 7638): alg and kid play no part.
+	b, err := json.Marshal(struct {
+		Kty string `json:"kty"`
+		Crv string `json:"crv,omitempty"`
+		X   string `json:"x,omitempty"`
+		Y   string `json:"y,omitempty"`
+	}{k.Kty, k.Crv, k.X, k.Y})
 	if err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256(b)
-	return base64.RawURLEncoding.EncodeToString(sum[:]), nil
+	key, err := jwk.ParseKey(b)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", errKeyMismatch, err)
+	}
+	// The DPoP package's thumbprint, so the bridge compares a DPoP proof's
+	// key and an agent token's cnf key by one implementation.
+	return dpop.JKT(key)
 }
 
 // PublicJWK is k without the members that name or scope a key, as carried in
