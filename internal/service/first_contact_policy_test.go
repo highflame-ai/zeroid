@@ -463,6 +463,13 @@ func TestPolicyDeleteError(t *testing.T) {
 	keys := policyDeleteError(fmt.Errorf("%w: referenced by 2 service key(s)", postgres.ErrCredentialPolicyInUse))
 	assert.ErrorIs(t, keys, ErrPolicyInUse)
 	assert.NotErrorIs(t, keys, ErrPolicyInUseByFirstContact)
+	assert.NotErrorIs(t, keys, ErrPolicyInUseByIdentity)
+
+	idRef := policyDeleteError(fmt.Errorf("%w: %w: the identity policy of 3 identit(ies)",
+		postgres.ErrCredentialPolicyInUse, postgres.ErrCredentialPolicyIdentityReference))
+	assert.ErrorIs(t, idRef, ErrPolicyInUse)
+	assert.ErrorIs(t, idRef, ErrPolicyInUseByIdentity)
+	assert.NotErrorIs(t, idRef, ErrPolicyInUseByFirstContact)
 
 	assert.ErrorIs(t, policyDeleteError(postgres.ErrCredentialPolicyNotFound), ErrPolicyNotFound)
 	assert.NoError(t, policyDeleteError(nil))

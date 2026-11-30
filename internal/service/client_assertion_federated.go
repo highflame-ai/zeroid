@@ -98,8 +98,11 @@ func (s *OAuthService) federatedClientCredentials(ctx context.Context, req Token
 	}
 
 	// Signature against the row's JWKS, iss, the row's audiences, its claim
-	// constraints, sub, exp and iat present, and the row's token-age cap.
-	verified, err := validateExternalAssertion(ctx, req.ClientAssertion, entry, "client_assertion", requirePlainSub)
+	// constraints, sub, exp and iat present, and the row's token-age cap. A row
+	// that lists this server's issuer also accepts its token endpoint, and the
+	// reverse: both name this server (serverAudienceAliases).
+	verified, err := validateExternalAssertion(ctx, req.ClientAssertion, entry, "client_assertion", requirePlainSub,
+		s.serverAudienceAliases(entry.Config.AudienceList())...)
 	if err != nil {
 		var oe *OAuthError
 		if errors.As(err, &oe) && oe.HTTPStatus >= http.StatusInternalServerError {

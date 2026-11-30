@@ -240,9 +240,10 @@ func (a *API) deletePolicyOp(ctx context.Context, input *PolicyIDInput) (*struct
 
 	if err := a.credentialPolicySvc.DeletePolicy(ctx, input.ID, tenant.AccountID, tenant.ProjectID); err != nil {
 		if errors.Is(err, service.ErrPolicyInUse) {
-			// Safe to surface: the delete dialog already tells the operator
-			// the policy is still attached to keys. Tenant-scoped query means
-			// no cross-tenant information leaks.
+			// Safe to surface: the detail names only the kind of reference
+			// (keys, a first-contact mapping, identities), never a count or
+			// an id. Tenant-scoped queries mean no cross-tenant information
+			// leaks.
 			return nil, huma.Error409Conflict(policyInUseDetail(err))
 		}
 		if errors.Is(err, service.ErrPolicyNotFound) {
@@ -261,6 +262,10 @@ func policyInUseDetail(err error) string {
 	if errors.Is(err, service.ErrPolicyInUseByFirstContact) {
 		return "credential policy is still in use by the first-contact mapping of one or more trusted issuers " +
 			"(first_contact_credential_policy_id); clear it on those issuers first"
+	}
+	if errors.Is(err, service.ErrPolicyInUseByIdentity) {
+		return "credential policy is still in use by one or more identities (credential_policy_id); " +
+			"assign them another policy first"
 	}
 	return "credential policy is still in use by one or more service keys"
 }
