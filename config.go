@@ -1685,9 +1685,17 @@ func loadEnvVars(k *koanf.Koanf) error {
 			strings.HasSuffix(configPath, ".retired_signing_key_ids"):
 			// Comma-separated, in the same order for paths and kids; an empty
 			// kid (a,,c) means that key's thumbprint.
-			parts := strings.Split(value, ",")
-			for i := range parts {
-				parts[i] = strings.TrimSpace(parts[i])
+			// An empty value is no list. Empty paths are dropped; an empty kid
+			// is kept, since it means that key's thumbprint.
+			var parts []string
+			if strings.TrimSpace(value) != "" {
+				for _, part := range strings.Split(value, ",") {
+					part = strings.TrimSpace(part)
+					if part == "" && strings.HasSuffix(configPath, ".retired_signing_key_paths") {
+						continue
+					}
+					parts = append(parts, part)
+				}
 			}
 			if err := k.Set(configPath, parts); err != nil {
 				return fmt.Errorf("setting %s from %s: %w", configPath, envVar, err)

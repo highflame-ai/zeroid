@@ -344,10 +344,7 @@ func (p *Provider) refresh(ctx context.Context, d *delegation, now time.Time) (s
 	bctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if _, err := p.rootLive(bctx, e.RootJTI); err != nil {
-		if rErr := p.creds.RevokeCredential(bctx, issuedRow.ID, issuedRow.AccountID, issuedRow.ProjectID,
-			internalRevocation+"enrollment not confirmed live after refresh"); rErr != nil {
-			log.Error().Err(rErr).Str("jti", issuedRow.JTI).Msg("aauth: could not revoke a refreshed token whose enrollment was not confirmed live")
-		}
+		_ = p.revokeInternal(bctx, issuedRow, "enrollment not confirmed live after refresh")
 		return "", 0, err
 	}
 	if err := p.trackForPersonServer(bctx, issuedRow, ps); err != nil {

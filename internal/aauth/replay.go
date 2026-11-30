@@ -10,7 +10,7 @@ import (
 )
 
 // redemptions records which agent key redeemed each workload assertion at
-// POST /ap/token (migration 073). The assertion is spent once, in the shared
+// POST /ap/token (migration 076). The assertion is spent once, in the shared
 // single-use store; this adds the key it was bound to, so the same key may
 // redeem it again and any other key is refused.
 //

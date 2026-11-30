@@ -502,7 +502,16 @@ func (p *Provider) bootstrap(ctx context.Context, attestation string, key JWK) (
 		return "", 0, fmt.Errorf("issuing the agent token: %w", err)
 	}
 	if err := p.trackForPersonServer(ictx, issuedRow, ps); err != nil {
-		cleanup()
+		// A token was minted (and revoked by trackForPersonServer), so the
+		// attestation stays spent and its claim is refused: releasing it
+		// would let another key mint from the same platform token.
+		if fresh {
+			bctx, cancel := bookkeeping()
+			if rErr := p.redemptions.refuse(bctx, wa.ReplayKey); rErr != nil {
+				log.Warn().Err(rErr).Msg("aauth: could not record a refused redemption")
+			}
+			cancel()
+		}
 		return "", 0, err
 	}
 	p.enroll(ictx, jkt, wa, identity, policy, issuedRow)

@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/lestrrat-go/jwx/v4/jwk"
 
@@ -22,6 +23,7 @@ func TestUniquenessConflict(t *testing.T) {
 		return &domain.ExternalIssuer{ID: id, AccountID: acct, Kind: kind, ConstraintsKey: key, Enabled: true}
 	}
 	disabled := func(r *domain.ExternalIssuer) *domain.ExternalIssuer { r.Enabled = false; return r }
+	held := func(r *domain.ExternalIssuer) *domain.ExternalIssuer { now := time.Now(); r.HeldSince = &now; return r }
 	cases := []struct {
 		name     string
 		existing []*domain.ExternalIssuer
@@ -46,6 +48,8 @@ func TestUniquenessConflict(t *testing.T) {
 			cand: row("", "b", domain.IssuerKindPerson, "")},
 		{name: "a disabled candidate conflicts with nothing", existing: []*domain.ExternalIssuer{row("1", "a", domain.IssuerKindPerson, "")},
 			cand: disabled(row("", "b", domain.IssuerKindPerson, ""))},
+		{name: "a row once enabled keeps its issuer while disabled", existing: []*domain.ExternalIssuer{held(disabled(row("1", "a", domain.IssuerKindPerson, "")))},
+			cand: row("", "b", domain.IssuerKindPerson, ""), want: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

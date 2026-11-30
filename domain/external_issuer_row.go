@@ -103,6 +103,11 @@ type ExternalIssuer struct {
 	Source              IssuerSource `bun:"source,notnull"                            json:"source"`
 	SourceRef           string       `bun:"source_ref,notnull"                        json:"source_ref"`
 	Enabled             bool         `bun:"enabled,notnull"                           json:"enabled"`
+	// HeldSince is when the row was first enabled, which is when it took its
+	// issuer (or a shared issuer's pinned values) from every other account.
+	// It keeps them while disabled, so disabling a row never hands its issuer
+	// to another account; a row never enabled holds nothing. Nil until then.
+	HeldSince *time.Time `bun:"held_since"                                json:"-"`
 	// FirstContact and its mapping: the project an agent first seen through
 	// this row is registered into and, for adopt, its owner and the
 	// credential policy it is assigned (empty: none, so the project's default
@@ -593,6 +598,11 @@ func SharedPin(list []SharedIssuer, iss string, kind IssuerKind) (string, bool) 
 	canon := CanonicalIssuer(iss)
 	for _, sh := range list {
 		if CanonicalIssuer(sh.Issuer) == canon {
+			// Google's workload tokens name no hd, whatever a deployment's
+			// own list says: its workload rows pin service accounts by email.
+			if kind == IssuerKindWorkload && canon == CanonicalIssuer(GoogleIssuer) {
+				return "email", true
+			}
 			if kind == IssuerKindWorkload && sh.WorkloadPinClaim != "" {
 				return sh.WorkloadPinClaim, true
 			}
@@ -669,4 +679,16 @@ func compactStrings(in []string) []string {
 		}
 	}
 	return out
+}
+
+// Holds reports whether e holds its issuer against other accounts: it is
+// enabled, or has been.
+func (e *ExternalIssuer) Holds() bool { return e.Enabled || e.HeldSince != nil }
+
+// MarkHeld records that e takes its issuer now, when it is enabled and has
+// not held it before.
+func (e *ExternalIssuer) MarkHeld(now time.Time) {
+	if e.Enabled && e.HeldSince == nil {
+		e.HeldSince = &now
+	}
 }

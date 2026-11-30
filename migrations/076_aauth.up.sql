@@ -1,4 +1,4 @@
--- 073_aauth.up.sql
+-- 076_aauth.up.sql
 -- AAuth Agent Provider (internal/aauth). Everything AAuth stores, in one
 -- migration: AAuth arrives with this change, so nothing deployed needs to be
 -- moved forward step by step.

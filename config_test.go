@@ -1291,3 +1291,14 @@ func TestLoadAAuthRetiredKeysFromEnv(t *testing.T) {
 		t.Fatalf("retired kids: %q", got)
 	}
 }
+
+func TestLoadAAuthRetiredKeysEmptyEnv(t *testing.T) {
+	t.Setenv("ZEROID_AAUTH_RETIRED_SIGNING_KEY_PATHS", "")
+	cfg, err := LoadConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.AAuth.RetiredSigningKeyPaths) != 0 {
+		t.Fatalf("an empty value is no retired key, got %q", cfg.AAuth.RetiredSigningKeyPaths)
+	}
+}

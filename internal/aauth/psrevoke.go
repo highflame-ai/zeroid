@@ -75,10 +75,7 @@ func (p *Provider) trackForPersonServer(ctx context.Context, row *domain.IssuedC
 	if err == nil {
 		return nil
 	}
-	if rErr := p.creds.RevokeCredential(ctx, row.ID, row.AccountID, row.ProjectID,
-		internalRevocation+"could not record the agent token for revocation at its person server"); rErr != nil {
-		log.Error().Err(rErr).Str("jti", row.JTI).Msg("aauth: could not revoke an agent token that could not be tracked for its person server")
-	}
+	_ = p.revokeInternal(ctx, row, "could not record the agent token for revocation at its person server")
 	return fmt.Errorf("recording the agent token for its person server: %w", err)
 }
 
@@ -215,9 +212,13 @@ func (p *Provider) markStoppedChains(ctx context.Context) error {
 		return err
 	}
 	for _, jti := range jtis {
-		_, active, err := p.creds.IntrospectToken(ctx, jti)
-		if err != nil {
-			continue // checked again next pass
+		cred, active, err := p.creds.IntrospectToken(ctx, jti)
+		if err != nil || cred == nil {
+			// A failed read (IntrospectToken reports one as an inactive token
+			// with no credential) is not a stopped chain: marking it would
+			// revoke a live token at its person server, permanently. Checked
+			// again next pass.
+			continue
 		}
 		q := `UPDATE aauth_ps_revocations SET next_check_at = ? WHERE jti = ?`
 		args := []any{now.Add(psCheckInterval), jti}
@@ -483,4 +484,26 @@ func truncate(s string, n int) string {
 		return s[:n]
 	}
 	return s
+}
+
+// revokeInternal revokes a credential the Agent Provider issued and must not
+// leave live (it fails closed), retrying a few times: a failure is logged
+// only once every attempt has failed. reason is prefixed internalRevocation.
+func (p *Provider) revokeInternal(ctx context.Context, row *domain.IssuedCredential, reason string) error {
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Duration(attempt) * 200 * time.Millisecond):
+			}
+		}
+		if err = p.creds.RevokeCredential(ctx, row.ID, row.AccountID, row.ProjectID, internalRevocation+reason); err == nil {
+			return nil
+		}
+	}
+	log.Error().Err(err).Str("jti", row.JTI).Str("reason", reason).
+		Msg("aauth: could not revoke a credential that must not stay live")
+	return err
 }

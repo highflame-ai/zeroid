@@ -239,6 +239,7 @@ func (s *ExternalIssuerService) Create(ctx context.Context, accountID, actor str
 		return nil, nil, validationToAPIError(err)
 	}
 	row.Normalize()
+	row.MarkHeld(time.Now())
 	stampFirstContact(row, nil, actor)
 	// Trusting ZeroID's own issuer would let its tokens (or ID-JAGs it might
 	// be tricked into signing) federate back in as an external person.
@@ -348,18 +349,20 @@ func warnWorkloadIssuerConflict(row *domain.ExternalIssuer, accountID, actor str
 //     disjoint values cannot both match; other constraints only narrow a
 //     row and play no part here.
 //
-// Only enabled rows hold an issuer (ADR 0042 open question 8): a disabled
-// row matches no token, so it conflicts with nothing, and an enable is
-// checked against the enabled rows. An account that writes a row naming
-// someone else's issuer or service account, and cannot prove control of it,
-// leaves it disabled and blocks no one; a deployer creates rows disabled and
-// enables them once control is proven.
+// Only a row that is or has been enabled holds an issuer (ADR 0042 open
+// question 8; domain.ExternalIssuer.Holds). A row never enabled matches no
+// token and conflicts with nothing, and enabling it is checked against the
+// rows that hold. An account that writes a row naming someone else's issuer
+// or service account, and cannot prove control of it, leaves it disabled and
+// blocks no one; a deployer creates rows disabled and enables them once
+// control is proven. A row that has been enabled keeps its issuer while
+// disabled, so disabling it during an incident hands it to no one.
 func uniquenessConflict(existing []*domain.ExternalIssuer, row *domain.ExternalIssuer, pin string) bool {
-	if !row.Enabled {
+	if !row.Holds() {
 		return false
 	}
 	for _, e := range existing {
-		if e.ID == row.ID || !e.Enabled {
+		if e.ID == row.ID || !e.Holds() {
 			continue
 		}
 		if pin == "" && e.AccountID != row.AccountID {
@@ -474,6 +477,7 @@ func (s *ExternalIssuerService) Update(ctx context.Context, accountID, id, actor
 		applyIssuerPatch(r, p)
 		r.UpdatedBy = actor
 		r.Normalize()
+		r.MarkHeld(time.Now())
 		stampFirstContact(r, &before, actor)
 		// A rename, a disable or a first-contact change touches nothing
 		// uniqueness or the token checks decide on. Skipping both keeps such

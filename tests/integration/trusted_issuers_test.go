@@ -1594,7 +1594,7 @@ func TestTrustedIssuers_DroppedFromSharedList(t *testing.T) {
 	status, body = call(map[string]any{"enabled": false})
 	assert.Equal(t, http.StatusOK, status, "%v", body)
 	status, body = call(map[string]any{"audiences": []string{"x"}})
-	assert.Equal(t, http.StatusOK, status, "a disabled row holds nothing, so changing it conflicts with nothing: %v", body)
+	assert.Equal(t, http.StatusConflict, status, "a row once enabled still holds its issuer, so a substantive change re-checks uniqueness: %v", body)
 	status, body = call(map[string]any{"enabled": true})
 	assert.Equal(t, http.StatusConflict, status, "re-enabling a stranded conflicting row is refused: %v", body)
 	assert.Equal(t, "issuer_already_trusted", body["code"])
@@ -1676,4 +1676,24 @@ func TestTrustedIssuers_DisabledRowsHoldNothing(t *testing.T) {
 
 	status, got = f.call(t, http.MethodPatch, "/external-issuers/"+squatterRow, map[string]any{"enabled": true}, squatter.headers)
 	assert.Equal(t, http.StatusConflict, status, "enabling is what claims the issuer: %v", got)
+}
+
+// TestTrustedIssuers_DisablingKeepsTheIssuer: a row that has been enabled
+// keeps its issuer while disabled, so disabling it (during an incident, say)
+// hands the issuer to no other account, and it can be enabled again.
+func TestTrustedIssuers_DisablingKeepsTheIssuer(t *testing.T) {
+	f := newDBFederation(t)
+	owner, other := newTITenant(t), newTITenant(t)
+	body := map[string]any{"kind": "workload", "display_name": "cluster", "issuer": f.idp.K8sIssuer(),
+		"audiences": []string{federationIssuer}}
+	status, got := f.call(t, http.MethodPost, "/external-issuers", body, owner.headers)
+	require.Equal(t, http.StatusCreated, status, "%v", got)
+	id := got["id"].(string)
+	status, got = f.call(t, http.MethodPatch, "/external-issuers/"+id, map[string]any{"enabled": false}, owner.headers)
+	require.Equal(t, http.StatusOK, status, "%v", got)
+
+	status, got = f.call(t, http.MethodPost, "/external-issuers", body, other.headers)
+	assert.Equal(t, http.StatusConflict, status, "the disabled row still holds the issuer: %v", got)
+	status, got = f.call(t, http.MethodPatch, "/external-issuers/"+id, map[string]any{"enabled": true}, owner.headers)
+	assert.Equal(t, http.StatusOK, status, "the owner enables it again: %v", got)
 }

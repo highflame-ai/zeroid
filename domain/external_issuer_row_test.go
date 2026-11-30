@@ -514,6 +514,10 @@ func TestGCPWorkloadIssuer(t *testing.T) {
 	if !ok || pin != "email" {
 		t.Fatalf("a Google workload row pins email, got %q %v", pin, ok)
 	}
+	operatorList := []SharedIssuer{{Issuer: GoogleIssuer, PinClaim: "hd"}} // configured before workload_pin_claim existed
+	if pin, _ := SharedPin(operatorList, GoogleIssuer, IssuerKindWorkload); pin != "email" {
+		t.Fatalf("a Google workload row pins email whatever the configured list says, got %q", pin)
+	}
 	if pin, _ := SharedPin(DefaultSharedIssuers, GoogleIssuer, IssuerKindPerson); pin != "hd" {
 		t.Fatalf("a Google person row still pins hd, got %q", pin)
 	}

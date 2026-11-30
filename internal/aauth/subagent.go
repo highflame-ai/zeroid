@@ -257,10 +257,7 @@ func (p *Provider) subagent(ctx context.Context, parent *agentClaims, body []byt
 	defer cancel()
 	again, err := p.creds.CredentialByJTI(bctx, parent.JTI)
 	if err != nil || again.IsRevoked {
-		if rErr := p.creds.RevokeCredential(bctx, issuedRow.ID, issuedRow.AccountID, issuedRow.ProjectID,
-			internalRevocation+"parent agent token not confirmed live after sub-agent issuance"); rErr != nil {
-			log.Error().Err(rErr).Str("jti", issuedRow.JTI).Msg("aauth: could not revoke a sub-agent token whose parent was not confirmed live")
-		}
+		_ = p.revokeInternal(bctx, issuedRow, "parent agent token not confirmed live after sub-agent issuance")
 		if err != nil {
 			return "", 0, fmt.Errorf("re-checking the parent's agent token: %w", err)
 		}
