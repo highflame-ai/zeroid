@@ -103,6 +103,7 @@ OAuth/OIDC authenticates a human to a service. **ZeroID implements true delegate
 - **Continuous Access Evaluation (CAE)** — Revoke credentials in real time when risk signals fire via the OpenID Shared Signals Framework (SSF). Revoke the orchestrator's credential and the entire downstream chain is invalidated immediately—no waiting for token expiry.
 - **Attestation Framework** — Pluggable verifiers behind a fail-closed contract: software, platform, and hardware attestation elevate trust levels before credentials are issued. Ships with an OIDC verifier (GitHub Actions, GCP Workload Identity, Kubernetes projected SA tokens, etc.) plus per-tenant `AttestationPolicy` for issuer allowlisting and claim binding. Full reference: [`docs/attestation.md`](docs/attestation.md).
 - **Trusted issuers** — agents registered in a customer IdP reach ZeroID with the IdP's own tokens: an ID-JAG redeemed with `jwt-bearer`, or the person's OpenID Connect ID token exchanged by the agent it was issued to (RFC 8693, `private_key_jwt` only, positively an ID token). Issuers are per-account rows (`federation.issuer_store: db`) of kind `person` or `workload`, read live on every grant, with credential bindings that map the agent to its own identity, the tenant derived rather than requested, adopted agents only, and a hook (`Server.SetFederatedPersonResolver`) that maps the IdP person to the deployer's user. Standalone deployments keep the static `external_issuers` list. Full reference: [`docs/external-issuers.md`](docs/external-issuers.md); a mock IdP for local runs is [`cmd/zeroid-mockidp`](cmd/zeroid-mockidp/README.md).
+- **AAuth Agent Provider** — [AAuth](https://aauth.dev) (`draft-hardt-oauth-aauth-protocol-11`), off by default. A workload trades its platform identity token (Kubernetes service account, AWS STS, Google Cloud, SPIFFE) at `POST /ap/token` for an AAuth agent token bound to a key it holds, with no API key or client secret anywhere. Requests are signed with RFC 9421 HTTP Message Signatures; sub-agents (`/ap/subagent`) and two-key refresh (`/ap/refresh`) are supported, and the bridge grant exchanges an agent token for a DPoP-bound OAuth token for one resource, for MCP servers and other OAuth-only resources. Agent tokens carry the agent's person server (`ps`) and are revoked there when ZeroID revokes them. Interop-tested against aauth-go. Full reference: [`docs/aauth/agent-provider.md`](docs/aauth/agent-provider.md); walkthrough: [`examples/aauth`](examples/aauth/README.md).
 - **WIMSE Proof Tokens** — Single-use, nonce-bound tokens for service-to-service verification and replay protection.
 
 ---
@@ -121,8 +122,9 @@ ZeroID covers every agentic deployment pattern — from a single autonomous agen
 | **Service-to-service (no user context)** | `client_credentials` | No | Agent authenticates as itself with no user association. Used for background jobs, scheduled tasks, and internal services where no human delegation chain exists. |
 | **Long-running / async agent** | `refresh_token` | No | Agent refreshes its access token without re-authenticating. Used for agents executing multi-day workflows where the original access token would otherwise expire. |
 | **Out-of-band user approval** | `urn:openid:params:grant-type:ciba` (OpenID CIBA Core 1.0) | Yes, asynchronous | Agent calls `/oauth2/bc-authorize` with `login_hint` + `binding_message`. The deployer's `BackchannelNotifier` prompts the user out-of-band (email, Slack, mobile push). User approves or denies. Agent retrieves the token via poll, ping callback, or push delivery. Token `sub` = approving user; `backchannel_client_id` identifies the initiating agent. |
+| **Workload with no stored secret (AAuth)** | `POST /ap/token`, then the `urn:highflame:params:oauth:grant-type:aauth-agent-token` bridge for OAuth resources | No | The workload presents its platform identity token in a request signed with its own key and gets an AAuth agent token bound to that key. AAuth resources verify it against ZeroID's published keys; OAuth-only resources get a DPoP-bound token through the bridge. See [`docs/aauth/agent-provider.md`](docs/aauth/agent-provider.md). |
 
-**Revocation works across all flows.** A single `revoke` call on any token in a chain invalidates it and everything downstream, in real time.
+**Revocation works across all flows.** A single `revoke` call on any token in a chain invalidates it and everything downstream, in real time. (An AAuth agent token is revoked by its credential through the admin API, not at the RFC 7009 endpoint; see [`docs/aauth/agent-provider.md`](docs/aauth/agent-provider.md).)
 
 ### Token profiles
 
@@ -929,6 +931,8 @@ graph TD
 | POST | `/oauth2/register` | Dynamic client registration (RFC 7591). Requires initial access token with `client:register` scope. |
 | GET / PUT / DELETE | `/oauth2/register/{client_id}` | Client management (RFC 7592). Authenticated by `registration_access_token`. |
 | GET | `/oauth2/token/verify` | Forward-auth endpoint for reverse proxies (nginx `auth_request`, Caddy `forward_auth`) |
+| POST | `/ap/token`, `/ap/subagent`, `/ap/refresh` | AAuth Agent Provider: enrollment, sub-agents, two-key refresh. Signed requests (RFC 9421); only when `aauth.agent_provider.enabled` ([reference](docs/aauth/agent-provider.md)) |
+| GET | `/ap/jwks.json`, `/.well-known/aauth-agent.json` | AAuth Agent Provider signing keys and metadata |
 
 ### Admin (protect at network layer)
 
@@ -1003,6 +1007,7 @@ only when `Server.EnsureClient` is called with a marked context.
 | POST | `/credential-policies` | Create credential policy |
 | GET | `/credential-policies/{id}` | Get credential policy |
 | PATCH | `/credential-policies/{id}` | Update credential policy |
+| DELETE | `/credential-policies/{id}` | Delete credential policy. 409 while a service key holds it, while an identity of any status has it as its own policy (`credential_policy_id`; a delete would otherwise move the identity onto the tenant default policy), or while a trusted issuer's first-contact mapping names it (`first_contact_credential_policy_id`, see [docs/external-issuers.md](docs/external-issuers.md#first-contact)) |
 | POST | `/credentials/{id}/revoke` | Revoke credential |
 | POST | `/attestation/submit` | Submit attestation proof |
 | POST | `/attestation/verify` | Verify proof + promote trust + issue credential |
@@ -1056,6 +1061,8 @@ How the whole stack maps onto the CoSAI/OASIS **ODIS** draft (Layers 1–2, nati
 | OAuth 2.1 | RFC 6749 + BCP | Foundational auth framework |
 | JWT Profile for OAuth 2.0 | RFC 7523 | Agent JWT assertions (`jwt_bearer`) |
 | OAuth 2.0 Token Exchange | RFC 8693 | Agent-to-agent delegation, `act` claim |
+| AAuth | draft-hardt-oauth-aauth-protocol-11 | Agent Provider: agent tokens from platform identity, sub-agents, two-key refresh |
+| HTTP Message Signatures | RFC 9421 | AAuth request signing |
 | Token Introspection | RFC 7662 | Credential status verification |
 | Token Revocation | RFC 7009 | Credential revocation |
 | PKCE | RFC 7636 | Authorization code flow |

@@ -51,7 +51,13 @@ func (a *API) registerIdentityOAuthClientRoutes(api huma.API) {
 
 // identityInTenant resolves id in the caller's tenant, as a 404 when it is not
 // there, so a caller cannot tell another tenant's identity from a missing one.
+//
+// A calling identity may not use these routes: they list and delete any
+// identity's OAuth clients.
 func (a *API) identityInTenant(ctx context.Context, id string) (*domain.Identity, error) {
+	if err := refuseCallerIdentity(ctx); err != nil {
+		return nil, err
+	}
 	tenant, err := internalMiddleware.GetTenant(ctx)
 	if err != nil {
 		return nil, huma.Error401Unauthorized("missing tenant context")

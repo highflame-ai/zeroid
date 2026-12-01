@@ -513,10 +513,14 @@ type Identity struct {
 	// registered by another identity (ParentIdentityID set), where empty means
 	// it holds no scope (ScopeCeilingRestricts). See docs/scope-ceilings.md and
 	// docs/identity-tree.md.
-	OwnerUserID        string   `bun:"owner_user_id,type:varchar(255)" json:"owner_user_id"`
-	CredentialPolicyID string   `bun:"credential_policy_id,type:uuid,nullzero" json:"credential_policy_id,omitempty"`
-	AllowedScopes      []string `bun:"allowed_scopes,array"            json:"allowed_scopes"` // The identity's absolute scope ceiling; see above.
-	PublicKeyPEM       string   `bun:"public_key_pem,type:text"        json:"public_key_pem,omitempty"`
+	OwnerUserID        string `bun:"owner_user_id,type:varchar(255)" json:"owner_user_id"`
+	CredentialPolicyID string `bun:"credential_policy_id,type:uuid,nullzero" json:"credential_policy_id,omitempty"`
+	// AAuthPersonServer is this agent's AAuth person server: the ps claim of
+	// its agent tokens and where ZeroID revokes them. It wins over its
+	// credential policy's; empty means the policy's.
+	AAuthPersonServer string   `bun:"aauth_person_server,type:text,nullzero" json:"aauth_person_server,omitempty"`
+	AllowedScopes     []string `bun:"allowed_scopes,array"            json:"allowed_scopes"` // The identity's absolute scope ceiling; see above.
+	PublicKeyPEM      string   `bun:"public_key_pem,type:text"        json:"public_key_pem,omitempty"`
 	// PublicKeyChannelTrusted records that PublicKeyPEM was last written by a
 	// caller marked with WithTrustedApprovalChannelWrite. ciba:approve is
 	// issued on the jwt-bearer grant only when it is set.

@@ -30,6 +30,7 @@ type CreatePolicyInput struct {
 		SourceKey             string     `json:"source_key,omitempty" doc:"Stable dedup identity within the source; when set, create is idempotent by (source, source_key)"`
 		ExpiresAt             *time.Time `json:"expires_at,omitempty" doc:"RFC3339 timestamp after which the policy is no longer valid"`
 		UserGrantScopes       []string   `json:"user_grant_scopes,omitempty" doc:"Caps what this identity may hold for a person (tokens acting for a user). allowed_scopes keeps capping its own authority. Omit for no extra cap: the person's own grant bounds the chain."`
+		AAuthPersonServer     string     `json:"aauth_person_server,omitempty" doc:"AAuth person server of the agents this policy governs: the ps claim of their agent tokens, and where ZeroID revokes those tokens. An https URL with host only; omit for none."`
 		RequiredPrincipalType string     `json:"required_principal_type,omitempty" enum:"user" doc:"Require that the token's chain is rooted in a person. user: tokens for this identity must be acting for a signed-in person, which also stops the identity minting its own workload tokens. Omit for any principal."`
 		JWTTyp                string     `json:"jwt_typ,omitempty" enum:"at+jwt,JWT" doc:"Access token JOSE typ header, under either token profile. at+jwt (the default) types the token per RFC 9068; JWT keeps it a conformant JWT-SVID for SPIFFE-strict consumers. The two specs disagree, so a token can satisfy only one."`
 	}
@@ -67,6 +68,7 @@ type UpdatePolicyInput struct {
 		ExpiresAt *string `json:"expires_at,omitempty" doc:"RFC3339 expiry, or empty string to clear"`
 		// JWTTyp: omit to leave unchanged, "" to reset to the profile default.
 		UserGrantScopes       []string `json:"user_grant_scopes,omitempty" doc:"Caps what this identity may hold for a person; an empty list clears the cap"`
+		AAuthPersonServer     *string  `json:"aauth_person_server,omitempty" doc:"AAuth person server (https, host only), or empty string to clear"`
 		RequiredPrincipalType *string  `json:"required_principal_type,omitempty" doc:"user to require a person-rooted chain, or empty string to allow any principal"`
 		JWTTyp                *string  `json:"jwt_typ,omitempty" doc:"Access token typ header: at+jwt or JWT, or empty string to reset to the default (at+jwt)"`
 	}
@@ -141,6 +143,7 @@ func (a *API) createPolicyOp(ctx context.Context, input *CreatePolicyInput) (*Po
 		JWTTyp:                input.Body.JWTTyp,
 		RequiredPrincipalType: input.Body.RequiredPrincipalType,
 		UserGrantScopes:       input.Body.UserGrantScopes,
+		AAuthPersonServer:     input.Body.AAuthPersonServer,
 	})
 	if err != nil {
 		if herr := approvalChannelWriteError(err); herr != nil {
@@ -214,6 +217,7 @@ func (a *API) updatePolicyOp(ctx context.Context, input *UpdatePolicyInput) (*Po
 		JWTTyp:                input.Body.JWTTyp,
 		RequiredPrincipalType: input.Body.RequiredPrincipalType,
 		UserGrantScopes:       input.Body.UserGrantScopes,
+		AAuthPersonServer:     input.Body.AAuthPersonServer,
 	})
 	if err != nil {
 		if herr := approvalChannelWriteError(err); herr != nil {
@@ -240,10 +244,11 @@ func (a *API) deletePolicyOp(ctx context.Context, input *PolicyIDInput) (*struct
 
 	if err := a.credentialPolicySvc.DeletePolicy(ctx, input.ID, tenant.AccountID, tenant.ProjectID); err != nil {
 		if errors.Is(err, service.ErrPolicyInUse) {
-			// Safe to surface: the delete dialog already tells the operator
-			// the policy is still attached to keys. Tenant-scoped query means
-			// no cross-tenant information leaks.
-			return nil, huma.Error409Conflict("credential policy is still in use by one or more service keys")
+			// Safe to surface: the detail names only the kind of reference
+			// (keys, a first-contact mapping, identities), never a count or
+			// an id. Tenant-scoped queries mean no cross-tenant information
+			// leaks.
+			return nil, huma.Error409Conflict(policyInUseDetail(err))
 		}
 		if errors.Is(err, service.ErrPolicyNotFound) {
 			return nil, huma.Error404NotFound("credential policy not found")
@@ -253,4 +258,18 @@ func (a *API) deletePolicyOp(ctx context.Context, input *PolicyIDInput) (*struct
 	}
 
 	return nil, nil
+}
+
+// policyInUseDetail is the 409 detail of a refused policy delete: what still
+// references the policy.
+func policyInUseDetail(err error) string {
+	if errors.Is(err, service.ErrPolicyInUseByFirstContact) {
+		return "credential policy is still in use by the first-contact mapping of one or more trusted issuers " +
+			"(first_contact_credential_policy_id); clear it on those issuers first"
+	}
+	if errors.Is(err, service.ErrPolicyInUseByIdentity) {
+		return "credential policy is still in use by one or more identities (credential_policy_id); " +
+			"assign them another policy first"
+	}
+	return "credential policy is still in use by one or more service keys"
 }

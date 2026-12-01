@@ -1074,6 +1074,11 @@ type UpdateIdentityRequest struct {
 	//   pointer to ""          → clear to NULL (remove expiry, extend forever)
 	//   pointer to RFC3339 str → set new expiry
 	ExpiresAt *string
+	// AAuthPersonServer sets the agent's own AAuth person server, which wins
+	// over its credential policy's: nil leaves it unchanged, "" clears it.
+	// Only the deployer may set it: it names who governs the agent and where
+	// ZeroID sends its revocations, so a calling identity is refused.
+	AAuthPersonServer *string
 	// trustEarnedByProof marks TrustLevel as earned by a verified
 	// attestation rather than chosen by the caller, so a request
 	// authenticated as an identity is not held to that identity's level. A
@@ -1286,6 +1291,17 @@ func (s *IdentityService) UpdateIdentity(ctx context.Context, id, accountID, pro
 			return nil, fmt.Errorf("%w: invalid ial: %q (allowed: ial1, ial2, ial3, or empty)", ErrInvalidIdentityField, *req.IAL)
 		}
 		identity.IAL = *req.IAL
+	}
+	if req.AAuthPersonServer != nil {
+		if _, ok := CallerIdentityFromContext(ctx); ok {
+			return nil, fmt.Errorf("%w: aauth_person_server is set by the deployer, not by a calling identity", ErrParentIdentityRefused)
+		}
+		if v := *req.AAuthPersonServer; v != "" {
+			if _, err := domain.ValidateServerIdentifier(v); err != nil {
+				return nil, fmt.Errorf("%w: aauth_person_server must be an AAuth server identifier (https, host only, lower case): %v", ErrInvalidIdentityField, err)
+			}
+		}
+		identity.AAuthPersonServer = *req.AAuthPersonServer
 	}
 	if req.ExpiresAt != nil {
 		t, cleared, err := parseExpiresAtPatch(*req.ExpiresAt)

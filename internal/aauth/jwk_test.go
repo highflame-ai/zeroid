@@ -1,0 +1,85 @@
+package aauth
+
+import (
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+)
+
+// TestJWKRefusals pins which keys an AAuth request may carry: the alg must be
+// one the profile supports (unsupported_algorithm otherwise), and the key
+// must be a well-formed key of the type that alg needs (invalid_key
+// otherwise). Whatever parses the key, these answers must not loosen.
+func TestJWKRefusals(t *testing.T) {
+	b64 := base64.RawURLEncoding.EncodeToString
+	edPub, edPriv, _ := ed25519.GenerateKey(rand.Reader)
+	x := b64(edPub)
+	ec, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	ecRaw, _ := ec.PublicKey.Bytes() // 0x04 || X || Y
+	ecX, ecY := b64(ecRaw[1:33]), b64(ecRaw[33:])
+	offCurveY := b64(append(append([]byte{}, ecRaw[33:64]...), ecRaw[64]^1))
+
+	const ok, unsupported, invalid = "ok", "unsupported", "invalid"
+	cases := []struct {
+		name, jwk, want string
+	}{
+		{"Ed25519", `{"kty":"OKP","crv":"Ed25519","x":"` + x + `","alg":"Ed25519"}`, ok},
+		{"ES256", `{"kty":"EC","crv":"P-256","x":"` + ecX + `","y":"` + ecY + `","alg":"ES256"}`, ok},
+		{"no alg", `{"kty":"OKP","crv":"Ed25519","x":"` + x + `"}`, unsupported},
+		{"polymorphic EdDSA", `{"kty":"OKP","crv":"Ed25519","x":"` + x + `","alg":"EdDSA"}`, unsupported},
+		{"none", `{"kty":"OKP","crv":"Ed25519","x":"` + x + `","alg":"none"}`, unsupported},
+		{"RSA", `{"kty":"RSA","n":"sXch","e":"AQAB","alg":"RS256"}`, unsupported},
+		{"HMAC", `{"kty":"oct","k":"c2VjcmV0","alg":"HS256"}`, unsupported},
+		{"padded x", `{"kty":"OKP","crv":"Ed25519","x":"` + x + `=","alg":"Ed25519"}`, invalid},
+		{"short x", `{"kty":"OKP","crv":"Ed25519","x":"` + x[:20] + `","alg":"Ed25519"}`, invalid},
+		{"OKP with y", `{"kty":"OKP","crv":"Ed25519","x":"` + x + `","y":"` + ecY + `","alg":"Ed25519"}`, invalid},
+		{"X25519 as Ed25519", `{"kty":"OKP","crv":"X25519","x":"` + x + `","alg":"Ed25519"}`, invalid},
+		{"EC key named Ed25519", `{"kty":"EC","crv":"P-256","x":"` + ecX + `","y":"` + ecY + `","alg":"Ed25519"}`, invalid},
+		{"OKP key named ES256", `{"kty":"OKP","crv":"Ed25519","x":"` + x + `","alg":"ES256"}`, invalid},
+		{"P-384 named ES256", `{"kty":"EC","crv":"P-384","x":"` + ecX + `","y":"` + ecY + `","alg":"ES256"}`, invalid},
+		{"off curve", `{"kty":"EC","crv":"P-256","x":"` + ecX + `","y":"` + offCurveY + `","alg":"ES256"}`, invalid},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var k JWK
+			if err := json.Unmarshal([]byte(tc.jwk), &k); err != nil {
+				if tc.want == ok {
+					t.Fatalf("parse: %v", err)
+				}
+				return // refused while parsing: never usable
+			}
+			_, err := k.PublicKey()
+			got := ok
+			switch {
+			case errors.Is(err, errUnsupportedAlg):
+				got = unsupported
+			case err != nil:
+				got = invalid
+			}
+			if got != tc.want {
+				t.Fatalf("got %s (%v), want %s", got, err, tc.want)
+			}
+		})
+	}
+
+	// A key carried in a request keeps only its public members: a private
+	// part or an unknown member never reaches a token's cnf or a JWKS.
+	in := `{"kty":"OKP","crv":"Ed25519","x":"` + x + `","d":"` + b64(edPriv.Seed()) + `","alg":"Ed25519","x-extra":"1"}`
+	var k JWK
+	if err := json.Unmarshal([]byte(in), &k); err != nil {
+		t.Fatal(err)
+	}
+	out, err := json.Marshal(k.PublicJWK())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := string(out); strings.Contains(s, `"d"`) || strings.Contains(s, "x-extra") || !strings.Contains(s, x) {
+		t.Fatalf("cnf form carries more than the public key: %s", s)
+	}
+}

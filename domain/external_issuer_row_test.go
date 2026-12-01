@@ -456,3 +456,174 @@ func TestExternalIssuerValidate_FirstContact(t *testing.T) {
 		})
 	}
 }
+
+// first_contact_credential_policy_id is the credential policy an adopt row
+// assigns to the agents it adopts. Only an adopt row may name one; whether it
+// exists in the row's project is the caller's check, against the database.
+func TestExternalIssuerValidate_FirstContactPolicy(t *testing.T) {
+	const policy = "11111111-2222-4333-8444-555555555555"
+	cases := []struct {
+		name           string
+		mode           FirstContactMode
+		project, owner string
+		policy         string
+		code           string
+	}{
+		{"adopt with a policy", FirstContactAdopt, "proj-1", "user-1", policy, ""},
+		{"adopt without one", FirstContactAdopt, "proj-1", "user-1", "", ""},
+		{"surrounding space is trimmed", FirstContactAdopt, "proj-1", "user-1", "  " + policy + " ", ""},
+		{"discover with a policy", FirstContactDiscover, "proj-1", "", policy, "first_contact_policy_invalid"},
+		{"off with a policy", FirstContactOff, "proj-1", "user-1", policy, "first_contact_policy_invalid"},
+		{"off by default with a policy", "", "", "", policy, "first_contact_policy_invalid"},
+		{"an over-long policy", FirstContactAdopt, "proj-1", "user-1", strings.Repeat("p", 256), "first_contact_policy_invalid"},
+		{"adopt without an owner names the mapping first", FirstContactAdopt, "proj-1", "", policy, "first_contact_mapping_required"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := validRow()
+			e.FirstContact, e.FirstContactProjectID, e.FirstContactOwnerUserID = tc.mode, tc.project, tc.owner
+			e.FirstContactCredentialPolicyID = tc.policy
+			e.Normalize()
+			err := e.Validate(IssuerValidation{})
+			if tc.code == "" {
+				if err != nil {
+					t.Fatalf("want valid, got %v", err)
+				}
+				if e.FirstContactCredentialPolicyID != strings.TrimSpace(tc.policy) {
+					t.Fatalf("policy = %q, want it trimmed", e.FirstContactCredentialPolicyID)
+				}
+				return
+			}
+			if got := issuerCode(err); got != tc.code {
+				t.Fatalf("code = %q (%v), want %q", got, err, tc.code)
+			}
+		})
+	}
+}
+
+func TestGCPWorkloadIssuer(t *testing.T) {
+	gcpRow := func(emails ...string) *ExternalIssuer {
+		e := &ExternalIssuer{AccountID: "acct-1", Kind: IssuerKindWorkload, Audiences: []string{"https://zeroid.example.com"},
+			JWKSURI: "https://www.googleapis.com/oauth2/v3/certs"}
+		if len(emails) > 0 {
+			e.ClaimConstraints = map[string][]string{"email": emails}
+		}
+		return e
+	}
+	pin, ok := SharedPin(DefaultSharedIssuers, GoogleIssuer, IssuerKindWorkload)
+	if !ok || pin != "email" {
+		t.Fatalf("a Google workload row pins email, got %q %v", pin, ok)
+	}
+	operatorList := WithWorkloadPins([]SharedIssuer{{Issuer: GoogleIssuer, PinClaim: "hd"}}) // configured before workload_pin_claim existed
+	if pin, _ := SharedPin(operatorList, GoogleIssuer, IssuerKindWorkload); pin != "email" {
+		t.Fatalf("a list configured before workload_pin_claim still pins email for Google workload rows, got %q", pin)
+	}
+	if pin, _ := SharedPin(DefaultSharedIssuers, GoogleIssuer, IssuerKindPerson); pin != "hd" {
+		t.Fatalf("a Google person row still pins hd, got %q", pin)
+	}
+
+	t.Run("the preset fills the issuer, RS256 and an hour's token age", func(t *testing.T) {
+		e := gcpRow("agent@proj.iam.gserviceaccount.com")
+		if err := ApplyIssuerPreset(e, IssuerPresetGCP); err != nil {
+			t.Fatal(err)
+		}
+		e.Normalize()
+		if e.Issuer != GoogleIssuer || e.MaxTokenAgeSeconds != 3600 || len(e.Algorithms) != 1 || e.Algorithms[0] != "RS256" {
+			t.Fatalf("got issuer %q, age %d, algs %v", e.Issuer, e.MaxTokenAgeSeconds, e.Algorithms)
+		}
+		if err := e.Validate(IssuerValidation{PinClaim: "email"}); err != nil {
+			t.Fatalf("a GCP row pinning a service account: %v", err)
+		}
+	})
+	t.Run("the preset refuses a person row or another issuer", func(t *testing.T) {
+		person := gcpRow()
+		person.Kind = IssuerKindPerson
+		if ApplyIssuerPreset(person, IssuerPresetGCP) == nil {
+			t.Fatal("a person row took the gcp preset")
+		}
+		other := gcpRow()
+		other.Issuer = "https://elsewhere.example"
+		if ApplyIssuerPreset(other, IssuerPresetGCP) == nil {
+			t.Fatal("the gcp preset took another issuer")
+		}
+	})
+	t.Run("a Google workload row pins service accounts only", func(t *testing.T) {
+		for _, emails := range [][]string{nil, {"alice@example.com"}, {"agent@proj.iam.gserviceaccount.com", "bob@gmail.com"}} {
+			e := gcpRow(emails...)
+			e.Issuer = GoogleIssuer
+			e.MaxTokenAgeSeconds = 3600
+			e.Normalize()
+			if issuerCode(e.Validate(IssuerValidation{PinClaim: "email"})) != "invalid_claim_constraints" {
+				t.Fatalf("emails %v were accepted", emails)
+			}
+		}
+		for _, sa := range []string{"agent@proj.iam.gserviceaccount.com", "123-compute@developer.gserviceaccount.com", "proj@appspot.gserviceaccount.com"} {
+			e := gcpRow(sa)
+			e.Issuer = GoogleIssuer
+			e.Normalize()
+			if err := e.Validate(IssuerValidation{PinClaim: "email"}); err != nil {
+				t.Fatalf("%s: %v", sa, err)
+			}
+		}
+	})
+	t.Run("a workload pin must name a customer claim", func(t *testing.T) {
+		if ValidateSharedIssuers([]SharedIssuer{{Issuer: "https://x", PinClaim: "hd", WorkloadPinClaim: "aud"}}, false) == nil {
+			t.Fatal("workload_pin_claim aud was accepted")
+		}
+	})
+}
+
+func TestGoogleWorkloadTokenCheck(t *testing.T) {
+	const sa = "agent@proj.iam.gserviceaccount.com"
+	legacy := &ExternalIssuer{Kind: IssuerKindWorkload, Issuer: GoogleIssuer,
+		ClaimConstraints: map[string][]string{"hd": {"corp.com"}}} // written before email was the workload pin
+	pinned := &ExternalIssuer{Kind: IssuerKindWorkload, Issuer: GoogleIssuer,
+		ClaimConstraints: map[string][]string{"email": {sa}}}
+	person := map[string]any{"email": "alice@corp.com", "hd": "corp.com"}
+
+	if !legacy.RefusesGoogleWorkloadToken(person) {
+		t.Fatal("a legacy hd row took a person's token as a workload's")
+	}
+	if !legacy.RefusesGoogleWorkloadToken(map[string]any{"email": sa}) {
+		t.Fatal("a row that pins no service account took one")
+	}
+	if pinned.RefusesGoogleWorkloadToken(map[string]any{"email": sa}) {
+		t.Fatal("a pinned service account was refused")
+	}
+	for _, claims := range []map[string]any{person, {"email": "other@proj.iam.gserviceaccount.com"}, {}} {
+		if !pinned.RefusesGoogleWorkloadToken(claims) {
+			t.Fatalf("%v was taken", claims)
+		}
+	}
+	notGoogle := &ExternalIssuer{Kind: IssuerKindWorkload, Issuer: "https://oidc.eks.example"}
+	if notGoogle.RefusesGoogleWorkloadToken(person) {
+		t.Fatal("the check applies to Google's issuer only")
+	}
+	for _, bad := range []string{"Agent@proj.iam.gserviceaccount.com", "a@b@proj.iam.gserviceaccount.com"} {
+		e := &ExternalIssuer{AccountID: "acct-1", Kind: IssuerKindWorkload, Issuer: GoogleIssuer, Audiences: []string{"https://zeroid.example.com"},
+			JWKSURI: "https://www.googleapis.com/oauth2/v3/certs", ClaimConstraints: map[string][]string{"email": {bad}}}
+		e.Normalize()
+		if issuerCode(e.Validate(IssuerValidation{PinClaim: "email"})) != "invalid_claim_constraints" {
+			t.Fatalf("%q was accepted: Google issues service-account emails lower case, with one @", bad)
+		}
+	}
+	if ValidateSharedIssuers([]SharedIssuer{{Issuer: "https://x", PinClaim: "hd", WorkloadPinClaim: " email"}}, false) == nil {
+		t.Fatal("a padded workload_pin_claim was accepted")
+	}
+}
+
+// TestConstraintsMatchRequiresThePin: a row on a shared issuer that does not
+// constrain its pinning claim matches no token.
+func TestConstraintsMatchRequiresThePin(t *testing.T) {
+	legacy := &ExternalIssuer{ClaimConstraints: map[string][]string{"hd": {"corp.com"}}}
+	if legacy.ConstraintsMatch(map[string]any{"hd": "corp.com", "email": "alice@corp.com"}, "email") {
+		t.Fatal("a row that does not constrain its pin matched")
+	}
+	pinned := &ExternalIssuer{ClaimConstraints: map[string][]string{"email": {"agent@p.iam.gserviceaccount.com"}}}
+	if !pinned.ConstraintsMatch(map[string]any{"email": "agent@p.iam.gserviceaccount.com"}, "email") {
+		t.Fatal("a pinned row did not match its own value")
+	}
+	if !(&ExternalIssuer{}).ConstraintsMatch(map[string]any{}, "") {
+		t.Fatal("an unshared issuer's row with no constraints must match")
+	}
+}

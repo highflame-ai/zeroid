@@ -315,6 +315,14 @@ func personGrantOAuthError(err error, deniedCode string) error {
 	return err
 }
 
+// IsIssuanceRefusal reports whether an IssueCredential error refuses the
+// request for what it asks, as opposed to a server-side failure: the
+// refusals issuanceRefusal names, less an identity tree that could not be
+// read (ErrIdentityTreeUnavailable, which also carries ErrIdentityNotUsable).
+func IsIssuanceRefusal(err error) bool {
+	return !errors.Is(err, ErrIdentityTreeUnavailable) && issuanceRefusal(err)
+}
+
 // issuanceRefusal reports whether err is an issuance refusal that the token
 // handler answers with a 4xx: a credential policy violation, a scope outside
 // the identity's allowed_scopes, a refusal by the stricter scope rules in

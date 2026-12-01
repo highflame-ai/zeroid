@@ -52,7 +52,8 @@ const (
 	// A subject that already has a binding is left as it is.
 	FirstContactDiscover FirstContactMode = "discover"
 	// FirstContactAdopt registers an active identity under the row's mapping
-	// (project and owner), with an enabled binding, and serves the request.
+	// (project, owner and, when the row names one, credential policy), with
+	// an enabled binding, and serves the request.
 	// An agent that already has a discovered identity in the mapped project,
 	// bound under the row but not enabled, is adopted under the same mapping
 	// instead (standing adoption). Setting it on a row is the adoption
@@ -102,22 +103,29 @@ type ExternalIssuer struct {
 	Source              IssuerSource `bun:"source,notnull"                            json:"source"`
 	SourceRef           string       `bun:"source_ref,notnull"                        json:"source_ref"`
 	Enabled             bool         `bun:"enabled,notnull"                           json:"enabled"`
+	// HeldSince is when the row was first enabled, which is when it took its
+	// issuer (or a shared issuer's pinned values) from every other account.
+	// It keeps them while disabled, so disabling a row never hands its issuer
+	// to another account; a row never enabled holds nothing. Nil until then.
+	HeldSince *time.Time `bun:"held_since"                                json:"-"`
 	// FirstContact and its mapping: the project an agent first seen through
-	// this row is registered into, and, for adopt, its owner. A disabled row
-	// registers nothing, whatever the mode. FirstContactUpdatedBy and
-	// FirstContactUpdatedAt say who last changed any of the three, and when:
-	// the person accountable for what the row's standing adoption does
-	// (empty and nil until then).
-	FirstContact            FirstContactMode `bun:"first_contact,notnull"               json:"first_contact"`
-	FirstContactProjectID   string           `bun:"first_contact_project_id,notnull"    json:"first_contact_project_id"`
-	FirstContactOwnerUserID string           `bun:"first_contact_owner_user_id,notnull" json:"first_contact_owner_user_id"`
-	FirstContactUpdatedBy   string           `bun:"first_contact_updated_by,notnull"    json:"first_contact_updated_by"`
-	FirstContactUpdatedAt   *time.Time       `bun:"first_contact_updated_at"            json:"first_contact_updated_at,omitempty"`
-	CreatedBy               string           `bun:"created_by,notnull"                        json:"created_by"`
-	UpdatedBy               string           `bun:"updated_by,notnull"                        json:"updated_by"`
-	CreatedAt               time.Time        `bun:"created_at,notnull,default:current_timestamp" json:"created_at"`
-	UpdatedAt               time.Time        `bun:"updated_at,notnull,default:current_timestamp" json:"updated_at"`
-	DeletedAt               *time.Time       `bun:"deleted_at"                                json:"-"`
+	// this row is registered into and, for adopt, its owner and the
+	// credential policy it is assigned (empty: none, so the project's default
+	// policy governs it). A disabled row registers nothing, whatever the
+	// mode. FirstContactUpdatedBy and FirstContactUpdatedAt say who last
+	// changed any of the four, and when: the person accountable for what the
+	// row's standing adoption does (empty and nil until then).
+	FirstContact                   FirstContactMode `bun:"first_contact,notnull"                      json:"first_contact"`
+	FirstContactProjectID          string           `bun:"first_contact_project_id,notnull"           json:"first_contact_project_id"`
+	FirstContactOwnerUserID        string           `bun:"first_contact_owner_user_id,notnull"        json:"first_contact_owner_user_id"`
+	FirstContactCredentialPolicyID string           `bun:"first_contact_credential_policy_id,notnull" json:"first_contact_credential_policy_id"`
+	FirstContactUpdatedBy          string           `bun:"first_contact_updated_by,notnull"           json:"first_contact_updated_by"`
+	FirstContactUpdatedAt          *time.Time       `bun:"first_contact_updated_at"                   json:"first_contact_updated_at,omitempty"`
+	CreatedBy                      string           `bun:"created_by,notnull"                        json:"created_by"`
+	UpdatedBy                      string           `bun:"updated_by,notnull"                        json:"updated_by"`
+	CreatedAt                      time.Time        `bun:"created_at,notnull,default:current_timestamp" json:"created_at"`
+	UpdatedAt                      time.Time        `bun:"updated_at,notnull,default:current_timestamp" json:"updated_at"`
+	DeletedAt                      *time.Time       `bun:"deleted_at"                                json:"-"`
 }
 
 // IssuerBinding maps a credential's runtime subject key, under one issuer
@@ -254,12 +262,15 @@ func (e *ExternalIssuer) Normalize() {
 	}
 	e.FirstContactProjectID = strings.TrimSpace(e.FirstContactProjectID)
 	e.FirstContactOwnerUserID = strings.TrimSpace(e.FirstContactOwnerUserID)
+	e.FirstContactCredentialPolicyID = strings.TrimSpace(e.FirstContactCredentialPolicyID)
 }
 
 // ValidateFirstContact checks the first-contact mode and its mapping. Validate
 // calls it; an update that changes nothing else calls it alone. The project
 // is checked for shape only: ZeroID does not know which projects exist, so the
-// caller checks that.
+// caller checks that. So is the credential policy: whether it exists, and can
+// be assigned, in the row's account and project is read from the database by
+// the caller.
 func (e *ExternalIssuer) ValidateFirstContact() error {
 	if !e.FirstContact.Valid() {
 		return issuerInvalid("invalid_first_contact", "first_contact must be off, discover or adopt")
@@ -286,6 +297,15 @@ func (e *ExternalIssuer) ValidateFirstContact() error {
 		if e.FirstContactProjectID == "" || e.FirstContactOwnerUserID == "" {
 			return issuerInvalid("first_contact_mapping_required",
 				"first_contact adopt needs first_contact_project_id and first_contact_owner_user_id: the agents it registers are adopted into that project, owned by that user")
+		}
+	}
+	if p := e.FirstContactCredentialPolicyID; p != "" {
+		if e.FirstContact != FirstContactAdopt {
+			return issuerInvalid("first_contact_policy_invalid",
+				"first_contact_credential_policy_id applies to first_contact adopt only: it is the credential policy the agents the row adopts are assigned")
+		}
+		if len(p) > 255 {
+			return issuerInvalid("first_contact_policy_invalid", "first_contact_credential_policy_id is at most 255 bytes")
 		}
 	}
 	return nil
@@ -390,6 +410,16 @@ func (e *ExternalIssuer) Validate(v IssuerValidation) error {
 			return issuerInvalid("invalid_claim_constraints", "claim_constraints.%s must list at least one non-empty value", claim)
 		}
 	}
+	// Google ID tokens are people's as well as service accounts'. A workload
+	// row on Google trusts service accounts only: a person's token is never
+	// a workload's.
+	if e.IsGoogleWorkload() {
+		emails := e.ClaimConstraints["email"]
+		if len(emails) == 0 || slices.ContainsFunc(emails, func(m string) bool { return !isGoogleServiceAccount(m) }) {
+			return issuerInvalid("invalid_claim_constraints",
+				"a Google workload issuer pins claim_constraints.email to the customer's service accounts (name@project.iam.gserviceaccount.com)")
+		}
+	}
 	if v.PinClaim != "" && len(e.ClaimConstraints[v.PinClaim]) == 0 {
 		return &IssuerValidationError{Code: "shared_issuer_requires_constraints",
 			Message: fmt.Sprintf("issuer %q is shared by many customers; pin it to yours with claim_constraints.%s", e.Issuer, v.PinClaim)}
@@ -436,8 +466,14 @@ func (e *ExternalIssuer) UniquenessKey(pin string) string {
 // claim is present and equals one of the listed values (or, for an array
 // claim, contains one). The pinning claim pin, when set, must be a single
 // string: an array naming several customers' values would match each of
-// their rows.
+// their rows. A row on a shared issuer that does not constrain its pinning
+// claim matches nothing: it names no customer. Validate refuses such a row;
+// this covers one written before its pin was what it is now (a Google
+// workload row pinned on hd, written before workload rows pinned email).
 func (e *ExternalIssuer) ConstraintsMatch(claims map[string]any, pin string) bool {
+	if pin != "" && len(e.ClaimConstraints[pin]) == 0 {
+		return false
+	}
 	for claim, allowed := range e.ClaimConstraints {
 		if claim == pin {
 			if s, ok := claims[claim].(string); !ok || !slices.Contains(allowed, s) {
@@ -546,24 +582,71 @@ func CanonicalIssuer(iss string) string {
 type SharedIssuer struct {
 	Issuer   string `koanf:"issuer"    json:"issuer"`
 	PinClaim string `koanf:"pin_claim" json:"pin_claim"`
+	// WorkloadPinClaim, when set, is the pinning claim for workload rows on
+	// the issuer instead of PinClaim: Google's person tokens name the
+	// customer in hd, which its service-account ID tokens do not carry.
+	WorkloadPinClaim string `koanf:"workload_pin_claim" json:"workload_pin_claim,omitempty"`
 }
 
 // DefaultSharedIssuers is the platform's shared-issuer list when the
 // deployment configures none.
 var DefaultSharedIssuers = []SharedIssuer{
-	{Issuer: "https://accounts.google.com", PinClaim: "hd"},
+	// A service account's email (name@project.iam.gserviceaccount.com) is
+	// Google-signed and globally unique, so a workload row pins the
+	// customer's own service accounts.
+	{Issuer: GoogleIssuer, PinClaim: "hd", WorkloadPinClaim: "email"},
 	{Issuer: "https://token.actions.githubusercontent.com", PinClaim: "repository_owner_id"},
 }
 
-// SharedPin returns iss's pinning claim when iss is on list.
-func SharedPin(list []SharedIssuer, iss string) (string, bool) {
+// SharedPin returns iss's pinning claim for a row of kind when iss is on
+// list.
+func SharedPin(list []SharedIssuer, iss string, kind IssuerKind) (string, bool) {
 	canon := CanonicalIssuer(iss)
 	for _, sh := range list {
 		if CanonicalIssuer(sh.Issuer) == canon {
+			if kind == IssuerKindWorkload && sh.WorkloadPinClaim != "" {
+				return sh.WorkloadPinClaim, true
+			}
 			return sh.PinClaim, true
 		}
 	}
 	return "", false
+}
+
+// GoogleIssuer is the issuer of Google ID tokens, people's and service
+// accounts' alike.
+const GoogleIssuer = "https://accounts.google.com"
+
+// googleServiceAccountDomain ends the email of every Google service account:
+// name@project.iam.gserviceaccount.com, and the default ones under
+// developer. and appspot.gserviceaccount.com.
+const googleServiceAccountDomain = ".gserviceaccount.com"
+
+// isGoogleServiceAccount reports whether email names a Google service
+// account, not a person, spelled as Google issues it: one @, lower case.
+func isGoogleServiceAccount(email string) bool {
+	at := strings.LastIndexByte(email, '@')
+	return at > 0 && strings.Count(email, "@") == 1 && email == strings.ToLower(email) &&
+		strings.HasSuffix(email[at:], googleServiceAccountDomain)
+}
+
+// IsGoogleWorkload reports whether e is a workload row on Google's issuer,
+// where every token must be one of the service accounts e pins.
+func (e *ExternalIssuer) IsGoogleWorkload() bool {
+	return e.Kind == IssuerKindWorkload && CanonicalIssuer(e.Issuer) == CanonicalIssuer(GoogleIssuer)
+}
+
+// RefusesGoogleWorkloadToken reports whether claims, verified under the
+// Google workload row e, are not a service account's that e pins. Checked
+// when a token is verified as well as when the row is written: a row written
+// before workload rows on Google pinned email (on hd, say) would otherwise
+// take a person's Google ID token as a workload's.
+func (e *ExternalIssuer) RefusesGoogleWorkloadToken(claims map[string]any) bool {
+	if !e.IsGoogleWorkload() {
+		return false
+	}
+	email, _ := claims["email"].(string)
+	return !isGoogleServiceAccount(email) || !slices.Contains(e.ClaimConstraints["email"], email)
 }
 
 // ValidateSharedIssuers checks a configured shared-issuer list. allowHTTP
@@ -576,6 +659,9 @@ func ValidateSharedIssuers(list []SharedIssuer, allowHTTP bool) error {
 		}
 		if sh.PinClaim == "" || slices.Contains(unpinnableClaims, sh.PinClaim) {
 			return fmt.Errorf("shared_issuers[%d].pin_claim must name a claim that identifies the customer (not iss, aud, exp, iat, nbf or jti)", i)
+		}
+		if strings.TrimSpace(sh.WorkloadPinClaim) != sh.WorkloadPinClaim || slices.Contains(unpinnableClaims, sh.WorkloadPinClaim) {
+			return fmt.Errorf("shared_issuers[%d].workload_pin_claim must name a claim that identifies the customer (not iss, aud, exp, iat, nbf or jti)", i)
 		}
 	}
 	return nil
@@ -591,6 +677,32 @@ func compactStrings(in []string) []string {
 		s = strings.TrimSpace(s)
 		if s != "" && !slices.Contains(out, s) {
 			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// Holds reports whether e holds its issuer against other accounts: it is
+// enabled, or has been.
+func (e *ExternalIssuer) Holds() bool { return e.Enabled || e.HeldSince != nil }
+
+// MarkHeld records that e takes its issuer now, when it is enabled and has
+// not held it before.
+func (e *ExternalIssuer) MarkHeld(now time.Time) {
+	if e.Enabled && e.HeldSince == nil {
+		e.HeldSince = &now
+	}
+}
+
+// WithWorkloadPins returns list with the workload pin filled in where a list
+// leaves it out and the issuer needs one: email for Google, whose
+// service-account tokens carry no hd. A list configured before
+// workload_pin_claim existed keeps working.
+func WithWorkloadPins(list []SharedIssuer) []SharedIssuer {
+	out := slices.Clone(list)
+	for i := range out {
+		if out[i].WorkloadPinClaim == "" && CanonicalIssuer(out[i].Issuer) == CanonicalIssuer(GoogleIssuer) {
+			out[i].WorkloadPinClaim = "email"
 		}
 	}
 	return out

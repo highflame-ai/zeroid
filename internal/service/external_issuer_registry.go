@@ -195,7 +195,7 @@ func (r *ExternalIssuerRegistry) resolveKind(ctx context.Context, iss string, cl
 	if len(enabled) == 0 {
 		return nil, errIssuerDisabled
 	}
-	pin, _ := domain.SharedPin(r.shared, iss)
+	pin, _ := domain.SharedPin(r.shared, iss, kind)
 	for _, row := range enabled {
 		if row.ConstraintsMatch(claims, pin) {
 			matched = append(matched, row)
@@ -219,7 +219,7 @@ func (r *ExternalIssuerRegistry) EntryForRow(row *domain.ExternalIssuer) (*Exter
 	if r == nil || r.rows == nil {
 		return nil, fmt.Errorf("%w: issuer rows are not configured", errIssuerLookupFailed)
 	}
-	pin, _ := domain.SharedPin(r.shared, row.Issuer)
+	pin, _ := domain.SharedPin(r.shared, row.Issuer, row.Kind)
 	client, err := r.cache.get(row)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errIssuerLookupFailed, err)

@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/lestrrat-go/jwx/v4/jwk"
 
@@ -19,8 +20,10 @@ import (
 
 func TestUniquenessConflict(t *testing.T) {
 	row := func(id, acct string, kind domain.IssuerKind, key string) *domain.ExternalIssuer {
-		return &domain.ExternalIssuer{ID: id, AccountID: acct, Kind: kind, ConstraintsKey: key}
+		return &domain.ExternalIssuer{ID: id, AccountID: acct, Kind: kind, ConstraintsKey: key, Enabled: true}
 	}
+	disabled := func(r *domain.ExternalIssuer) *domain.ExternalIssuer { r.Enabled = false; return r }
+	held := func(r *domain.ExternalIssuer) *domain.ExternalIssuer { now := time.Now(); r.HeldSince = &now; return r }
 	cases := []struct {
 		name     string
 		existing []*domain.ExternalIssuer
@@ -41,6 +44,12 @@ func TestUniquenessConflict(t *testing.T) {
 			cand: row("", "b", domain.IssuerKindPerson, "k2"), shared: true},
 		{name: "update ignores itself", existing: []*domain.ExternalIssuer{row("1", "a", domain.IssuerKindPerson, "")},
 			cand: row("1", "a", domain.IssuerKindPerson, "")},
+		{name: "another account's disabled row holds nothing", existing: []*domain.ExternalIssuer{disabled(row("1", "a", domain.IssuerKindPerson, ""))},
+			cand: row("", "b", domain.IssuerKindPerson, "")},
+		{name: "a disabled candidate conflicts with nothing", existing: []*domain.ExternalIssuer{row("1", "a", domain.IssuerKindPerson, "")},
+			cand: disabled(row("", "b", domain.IssuerKindPerson, ""))},
+		{name: "a row once enabled keeps its issuer while disabled", existing: []*domain.ExternalIssuer{held(disabled(row("1", "a", domain.IssuerKindPerson, "")))},
+			cand: row("", "b", domain.IssuerKindPerson, ""), want: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -217,7 +226,7 @@ func TestIdentityJWKS(t *testing.T) {
 
 func TestUniquenessConflict_SharedPin(t *testing.T) {
 	row := func(id, acct string, c map[string][]string) *domain.ExternalIssuer {
-		return &domain.ExternalIssuer{ID: id, AccountID: acct, Kind: domain.IssuerKindPerson, ClaimConstraints: c}
+		return &domain.ExternalIssuer{ID: id, AccountID: acct, Kind: domain.IssuerKindPerson, ClaimConstraints: c, Enabled: true}
 	}
 	a := row("1", "a", map[string][]string{"hd": {"acme.com"}, "groups": {"y"}})
 	for name, tc := range map[string]struct {

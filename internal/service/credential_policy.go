@@ -41,9 +41,22 @@ func isPolicyScopeViolation(err error) bool {
 var ErrPolicyNameConflict = errors.New("credential policy with this name already exists")
 
 // ErrPolicyInUse is returned by DeletePolicy when the policy is still
-// referenced by one or more service keys. Maps to 409 Conflict at the HTTP
+// referenced by one or more service keys, by the first-contact mapping of an
+// issuer row, or by one or more identities. Maps to 409 Conflict at the HTTP
 // boundary — the delete is refused, the policy is left intact.
 var ErrPolicyInUse = errors.New("credential policy is still in use")
+
+// ErrPolicyInUseByIdentity is returned by DeletePolicy, wrapped with
+// ErrPolicyInUse, when the reference is an identity's credential_policy_id.
+// Deleting the policy would move those identities onto the tenant default
+// policy, so it is refused until they are assigned another one.
+var ErrPolicyInUseByIdentity = errors.New("credential policy is the identity policy of an identity")
+
+// ErrPolicyInUseByFirstContact is returned by DeletePolicy, wrapped with
+// ErrPolicyInUse, when the reference is an adopt issuer row's
+// first_contact_credential_policy_id in the policy's tenant: the policy the
+// row assigns to every agent it adopts (docs/external-issuers.md).
+var ErrPolicyInUseByFirstContact = errors.New("credential policy is the first-contact credential policy of a trusted issuer")
 
 // ErrInvalidPolicyField marks caller-fixable input errors emitted by
 // UpdatePolicy when the tri-state expires_at PATCH string fails to parse
@@ -156,6 +169,9 @@ type CreatePolicyRequest struct {
 	RequiredPrincipalType string
 	// UserGrantScopes caps what the identity may hold for a person.
 	UserGrantScopes []string
+	// AAuthPersonServer is the AAuth person server of the agents the policy
+	// governs: an AAuth server identifier, or empty for none.
+	AAuthPersonServer string
 }
 
 // CreatePolicy creates a new credential policy.
@@ -192,6 +208,9 @@ func (s *CredentialPolicyService) CreatePolicy(ctx context.Context, req CreatePo
 	if err := validateRequiredPrincipalType(req.RequiredPrincipalType); err != nil {
 		return nil, err
 	}
+	if err := validateAAuthPersonServer(req.AAuthPersonServer); err != nil {
+		return nil, err
+	}
 
 	policy := &domain.CredentialPolicy{
 		ID:                    uuid.New().String(),
@@ -212,6 +231,7 @@ func (s *CredentialPolicyService) CreatePolicy(ctx context.Context, req CreatePo
 		JWTTyp:                req.JWTTyp,
 		RequiredPrincipalType: req.RequiredPrincipalType,
 		UserGrantScopes:       req.UserGrantScopes,
+		AAuthPersonServer:     req.AAuthPersonServer,
 		CreatedAt:             time.Now(),
 		UpdatedAt:             time.Now(),
 	}
@@ -303,6 +323,8 @@ type UpdatePolicyRequest struct {
 	RequiredPrincipalType *string
 	// UserGrantScopes: nil leaves it unchanged; an empty list clears it.
 	UserGrantScopes []string
+	// AAuthPersonServer: nil leaves it unchanged; "" clears it.
+	AAuthPersonServer *string
 }
 
 // UpdatePolicy updates mutable fields of an existing credential policy.
@@ -368,6 +390,12 @@ func (s *CredentialPolicyService) UpdatePolicy(ctx context.Context, id, accountI
 		}
 		policy.RequiredPrincipalType = *req.RequiredPrincipalType
 	}
+	if req.AAuthPersonServer != nil {
+		if err := validateAAuthPersonServer(*req.AAuthPersonServer); err != nil {
+			return nil, err
+		}
+		policy.AAuthPersonServer = *req.AAuthPersonServer
+	}
 	if req.UserGrantScopes != nil {
 		policy.UserGrantScopes = req.UserGrantScopes
 	}
@@ -396,19 +424,32 @@ func (s *CredentialPolicyService) UpdatePolicy(ctx context.Context, id, accountI
 	return policy, nil
 }
 
-// DeletePolicy deletes a credential policy if no service keys reference it.
+// DeletePolicy deletes a credential policy if nothing references it: no
+// service key, no adopt issuer row's first-contact mapping, and no identity.
 // It translates the store-layer sentinels into the service-layer sentinels the
 // handler maps to HTTP status codes:
-//   - ErrPolicyInUse     → still referenced by at least one service key (409)
+//   - ErrPolicyInUse     → still referenced by at least one service key, or
+//     (also wrapping ErrPolicyInUseByFirstContact) by the first-contact
+//     mapping of an issuer row, or (also wrapping ErrPolicyInUseByIdentity)
+//     by at least one identity (409)
 //   - ErrPolicyNotFound  → no policy with this id in the tenant (404)
 func (s *CredentialPolicyService) DeletePolicy(ctx context.Context, id, accountID, projectID string) error {
 	defer memoForget(ctx)
 	err := s.repo.Audited(ctx, middleware.GetCallerName(ctx), func(ctx context.Context) error {
 		return s.repo.Delete(ctx, id, accountID, projectID)
 	})
+	return policyDeleteError(err)
+}
+
+// policyDeleteError maps the store's delete result onto the service sentinels.
+func policyDeleteError(err error) error {
 	switch {
 	case err == nil:
 		return nil
+	case errors.Is(err, postgres.ErrCredentialPolicyFirstContactReference):
+		return fmt.Errorf("%w: %w: %w", ErrPolicyInUse, ErrPolicyInUseByFirstContact, err)
+	case errors.Is(err, postgres.ErrCredentialPolicyIdentityReference):
+		return fmt.Errorf("%w: %w: %w", ErrPolicyInUse, ErrPolicyInUseByIdentity, err)
 	case errors.Is(err, postgres.ErrCredentialPolicyInUse):
 		return fmt.Errorf("%w: %w", ErrPolicyInUse, err)
 	case errors.Is(err, postgres.ErrCredentialPolicyNotFound):
@@ -625,6 +666,18 @@ func scopeCeiling(policy *domain.CredentialPolicy, req EnforcePolicyRequest) []s
 		return policy.UserGrantScopes
 	}
 	return policy.AllowedScopes
+}
+
+// validateAAuthPersonServer accepts an AAuth server identifier or empty. The
+// value becomes the ps claim and the host ZeroID sends revocations to.
+func validateAAuthPersonServer(v string) error {
+	if v == "" {
+		return nil
+	}
+	if _, err := domain.ValidateServerIdentifier(v); err != nil {
+		return fmt.Errorf("%w: aauth_person_server must be an AAuth server identifier (https, host only, lower case): %v", ErrInvalidPolicyField, err)
+	}
+	return nil
 }
 
 // validateRequiredPrincipalType accepts the principal requirements a policy
