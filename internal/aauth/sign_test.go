@@ -47,7 +47,7 @@ func TestSignAsServerVerifies(t *testing.T) {
 	if err != nil {
 		t.Fatalf("verify: %v", err)
 	}
-	if v.Scheme != "jwks_uri" || gotParams["id"] != "https://ap.example" || gotParams["dwk"] != AgentMetadataDWK || gotParams["kid"] != "ap-key-1" {
+	if v.Scheme != "jwks_uri" || gotParams["id"] != "https://ap.example" || gotParams["dwk"] != AgentProviderMetadataDWK || gotParams["kid"] != "ap-key-1" {
 		t.Fatalf("scheme %s, params %v", v.Scheme, gotParams)
 	}
 

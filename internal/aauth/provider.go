@@ -24,9 +24,9 @@ import (
 // Paths the Agent Provider serves. /ap/token and /ap/jwks.json follow
 // aauth-go's agentprovider defaults; the metadata path is fixed by the spec.
 const (
-	PathToken    = "/ap/token"
-	PathJWKS     = "/ap/jwks.json"
-	PathMetadata = "/.well-known/" + AgentMetadataDWK
+	PathToken                 = "/ap/token"
+	PathJWKS                  = "/ap/jwks.json"
+	PathAgentProviderMetadata = "/.well-known/" + AgentProviderMetadataDWK
 )
 
 // maxBootstrapBody bounds the /ap/token body: one platform JWT and little else.
@@ -233,7 +233,7 @@ func (p *Provider) Mount(r chi.Router) {
 	r.Post(PathSubagent, observed("subagent", p.handleSubagent))
 	r.Post(PathRefresh, observed("refresh", p.handleRefresh))
 	r.Get(PathJWKS, p.handleJWKS)
-	r.Get(PathMetadata, p.handleMetadata)
+	r.Get(PathAgentProviderMetadata, p.handleMetadata)
 }
 
 func (p *Provider) handleMetadata(w http.ResponseWriter, _ *http.Request) {

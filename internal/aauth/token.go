@@ -16,11 +16,14 @@ import (
 	"github.com/lestrrat-go/jwx/v4/jwt"
 )
 
-// Agent token constants (protocol draft, "Agent Token").
-const (
-	AgentTokenType   = "aa-agent+jwt"
-	AgentMetadataDWK = "aauth-agent.json"
-)
+// AgentTokenType is the agent token's JWT typ (protocol draft, "Agent Token").
+const AgentTokenType = "aa-agent+jwt"
+
+// AgentProviderMetadataDWK is the Agent Provider's well-known metadata
+// document: the dwk of every agent token and the name under /.well-known/.
+// The protocol fixes it, and verifiers (aauth-go among them) refuse an agent
+// token with any other dwk, so it changes only if the protocol renames it.
+const AgentProviderMetadataDWK = "aauth-agent.json"
 
 // signingKey is the Agent Provider's Ed25519 key. It signs agent tokens and
 // the Agent Provider's own requests, and is published only at /ap/jwks.json.
@@ -167,7 +170,7 @@ func (k *signingKey) sign(issuer, sub string, cnf JWK, jti string, iat, exp time
 	tok := jwt.New()
 	claims := map[string]any{
 		jwt.IssuerKey:     issuer,
-		"dwk":             AgentMetadataDWK,
+		"dwk":             AgentProviderMetadataDWK,
 		jwt.SubjectKey:    sub,
 		jwt.JwtIDKey:      jti,
 		jwt.IssuedAtKey:   iat,
@@ -219,8 +222,8 @@ func (k *signingKey) verify(raw, issuer string, now time.Time) (*agentClaims, er
 	if iss, _ := tok.Issuer(); iss != issuer {
 		return nil, fmt.Errorf("iss is %q, not this Agent Provider", iss)
 	}
-	if dwk, _ := tok.Field("dwk"); dwk != AgentMetadataDWK {
-		return nil, errors.New("dwk is not " + AgentMetadataDWK)
+	if dwk, _ := tok.Field("dwk"); dwk != AgentProviderMetadataDWK {
+		return nil, errors.New("dwk is not " + AgentProviderMetadataDWK)
 	}
 	exp, ok := tok.Expiration()
 	if !ok {
