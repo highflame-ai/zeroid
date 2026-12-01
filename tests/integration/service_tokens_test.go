@@ -283,21 +283,6 @@ func TestOnBehalf_WorkloadSubjects(t *testing.T) {
 		assert.NotContains(t, nested, "client_id")
 	})
 
-	t.Run("legacy: a delegated agent resolves to the person in act.sub", func(t *testing.T) {
-		tn := newTenant(t, "legacy")
-		policyID := tn.policy(t, scopes)
-		root, person := tn.userRoot(t, scopes)
-		child, _ := tn.exchange(t, policyID, uid("obo-legacy"), scopes, root)
-		code, got := postStatus(t, "/oauth2/token", gw.auth(t, onBehalf(child["access_token"].(string), receiverResource)), nil)
-		require.Equal(t, http.StatusOK, code, "%v", got)
-		claims := decodeJWTPayload(t, got["access_token"].(string))
-		assert.Equal(t, person, claims["resolved_user_id"])
-		assert.Equal(t, "on_behalf", claims["resolved_user_source"])
-		act := claims["act"].(map[string]any)
-		assert.Equal(t, testOnBehalfClient, act["client_id"], "same act shape under the legacy profile")
-		assert.Equal(t, person, act["act"].(map[string]any)["sub"], "the legacy act is preserved beneath")
-	})
-
 	t.Run("an agent's own token resolves to its owner", func(t *testing.T) {
 		tn := newTenant(t, "rfc8693")
 		token, _ := tn.apiKeyRoot(t, scopes)

@@ -372,9 +372,10 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	// refresh families alive, the client refreshes, and the offboarding reports
 	// success while the chains keep running.
 	credentialSvc.SetPrincipalRefreshRevoker(refreshTokenRepo)
-	// The token profile decides the claim shape of every token, so the
-	// issuance chokepoint reads it (human-rooted delegation, phase 1).
-	credentialSvc.SetTenantSettingsService(tenantSettingsSvc)
+	// Setting the token profile revokes the long-lived user-subject tokens the
+	// rfc8693 shape does not keep (D14), so the settings service needs the
+	// credential service. Issuance no longer reads the profile: with the legacy
+	// profile retired there is only one claim shape.
 	tenantSettingsSvc.SetCredentialService(credentialSvc)
 	// The stricter scope rules' mode. Validate() already rejected an unknown
 	// value; empty is off.

@@ -223,15 +223,17 @@ CIBA) sign with **RS256**. The claims below are emitted for the relevant NHI;
 the ones flagged *agent-shaped* characterise an Agent Identity
 (`identity_type = agent`, Section 3.2) and are normally absent on a plain
 service, application, or MCP-server NHI. The `kid` header selects the verifying key
-from the JWKS. `typ` is `at+jwt` (RFC 9068 §2.1) under either token profile,
+from the JWKS. `typ` is `at+jwt` (RFC 9068 §2.1),
 unless the identity's credential policy sets `jwt_typ = JWT` so the token stays
 a conformant JWT-SVID (JWT-SVID
 §2.3 permits only `JWT` or `JOSE`, so a token can satisfy one of the two specs,
 not both). Beyond the RFC 7519 registered claims, ZeroID emits the following.
 
-Each tenant issues in one **token profile** (Section 4.4): `rfc8693`, the
-default, which adopts the RFC 8693 delegation semantics, or `legacy`. Claims
-below are common to both unless marked.
+Tokens are issued in one **token profile** (Section 4.4), `rfc8693`, which
+adopts the RFC 8693 delegation semantics. The earlier `legacy` profile is
+retired and can no longer be selected; tokens issued in it before the
+retirement remain valid until they expire, and Section 4.4 records the shape
+so readers can keep parsing them.
 
 ### 4.1 Tenancy and grant claims (always present)
 
@@ -242,7 +244,7 @@ below are common to both unless marked.
 | `grant_type` | string | The grant that minted this credential. Most grants serialize in short form: `client_credentials`, `jwt_bearer`, `token_exchange`, `api_key`, `authorization_code`, `refresh_token`. CIBA is the exception — its claim value is the full URN `urn:openid:params:grant-type:ciba`. (Note: on the **request** the `grant_type` parameter for `token_exchange` and `jwt_bearer` uses the full IETF URN forms, e.g. `urn:ietf:params:oauth:grant-type:token-exchange`; the **claim** uses the short form for those two. CIBA matches in both places.) |
 | `mission_id` | string | Delegation-tree identifier; see Section 5.4. Always present. Opaque to consumers. |
 | `client_id` | string | RFC 9068 §2.2: the OAuth client the token was issued to. On an exchanged token this is the actor (its `external_id`); on `authorization_code`, `refresh_token`, ID-JAG and ID-token exchange it is the authenticated client. |
-| `principal_type` | string | *`rfc8693` profile only.* Whether `sub` is a person (`user`) or a workload (`workload`), or `unknown` for a chain exchanged from a delegated parent minted before principals were recorded. A private claim (RFC 7519 §4.3): no standard claim types `sub`. ZeroID records the principal of every credential for every tenant whatever the profile, and introspection reports it as `principal_type`, `principal_sub` and `principal_iss`, so a legacy token, whose `sub` is the actor, still names its principal. |
+| `principal_type` | string | Whether `sub` is a person (`user`) or a workload (`workload`), or `unknown` for a chain exchanged from a delegated parent minted before principals were recorded. A private claim (RFC 7519 §4.3): no standard claim types `sub`. Absent only on a retired-profile token (Section 4.4), which is how readers tell the two shapes apart. ZeroID records the principal of every credential whatever the shape, and introspection reports it as `principal_type`, `principal_sub` and `principal_iss`, so a legacy token, whose `sub` is the actor, still names its principal. |
 
 `aud` is always present; when the request supplies no audience it defaults to
 the issuer URL (JWT-SVID §3 requires `aud`).
@@ -283,7 +285,7 @@ claims — are specified in Sections 4.3, 4.4, and 4.8.
 | Claim | Type | Presence | Description |
 |---|---|---|---|
 | `scopes` | array&lt;string&gt; | when non-empty | Granted scopes. (ZeroID emits the JSON array `scopes`, in addition to the standard space-delimited `scope` on the token *response*.) |
-| `scope` | string | when non-empty, `rfc8693` profile | The RFC 9068 §2.2.3 space-delimited form of `scopes`, emitted beside it until consumers move. |
+| `scope` | string | when non-empty | The RFC 9068 §2.2.3 space-delimited form of `scopes`, emitted beside it until consumers move. |
 | `roles` | array&lt;string&gt; | person root, when the deployer's person-grant resolver returns roles | RFC 9068 §2.2.3.1 roles of the person `sub` names. Only on the token minted for the person, never on a token delegated from it. See Section 5.1c. |
 | `delegation_depth` | number | when &gt; 0 | Number of `token_exchange` hops from the root; see Section 5.2. Omitted (≡ 0) for a directly-issued credential. |
 | `application_id` | string | when set | OAuth client / application the token was issued for (`api_key`, `authorization_code`). |
@@ -324,19 +326,24 @@ actor. The person behind a call is `sub` when `principal_type` is `user`;
 otherwise there is none. The agent is `act.sub`, or `sub` when there is no
 `act`. Nested actors are audit history, not grounds for access.
 
-**`legacy` profile (opt-in).** `act` is a single-level object
-`{"sub": "<x>"}` whose meaning depends on the grant: on an exchanged token it
-is the parent's `sub` (the delegating agent, or the person after the first hop),
-and `sub` is the actor; on an `api_key` token it is the key's creator. The full
-lineage is reconstructable from the `parent_jti` edges. Consumers should read a
-legacy token's current actor as `sub` (`pkg/authjwt` `CurrentActor()` does).
-Tokens are told apart by `principal_type`, which only the `rfc8693` profile
-emits.
+**`legacy` profile (retired; still readable).** ZeroID no longer issues this
+shape and `PUT /tenant-settings` no longer accepts it, but tokens minted in it
+before the retirement stay valid until they expire, so a conforming reader MUST
+still accept them. `act` is a single-level object `{"sub": "<x>"}` whose
+meaning depends on the grant: on an exchanged token it is the parent's `sub`
+(the delegating agent, or the person after the first hop), and `sub` is the
+actor; on an `api_key` token it is the key's creator. The full lineage is
+reconstructable from the `parent_jti` edges. Consumers MUST read such a token's
+current actor as `sub` (`pkg/authjwt` `CurrentActor()` does). The two shapes are
+told apart by `principal_type`, which only the `rfc8693` shape carries — never
+by a tenant setting.
 
-The profile is a per-tenant setting (`PUT /tenant-settings`, `token_profile`).
-A tenant that has not set one is on `rfc8693`.
-Switching a tenant to `rfc8693` revokes its user-subject access tokens
-longer-lived than the short default, cascading to their descendants.
+The profile is a per-tenant setting (`PUT /tenant-settings`, `token_profile`)
+with one accepted value, `rfc8693`; a tenant that has not set one is on it
+already. Setting it revokes that tenant's user-subject access tokens
+longer-lived than the short default, cascading to their descendants, which is
+why a tenant still recorded as `legacy` must be moved through this endpoint
+rather than by a direct database write.
 
 **`may_act` (RFC 8693 §4.4).** When a subject token carries `may_act`, the
 exchange's actor MUST be the party it names (`sub` equal to the actor's WIMSE
@@ -514,11 +521,10 @@ The actor's credential policy `max_delegation_depth` caps the chain: an exchange
 that would exceed it **MUST** be rejected. `delegation_depth` is emitted as a
 claim only when &gt; 0 (Section 4.3).
 
-Under the `rfc8693` profile, an exchange whose actor already **is** the subject
+An exchange whose actor already **is** the subject
 token's current actor (its `act.sub`, ADR 0043 D2) is a re-scoping, not a
 delegation: the actor replaces itself as the current actor rather than
-nesting, and `delegation_depth` does not increase. The legacy profile is
-frozen (ADR 0043 D1) and delegates on every exchange as before. This is the agent narrowing the person
+nesting, and `delegation_depth` does not increase. This is the agent narrowing the person
 token an ID-JAG or ID-token exchange minted naming it as `act`. `parent_jti`
 still links the child for cascade revocation.
 
@@ -631,9 +637,9 @@ mode:
   names a person, never a workload.
 - Verifies a presented `subject_token`: it MUST be an active token this server
   issued, for the request's `account_id` and `project_id`, whose person is
-  `user_id` (`sub` when `principal_type` is `user`; under the legacy profile
-  `user_id`, else a delegated token's `act.sub`, else `sub`; never a workload
-  URI); otherwise `invalid_grant`. A deployer's own grant that calls the
+  `user_id` (`sub` when `principal_type` is `user`; on a retired-profile token,
+  which carries no `principal_type`, `user_id`, else a delegated token's
+  `act.sub`, else `sub`; never a workload URI); otherwise `invalid_grant`. A deployer's own grant that calls the
   exchange in-process presents none and rests on the trusted caller alone.
   `token.allow_unverified_external_principal_subject` restores accepting an
   unverified subject while a deployment migrates. A subject that is itself an
@@ -814,7 +820,7 @@ fails is refused with `invalid_client`. The client MUST list
    `exp` no later than the subject's;
 8. sets `act` to `{"sub": <service WIMSE URI>, "client_id": <client>,
    "identity_type", "trust_level", "external_id", "act": <subject's act>}`
-   under either token profile, with the subject's own `act` nested unchanged;
+   with the subject's own `act` nested unchanged;
 9. sets `subject_kind` to `person` when the subject is a person's own session
    (an external-principal token from a session broker, or an ID-token
    exchange token, with a person `sub`, no `external_id`, no `act`, no
@@ -822,10 +828,11 @@ fails is refused with `invalid_client`. The client MUST list
 10. sets `resolved_user_id` and `resolved_user_source`, from the subject's
     verified claims and identity record only, never the request, and never
     to a SPIFFE/WIMSE value:
-    1. a person subject, or under the rfc8693 profile a subject whose
-       `principal_type` is `user`: its `sub` (`subject`);
-    2. under the legacy profile, the `user_id` claim, else at
-       `delegation_depth` 1 or more a non-workload `act.sub` (`on_behalf`);
+    1. a person subject, or a subject whose `principal_type` is `user`:
+       its `sub` (`subject`);
+    2. on a retired-profile subject, which carries no `principal_type`, the
+       `user_id` claim, else at `delegation_depth` 1 or more a non-workload
+       `act.sub` (`on_behalf`);
     3. the `owner_user_id` of the subject's identity record (`owner`).
        An API key's creator is never consulted, so neither is the owner of
        a service identity reached through an API key: ZeroID provisions a
