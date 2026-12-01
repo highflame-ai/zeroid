@@ -56,7 +56,7 @@ func issuerTenant(ctx context.Context) (string, string, error) {
 
 // ExternalIssuerCreateBody is POST /external-issuers.
 type ExternalIssuerCreateBody struct {
-	Preset                         string              `json:"preset,omitempty" enum:"entra,okta,generic" doc:"Check the issuer's shape and fill IdP-fixed fields: entra (RS256, user key oid, email_verified from xms_edov, tid pinned) or okta (RS256, user key sub). Never overrides a field the request sets. jwks_uri always comes from the issuer's discovery document. Neither needs audiences: bind each agent's app id instead."`
+	Preset                         string              `json:"preset,omitempty" enum:"entra,okta,gcp,generic" doc:"Check the issuer's shape and fill IdP-fixed fields: entra (RS256, user key oid, email_verified from xms_edov, tid pinned), okta (RS256, user key sub), or gcp (a workload row for Google-signed ID tokens: issuer https://accounts.google.com, RS256, max token age 3600 s; claim_constraints.email must list the service accounts it trusts). Never overrides a field the request sets. jwks_uri always comes from the issuer's discovery document. Neither needs audiences: bind each agent's app id instead."`
 	Kind                           string              `json:"kind" enum:"person,workload" doc:"person: an IdP whose ID-JAGs and ID tokens name people. workload: a client-assertion issuer."`
 	Issuer                         string              `json:"issuer" doc:"The iss value tokens carry, matched exactly. https. Its {issuer}/.well-known/openid-configuration must name this issuer and the jwks_uri ZeroID uses."`
 	DisplayName                    string              `json:"display_name,omitempty"`

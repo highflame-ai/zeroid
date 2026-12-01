@@ -30,6 +30,7 @@ import (
 	"github.com/highflame-ai/zeroid/domain"
 	"github.com/highflame-ai/zeroid/pkg/dpop"
 
+	"github.com/highflame-ai/zeroid/internal/aauth"
 	"github.com/highflame-ai/zeroid/internal/attestation"
 	"github.com/highflame-ai/zeroid/internal/database"
 	"github.com/highflame-ai/zeroid/internal/handler"
@@ -162,6 +163,9 @@ type Server struct {
 	// Cleanup
 	cleanupWorker *worker.CleanupWorker
 	workerCancel  context.CancelFunc
+	// aauthProvider is the AAuth Agent Provider when aauth.agent_provider.enabled; Start
+	// runs its person-server revocation worker.
+	aauthProvider *aauth.Provider
 
 	// Extensibility
 	mu                 sync.RWMutex
@@ -201,6 +205,7 @@ type ServerOption func(*serverOptions)
 type serverOptions struct {
 	externalIssuerJWKSOpts   []jwks.Option
 	externalIssuerHTTPClient *http.Client
+	aauthRevocationClient    *http.Client
 	cimdHTTPClient           *http.Client
 }
 
@@ -222,6 +227,18 @@ func WithExternalIssuerJWKSOption(opt jwks.Option) ServerOption {
 func WithExternalIssuerHTTPClient(c *http.Client) ServerOption {
 	return func(o *serverOptions) {
 		o.externalIssuerHTTPClient = c
+	}
+}
+
+// WithAAuthRevocationHTTPClient replaces the HTTP client the AAuth Agent
+// Provider uses to revoke agent tokens at person servers (reading each one's
+// metadata for its revocation_endpoint, then posting the revocation), whose
+// URLs come from credential policies and the person servers' own metadata.
+// For tests against httptest.NewTLSServer. SUPPLYING ONE REPLACES THE SSRF
+// GUARD; federation.allow_private_endpoints is the supported relaxation.
+func WithAAuthRevocationHTTPClient(c *http.Client) ServerOption {
+	return func(o *serverOptions) {
+		o.aauthRevocationClient = c
 	}
 }
 
@@ -687,6 +704,36 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	humaPublic := handler.NewHumaAPI(r)
 	apiHandler.RegisterPublic(humaPublic, r)
 
+	// AAuth Agent Provider (internal/aauth), on the public router behind
+	// RequestURLMiddleware, which records the authority a signature covers.
+	var aauthProvider *aauth.Provider
+	if cfg.AAuth.AgentProvider.Enabled {
+		provider, err := aauth.New(aauth.Config{
+			Issuer:                 cfg.AAuthAgentProviderIssuer(),
+			SigningKeyPath:         cfg.AAuth.AgentProvider.SigningKeyPath,
+			SigningKeyID:           cfg.AAuth.AgentProvider.SigningKeyID,
+			RetiredSigningKeyPaths: cfg.AAuth.AgentProvider.RetiredSigningKeyPaths,
+			RetiredSigningKeyIDs:   cfg.AAuth.AgentProvider.RetiredSigningKeyIDs,
+			AgentTokenTTL:          time.Duration(cfg.AAuth.AgentProvider.AgentTokenTTLSeconds) * time.Second,
+			MaxLiveSubagents:       cfg.AAuth.AgentProvider.MaxLiveSubagents,
+			RequestsPerMinute:      cfg.AAuth.AgentProvider.RequestsPerMinute,
+			EnrollmentTTL:          time.Duration(cfg.AAuth.AgentProvider.EnrollmentTTLSeconds) * time.Second,
+			Display: aauth.DisplayMetadata{
+				Name: cfg.AAuth.AgentProvider.Name, Description: cfg.AAuth.AgentProvider.Description, LogoURI: cfg.AAuth.AgentProvider.LogoURI, LogoDarkURI: cfg.AAuth.AgentProvider.LogoDarkURI,
+				DocumentationURI: cfg.AAuth.AgentProvider.DocumentationURI, TOSURI: cfg.AAuth.AgentProvider.TOSURI, PolicyURI: cfg.AAuth.AgentProvider.PolicyURI,
+			},
+		}, aauth.Deps{OAuth: oauthSvc, Credentials: credentialSvc, Identities: identitySvc, DB: db,
+			// Person servers are tenant-configured URLs: SSRF-guarded unless
+			// the embedder supplies its own client for them.
+			RevocationClient: revocationClient(options.aauthRevocationClient, cfg.Federation.AllowPrivateEndpoints)})
+		if err != nil {
+			return nil, err
+		}
+		provider.Mount(r)
+		aauthProvider = provider
+		log.Info().Str("issuer", cfg.AAuthAgentProviderIssuer()).Msg("AAuth Agent Provider enabled")
+	}
+
 	// AgentAuthMiddleware config — verifies an agent's own ZeroID-issued ES256
 	// access token and sets tenant/identity from the validated claims. Shared by
 	// the self-service group below (public) and the proof-generation group on the
@@ -766,6 +813,7 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	idleTimeout := parseDurationOrDefault(cfg.Server.IdleTimeout, 60*time.Second)
 
 	srv := &Server{
+		aauthProvider:          aauthProvider,
 		cfg:                    cfg,
 		db:                     db,
 		router:                 r,
@@ -835,6 +883,9 @@ func (s *Server) Start() error {
 	workerCtx, workerCancel := context.WithCancel(context.Background())
 	s.workerCancel = workerCancel
 	go s.cleanupWorker.Run(workerCtx)
+	if s.aauthProvider != nil {
+		go s.aauthProvider.RunPersonServerRevocations(workerCtx)
+	}
 
 	// Start HTTP server.
 	errCh := make(chan error, 1)
@@ -1825,6 +1876,27 @@ func (s *Server) Router() chi.Router {
 // the periodic loop. Production callers should let Start manage timing.
 func (s *Server) RunCleanupOnce(ctx context.Context) {
 	s.cleanupWorker.RunOnce(ctx)
+}
+
+// RunAAuthPersonServerRevocationsOnce runs one pass of the AAuth
+// person-server revocation worker and returns how many revocations reached a
+// terminal outcome. Exposed so integration tests can drive it
+// deterministically; Start runs it periodically. A no-op without aauth.
+func (s *Server) RunAAuthPersonServerRevocationsOnce(ctx context.Context) (int, error) {
+	if s.aauthProvider == nil {
+		return 0, nil
+	}
+	return s.aauthProvider.SendPersonServerRevocations(ctx)
+}
+
+// revocationClient is the HTTP client that revokes agent tokens at person
+// servers: the one WithAAuthRevocationHTTPClient supplied, else an
+// SSRF-guarded one.
+func revocationClient(embedder *http.Client, allowPrivate bool) *http.Client {
+	if embedder != nil {
+		return embedder
+	}
+	return attestation.NewSSRFGuardedHTTPClient(allowPrivate)
 }
 
 // SetHandler overrides the HTTP handler used by the server.

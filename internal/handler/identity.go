@@ -140,6 +140,8 @@ type UpdateIdentityInput struct {
 		// expiry), RFC3339 timestamp to set. The "Extend access" flow PATCHes
 		// a new RFC3339 value here.
 		ExpiresAt *string `json:"expires_at,omitempty" doc:"RFC3339 expiry, or empty string to clear"`
+		// AAuthPersonServer tri-state: omit to leave unchanged, "" to clear.
+		AAuthPersonServer *string `json:"aauth_person_server,omitempty" doc:"This agent's AAuth person server (https, host only), which wins over its credential policy's: the ps claim of its agent tokens and where ZeroID revokes them. Empty string clears it. Not settable by a calling identity."`
 	}
 }
 
@@ -577,6 +579,7 @@ func (a *API) updateIdentityOp(ctx context.Context, input *UpdateIdentityInput) 
 		RiskTier:           input.Body.RiskTier,
 		IAL:                input.Body.IAL,
 		ExpiresAt:          input.Body.ExpiresAt,
+		AAuthPersonServer:  input.Body.AAuthPersonServer,
 	})
 	if err != nil {
 		if herr := approvalChannelWriteError(err); herr != nil {
