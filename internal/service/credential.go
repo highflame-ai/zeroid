@@ -51,10 +51,6 @@ type CredentialService struct {
 	// wires every revocation path. Nil-safe: when no dispatcher is attached, or
 	// no notifier is set on it, revocation behaviour is unchanged.
 	revocationDispatcher *RevocationDispatcher
-	// tenantSettings resolves each tenant's token profile, which decides the
-	// claim shape of every token this service issues. Nil-safe: when unset,
-	// every tenant is on the legacy profile.
-	tenantSettings *TenantSettingsService
 	// personGrant is the deployer's person-grant ceiling (ADR 0041 D15),
 	// consulted for every person root. Nil-safe: unset, nothing changes.
 	personGrant personGrantState
@@ -194,12 +190,6 @@ func (s *CredentialService) credentialTreeRefusal(ctx context.Context, cred *dom
 	return "", nil
 }
 
-// SetTenantSettingsService wires the per-tenant settings the issuance
-// chokepoint reads (the token profile). Wired once at server construction.
-func (s *CredentialService) SetTenantSettingsService(ts *TenantSettingsService) {
-	s.tenantSettings = ts
-}
-
 // NewCredentialService creates a new CredentialService.
 func NewCredentialService(
 	repo *postgres.CredentialRepository,
@@ -288,10 +278,12 @@ type IssueRequest struct {
 	// for auto-provisioned service placeholders: those rows are shared by every
 	// key for a product, so their owner is only whoever created the first key.
 	OwnerUserIDOverride string
-	// ActingUserID is the end user the principal is acting on behalf of (runtime, per-request).
-	// Distinct from the identity owner (Identity.OwnerUserID) who registered the agent.
-	// For NHI tokens where an agent serves a specific user, this populates the RFC 8693 "act" claim.
-	// For human tokens, this is typically empty (the user IS the principal, not acting for someone else).
+	// ActingUserID is the human an api-key credential was created by. It is
+	// identity metadata, not an actor: it never reaches a token's `act` (D6,
+	// highflame-firehog#669), and since the legacy profile was retired no
+	// claim is written from it at all. The accountable human reaches the
+	// token as owner_user_id and introspection instead. Kept because the
+	// api_key grant still carries the key's creator through issuance.
 	ActingUserID string
 	// UserEmail and UserName are set for human user tokens.
 	UserEmail string
@@ -303,12 +295,10 @@ type IssueRequest struct {
 	// from caller input.
 	Groups []string
 	// ActClaim, when non-nil, is an existing chain's act as issued (a CIBA
-	// step-up approved into a requesting chain). Under the legacy profile it is
-	// emitted verbatim, nested actors included, taking precedence over
-	// DelegatedBy and ActingUserID. Under the rfc8693 profile Actors takes
-	// precedence over it, and it is emitted only when it is already in the
-	// rfc8693 shape (see rfc8693Act), since the chain may have been minted
-	// under the other profile.
+	// step-up approved into a requesting chain). Actors takes precedence over
+	// it, and it is emitted only when it is already in the rfc8693 shape (see
+	// rfc8693Act), since the chain may have been minted under the retired
+	// legacy profile and such an act names a delegator, not the current actor.
 	ActClaim map[string]any
 	// ChannelTrustedCredential reports that the credential presented for this
 	// issuance (API key, OAuth client or public key) was written by a caller
@@ -397,10 +387,9 @@ type IssueRequest struct {
 	PrincipalSub  string
 	PrincipalIss  string
 
-	// Actors is the RFC 8693 §4.1 actor chain for a delegated token under the
-	// rfc8693 profile: the current actor first, prior actors after it, most
-	// recent first. Ignored under the legacy profile, which keeps its
-	// single-level `act`. Capped at domain.MaxActorChainDepth.
+	// Actors is the RFC 8693 §4.1 actor chain for a delegated token: the
+	// current actor first, prior actors after it, most recent first. Capped
+	// at domain.MaxActorChainDepth.
 	Actors []domain.Actor
 
 	// UserGrantBounded marks a grant whose user principal's grant is itself
@@ -445,10 +434,9 @@ type IssueRequest struct {
 	// grant authenticated as a client, outermost, carrying act.client_id, with
 	// the subject token's own act (if any) nested beneath it unchanged. Only
 	// the on-behalf exchange and the asserted-tenant grant set it. It is
-	// emitted as built under either token profile, and takes precedence over
-	// Actors, ActClaim, DelegatedBy and ActingUserID, because receivers must
-	// find the calling service in the same place whatever the tenant's
-	// profile.
+	// emitted as built, and takes precedence over Actors and ActClaim, because
+	// receivers must find the calling service in the same place on every
+	// internal service token.
 	ServiceAct map[string]any
 
 	// TenantSource, SubjectKind, ResolvedUserID and ResolvedUserSource are the
@@ -1085,27 +1073,17 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 	expiresAt := now.Add(time.Duration(ttl) * time.Second)
 	jti := uuid.New().String()
 
-	// The tenant's token profile decides the claim shape. A read failure
-	// fails the issuance: minting in the wrong shape after a tenant has
-	// switched is the inconsistency a staged rollout has to rule out.
-	profile := domain.DefaultTokenProfile
-	if s.tenantSettings != nil {
-		p, err := s.tenantSettings.TokenProfile(ctx, req.Identity.AccountID, req.Identity.ProjectID)
-		if err != nil {
-			return nil, nil, err
-		}
-		profile = p
+	// Every token is minted in the RFC 8693 shape: the legacy profile is
+	// retired, so there is no tenant setting left to read here. A delegated
+	// token's top level describes the principal, so the actor's own
+	// attributes move inside the outermost `act`.
+	var actClaim map[string]any
+	if req.ServiceAct == nil {
+		actClaim = rfc8693Act(req.Actors, req.ActClaim)
 	}
-	rfc8693 := profile == domain.TokenProfileRFC8693
-	// Under rfc8693 a delegated token's top level describes the principal,
-	// so the actor's own attributes move inside the outermost `act`.
-	var rfc8693ActClaim map[string]any
-	if rfc8693 && req.ServiceAct == nil {
-		rfc8693ActClaim = rfc8693Act(req.Actors, req.ActClaim)
-	}
-	// An internal service token's actor is in its ServiceAct, so under
-	// rfc8693 its top level describes the principal, as on any delegated token.
-	actorsInAct := rfc8693ActClaim != nil || (rfc8693 && req.ServiceAct != nil)
+	// An internal service token's actor is in its ServiceAct, so its top
+	// level describes the principal too, as on any delegated token.
+	actorsInAct := actClaim != nil || req.ServiceAct != nil
 
 	// Resolve mission_id (issue #81). Caller (token_exchange) propagates it
 	// from the subject_token; first-issuance grants leave it empty and we
@@ -1120,17 +1098,12 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 	// Build JWT
 	token := jwt.New()
 	_ = token.Set(jwt.IssuerKey, s.issuer)
-	sub := req.Identity.WIMSEURI
-	if req.SubjectOverride != "" {
-		sub = req.SubjectOverride
-	}
-	if rfc8693 {
-		// RFC 8693 §4.1 / RFC 9068 §2.2: `sub` is the principal whose
-		// authority is used, fixed for the life of the chain. Equal to the
-		// legacy value on every non-exchange grant; on an exchange it is the
-		// parent's principal rather than the actor.
-		sub = principal.Sub
-	}
+	// RFC 8693 §4.1 / RFC 9068 §2.2: `sub` is the principal whose authority
+	// is used, fixed for the life of the chain. resolvePrincipal decides it
+	// once for every issuance path: the identity's own WIMSE URI on a
+	// workload grant, the person a SubjectOverride names, and on an exchange
+	// the parent's principal rather than the actor.
+	sub := principal.Sub
 	_ = token.Set(jwt.SubjectKey, sub)
 	_ = token.Set(jwt.IssuedAtKey, now)
 	_ = token.Set(jwt.ExpirationKey, expiresAt)
@@ -1140,8 +1113,8 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 	_ = token.Set("grant_type", string(req.GrantType))
 
 	// Identity claims. external_id, identity_type and trust_level are the
-	// actor's own attributes; on an rfc8693 exchange they are carried inside
-	// the outermost `act` instead, because the top level describes the person.
+	// actor's own attributes; on an exchange they are carried inside the
+	// outermost `act` instead, because the top level describes the person.
 	if !actorsInAct {
 		_ = token.Set("external_id", req.Identity.ExternalID)
 		_ = token.Set("identity_type", string(req.Identity.IdentityType))
@@ -1277,18 +1250,18 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 	// user_idp_iss / user_idp_sub: like mission_id, only ever the grant's own values.
 	_ = token.Remove("user_idp_iss")
 	_ = token.Remove("user_idp_sub")
-	// Only on a token whose sub is the person: under legacy an exchanged
-	// token's sub is the actor.
-	if req.IdPSubject != "" && principal.Type == domain.PrincipalUser && (rfc8693 || req.SubjectOverride != "") {
+	// Only on a token whose sub is the person, which `sub` being the chain's
+	// principal makes exactly a user-principal token.
+	if req.IdPSubject != "" && principal.Type == domain.PrincipalUser {
 		_ = token.Set("user_idp_iss", req.IdPIssuer)
 		_ = token.Set("user_idp_sub", req.IdPSubject)
 	}
 
 	// RFC 9068 §2.2.3.1 `groups`: the person's IdP groups, only ever the
-	// grant's own value and only on a token whose sub is the person (under
-	// legacy an exchanged token's sub is the actor), like user_idp_sub.
+	// grant's own value and only on a token whose sub is the person, like
+	// user_idp_sub.
 	_ = token.Remove("groups")
-	if len(req.Groups) > 0 && principal.Type == domain.PrincipalUser && (rfc8693 || req.SubjectOverride != "") {
+	if len(req.Groups) > 0 && principal.Type == domain.PrincipalUser {
 		_ = token.Set("groups", slices.Clone(req.Groups))
 	}
 
@@ -1300,53 +1273,38 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 		_ = token.Set("roles", req.personGrant.roles)
 	}
 
-	if rfc8693 {
-		// The principal's type is a private claim (RFC 7519 §4.3): no standard
-		// claim says whether `sub` is a person or a workload. Reserved, and set
-		// after CustomClaims, so it is only ever ZeroID's own derivation.
-		_ = token.Set("principal_type", string(principal.Type))
-		// With `sub`, the issuer forms the RFC 9493 iss_sub identifier, so two
-		// IdPs' `alice` never collide. Carried on every user-subject token,
-		// including exchanged ones, which previously dropped it.
-		if principal.Type == domain.PrincipalUser {
-			_ = token.Set("user_id_iss", principal.Iss)
-		}
-		// RFC 9068 §2.2.3 `scope`: the space-delimited string a 9068 resource
-		// server reads, emitted beside the `scopes` array until consumers move.
-		if len(req.Scopes) > 0 {
-			_ = token.Set("scope", strings.Join(req.Scopes, " "))
-		}
-		// RFC 8693 §4.1 `act`: the current actor outermost, prior actors
-		// nested. Only workloads appear; the person is `sub`, never an actor.
-		//
-		// ActingUserID never becomes `act` here (D6). Only the api_key grant
-		// sets it, to the key's creator, and the creator is not acting: §4.1
-		// reserves `act` for the party currently acting, and reading it as
-		// "the human" is what let one person's brokered credentials be used
-		// for every agent whose key they created (highflame-firehog#669). An
-		// api-key token is a workload-subject token with no actor; the creator
-		// stays identity metadata, carried in owner_user_id and returned by
-		// introspection.
-		if req.ServiceAct != nil {
-			_ = token.Set("act", req.ServiceAct)
-		} else if rfc8693ActClaim != nil {
-			_ = token.Set("act", rfc8693ActClaim)
-		}
-	} else if req.ServiceAct != nil {
-		// An internal service token carries the same act under either profile.
+	// The principal's type is a private claim (RFC 7519 §4.3): no standard
+	// claim says whether `sub` is a person or a workload. Reserved, and set
+	// after CustomClaims, so it is only ever ZeroID's own derivation. Its
+	// presence is also how every reader tells this shape from a legacy token
+	// still in flight, so it is emitted on every token ZeroID mints.
+	_ = token.Set("principal_type", string(principal.Type))
+	// With `sub`, the issuer forms the RFC 9493 iss_sub identifier, so two
+	// IdPs' `alice` never collide. Carried on every user-subject token,
+	// including exchanged ones.
+	if principal.Type == domain.PrincipalUser {
+		_ = token.Set("user_id_iss", principal.Iss)
+	}
+	// RFC 9068 §2.2.3 `scope`: the space-delimited string a 9068 resource
+	// server reads, emitted beside the `scopes` array until consumers move.
+	if len(req.Scopes) > 0 {
+		_ = token.Set("scope", strings.Join(req.Scopes, " "))
+	}
+	// RFC 8693 §4.1 `act`: the current actor outermost, prior actors
+	// nested. Only workloads appear; the person is `sub`, never an actor.
+	//
+	// ActingUserID never becomes `act` here (D6). Only the api_key grant
+	// sets it, to the key's creator, and the creator is not acting: §4.1
+	// reserves `act` for the party currently acting, and reading it as
+	// "the human" is what let one person's brokered credentials be used
+	// for every agent whose key they created (highflame-firehog#669). An
+	// api-key token is a workload-subject token with no actor; the creator
+	// stays identity metadata, carried in owner_user_id and returned by
+	// introspection.
+	if req.ServiceAct != nil {
 		_ = token.Set("act", req.ServiceAct)
-	} else {
-		// Legacy "act" claim — two use cases:
-		//   1. NHI delegation: orchestrator delegates to sub-agent. act.sub = orchestrator WIMSE URI.
-		//   2. User context: NHI acts on behalf of an end user. act.sub = user ID.
-		// These are mutually exclusive per token — a delegated token already has act from the orchestrator.
-		if req.ActClaim != nil {
-			_ = token.Set("act", withoutActorClientID(req.ActClaim))
-		} else if req.DelegatedBy != "" {
-			_ = token.Set("act", map[string]string{"sub": req.DelegatedBy})
-		} else if req.ActingUserID != "" {
-			_ = token.Set("act", map[string]string{"sub": req.ActingUserID})
-		}
+	} else if actClaim != nil {
+		_ = token.Set("act", actClaim)
 	}
 
 	// DPoP binding: embed cnf.jkt so resource servers can match the proof key (RFC 9449 §6.1).

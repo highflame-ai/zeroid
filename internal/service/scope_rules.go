@@ -185,6 +185,10 @@ type scopeTrace struct {
 	omittedApplies bool
 	// delegation marks an RFC 8693 delegation.
 	delegation bool
+	// noScopeLimit marks a federated client assertion that today's rules
+	// refuse because the agent has no scope ceiling at all
+	// (client_assertion_federated.go).
+	noScopeLimit bool
 
 	// listings are the deployer-controlled ceilings that applied; allListed
 	// says the scopes are server-defined (an audience profile). listed says
@@ -474,6 +478,15 @@ func (t *scopeTrace) changes(today scopeOutcome) []scopeRuleChange {
 		if kept, dropped := t.splitReserved(authorityScopes(today.scopes)); len(dropped) > 0 {
 			out = append(out, scopeRuleChange{rule: scopeRuleOmittedRequest, would: scopeOutcome{scopes: kept}})
 		}
+	}
+	// One refusal is not stricter than rule A: a federated client assertion
+	// of an agent with no scope ceiling is refused today whatever it names,
+	// because an empty ceiling would otherwise grant any scope it names. Under
+	// rules A and B it can name none that is not listed, so one that names no
+	// scope is issued an identity-only token. One that names a scope stays
+	// refused, as rule B refuses a scope nothing lists.
+	if t.noScopeLimit && t.omittedApplies && !named && today.refused {
+		out = append(out, scopeRuleChange{rule: scopeRuleOmittedRequest, would: scopeOutcome{}})
 	}
 
 	// B: a scope is issued only when a deployer-controlled ceiling lists it.

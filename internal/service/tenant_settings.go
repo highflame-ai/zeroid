@@ -10,8 +10,8 @@ import (
 )
 
 // ErrInvalidTokenProfile is returned when a caller names a token profile ZeroID
-// does not support.
-var ErrInvalidTokenProfile = errors.New("token_profile must be legacy or rfc8693")
+// does not support. Only rfc8693 is issuable: the legacy profile is retired.
+var ErrInvalidTokenProfile = errors.New("token_profile must be rfc8693 (the legacy profile is retired)")
 
 // TenantSettingsService resolves and updates per-tenant settings.
 type TenantSettingsService struct {
@@ -27,8 +27,8 @@ func (s *TenantSettingsService) SetCredentialService(cs *CredentialService) {
 }
 
 // UserAccessTokenMaxTTLSeconds is the longest lifetime a user-subject access
-// token keeps across a switch to the rfc8693 profile: the short default every
-// such token now gets (D14). Longer ones are revoked at the switch.
+// token keeps across a write of the rfc8693 profile: the short default every
+// such token now gets (D14). Longer ones are revoked at that point.
 const UserAccessTokenMaxTTLSeconds = defaultUserAccessTokenTTL
 
 // NewTenantSettingsService creates a new TenantSettingsService.
@@ -39,13 +39,12 @@ func NewTenantSettingsService(repo *postgres.TenantSettingsRepository) *TenantSe
 // TokenProfile returns the token profile the tenant's tokens are issued in.
 // A tenant with no settings row is on domain.DefaultTokenProfile.
 //
-// Read on every issuance, with no cache: a cache would make a profile switch
-// take effect at different times on different replicas, and a token minted in
-// the old shape after the switch is exactly the inconsistency a staged rollout
-// has to rule out. The lookup is one primary-key read.
+// With the legacy profile retired there is only one shape, so issuance no
+// longer reads this: it is kept for the GET /tenant-settings surface and for
+// a future setting that does change the output.
 //
-// An error is returned rather than falling back to the default, so a database fault
-// fails the issuance instead of silently minting in the wrong shape.
+// An error is returned rather than falling back to the default, so a database
+// fault is reported rather than hidden.
 func (s *TenantSettingsService) TokenProfile(ctx context.Context, accountID, projectID string) (domain.TokenProfile, error) {
 	if s == nil || s.repo == nil {
 		return domain.DefaultTokenProfile, nil
@@ -77,13 +76,18 @@ func (s *TenantSettingsService) Get(ctx context.Context, accountID, projectID st
 	return settings, nil
 }
 
-// SetTokenProfile switches the tenant's token profile. Tokens already issued
-// keep the shape they were minted in until they expire, with one exception:
-// setting rfc8693 revokes the tenant's long-lived user-subject access tokens
-// (D14), and returns how many credentials that revoked. The revocation runs
-// every time rfc8693 is set, not only on the transition, so a request that
-// switched the profile but failed part-way through revoking is completed by
-// simply repeating it.
+// SetTokenProfile sets the tenant's token profile, which rfc8693 is now the
+// only valid value of. Tokens already issued keep the shape they were minted
+// in until they expire, with one exception: setting rfc8693 revokes the
+// tenant's long-lived user-subject access tokens (D14), and returns how many
+// credentials that revoked. The revocation runs every time rfc8693 is set,
+// not only on a transition, so a request that stored the profile but failed
+// part-way through revoking is completed by simply repeating it.
+//
+// This is the only path that both records the profile and revokes what the
+// new shape must not keep. Migration 078 refuses to run while any row still
+// says legacy for exactly that reason: a SQL UPDATE would skip the revocation
+// and its downstream notifications.
 func (s *TenantSettingsService) SetTokenProfile(ctx context.Context, accountID, projectID string, profile domain.TokenProfile) (*domain.TenantSettings, int, error) {
 	if !profile.IsValid() {
 		return nil, 0, fmt.Errorf("%w (got %q)", ErrInvalidTokenProfile, profile)
