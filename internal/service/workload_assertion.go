@@ -242,19 +242,27 @@ type WorkloadGrant struct {
 
 // ResolveWorkloadGrant narrows requestedScope to identity's policy and row
 // ceilings. With neither set it refuses: a workload with no scope limit would
-// otherwise be issued whatever the request names, nhi:manage included.
+// otherwise be issued whatever the request names, nhi:manage included. With
+// token.scope_rules=enforce on a request whose scope trace was started (the
+// federated client assertion), rules A and B bound it instead: a request
+// that names no scope is issued an identity-only token, and a named scope
+// that no ceiling lists is refused. A request with no trace (off mode, or a
+// path the rules do not evaluate) keeps the refusal.
 func (s *OAuthService) ResolveWorkloadGrant(ctx context.Context, identity *domain.Identity, requestedScope string) (*WorkloadGrant, error) {
 	policy, err := s.ResolveWorkloadPolicy(ctx, identity)
 	if err != nil {
 		return nil, err
 	}
-	policyScopes, rowScopes := identityScopeCeilings(policy, identity)
-	if len(policyScopes) == 0 && !identity.ScopeCeilingRestricts() {
-		return nil, oauthBadRequest(oautherror.InvalidScope,
-			"the agent has no scope limit: set allowed_scopes on its identity or credential policy")
-	}
 	// The request's scope trace, when one was started, records both ceilings.
 	trace := scopeTraceFrom(ctx)
+	policyScopes, rowScopes := identityScopeCeilings(policy, identity)
+	if len(policyScopes) == 0 && !identity.ScopeCeilingRestricts() {
+		refusal := oauthBadRequest(oautherror.InvalidScope,
+			"the agent has no scope limit: set allowed_scopes on its identity or credential policy")
+		if !trace.issuesNoScopeLimit(refusal) {
+			return nil, refusal
+		}
+	}
 	trace.ceiling(policyCeilingName(ownerIdentity, false), policyScopes)
 	trace.identityCeiling(ceilingIdentityScopes, identity)
 	scopes, err := grantIdentityScopes(requestedScope, identity, policyScopes, rowScopes)

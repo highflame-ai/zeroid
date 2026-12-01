@@ -421,6 +421,73 @@ func TestFederatedClientAssertion_NoScopeLimitIsRefused(t *testing.T) {
 	assert.Equal(t, []any{"tools:read"}, decodeJWTPayload(t, ok.AccessToken)["scopes"])
 }
 
+// With token.scope_rules=enforce, rules A and B bound an agent with no scope
+// limit instead of the refusal above: a request that names no scope is issued
+// an identity-only token, and shadow mode records that change as rule A. A
+// named scope stays refused in every mode, as rule B refuses a scope nothing
+// lists. Off and shadow answer as before.
+func TestFederatedClientAssertion_NoScopeLimitUnderScopeRules(t *testing.T) {
+	w := newWorkloadFed(t)
+
+	resp := post(t, adminPath("/identities"), map[string]any{
+		"external_id":   uid("wl-agent-norules"),
+		"identity_type": "agent",
+		"trust_level":   "unverified",
+		"owner_user_id": "user-test-owner",
+	}, w.tn.headers)
+	require.Equal(t, http.StatusCreated, resp.StatusCode)
+	got := decode(t, resp)
+	_ = resp.Body.Close()
+
+	sub := "system:serviceaccount:agents:" + uid("norules")
+	status, body := w.f.bind(t, w.tn, w.rowID, sub, got["id"].(string), false)
+	require.Equal(t, http.StatusCreated, status, "%v", body)
+
+	request := func(scope string) func(t *testing.T) map[string]any {
+		return func(t *testing.T) map[string]any {
+			req := map[string]any{
+				"grant_type":            "client_credentials",
+				"client_assertion":      w.assertion(t, map[string]any{"sub": sub}),
+				"client_assertion_type": clientAssertionType,
+			}
+			if scope != "" {
+				req["scope"] = scope
+			}
+			return federationOutcome(t, w.f.http.URL, req)
+		}
+	}
+
+	t.Run("a request that names no scope is issued none in enforce", func(t *testing.T) {
+		run := runModes(t, w.f.srv, request(""))
+		require.Equal(t, http.StatusBadRequest, run.today["status"])
+		assert.Equal(t, "invalid_scope", run.today["error"], "precondition: today it is refused")
+
+		requireNoScopes(t, run.enforced)
+		claims := run.enforced["access_token.claims"].(map[string]any)
+		assert.Equal(t, got["wimse_uri"], claims["sub"], "the token is the agent's")
+
+		shadow := scopeRuleLine(t, run.shadowRecords)
+		assert.Equal(t, "shadow", shadow["mode"])
+		assert.Equal(t, "omitted_request", shadow["rule"])
+		line := enforceLine(t, run.records)
+		assert.Equal(t, "omitted_request", line["rule"])
+		assert.Equal(t, "refused", line["today"])
+		assert.Equal(t, "invalid_scope", line["today_code"])
+		assert.Equal(t, "issued", line["would"])
+		assert.Equal(t, []any{}, line["would_scopes"])
+	})
+
+	t.Run("a named scope stays refused in every mode", func(t *testing.T) {
+		run := runModes(t, w.f.srv, request("nhi:manage"))
+		require.Equal(t, http.StatusBadRequest, run.today["status"])
+		assert.Equal(t, "invalid_scope", run.today["error"])
+		require.Equal(t, http.StatusBadRequest, run.enforced["status"], "outcome=%v", run.enforced)
+		assert.Equal(t, "invalid_scope", run.enforced["error"])
+		assert.NotContains(t, run.enforced, "access_token.claims")
+		assert.Empty(t, run.records.lines(t), "already invalid_scope, and named: nothing to change")
+	})
+}
+
 // A server-side failure after the assertion's jti is spent releases it, so
 // retrying the same platform token works (highflame-authn#319). A refusal
 // keeps it spent: the retry of a refused assertion is a replay.
