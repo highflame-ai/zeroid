@@ -37,7 +37,7 @@ sequenceDiagram
 2. **(a) An AAuth resource** accepts the agent's signed request directly. It verifies the signature and the agent token itself, against ZeroID's published keys, with no call to ZeroID per request.
 3. **(b) An OAuth-only resource** answers the signed request with `401` and a challenge naming its RFC 9728 metadata. The agent exchanges its agent token at ZeroID's token endpoint for an access token bound to the same key and valid for that one resource, then sends the request again.
 
-Every token ZeroID issues here is an ordinary `issued_credentials` row, so credential policies, listing, revocation (including cascade through `parent_jti`), introspection and audit apply unchanged.
+Every token ZeroID issues here is an ordinary `issued_credentials` row, so credential policies, listing, audit and revocation through the admin API (by credential, including cascade through `parent_jti`) apply. Agent tokens are signed with the Agent Provider's own key, not ZeroID's OAuth keys, so the RFC 7662 introspection and RFC 7009 revocation endpoints do not accept an agent token: revoke one by its credential through the admin API, and a resource checks one against `/ap/jwks.json`. Credential rotation is refused for AAuth grant types. Bridged tokens are ordinary ZeroID access tokens and work at both endpoints.
 
 ### Why two steps
 
@@ -50,7 +50,7 @@ Every token ZeroID issues here is an ordinary `issued_credentials` row, so crede
 | Valid for | Any resource; nobody registers the agent in advance | One resource (`aud`), scopes narrowed to the agent's credential policy |
 | Needed when | Always | Only for OAuth-only resources |
 
-**The agent doesn't need to know which path a resource takes.** The resource's response decides. The agent's HTTP client sends every request signed with the agent token. An AAuth resource accepts it. An OAuth-only resource answers `401` with a `WWW-Authenticate` challenge naming its RFC 9728 metadata, which MCP servers already publish. The client then bridges for that resource and retries, so agent code just makes ordinary HTTP calls. [`examples/aauth`](../../examples/aauth/README.md) shows this: `demo.AutoTransport` wraps aauth-go's transport, and the demo agent calls both kinds of resource with one client.
+**The agent doesn't need to know which path a resource takes.** The resource's response decides. The agent's HTTP client sends every request signed with the agent token. An AAuth resource accepts it. An OAuth-only resource answers `401` with a `WWW-Authenticate` challenge naming its RFC 9728 metadata, which MCP servers already publish. The client then bridges for that resource and retries, so agent code just makes ordinary HTTP calls. Only a top-level agent can bridge: a sub-agent's token is refused at the bridge, and its parent obtains OAuth tokens on its behalf. [`examples/aauth`](../../examples/aauth/README.md) shows this: `demo.AutoTransport` wraps aauth-go's transport, and the demo agent calls both kinds of resource with one client.
 
 **Why not go straight from the platform token to OAuth?** ZeroID can do that too, with the federated `client_credentials` grant ([`external-issuers.md`](../external-issuers.md)). The AAuth step adds what a plain OAuth token can't carry: an agent identity other domains can verify without registering it first, sub-agents, key-based refresh with no new platform token, and the person-server link (`ps`), so that revoking the agent also revokes it at that person's server.
 
@@ -68,11 +68,11 @@ Under `aauth.agent_provider` in `zeroid.yaml`, or the matching environment varia
 | --- | --- | --- | --- |
 | `enabled` | `ZEROID_AAUTH_AGENT_PROVIDER_ENABLED` | `false` | Mounts the endpoints below |
 | `issuer` | `ZEROID_AAUTH_AGENT_PROVIDER_ISSUER` | `token.issuer` | An AAuth server identifier: `https`, host only, lower case. Set it when `token.issuer` has a port or path, and route that host to ZeroID |
-| `signing_key_path` | `ZEROID_AAUTH_AGENT_PROVIDER_SIGNING_KEY_PATH` | required | PKCS#8 PEM Ed25519 private key. Signs agent tokens and nothing else |
+| `signing_key_path` | `ZEROID_AAUTH_AGENT_PROVIDER_SIGNING_KEY_PATH` | required | PKCS#8 PEM Ed25519 private key. Signs agent tokens and the Agent Provider's own requests to person servers (revocations), nothing else |
 | `signing_key_id` | `ZEROID_AAUTH_AGENT_PROVIDER_SIGNING_KEY_ID` | thumbprint | The key's `kid` |
 | `retired_signing_key_paths` | `ZEROID_AAUTH_AGENT_PROVIDER_RETIRED_SIGNING_KEY_PATHS` | none | Comma-separated. Published and accepted, never used to sign. See [Key rotation](#key-rotation) |
 | `retired_signing_key_ids` | `ZEROID_AAUTH_AGENT_PROVIDER_RETIRED_SIGNING_KEY_IDS` | thumbprints | Their `kid`s, in the same order |
-| `agent_token_ttl_seconds` | `ZEROID_AAUTH_AGENT_PROVIDER_AGENT_TOKEN_TTL_SECONDS` | `900` | Over 300, at most 3600. A credential policy's `max_ttl_seconds` can only shorten it |
+| `agent_token_ttl_seconds` | `ZEROID_AAUTH_AGENT_PROVIDER_AGENT_TOKEN_TTL_SECONDS` | `900` | Over 300, at most 3600. A credential policy's `max_ttl_seconds` can only shorten it; a policy of 300 seconds or less makes enrollment, refresh and sub-agent issuance refuse, since an agent refreshes when fewer than five minutes remain |
 | `enrollment_ttl_seconds` | `ZEROID_AAUTH_AGENT_PROVIDER_ENROLLMENT_TTL_SECONDS` | `28800` | How long an enrolled key may refresh (600 to 604800). Must not exceed how long credential rows are kept |
 | `max_live_subagents` | `ZEROID_AAUTH_AGENT_PROVIDER_MAX_LIVE_SUBAGENTS` | `16` | Per parent agent token, at most 1000 |
 | `requests_per_minute` | `ZEROID_AAUTH_AGENT_PROVIDER_REQUESTS_PER_MINUTE` | `60` | Per workload subject (`/ap/token`), parent agent token (`/ap/subagent`) or enrolled key (`/ap/refresh`), per instance. Every replica of a workload shares its subject's `/ap/token` budget |
@@ -112,7 +112,7 @@ Every signed request follows the AAuth signature profile: it covers `@method`, `
 
 Body: `{"attestation": "<platform token>"}`, signed under the `hwk` scheme with the key the agent token will be bound to. Success: `200 {"agent_token": "...", "expires_in": 900}`.
 
-- The platform token's audience must be the Agent Provider's issuer, and it is verified exactly as at the federated `client_credentials` grant: issuer row, signature, audience, age, the row's claim constraints, and the binding.
+- The platform token's audience must be the Agent Provider's issuer, or ZeroID's own issuer or token endpoint (the audiences the federated `client_credentials` grant accepts). It is verified exactly as at that grant: issuer row, signature, audience, age, the row's claim constraints, and the binding. The single-use store is shared, so a platform token spent at one is refused at the other.
 - **Single use, per key.** The first key to redeem a platform token holds it: the same key may redeem it again (pod restarts, several workers sharing one key), any other key is refused. A key that had any of its agent tokens revoked cannot redeem the same platform token again; it must enroll with a fresh one.
 - When the policy lists `aauth_refresh`, the key is enrolled for refresh.
 
@@ -120,7 +120,7 @@ Body: `{"attestation": "<platform token>"}`, signed under the `hwk` scheme with 
 
 Signed under the `jwt` scheme with the parent's own agent token from this Agent Provider. Body: `{"jwk": <the sub-agent's public key, with alg>, "discriminator": "<optional, [A-Za-z0-9._-]{1,64}>"}`.
 
-The sub-agent token has the parent's `iss` and `ps`, `sub` = the parent's identifier with `+<discriminator>`, `parent_agent` naming the parent, and `cnf` = the sub-agent's own key. It never outlives the parent, is revoked with it, and cannot have sub-agents of its own. A parent holds at most `max_live_subagents` live sub-agent tokens.
+The sub-agent token has the parent's `iss` and `ps`, `sub` = the parent's identifier with `+<discriminator>`, `parent_agent` naming the parent, and `cnf` = the sub-agent's own key. It never outlives the parent, is revoked with it, and cannot have sub-agents of its own. A parent holds at most `max_live_subagents` live sub-agent tokens; the count is best effort under concurrent requests, which the per-parent rate limit bounds.
 
 ### `POST /ap/refresh` — two-key refresh
 
@@ -146,7 +146,7 @@ resource=<the one resource the token is for>
 scope=<optional>
 ```
 
-`resource` is required and names exactly one resource (otherwise `invalid_target`). `subject_token_type`, when sent, must be `urn:highflame:params:oauth:token-type:aauth-agent`. Requested scopes are narrowed to the identity's ceilings. The issued token is DPoP-bound to the same key (never a bearer token), names the agent in an `aauth_agent` claim, carries the identity's WIMSE URI as `sub`, and is revoked when its agent token is.
+`resource` is required and names exactly one resource (otherwise `invalid_target`). `subject_token_type`, when sent, must be `urn:highflame:params:oauth:token-type:aauth-agent`. Requested scopes are narrowed to the identity's ceilings, and the identity or its credential policy must set `allowed_scopes`: with no ceiling the grant answers `invalid_scope`. A sub-agent token is refused (`invalid_grant`); its parent bridges for it. The issued token is DPoP-bound to the same key (never a bearer token), names the agent in an `aauth_agent` claim, carries the identity's WIMSE URI as `sub`, and is revoked when its agent token is.
 
 A resource that answers `401` with a `WWW-Authenticate` challenge naming its RFC 9728 metadata tells an agent to bridge: [`examples/aauth`](../../examples/aauth/README.md) includes a client transport that tries AAuth first and bridges on that challenge.
 
@@ -189,7 +189,7 @@ Drop the old key once the longest agent token it signed has expired.
 
 ## Errors and observability
 
-Refusals are RFC 9457 `application/problem+json` with `error` and `detail`. Signature failures are always `401` with a `Signature-Error` header (`invalid_signature`, `invalid_input`, `unsupported_scheme`, `unsupported_algorithm`, `invalid_key`, `clock_skew`, `invalid_jwt`, `expired_jwt`, `revoked_jwt`), never a body code. Rate limits answer `429 rate_limited` with `Retry-After`. A passing server-side failure at `/ap/token` answers `503 temporarily_unavailable` with `Retry-After` and leaves the platform token redeemable for a retry; at `/ap/subagent` and `/ap/refresh` it answers `500 server_error`.
+At the `/ap/*` endpoints, refusals are RFC 9457 `application/problem+json` with `error` and `detail`; the bridge grant at `/oauth2/token` answers with RFC 6749 errors (`error`, `error_description`), as the rest of the token endpoint does. Signature failures are always `401` with a `Signature-Error` header (`invalid_signature`, `invalid_input`, `unsupported_scheme`, `unsupported_algorithm`, `invalid_key`, `clock_skew`, `invalid_jwt`, `expired_jwt`, `revoked_jwt`); the body repeats the same code. Rate limits answer `429 rate_limited` with `Retry-After`. At `/ap/token`, a redemption still in progress answers `503 temporarily_unavailable` with `Retry-After: 1`; a passing server-side failure answers `503 temporarily_unavailable` with no `Retry-After` and leaves the platform token redeemable for a retry. At `/ap/subagent` and `/ap/refresh` a server-side failure answers `500 server_error`.
 
 Metrics: `zeroid.aauth.requests` counts every Agent Provider response by `endpoint`, `outcome` and `code`; `zeroid.aauth.ps_revocations` counts revocations sent to person servers by outcome.
 

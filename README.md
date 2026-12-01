@@ -124,7 +124,7 @@ ZeroID covers every agentic deployment pattern — from a single autonomous agen
 | **Out-of-band user approval** | `urn:openid:params:grant-type:ciba` (OpenID CIBA Core 1.0) | Yes, asynchronous | Agent calls `/oauth2/bc-authorize` with `login_hint` + `binding_message`. The deployer's `BackchannelNotifier` prompts the user out-of-band (email, Slack, mobile push). User approves or denies. Agent retrieves the token via poll, ping callback, or push delivery. Token `sub` = approving user; `backchannel_client_id` identifies the initiating agent. |
 | **Workload with no stored secret (AAuth)** | `POST /ap/token`, then the `urn:highflame:params:oauth:grant-type:aauth-agent-token` bridge for OAuth resources | No | The workload presents its platform identity token in a request signed with its own key and gets an AAuth agent token bound to that key. AAuth resources verify it against ZeroID's published keys; OAuth-only resources get a DPoP-bound token through the bridge. See [`docs/aauth/agent-provider.md`](docs/aauth/agent-provider.md). |
 
-**Revocation works across all flows.** A single `revoke` call on any token in a chain invalidates it and everything downstream, in real time.
+**Revocation works across all flows.** A single `revoke` call on any token in a chain invalidates it and everything downstream, in real time. (An AAuth agent token is revoked by its credential through the admin API, not at the RFC 7009 endpoint; see [`docs/aauth/agent-provider.md`](docs/aauth/agent-provider.md).)
 
 ### Token profiles
 
