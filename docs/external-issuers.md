@@ -88,6 +88,14 @@ Entra is not on it.
 Every Entra token carries its tenant's own issuer, `https://login.microsoftonline.com/<tenant-id>/v2.0`, and the multi-tenant endpoints (`common`, `organizations`, `consumers`) publish a templated issuer (`…/{tenantid}/v2.0`) in discovery, so a row on one could never pass the exact discovery match; they are refused for every kind.
 A customer with several Entra tenants adds each tenant's issuer as its own (customer-unique) row.
 
+**GitHub Actions rows.** A GitHub Actions OIDC token is a bearer token, and any step of a job granted `id-token: write`, a third-party action included, can mint one for any audience. A row that pins only `repository_owner_id` admits every workflow in every repository of that organization. Pin the workflow as well in `claim_constraints`:
+
+- `job_workflow_ref`: one workflow file at one ref, for example `acme/agents/.github/workflows/planner.yml@refs/heads/main`.
+- `environment`: a protected environment with required reviewers, for example `production`.
+- `repository` together with a protected `ref`.
+
+ZeroID still limits what a leaked token can do (its audience must be ZeroID, it is single use, it has a maximum age), but these pins decide which workflows count as the agent.
+
 `federation.shared_issuers` replaces it, as a list of `{issuer, pin_claim, workload_pin_claim}`; ZeroID refuses to start if an entry lacks a pinning claim, pins `iss`, `aud`, `exp`, `iat`, `nbf` or `jti`, or is not https (http is admitted only with `federation.allow_private_endpoints`, for a local mock IdP).
 `workload_pin_claim`, when set, is what workload rows on that issuer pin instead of `pin_claim`. Google needs it: a person's Google ID token names the customer in `hd`, which a service account's does not carry. A list that names Google without it gets `email` filled in. On any shared issuer, a row that does not constrain its pinning claim matches no token.
 
