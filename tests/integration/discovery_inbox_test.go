@@ -654,6 +654,19 @@ func TestDiscoveryInbox_DismissReturnsToProject(t *testing.T) {
 		assert.Equal(t, []string{"sub-moved", "sub-shared"}, subjects, "the loser's binding moved, the duplicate went")
 	})
 
+	t.Run("a discovered row of another origin in the destination is never merged", func(t *testing.T) {
+		tn := newInboxTenant(t)
+		id, ext := adopted(t, tn)
+		other := cloneInto(t, id, tn.inbox, domain.IdentityStatusDiscovered)
+		_, err := testDB.NewUpdate().Table("identities").Set("origin = 'entra'").Where("id = ?", other.ID).Exec(context.Background())
+		require.NoError(t, err)
+		status, body := tn.call(t, tn.a, "/identities/"+id+"/dismiss", map[string]any{"return_to_project_id": tn.inbox})
+		assert.Equal(t, http.StatusConflict, status, "%v", body)
+		assert.Equal(t, "external_id_taken", body["code"])
+		assert.Len(t, agentRows(t, tn.account, ext), 2, "nothing is merged")
+		assert.Empty(t, auditActions(t, other.ID, "identity.merged"))
+	})
+
 	t.Run("the move preconditions apply", func(t *testing.T) {
 		tn := newInboxTenant(t)
 		id, _ := adopted(t, tn)
@@ -681,8 +694,9 @@ func TestDiscoveryInbox_Relocate(t *testing.T) {
 	shadowID := tn.ingest(t, tn.a, shadow, nil)["identity"].(map[string]any)["id"].(string)
 	adoptedCopy := cloneInto(t, shadowID, tn.b, domain.IdentityStatusActive)
 
-	// The same external_id discovered under two origins in two projects: one
-	// winner, the other merged.
+	// The same external_id discovered under two origins in two projects: two
+	// agents, never merged into one, and the destination holds one row per
+	// external_id, so the group is skipped whole.
 	cross := uid("cross")
 	crossOkta := tn.ingest(t, tn.a, cross, nil)["identity"].(map[string]any)["id"].(string)
 	seedBinding(t, ctx, testDB, tn.account, seedIssuer(t, ctx, testDB, tn.account), "okta-subject", crossOkta)
@@ -712,8 +726,8 @@ func TestDiscoveryInbox_Relocate(t *testing.T) {
 
 	status, dry := tn.call(t, tn.inbox, "/identities/discovered/relocate", map[string]any{"dry_run": true})
 	require.Equal(t, http.StatusOK, status, "%v", dry)
-	assert.EqualValues(t, 3, dry["moved"], "plainA, plainB and the cross-origin winner")
-	assert.EqualValues(t, 1, dry["merged"])
+	assert.EqualValues(t, 2, dry["moved"], "plainA and plainB; the cross-origin group is skipped")
+	assert.EqualValues(t, 0, dry["merged"])
 	assert.EqualValues(t, 1, dry["superseded"])
 	assert.EqualValues(t, 0, dry["remaining"])
 	assert.Equal(t, before, snapshot(), "a dry run writes nothing")
@@ -748,16 +762,17 @@ func TestDiscoveryInbox_Relocate(t *testing.T) {
 	assert.Equal(t, "admin@"+tn.account, superseded[0]["requested_by"])
 
 	crossRows := agentRows(t, tn.account, cross)
-	require.Len(t, crossRows, 1)
-	assert.Equal(t, crossEntra, crossRows[0].ID, "the most recently refreshed wins")
-	assert.Equal(t, tn.inbox, crossRows[0].ProjectID)
-	crossMerged := auditActions(t, crossOkta, "identity.merged")
-	require.Len(t, crossMerged, 1)
-	assert.Equal(t, tn.inbox, crossMerged[0]["winner_project_id"], "names the project the winner ends in")
-	assert.Equal(t, "admin@"+tn.account, crossMerged[0]["requested_by"])
-	n, err := testDB.NewSelect().Table("external_issuer_bindings").Where("identity_id = ?", crossEntra).Count(ctx)
+	require.Len(t, crossRows, 2, "agents of different origins are never merged")
+	where := map[string]string{}
+	for _, r := range crossRows {
+		where[r.ID] = r.ProjectID
+	}
+	assert.Equal(t, map[string]string{crossOkta: tn.a, crossEntra: tn.b}, where, "both stay where they are")
+	assert.Empty(t, auditActions(t, crossOkta, "identity.merged"))
+	assert.Empty(t, auditActions(t, crossEntra, "identity.merged"))
+	n, err := testDB.NewSelect().Table("external_issuer_bindings").Where("identity_id = ?", crossOkta).Count(ctx)
 	require.NoError(t, err)
-	assert.Zero(t, n, "another origin's binding is never moved onto the winner")
+	assert.Equal(t, 1, n, "the okta agent keeps its binding")
 
 	moves := auditActions(t, plainAID, "identity.moved")
 	require.Len(t, moves, 1)
@@ -773,7 +788,25 @@ func TestDiscoveryInbox_Relocate(t *testing.T) {
 	assert.EqualValues(t, 0, again["merged"])
 	assert.EqualValues(t, 0, again["superseded"])
 	assert.EqualValues(t, 0, again["remaining"])
-	assert.Equal(t, []any{map[string]any{"id": heldID, "reason": "identity_has_credentials"}}, again["skipped"])
+	assert.ElementsMatch(t, []any{
+		map[string]any{"id": heldID, "reason": "identity_has_credentials"},
+		map[string]any{"id": crossOkta, "reason": "external_id_taken"},
+		map[string]any{"id": crossEntra, "reason": "external_id_taken"},
+	}, again["skipped"])
+
+	t.Run("a discovered row of another origin in the destination is never merged", func(t *testing.T) {
+		tn := newInboxTenant(t)
+		ext := uid("cross-dest")
+		inDest := tn.ingest(t, tn.inbox, ext, map[string]any{"origin": "entra"})["identity"].(map[string]any)["id"].(string)
+		outside := tn.ingest(t, tn.a, ext, nil)["identity"].(map[string]any)["id"].(string)
+		status, res := tn.call(t, tn.inbox, "/identities/discovered/relocate", nil)
+		require.Equal(t, http.StatusOK, status, "%v", res)
+		assert.EqualValues(t, 0, res["moved"])
+		assert.EqualValues(t, 0, res["merged"])
+		assert.Equal(t, []any{map[string]any{"id": outside, "reason": "external_id_taken"}}, res["skipped"])
+		assert.Len(t, agentRows(t, tn.account, ext), 2)
+		_ = inDest
+	})
 
 	t.Run("limit is bounded", func(t *testing.T) {
 		for _, limit := range []int{5000, -1} {

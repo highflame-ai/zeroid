@@ -305,11 +305,14 @@ to attach a destination default that grants `ciba:approve` unless the write is t
 - otherwise the group's `discovered` rows, with any already in the destination, are merged
   into a winner by migration 076's rule, which moves into the destination (WIMSE URI
   rebuilt, the destination's default policy, everything else kept) with an
-  `identity.moved` audit row naming both projects and, as `requested_by`, the caller. The
-  group may span origins, because the destination's `UNIQUE (account_id, project_id,
-  external_id)` ignores origin; a merged row of another origin than the winner's loses
-  its bindings instead of handing them to the winner, since its subjects are another
-  IdP's.
+  `identity.moved` audit row naming both projects and, as `requested_by`, the caller. Only
+  rows of one origin are merged: rows of different origins that share an `external_id`
+  are different agents and are never folded together. The destination's `UNIQUE
+  (account_id, project_id, external_id)` ignores origin, so a group whose `discovered`
+  rows (in or outside the destination) span origins cannot land there and is skipped
+  whole (`external_id_taken`). Un-adopt likewise refuses (409 `external_id_taken`) when
+  the destination holds a `discovered` row of another origin with the identity's
+  `external_id`.
 
 A row holding a credential (`identity_has_credentials`), with relatives
 (`identity_has_relatives`), with an enabled binding (`identity_has_enabled_binding`) or

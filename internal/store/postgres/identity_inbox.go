@@ -31,6 +31,10 @@ const (
 	AuditActionIdentityMoved = "identity.moved"
 )
 
+// ErrMergeAcrossOrigins: MergeDiscoveredInto was asked to merge rows that
+// are not the same agent (another origin, account or external_id).
+var ErrMergeAcrossOrigins = errors.New("merge: the rows are not the same agent; rows of different origins are never merged")
+
 // RunInTx runs fn in a transaction attached to its context (WithTx). When
 // ctx already carries one, fn joins it.
 func (r *IdentityRepository) RunInTx(ctx context.Context, fn func(ctx context.Context) error) error {
@@ -233,17 +237,20 @@ func (r *IdentityRepository) InsertIdentityAudit(ctx context.Context, identity *
 // MergeDiscoveredInto merges the discovered identity loser into winner, in
 // the caller's transaction (migration 076 applies the same rule in SQL):
 // loser's live bindings are re-pointed to winner where winner has none for
-// the same (issuer_id, subject_key) and deleted where it has (all of them
-// are deleted when loser has another origin), one
+// the same (issuer_id, subject_key) and deleted where it has, one
 // identity.merged audit row names winner (winner.ProjectID is the project
 // the winner ends in, so the caller places it first) plus auditExtra, and
 // loser is deleted (the trigger audits the delete). A winner without a
-// source_id takes a same-origin loser's, in memory: the caller writes the
-// winner's row. The caller has locked both rows and checked that loser holds
+// source_id takes the loser's, in memory: the caller writes the winner's
+// row. Rows of different origins are different agents and are never merged
+// (ErrMergeAcrossOrigins). The caller has locked both rows and checked that loser holds
 // no credential and is no approval channel.
 func (r *IdentityRepository) MergeDiscoveredInto(ctx context.Context, winner, loser *domain.Identity, reason string, auditExtra map[string]any) error {
 	if !hasTx(ctx) {
 		return errors.New("MergeDiscoveredInto requires a transaction")
+	}
+	if loser.Origin != winner.Origin || loser.AccountID != winner.AccountID || loser.ExternalID != winner.ExternalID {
+		return ErrMergeAcrossOrigins
 	}
 	db := dbOrTx(ctx, r.db)
 	actor := middleware.GetCallerName(ctx)
@@ -262,21 +269,13 @@ func (r *IdentityRepository) MergeDiscoveredInto(ctx context.Context, winner, lo
 		loser.ID, winner.ID).Exec(ctx); err != nil {
 		return fmt.Errorf("merge: delete bindings the winner already has: %w", err)
 	}
-	if loser.Origin != winner.Origin {
-		// A loser of another origin is another IdP's record that only
-		// shares the external_id (a relocation group spans origins): its
-		// subjects are not the winner's, so its bindings go with it rather
-		// than map another agent's subject to the winner.
-		if _, err := db.NewRaw(`DELETE FROM external_issuer_bindings WHERE identity_id = ?`, loser.ID).Exec(ctx); err != nil {
-			return fmt.Errorf("merge: delete another origin's bindings: %w", err)
-		}
-	} else if _, err := db.NewRaw(`UPDATE external_issuer_bindings
+	if _, err := db.NewRaw(`UPDATE external_issuer_bindings
 		SET identity_id = ?, updated_by = ?, updated_at = now()
 		WHERE identity_id = ? AND deleted_at IS NULL`,
 		winner.ID, actor, loser.ID).Exec(ctx); err != nil {
 		return fmt.Errorf("merge: re-point bindings: %w", err)
 	}
-	if winner.SourceID == "" && loser.SourceID != "" && loser.Origin == winner.Origin {
+	if winner.SourceID == "" && loser.SourceID != "" {
 		// The winner takes the connector that listed the loser, so source
 		// sweeps and locate by source still find the agent. The caller
 		// writes the winner's row.

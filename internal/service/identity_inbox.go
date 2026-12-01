@@ -850,6 +850,15 @@ func (s *IdentityService) planRelocation(ctx context.Context, rows []*domain.Ide
 	// its external_id and nothing of the group can land there.
 	inDest := candidates
 	candidates = append(slices.Clone(inDest), outside...)
+	// Rows of different origins that share the external_id are different
+	// agents: they are never merged into one. dest holds one row per
+	// external_id whatever its origin, so such a group cannot land there
+	// and is skipped whole.
+	for _, row := range candidates[1:] {
+		if row.Origin != candidates[0].Origin {
+			return skipAll(MoveCodeExternalIDTaken), nil
+		}
+	}
 	winner := discoveredWinner(candidates)
 	for _, row := range inDest {
 		if row == winner {
