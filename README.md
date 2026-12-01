@@ -114,11 +114,11 @@ ZeroID covers every agentic deployment pattern — from a single autonomous agen
 
 | Flow | Grant Type | Human in the loop? | Description |
 |------|-----------|-------------------|-------------|
-| **Fully autonomous agent** | `api_key` | No | Agent acts entirely on its own. Token carries `sub` (agent WIMSE URI) and `owner_user_id` (who provisioned it). Under `rfc8693` there is no `act`, since the key's creator is not acting; the legacy profile puts the creator in `act.sub`. |
+| **Fully autonomous agent** | `api_key` | No | Agent acts entirely on its own. Token carries `sub` (agent WIMSE URI) and `owner_user_id` (who provisioned it). There is no `act`: the key's creator is not acting. |
 | **Human authorizes once, agent runs autonomously** | `authorization_code` (PKCE) | At registration only | A human authenticates via OAuth and authorizes the client. Token carries `sub` = the user's ID and `client_id` = the client. There is no `act` on this root token: the client becomes the first actor when it exchanges the token onward. |
 | **Agent acting on its own assertion** | `jwt_bearer` (RFC 7523) | No | Agent presents a JWT signed with its own registered key. Token carries `sub` = the agent's WIMSE URI and no `act`. (An enterprise ID-JAG redeemed on the same grant instead carries `sub` = the IdP user.) |
-| **Orchestrator → sub-agent delegation** | `token_exchange` (RFC 8693) | No | Orchestrator delegates a subset of its own scope to a sub-agent. Sub-agent proves its identity via a signed JWT assertion. ZeroID enforces scope intersection — sub-agent cannot receive more than the orchestrator holds. `client_id` is the sub-agent. Under `rfc8693`, `sub` stays the chain's principal and `act.sub` is the sub-agent; under legacy, `sub` is the sub-agent and `act.sub` the orchestrator. |
-| **Multi-hop agent chain** | `token_exchange` chained | No | Sub-agent delegates further to a tool agent (depth 2), and so on. `delegation_depth` increments at each hop. `CredentialPolicy.max_delegation_depth` caps how far the chain can go. Under `rfc8693`, `act` nests every agent in the chain, current one outermost (capped at 16). Under legacy, `act` holds one level and the full lineage is in the `parent_jti` chain the delegation API walks. |
+| **Orchestrator → sub-agent delegation** | `token_exchange` (RFC 8693) | No | Orchestrator delegates a subset of its own scope to a sub-agent. Sub-agent proves its identity via a signed JWT assertion. ZeroID enforces scope intersection — sub-agent cannot receive more than the orchestrator holds. `client_id` is the sub-agent. `sub` stays the chain's principal and `act.sub` is the sub-agent. |
+| **Multi-hop agent chain** | `token_exchange` chained | No | Sub-agent delegates further to a tool agent (depth 2), and so on. `delegation_depth` increments at each hop. `CredentialPolicy.max_delegation_depth` caps how far the chain can go. `act` nests every agent in the chain, current one outermost (capped at 16); the full lineage is also in the `parent_jti` chain the delegation API walks. |
 | **Service-to-service (no user context)** | `client_credentials` | No | Agent authenticates as itself with no user association. Used for background jobs, scheduled tasks, and internal services where no human delegation chain exists. |
 | **Long-running / async agent** | `refresh_token` | No | Agent refreshes its access token without re-authenticating. Used for agents executing multi-day workflows where the original access token would otherwise expire. |
 | **Out-of-band user approval** | `urn:openid:params:grant-type:ciba` (OpenID CIBA Core 1.0) | Yes, asynchronous | Agent calls `/oauth2/bc-authorize` with `login_hint` + `binding_message`. The deployer's `BackchannelNotifier` prompts the user out-of-band (email, Slack, mobile push). User approves or denies. Agent retrieves the token via poll, ping callback, or push delivery. Token `sub` = approving user; `backchannel_client_id` identifies the initiating agent. |
@@ -128,20 +128,22 @@ ZeroID covers every agentic deployment pattern — from a single autonomous agen
 
 ### Token profiles
 
-Each tenant (account and project) issues tokens in one of two shapes, set with `PUT /tenant-settings` (`token_profile`). The default is `rfc8693`; set `legacy` for a tenant whose consumers still read only the older shape.
+ZeroID issues one claim shape, `rfc8693`. It is the only value `PUT /tenant-settings` (`token_profile`) accepts, and the shape a tenant that has never set one gets.
 
-| | `legacy` | `rfc8693` (default) |
-|---|---|---|
-| `sub` on an exchanged token | the actor (the sub-agent) | the principal the whole chain acts for — a person or the root workload — fixed at every hop (RFC 8693 §4.1) |
-| `act` | one level; its meaning depends on the grant | nested agents, current one outermost; the person is never an actor |
-| `principal_type` | absent | `user`, `workload`, or `unknown` for a chain whose principal predates recording it |
-| Actor attributes (`identity_type`, `trust_level`, `external_id`) on an exchanged token | top level | inside the outermost `act` |
-| `scope` (RFC 9068 space-delimited string) | absent | present beside `scopes` |
-| api-key tokens | `act.sub` = the key's creator | no `act` |
+| | `rfc8693` |
+|---|---|
+| `sub` on an exchanged token | the principal the whole chain acts for — a person or the root workload — fixed at every hop (RFC 8693 §4.1) |
+| `act` | nested agents, current one outermost; the person is never an actor |
+| `principal_type` | `user`, `workload`, or `unknown` for a chain whose principal predates recording it |
+| Actor attributes (`identity_type`, `trust_level`, `external_id`) on an exchanged token | inside the outermost `act` |
+| `scope` (RFC 9068 space-delimited string) | present beside `scopes` |
+| api-key tokens | no `act` |
 
-Every tenant gets access tokens typed `at+jwt` (RFC 9068 §2.1; a credential policy can choose `JWT` with `jwt_typ` to keep an agent's tokens valid JWT-SVIDs), `issued_token_type` on exchange responses, `client_id` on exchanged and ID-JAG tokens, and `client_id`, `aud`, `mission_id`, `owner_user_id` and the recorded principal (`principal_type`, `principal_sub`, `principal_iss`) on introspection. Switching a tenant to `rfc8693` also revokes its user access tokens longer-lived than the short default; refresh-capable clients simply refresh. Read tokens of either shape with `pkg/authjwt`: `PrincipalType()`, `CurrentActor()`, `PriorActors()`, `IsLegacyProfile()`.
+Tokens are typed `at+jwt` (RFC 9068 §2.1; a credential policy can choose `JWT` with `jwt_typ` to keep an agent's tokens valid JWT-SVIDs), exchange responses carry `issued_token_type`, exchanged and ID-JAG tokens carry `client_id`, and introspection returns `client_id`, `aud`, `mission_id`, `owner_user_id` and the recorded principal (`principal_type`, `principal_sub`, `principal_iss`). Setting `rfc8693` also revokes the tenant's user access tokens longer-lived than the short default; refresh-capable clients simply refresh.
 
-**Rule for resource servers (RFC 8693 §4.1).** Decide on the top-level claims and the current actor. The person behind a call is `sub` when `principal_type` is `user`; otherwise there is none. The agent is `act.sub`, or `sub` when there is no `act` (for a legacy token, always `sub`). Nested actors are audit history, not grounds for access. Forward-auth hands upstreams the same reading as `X-Zeroid-Subject` (the recorded principal, for either profile), `X-Zeroid-Principal-Type` and `X-Zeroid-Actor`.
+**The retired `legacy` profile.** Before this shape, an exchanged token's `sub` was the actor and `act` held a single level, so the chain's principal was lost at each hop. That profile is retired: it can no longer be selected, and a tenant still set to it must be moved with `PUT /tenant-settings` before the schema migration that drops it will run. **Reading one is unaffected** — a legacy token issued before the retirement stays valid until it expires, and `pkg/authjwt` still reads it: `PrincipalType()`, `CurrentActor()`, `PriorActors()`, `IsLegacyProfile()`. Readers tell the shapes apart by the presence of `principal_type`, never by a tenant setting.
+
+**Rule for resource servers (RFC 8693 §4.1).** Decide on the top-level claims and the current actor. The person behind a call is `sub` when `principal_type` is `user`; otherwise there is none. The agent is `act.sub`, or `sub` when there is no `act` (for a legacy token still in flight, always `sub`). Nested actors are audit history, not grounds for access. Forward-auth hands upstreams the same reading as `X-Zeroid-Subject` (the recorded principal, whatever the token's shape), `X-Zeroid-Principal-Type` and `X-Zeroid-Actor`.
 
 ---
 
@@ -357,13 +359,12 @@ delegated = client.tokens.delegate(
     scope="data:read",
 )
 
-# Under the default rfc8693 profile the delegated token carries:
+# The delegated token carries:
 #   sub:              spiffe://.../agent/orchestrator-1 ← the chain's principal
 #   act.sub:          spiffe://.../agent/data-fetcher   ← who is acting now
 #   owner:            ops@company.com                   ← who provisioned the actor
 #   scope:            data:read                         ← capped by intersection
 #   delegation_depth: 1
-# Under the legacy profile sub is data-fetcher and act.sub is orchestrator-1.
 # See "Token profiles".
 ```
 
@@ -899,8 +900,8 @@ graph TD
 | Flow | Algorithm | Default TTL | Subject | User Claims |
 |------|-----------|-------------|---------|-------------|
 | NHI (`client_credentials` / `jwt_bearer`) | ES256 | 1 hour | WIMSE URI | `owner_user_id` = registrant |
-| SDK (`api_key`) | RS256 | 1 hour | WIMSE URI | `owner_user_id`; no `act` (legacy: `act.sub` = key creator) |
-| Delegated (`token_exchange`) | ES256 | 1 hour | Chain principal (legacy: sub-agent WIMSE URI) | `act.sub` = sub-agent, prior actors nested (legacy: `act.sub` = orchestrator) |
+| SDK (`api_key`) | RS256 | 1 hour | WIMSE URI | `owner_user_id`; no `act` |
+| Delegated (`token_exchange`) | ES256 | 1 hour | Chain principal | `act.sub` = sub-agent, prior actors nested |
 | CLI (`authorization_code`) | RS256 | 90 days | User ID | — |
 | MCP (`authorization_code` + refresh) | RS256 | 1 hour | User ID | — |
 | CIBA (`urn:openid:params:grant-type:ciba`) | RS256 | 15 min | Approving user ID | `email`, `name`, `backchannel_client_id`, `token_exchange="ciba"` |
