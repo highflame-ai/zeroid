@@ -35,11 +35,10 @@ const (
 )
 
 // Principal requirements a credential policy may set, ordered from weakest to
-// strongest: any ("") < user < owner.
+// strongest: any ("") < user.
 const (
-	RequirePrincipalAny   = ""
-	RequirePrincipalUser  = "user"
-	RequirePrincipalOwner = "owner"
+	RequirePrincipalAny  = ""
+	RequirePrincipalUser = "user"
 )
 
 // PrincipalRequirementRank orders principal requirements for subset checks:
@@ -51,8 +50,6 @@ func PrincipalRequirementRank(req string) int {
 		return 0
 	case RequirePrincipalUser:
 		return 1
-	case RequirePrincipalOwner:
-		return 2
 	}
 	return -1
 }

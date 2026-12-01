@@ -797,14 +797,15 @@ func TestRequiredPrincipalType_LegacyParentFailsClosed(t *testing.T) {
 	assert.Equal(t, "policy_violation", body["error"])
 }
 
-// TestRequiredPrincipalType_PolicyValidation: owner is refused until personal
-// agents ship, and an API key's policy may not require less than its identity's.
+// TestRequiredPrincipalType_PolicyValidation: "" and "user" are the whole set
+// a policy may require. "owner" was reserved for the cancelled personal-agent
+// profile and is refused like any other unknown value, on create and on patch.
 func TestRequiredPrincipalType_PolicyValidation(t *testing.T) {
 	tn := newTenant(t, "")
 	status, _ := postStatus(t, adminPath("/credential-policies"), map[string]any{
 		"name": uid("hrd-owner"), "required_principal_type": "owner",
 	}, tn.headers)
-	assert.Contains(t, []int{http.StatusBadRequest, http.StatusUnprocessableEntity}, status, "owner is not available yet")
+	assert.Contains(t, []int{http.StatusBadRequest, http.StatusUnprocessableEntity}, status, "owner is not a principal requirement")
 
 	policyID := tn.policy(t, nil)
 	resp := doRequest(t, http.MethodPatch, adminPath("/credential-policies/"+policyID), map[string]any{"required_principal_type": "owner"}, tn.headers)

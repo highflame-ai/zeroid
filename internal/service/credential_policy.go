@@ -681,15 +681,12 @@ func validateAAuthPersonServer(v string) error {
 }
 
 // validateRequiredPrincipalType accepts the principal requirements a policy
-// may set today. "owner" needs the personal-agent profile (the agent's owner
-// bound to a linked IdP identity), which ships later, so it is refused rather
-// than stored as a requirement nothing can satisfy correctly.
+// may set: any ("") or user. "owner" was reserved for the personal-agent
+// profile, which has been cancelled, so it is now just an unknown value.
 func validateRequiredPrincipalType(v string) error {
 	switch v {
 	case domain.RequirePrincipalAny, domain.RequirePrincipalUser:
 		return nil
-	case domain.RequirePrincipalOwner:
-		return fmt.Errorf("%w: required_principal_type %q is not available yet (it arrives with the personal-agent profile)", ErrInvalidPolicyField, v)
 	}
 	return fmt.Errorf("%w: invalid required_principal_type %q (must be empty or %q)", ErrInvalidPolicyField, v, domain.RequirePrincipalUser)
 }
