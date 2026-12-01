@@ -20,7 +20,7 @@ ZeroID refuses to start with `issuer_store: db` and a non-empty `external_issuer
 federation:
   issuer_store: db                 # Env: ZEROID_FEDERATION_ISSUER_STORE
   allow_private_endpoints: false   # Env: ZEROID_FEDERATION_ALLOW_PRIVATE_ENDPOINTS
-  shared_issuers: []               # [{issuer, pin_claim}]; empty = the built-in list below
+  shared_issuers: []               # [{issuer, pin_claim, workload_pin_claim}]; empty = the built-in list below
   first_contact:                   # bounds on first contact (below)
     rate_per_minute: 10            # Env: ZEROID_FEDERATION_FIRST_CONTACT_RATE_PER_MINUTE
     max_discovered_per_account: 500  # Env: ZEROID_FEDERATION_FIRST_CONTACT_MAX_DISCOVERED_PER_ACCOUNT
@@ -66,27 +66,38 @@ A row (`external_issuers`, migration 056) belongs to one account and holds:
   Pinning only on the configured claim stops a first row on a near-universal claim (GitHub `event_name`, Entra `ver`) from blocking every other account, and array claims (`groups`) from making grants ambiguous.
 - Constraints on claims every token carries (`iss`, `aud`, `exp`, `iat`, `nbf`, `jti`) are refused: they pin nothing.
 - An issuer has at most one row per kind in its account, so an Entra tenant can be both the account's `person` issuer and its `workload` issuer.
+- **Only enabled rows hold an issuer.** A disabled row matches no token, so these rules ignore it: any number of accounts may have a disabled row naming the same issuer or pinned values, and enabling a row is what claims them, refused (`issuer_already_trusted`) while another account's enabled row holds them.
 - The Microsoft personal-account tenant (`9188040d-6c67-4c5b-b112-36a304b66dad`) belongs to no customer and cannot be trusted by any account.
 
 Issuers are compared without trailing slashes, so `https://acme.okta.com/` and `https://acme.okta.com` are one issuer; a token's `iss` is still matched against the row exactly.
-Writers check these rules under a per-issuer Postgres advisory lock (on the canonical issuer), backed by a unique index on `(rtrim(issuer, '/'), kind, constraints_key)`; `constraints_key` is empty for a customer-unique issuer and a hash of the pinning claim's values for a shared one.
+Writers check these rules under a per-issuer Postgres advisory lock (on the canonical issuer), backed by a unique index on `(rtrim(issuer, '/'), kind, constraints_key)` over enabled rows; `constraints_key` is empty for a customer-unique issuer and a hash of the pinning claim's values for a shared one.
 
-**Known limitation.** ZeroID itself does not prove that an account owns the values it pins (`hd`, `tid`, `repository_owner_id`) or a customer-unique issuer it adds: the first account to claim them holds them (ADR 0042 open question 8).
+**Known limitation.** ZeroID itself does not prove that an account owns the values it pins (`hd`, `tid`, `repository_owner_id`, a Google service account's `email`) or a customer-unique issuer it adds: the first account to *enable* a row on them holds them (ADR 0042 open question 8).
+Because a disabled row holds nothing, a deployer that writes rows disabled and enables them only once control is proven (below) leaves an account that cannot prove control unable to block the rightful one.
 For `person` rows the deployer closes the impersonation half with an ownership proof built on two routes, [`GET /external-issuers/{id}/discovery`](#get-external-issuersiddiscovery--200) and [`POST /external-issuers/{id}/verify-id-token`](#post-external-issuersidverify-id-token--200): the account's owner signs in through the issuer, ZeroID verifies the ID token as the ID-token exchange would, and the deployer (in SaaS, Admin) refuses person resolution through a row it has not verified.
 For `workload` rows the deployer closes it with a challenge, [`POST /external-issuers/{id}/verify-workload-token`](#post-external-issuersidverify-workload-token--200): it writes the row disabled, hands the account a one-time audience, and enables the row only once ZeroID verifies a token the issuer minted for that audience under the row.
 
 The built-in shared list (used when `federation.shared_issuers` is empty):
 
-| Issuer | Pinning claim |
-|---|---|
-| `https://accounts.google.com` | `hd` |
-| `https://token.actions.githubusercontent.com` (workload only) | `repository_owner_id` |
+| Issuer | Pinning claim | Workload rows pin instead |
+|---|---|---|
+| `https://accounts.google.com` | `hd` | `email`: the customer's service accounts |
+| `https://token.actions.githubusercontent.com` (workload only) | `repository_owner_id` | |
 
 Entra is not on it.
 Every Entra token carries its tenant's own issuer, `https://login.microsoftonline.com/<tenant-id>/v2.0`, and the multi-tenant endpoints (`common`, `organizations`, `consumers`) publish a templated issuer (`…/{tenantid}/v2.0`) in discovery, so a row on one could never pass the exact discovery match; they are refused for every kind.
 A customer with several Entra tenants adds each tenant's issuer as its own (customer-unique) row.
 
-`federation.shared_issuers` replaces it, as a list of `{issuer, pin_claim}`; ZeroID refuses to start if an entry lacks a pinning claim, pins `iss`, `aud`, `exp`, `iat`, `nbf` or `jti`, or is not https (http is admitted only with `federation.allow_private_endpoints`, for a local mock IdP).
+**GitHub Actions rows.** A GitHub Actions OIDC token is a bearer token, and any step of a job granted `id-token: write`, a third-party action included, can mint one for any audience. A row that pins only `repository_owner_id` admits every workflow in every repository of that organization. Pin the workflow as well in `claim_constraints`:
+
+- `job_workflow_ref`: one workflow file at one ref, for example `acme/agents/.github/workflows/planner.yml@refs/heads/main`.
+- `environment`: a protected environment with required reviewers, for example `production`.
+- `repository` together with a protected `ref`.
+
+ZeroID still limits what a leaked token can do (its audience must be ZeroID, it is single use, it has a maximum age), but these pins decide which workflows count as the agent.
+
+`federation.shared_issuers` replaces it, as a list of `{issuer, pin_claim, workload_pin_claim}`; ZeroID refuses to start if an entry lacks a pinning claim, pins `iss`, `aud`, `exp`, `iat`, `nbf` or `jti`, or is not https (http is admitted only with `federation.allow_private_endpoints`, for a local mock IdP).
+`workload_pin_claim`, when set, is what workload rows on that issuer pin instead of `pin_claim`. Google needs it: a person's Google ID token names the customer in `hd`, which a service account's does not carry. A list that names Google without it gets `email` filled in. On any shared issuer, a row that does not constrain its pinning claim matches no token.
 
 Every row refuses a templated issuer (`{tenantid}`) and Entra's multi-tenant endpoints, which name no single tenant.
 A person row also refuses an issuer that only issues workload tokens (GitHub Actions, `https://token.actions.githubusercontent.com`).
@@ -99,6 +110,7 @@ A person row also refuses an issuer that only issues workload tokens (GitHub Act
 |---|---|---|
 | `entra` | `https://login.microsoftonline.com/<tenant-guid>/v2.0` | `algorithms` RS256, `claim_mapping` `user_id: oid`, `email`, `email_verified: xms_edov`, `name`, `groups`, and the constraint `tid: [<tid>]` |
 | `okta` | `https://<org>.okta.com` or `.../oauth2/<server-id>` | `algorithms` RS256, `claim_mapping` `user_id: sub`, `email`, `email_verified`, `name`, `groups` |
+| `gcp` (workload rows) | `https://accounts.google.com` (filled when absent) | `algorithms` RS256 and `max_token_age_seconds` 3600; see [Google Cloud service accounts](#google-cloud-service-accounts) |
 | `generic` or absent | any | nothing |
 
 The user key is `oid` for Entra because Entra's `sub` is pairwise per application, so one person would carry a different `sub` in every agent's app.
@@ -144,7 +156,7 @@ Until then the mint refuses it as not adopted (D7), naming the state.
 
 ## The workload path: federated client assertions
 
-An agent acting as itself, with no person behind it, gets a token with `grant_type=client_credentials` and a `client_assertion` that its platform signed for it (ADR 0042 D8, path P2): an AWS STS web identity token, a Kubernetes service account token, or a SPIFFE JWT-SVID. The agent holds no secret and registers no OAuth client. Entra app-only tokens are not accepted yet: they carry `uti` rather than `jti`, and live far longer than the age cap allows.
+An agent acting as itself, with no person behind it, gets a token with `grant_type=client_credentials` and a `client_assertion` that its platform signed for it (ADR 0042 D8, path P2): an AWS STS web identity token, a Kubernetes service account token, a Google Cloud service account's ID token, or a SPIFFE JWT-SVID. The agent holds no secret and registers no OAuth client. Entra app-only and managed identity tokens are not accepted yet: they live far longer than the age cap allows.
 
 ```
 POST /oauth2/token
@@ -168,8 +180,8 @@ When the assertion's `iss` names a `workload` row in database mode, ZeroID takes
 
    Every refusal up to here is the generic `invalid client credentials`, with the reason in the log: until the signature verifies, a distinct answer would tell an unsigned probe which issuers and claim values an account trusts.
 4. `aud` is exactly one value. It must be ZeroID's issuer or its token endpoint (RFC 7523 §3), and also one of the row's `audiences`. STS can put several audiences in one token, and a token minted for several servers, or for a broad audience such as a cluster's API server, could be replayed at each of them.
-5. `jti` is present, and the lifetime from `iat` to `exp` is at most the row's `max_token_age_seconds` (600 by default). That fits STS's 300-second default and Kubernetes' 600-second minimum, and refuses a long-lived token at any point in its life. A `client_id`, if sent, must be `sub` (RFC 7523 §3), `<iss>#<sub>`, or `iss`.
-6. The `jti` is recorded for single use, keyed on `(iss, sub, jti)` because a Kubernetes subject repeats across clusters. It is spent here, before the binding is read, so a captured assertion cannot replay binding refusals. If minting then fails on the server side (5xx) and nothing was issued, the `jti` is released, so retrying the same platform token works: a Kubernetes or STS token can't be re-signed on demand. A refusal (4xx) keeps it spent.
+5. The lifetime from `iat` to `exp` is at most the row's `max_token_age_seconds` (600 by default; a Google ID token needs 3600). That fits STS's 300-second default and Kubernetes' 600-second minimum, and refuses a long-lived token at any point in its life. A `client_id`, if sent, must be `sub` (RFC 7523 §3), `<iss>#<sub>`, or `iss`.
+6. The token is recorded for single use, keyed on `(iss, sub, jti)` because a Kubernetes subject repeats across clusters. A token with no `jti` (a Google service-account ID token, a SPIFFE JWT-SVID) is keyed on a hash of its signed claims instead: not of the token string, because an ECDSA signature is malleable and base64 can be spelled more than one way, so the same claims could otherwise be presented as a second, different-looking token. It is spent here, before the binding is read, so a captured assertion cannot replay binding refusals. If minting then fails on the server side (5xx) and nothing was issued, the `jti` is released, so retrying the same platform token works: a Kubernetes or STS token can't be re-signed on demand. A refusal (4xx) keeps it spent.
 7. An enabled binding maps `(row, sub)` to an `active` identity (D6, D7). The tenant is that identity's, and a request that names another tenant is refused (D5).
    With no enabled binding, the row's `first_contact` may first register the agent, or adopt it under the row's standing mapping ([First contact](#first-contact)).
 
@@ -177,10 +189,27 @@ The token is for the bound identity. Scopes are the request narrowed by the iden
 
 A token with `client_auth=federated_assertion` cannot enroll a key through `POST /agents/self/public-key`. The token is held by whatever runs the agent's credential provider, such as an AgentCore token vault or a gateway, and the agent was meant to hold no secret.
 
-Failures before the binding is read are `invalid_client` (401): those in steps 1–3 with the generic answer, and a multi-valued or foreign `aud`, an over-long assertion, a missing `jti`, a mismatched `client_id` or a replay with their reason. A missing, disabled or unadopted binding is `invalid_grant`, with the same unmatched-agent and not-adopted events as the person grants.
+Failures before the binding is read are `invalid_client` (401): those in steps 1–3 with the generic answer, and a multi-valued or foreign `aud`, an over-long assertion, a mismatched `client_id` or a replay with their reason. A missing, disabled or unadopted binding is `invalid_grant`, with the same unmatched-agent and not-adopted events as the person grants.
 A server-side failure while verifying, such as an issuer whose JWKS cannot be fetched, keeps its 5xx status (`server_error`) but answers with the generic `client authentication is temporarily unavailable`; the detail, which names the issuer, goes to the log.
 
 The agent cannot revoke its own token at `POST /oauth2/token/revoke`. It has no registered client to authenticate as, so presenting the federated assertion, or `<iss>#<sub>` as `client_id`, is refused with `invalid_client` (401). A revocation with no client authentication is refused the same way unless `token.allow_unauthenticated_token_inspection` is set, which production never allows. The token lives 15 minutes, or less if the identity's credential policy sets a shorter `max_ttl_seconds`, unless an administrator revokes it through `POST /credentials/{id}/revoke`. Disabling the binding or the row stops new tokens but does not revoke ones already issued, so 15 minutes is how long a token can outlive that change.
+
+### Google Cloud service accounts
+
+A workload on Google Cloud (a VM, Cloud Run, Cloud Functions, or GKE through the metadata server) asks the metadata server for an ID token with ZeroID's issuer as the audience. The token's issuer is `https://accounts.google.com`, shared by every Google customer; its `sub` is the service account's numeric unique id and its `email` the service account's address.
+
+A row for it uses the `gcp` preset and pins the customer's own service accounts in `claim_constraints.email`; bindings map each service account's `sub` to an agent:
+
+```json
+{"kind": "workload", "preset": "gcp", "issuer": "https://accounts.google.com", "display_name": "GCP prod",
+ "audiences": ["https://auth.example.com"],
+ "claim_constraints": {"email": ["planner@prod-proj.iam.gserviceaccount.com"]}}
+```
+
+- A workload row on Google pins service accounts only (`*.gserviceaccount.com`, lower case): a person's Google ID token is never a workload's. This is checked when the row is written and again for every token, so a row written before email was Google's workload pin still refuses a person's token.
+- A row on a shared issuer that does not constrain its pinning claim matches no token, since it would otherwise match every customer's. A Google workload row written before `email` was its pin is one: it matches nothing until `claim_constraints.email` lists its service accounts, set with `PATCH /external-issuers/{id}` and `{"claim_constraints": {"email": ["planner@prod-proj.iam.gserviceaccount.com"]}}`. The patch replaces the row's constraints, so repeat any others it has.
+- The token must carry `email`, which Google adds only when asked. From the metadata server, request `format=full` (`.../service-accounts/default/identity?audience=<ZeroID issuer>&format=full`). From impersonation or `generateIdToken`, use `gcloud auth print-identity-token --include-email` or `includeEmail: true`. A token without `email` matches no row and gets the generic refusal.
+- The token has no `jti`, so it is single use by its signed claims. Google's client libraries cache an ID token and hand the same one to every caller until it nears expiry, and two fetches in the same second can return byte-identical tokens. At the federated `client_credentials` grant the second use of the same token is a replay, so a workload that exchanges a Google ID token there must present a different token each time; if its metadata server returns a cached one, it waits for a new one (up to the hour's end). Use the AAuth Agent Provider (`POST /ap/token`) instead where that matters: the key that redeemed a token may redeem it again, so a workload, and the workers of one pod sharing one agent key, can re-present the same token for its whole life, while any other key is refused.
 
 ## The person grants with issuer rows
 
@@ -540,7 +569,7 @@ A `claim_mapping` patch replaces the whole map, so it must repeat those three un
 The whole row is re-validated and re-checked for uniqueness, except for a patch that changes only `display_name` and the first-contact fields (which are checked on their own) and/or disables the row, so rows stay manageable when the deployment's rules move under them (an issuer dropped from the shared list leaves rows in several accounts that can still be renamed and disabled).
 Any patch that enables a row is re-checked, so a row stranded in conflict cannot be re-enabled.
 `if_updated_at` (the row's `updated_at` as last read) makes the patch conditional: it applies only while the row is unchanged since then, checked under the issuer lock every writer takes, else 409 `issuer_changed`. A deployer that checked a row before enabling it, as for a workload row's proof of control, enables exactly the row it checked.
-A workload create refused with 409 `issuer_already_trusted` is logged as a warning (account, issuer, actor): the first account to add an issuer holds it, so it can be a rightful customer blocked by a squatter's row, for an operator to resolve.
+A create or patch that enables a workload row and is refused with 409 `issuer_already_trusted` is logged as a warning (account, issuer, actor): another account's row that is or has been enabled holds the issuer. A row that was never enabled holds nothing, so a squatter who cannot enable its row blocks no one; a conflict between two enabled rows is for an operator to resolve.
 
 ### `POST /external-issuers/{id}/refresh` → 200
 
@@ -777,7 +806,7 @@ What first contact writes names `system:first_contact` as the actor: a registrat
 
 - Every issuer row needs OpenID discovery at `{issuer}/.well-known/openid-configuration` (Entra, Okta, Google, GitHub Actions, AWS STS and Kubernetes service-account issuer discovery all serve it). An issuer without it, such as a bare SPIFFE trust-domain bundle endpoint, cannot be a row yet.
 - The connector "Trust for agent access" toggle (ADR 0042 open question 7) is not built; `source: connector` rows can be written through the API.
-- Proof of issuer control (open question 8): the first account to add a customer-unique issuer holds it. For `person` rows the deployer gates person resolution on an ownership proof (`/discovery` and `/verify-id-token` above); for `workload` rows, including a shared issuer's pinning value, it enables a row only after a challenge token verifies under it (`/verify-workload-token` above). ZeroID does not enforce either itself: a row written enabled through this API mints.
+- Proof of issuer control (open question 8): the first account to enable a row for a customer-unique issuer holds it. For `person` rows the deployer gates person resolution on an ownership proof (`/discovery` and `/verify-id-token` above); for `workload` rows, including a shared issuer's pinning value, it enables a row only after a challenge token verifies under it (`/verify-workload-token` above). ZeroID does not enforce either itself: a row written enabled through this API mints.
 - Account lifecycle (D4a follow-up a): deleting an account in Admin does not yet remove its rows.
 - First contact maps a row to one project, one owner and, optionally, one credential policy. Labels or tags from the mapping are not built, and changing a row's policy does not reach agents it adopted before. Nor is first contact on the ID-token exchange, or an inventory sync naming a subject by anything but `metadata.issuer_binding`. A standing adoption adopts only into the row's own project, and enables only the binding the credential arrived through.
 - JWKS refreshes on an unknown `kid` are rate-limited per key set (one every 10 seconds), and rows that share a `jwks_uri` share the key set. Tokens with made-up `kid`s, presented on the ID-token exchange or on `/verify-id-token`, can hold that slot, so a real key rotation at the IdP is picked up up to 10 seconds late for every account on the key set.

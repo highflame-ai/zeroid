@@ -1074,6 +1074,11 @@ type UpdateIdentityRequest struct {
 	//   pointer to ""          → clear to NULL (remove expiry, extend forever)
 	//   pointer to RFC3339 str → set new expiry
 	ExpiresAt *string
+	// AAuthPersonServer sets the agent's own AAuth person server, which wins
+	// over its credential policy's: nil leaves it unchanged, "" clears it.
+	// Only the deployer may set it: it names who governs the agent and where
+	// ZeroID sends its revocations, so a calling identity is refused.
+	AAuthPersonServer *string
 	// trustEarnedByProof marks TrustLevel as earned by a verified
 	// attestation rather than chosen by the caller, so a request
 	// authenticated as an identity is not held to that identity's level. A
@@ -1286,6 +1291,17 @@ func (s *IdentityService) UpdateIdentity(ctx context.Context, id, accountID, pro
 			return nil, fmt.Errorf("%w: invalid ial: %q (allowed: ial1, ial2, ial3, or empty)", ErrInvalidIdentityField, *req.IAL)
 		}
 		identity.IAL = *req.IAL
+	}
+	if req.AAuthPersonServer != nil {
+		if _, ok := CallerIdentityFromContext(ctx); ok {
+			return nil, fmt.Errorf("%w: aauth_person_server is set by the deployer, not by a calling identity", ErrParentIdentityRefused)
+		}
+		if v := *req.AAuthPersonServer; v != "" {
+			if _, err := domain.ValidateServerIdentifier(v); err != nil {
+				return nil, fmt.Errorf("%w: aauth_person_server must be an AAuth server identifier (https, host only, lower case): %v", ErrInvalidIdentityField, err)
+			}
+		}
+		identity.AAuthPersonServer = *req.AAuthPersonServer
 	}
 	if req.ExpiresAt != nil {
 		t, cleared, err := parseExpiresAtPatch(*req.ExpiresAt)
@@ -1676,6 +1692,19 @@ type OffboardResult struct {
 	// stragglers — descendants of identities that failed to deactivate, or
 	// credentials issued mid-loop. Do NOT alert on this being zero.
 	CredentialsRevoked int64
+	// ChainsRevokedActingFor counts credentials revoked because their
+	// PRINCIPAL was this person — chains acting FOR them, as opposed to agents
+	// they own. Unlike CredentialsRevoked, a non-zero value here is the normal,
+	// healthy case whenever the person had live sessions: nothing else in the
+	// offboarding path reaches these rows. This is the field to report as
+	// "sessions revoked" in an offboarding summary.
+	ChainsRevokedActingFor int64
+	// PrincipalIssuers lists the issuers the per-principal cascade covered, in
+	// the order it revoked them. One person can hold chains under several
+	// issuers (their IdP's for federated sessions, ZeroID's own for locally
+	// resolved ones), so this records what was actually reached. Empty means
+	// the person held no live chains, not that the cascade was skipped.
+	PrincipalIssuers []string
 }
 
 // OffboardOwner is the human-offboarding composition (INV-IDN-010 / ADR 0028
@@ -1770,6 +1799,30 @@ func (s *IdentityService) OffboardOwner(ctx context.Context, ownerUserID, accoun
 			result.IdentitiesDeactivated, err)
 	}
 	result.CredentialsRevoked = revoked
+
+	// The owner cascade above covers agents this person OWNS. It does not
+	// cover chains that were ACTING FOR this person: those are rooted in the
+	// person's own session and have no owning identity, so nothing above
+	// reaches them. Before this, offboarding Alice left every chain acting as
+	// Alice running until its natural TTL. That is the bug this second cascade
+	// closes, and it is the one that matters when somebody leaves.
+	//
+	// ownerUserID is used as the principal SUBJECT here. That is correct when
+	// the deployer's user ids and its token subjects are the same identifier
+	// space, which is the normal case: the six person-minting grants set
+	// `sub` from the deployer's own user id. A deployment whose subjects are
+	// external ids that differ from its owner ids will not match here, and must
+	// revoke those chains through CredentialService.RevokeAllActiveForPrincipal
+	// with the issuer named.
+	actingFor, issuers, err := s.credentialSvc.RevokeAllActiveForPrincipalSubject(ctx, ownerUserID, accountID, reason)
+	result.ChainsRevokedActingFor = actingFor
+	result.PrincipalIssuers = issuers
+
+	if err != nil {
+		return result, fmt.Errorf(
+			"offboard: per-principal cascade failed after deactivating %d identities and revoking %d owned credentials: %w",
+			result.IdentitiesDeactivated, result.CredentialsRevoked, err)
+	}
 
 	if len(result.FailedIdentityIDs) > 0 {
 		return result, fmt.Errorf("offboard incomplete: %d of %d identities failed to deactivate — retry (idempotent)",

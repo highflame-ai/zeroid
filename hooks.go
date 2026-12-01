@@ -441,6 +441,51 @@ type RevocationEvent struct {
 // existing deployers.
 type RevocationNotifier func(ctx context.Context, e RevocationEvent) error
 
+// PrincipalSubject is an RFC 9493 `iss_sub` subject identifier: the shape a
+// CAEP `session-revoked` Security Event Token names its subject with. Format
+// is always "iss_sub", so the value marshals straight into a SET.
+type PrincipalSubject = service.PrincipalSubject
+
+// PrincipalRevocationEvent reports that every chain acting for one person has
+// been revoked, naming the person rather than the tokens.
+type PrincipalRevocationEvent struct {
+	AccountID string           `json:"account_id"`
+	Subject   PrincipalSubject `json:"sub_id"`
+	Reason    string           `json:"reason"`
+	RevokedAt time.Time        `json:"revoked_at"`
+	// CredentialsRevoked and RefreshFamiliesRevoked say how much the call
+	// killed. Zero for either is normal and is not an error: a person with no
+	// live sessions still produces an event, so an offboarding is auditable as
+	// having run rather than having been skipped.
+	CredentialsRevoked     int `json:"credentials_revoked"`
+	RefreshFamiliesRevoked int `json:"refresh_families_revoked"`
+}
+
+// PrincipalRevocationNotifier observes per-person revocation, so the embedding
+// application can emit a CAEP `session-revoked` SET to its receivers. zeroid
+// ships no transport; set one via Server.SetPrincipalRevocationNotifier.
+//
+// This is NOT a replacement for RevocationNotifier, and both fire. A
+// subscriber maintaining a JTI deny-set wants the per-JTI stream, which fires
+// once per revoked credential. A subscriber speaking CAEP wants this one,
+// because a `session-revoked` SET names a subject, not a list of token
+// identifiers. A deployer that wants both sets both.
+//
+// It fires AFTER the revocation has committed, exactly once per person per
+// call, and it fires even when nothing was revoked — a person with no live
+// sessions still produces an event, so an offboarding run is auditable.
+//
+// It does NOT fire when the revocation only partly succeeded. Saying a
+// person's sessions are gone while their refresh families still live is a
+// false statement that a receiver acts on, so the event waits for the
+// idempotent retry to complete the revocation.
+//
+// Unlike RevocationNotifier this runs inline, under a bounded timeout, rather
+// than on a detached goroutine: it fires once per call so it cannot burst.
+// Returning an error is logged at warn level and never propagated — a failed
+// fan-out must not roll back a revocation that has already committed.
+type PrincipalRevocationNotifier func(ctx context.Context, e PrincipalRevocationEvent) error
+
 // ApproverAuth says how the user resolving a CIBA request was authenticated:
 // ApproverAuthSession (their own session or ID token) or
 // ApproverAuthChannelAttested (an approval channel vouched for them).

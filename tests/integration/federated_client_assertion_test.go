@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -211,6 +212,23 @@ func TestFederatedClientAssertion(t *testing.T) {
 		replayed := w.assertion(t, nil)
 		require.Equal(t, http.StatusOK, w.clientCredentials(t, replayed, nil).StatusCode)
 
+		// A token with no jti (a Google service-account ID token carries
+		// none) is single use by its signed claims.
+		noJTI := w.assertion(t, map[string]any{"jti": nil})
+		require.Equal(t, http.StatusOK, w.clientCredentials(t, noJTI, nil).StatusCode, "a token with no jti is accepted once")
+		again := w.clientCredentials(t, noJTI, nil)
+		assert.Equal(t, http.StatusUnauthorized, again.StatusCode, "and refused as a replay after")
+		// The same claims under another spelling of the signature (its last
+		// base64url character's spare bits), which verifies as well: still
+		// the same token, so still a replay.
+		const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+		last := noJTI[len(noJTI)-1]
+		respelled := noJTI[:len(noJTI)-1] + string(alphabet[strings.IndexByte(alphabet, last)^1])
+		require.NotEqual(t, noJTI, respelled)
+		variant := w.clientCredentials(t, respelled, nil)
+		assert.Equal(t, http.StatusUnauthorized, variant.StatusCode, "a respelled token is the same token")
+		assert.Contains(t, variant.RawBody, "replay")
+
 		cases := []struct {
 			name      string
 			assertion string
@@ -221,7 +239,6 @@ func TestFederatedClientAssertion(t *testing.T) {
 			{"a replayed assertion", replayed, nil, "invalid_client", "replay"},
 			{"several audiences", w.assertion(t, map[string]any{"aud": []string{federationIssuer, "https://elsewhere.example"}}), nil, "invalid_client", "exactly one audience"},
 			{"an audience the row does not trust", w.assertion(t, map[string]any{"aud": "https://elsewhere.example"}), nil, "invalid_client", "invalid client credentials"},
-			{"no jti", w.assertion(t, map[string]any{"jti": nil}), nil, "invalid_client", "jti"},
 			{"a client_id that is not the sub", w.assertion(t, nil), map[string]any{"client_id": "someone-else"}, "invalid_client", "client_id"},
 			{"a subject with no binding", w.assertion(t, map[string]any{"sub": "system:serviceaccount:agents:unbound"}), nil, "invalid_grant", "no enabled binding"},
 			{"another tenant named in the request", w.assertion(t, nil), map[string]any{"account_id": uid("other"), "project_id": "p"}, "invalid_grant", "tenant"},

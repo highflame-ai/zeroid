@@ -26,14 +26,20 @@ import (
 
 // CredentialService handles JWT issuance, rotation, and revocation.
 type CredentialService struct {
-	reserved        *ReservedScopes
-	repo            *postgres.CredentialRepository
-	jwksSvc         *signing.JWKSService
-	policySvc       *CredentialPolicyService
-	attestationRepo *postgres.AttestationRepository
-	issuer          string
-	defaultTTL      int
-	maxTTL          int
+	reserved *ReservedScopes
+	repo     *postgres.CredentialRepository
+	// principalRefreshRevoker revokes a principal's refresh families during
+	// per-principal revocation. Optional; see SetPrincipalRefreshRevoker.
+	principalRefreshRevoker PrincipalRefreshRevoker
+	// principalRevocationNotifier receives one event per person whose chains
+	// were revoked. Optional; see SetPrincipalRevocationNotifier.
+	principalRevocationNotifier PrincipalRevocationNotifierFunc
+	jwksSvc                     *signing.JWKSService
+	policySvc                   *CredentialPolicyService
+	attestationRepo             *postgres.AttestationRepository
+	issuer                      string
+	defaultTTL                  int
+	maxTTL                      int
 	// auditRetention is how long past expiry an issued_credentials row
 	// stays queryable (the evidence clock the cleanup worker prunes on),
 	// so the delegation graph survives token expiry. From
@@ -83,6 +89,13 @@ func (s *CredentialService) SetIdentityTree(t identityTreeReader) {
 // deactivation walk reaches the identities below. One statement of at most
 // postgres.MaxTreeDepth primary-key lookups, run only for an identity that
 // has a parent; any failure to read the chain refuses.
+// ErrIdentityTreeUnavailable marks an issuance refused because the
+// identities above the subject, or the delegation chain, could not be read:
+// a server-side failure, not a stopped identity. It accompanies
+// domain.ErrIdentityNotUsable, so callers that refuse on that keep doing so;
+// one that must not treat a passing failure as final checks for this first.
+var ErrIdentityTreeUnavailable = errors.New("the identity tree could not be read")
+
 func (s *CredentialService) checkAncestorsUsable(ctx context.Context, identity *domain.Identity) error {
 	if identity.ParentIdentityID == "" {
 		return nil
@@ -93,7 +106,7 @@ func (s *CredentialService) checkAncestorsUsable(ctx context.Context, identity *
 	chain, err := s.tree.AncestorChain(ctx, identity.ParentIdentityID, identity.AccountID, identity.ProjectID)
 	if err != nil {
 		log.Warn().Err(err).Str("identity_id", identity.ID).Msg("issuance: could not read the registration tree above the identity; refusing")
-		return fmt.Errorf("%w: the registration tree above it could not be read", domain.ErrIdentityNotUsable)
+		return fmt.Errorf("%w: the registration tree above it could not be read: %w", domain.ErrIdentityNotUsable, ErrIdentityTreeUnavailable)
 	}
 	if err := usableChain(chain); err != nil {
 		return fmt.Errorf("%w: %w, above it in the registration tree", domain.ErrIdentityNotUsable, err)
@@ -154,7 +167,7 @@ func (s *CredentialService) checkLineageUsable(ctx context.Context, parentJTI st
 	reason, err := s.lineageRefusal(ctx, parentJTI)
 	if err != nil {
 		log.Warn().Err(err).Str("parent_jti", parentJTI).Msg("issuance: could not read the identities the delegation chain speaks for; refusing")
-		return fmt.Errorf("%w: the delegation chain could not be checked", domain.ErrIdentityNotUsable)
+		return fmt.Errorf("%w: the delegation chain could not be checked: %w", domain.ErrIdentityNotUsable, ErrIdentityTreeUnavailable)
 	}
 	if reason != "" {
 		return fmt.Errorf("%w: the token it is delegated from speaks for or acts as a stopped identity: %s", domain.ErrIdentityNotUsable, reason)
@@ -318,6 +331,13 @@ type IssueRequest struct {
 	// FederatedClientAuth marks a token whose client authenticated with a
 	// federated client assertion (ADR 0042 D8); see ClientAuthClaim.
 	FederatedClientAuth bool
+	// AgentTokenSigner, set only by the AAuth Agent Provider (internal/aauth),
+	// signs the issued token instead of the OAuth access token below: an
+	// aa-agent+jwt carrying jti, iat and exp as issued here. Everything else
+	// is the same as for any grant: identity checks, policy enforcement, the
+	// issued_credentials row and revocation. Required with, and only with,
+	// GrantTypeAAuthAgent and GrantTypeAAuthSubagent.
+	AgentTokenSigner func(jti string, issuedAt, expiresAt time.Time) (string, error)
 	// CustomClaims allows callers to add arbitrary key-value pairs to the JWT.
 	// This is the extensibility hook for deployment-specific claims.
 	CustomClaims map[string]any
@@ -641,6 +661,39 @@ func (s *CredentialService) resolvePrincipal(req IssueRequest) resolvedPrincipal
 	return resolvedPrincipal{Type: domain.PrincipalUser, Sub: req.SubjectOverride, Iss: iss}
 }
 
+// ErrGrantTypeNotIssuable is returned when a grant type is requested outside
+// the endpoint that alone may mint it: an AAuth agent token anywhere but the
+// Agent Provider, an AAuth bridge token without its parent agent token.
+var ErrGrantTypeNotIssuable = errors.New("grant type is issued only by its own endpoint")
+
+// ErrCredentialNotRotatable is returned for a credential that rotation would
+// turn into a different kind of token: AAuth tokens are re-issued by their own
+// endpoints, never rotated.
+var ErrCredentialNotRotatable = errors.New("credential cannot be rotated")
+
+// checkAAuthIssuance keeps the AAuth grant types to their own endpoints, so
+// no other path (an admin issue, a rotation) mints an OAuth token labelled as
+// an agent token, or an agent token under another grant type.
+//
+// The grant type is compared in its short form: a caller may send the URN.
+// The bridge rule only requires a parent; the bridge grant itself checks that
+// the parent is a live agent token before it asks for one.
+func checkAAuthIssuance(req IssueRequest) error {
+	g := domain.NormalizeGrantType(string(req.GrantType))
+	switch {
+	case req.AgentTokenSigner != nil && !g.IsAAuthAgentToken():
+		return fmt.Errorf("%w: an agent token signer is only for %s and %s", ErrGrantTypeNotIssuable,
+			domain.GrantTypeAAuthAgent, domain.GrantTypeAAuthSubagent)
+	case g.IsAAuthAgentToken() && req.AgentTokenSigner == nil:
+		return fmt.Errorf("%w: %s is minted only at the AAuth Agent Provider", ErrGrantTypeNotIssuable, req.GrantType)
+	case g == domain.GrantTypeAAuthRefresh:
+		return fmt.Errorf("%w: %s is a credential policy opt-in, never issued", ErrGrantTypeNotIssuable, req.GrantType)
+	case (g == domain.GrantTypeAAuthBridge || g == domain.GrantTypeAAuthSubagent) && req.ParentJTI == "":
+		return fmt.Errorf("%w: %s needs its parent agent token", ErrGrantTypeNotIssuable, req.GrantType)
+	}
+	return nil
+}
+
 // ErrScopesNotAllowed is returned when one or more requested scopes are not in the identity's AllowedScopes list.
 var ErrScopesNotAllowed = fmt.Errorf("one or more requested scopes are not permitted for this identity")
 
@@ -809,6 +862,9 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 	}
 	if req.GrantType == "" {
 		req.GrantType = domain.GrantTypeClientCredentials
+	}
+	if err := checkAAuthIssuance(req); err != nil {
+		return nil, nil, err
 	}
 
 	// The principal is decided first: the person-grant ceiling applies only
@@ -1304,7 +1360,16 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 	typ := accessTokenTyp(identityPolicy)
 	var signed []byte
 	var signErr error
-	if req.UseRS256 && s.jwksSvc.HasRSAKeys() {
+	if req.AgentTokenSigner != nil {
+		// An AAuth agent token: its own format and key. The OAuth claims
+		// built above are not signed.
+		var agentToken string
+		agentToken, signErr = req.AgentTokenSigner(jti, now, expiresAt)
+		if signErr == nil && agentToken == "" {
+			signErr = errors.New("agent token signer returned no token")
+		}
+		signed = []byte(agentToken)
+	} else if req.UseRS256 && s.jwksSvc.HasRSAKeys() {
 		hdrs := jws.NewHeaders()
 		_ = hdrs.Set(jws.KeyIDKey, s.jwksSvc.RSAKeyID())
 		_ = hdrs.Set(jws.TypeKey, typ)
@@ -1573,6 +1638,196 @@ func (s *CredentialService) RevokeAllActiveForOwner(ctx context.Context, ownerUs
 	return int64(len(revoked)), nil
 }
 
+// PrincipalRefreshRevoker revokes the refresh families a principal holds.
+// *postgres.RefreshTokenRepository satisfies it. It is optional: when no
+// revoker is attached, per-principal revocation kills access tokens only, and
+// says so in its log line rather than reporting a complete revocation.
+type PrincipalRefreshRevoker interface {
+	RevokeAllActiveForPrincipal(ctx context.Context, accountID, principalIss, principalSub string) ([]*domain.RefreshToken, error)
+}
+
+// SetPrincipalRefreshRevoker attaches the refresh-family revoker used by
+// per-principal revocation. Set after construction, like the revocation
+// dispatcher, so neither NewCredentialService nor NewIdentityService changes
+// shape for deployers who do not use it.
+//
+// Attach it. Revoking a person's access tokens while their refresh families
+// live is not a revocation: the client simply refreshes and carries on, and the
+// offboarding looks successful.
+func (s *CredentialService) SetPrincipalRefreshRevoker(r PrincipalRefreshRevoker) {
+	s.principalRefreshRevoker = r
+}
+
+// SetPrincipalRevocationNotifier attaches the per-person revocation notifier.
+// Optional, like the refresh revoker: with none attached, per-principal
+// revocation behaves exactly as before and emits only the per-JTI stream.
+func (s *CredentialService) SetPrincipalRevocationNotifier(fn PrincipalRevocationNotifierFunc) {
+	s.principalRevocationNotifier = fn
+}
+
+// notifyPrincipalRevoked delivers one PrincipalRevocationEvent. It runs inline
+// rather than detached: unlike the per-JTI fan-out, this fires once per call,
+// so it cannot burst, and a CAEP receiver that has not yet acknowledged the
+// event is worth the bounded wait. A notifier error is logged and swallowed —
+// the revocation has already committed and must never be rolled back by a
+// failed fan-out, exactly as documented on RevocationNotifier.
+func (s *CredentialService) notifyPrincipalRevoked(ctx context.Context, e PrincipalRevocationEvent) {
+	if s.principalRevocationNotifier == nil {
+		return
+	}
+
+	nctx, cancel := context.WithTimeout(ctx, revocationNotifyTimeout)
+	defer cancel()
+
+	if err := s.principalRevocationNotifier(nctx, e); err != nil {
+		log.Warn().Err(err).
+			Str("account_id", e.AccountID).
+			Str("principal_iss", e.Subject.Iss).
+			Msg("principal revocation notifier failed; the revocation itself stands")
+	}
+}
+
+// RevokeAllActiveForPrincipal revokes every live credential whose PRINCIPAL is
+// (principalIss, principalSub) in accountID, cascading through parent_jti, and
+// revokes that principal's refresh families when a revoker is attached.
+//
+// This is the "revoke everything acting for this person" primitive. It is NOT
+// RevokeAllActiveForOwner with different arguments: that one anchors on the
+// human who OWNS an agent, this one on the human a chain ACTS FOR. A chain
+// rooted in a person's own session has no owning identity at all, which is why
+// owner revocation alone never reached it.
+//
+// The issuer is REQUIRED and the match is exact. Subjects are not globally
+// unique: SubjectOverride carries an EXTERNAL user id on some grants, so two
+// issuers' subjects can collide inside one account. Dropping the issuer here
+// would let one person's offboarding revoke another's chains. Callers that
+// must cover every issuer a person holds use RevokeAllActiveForPrincipalSubject,
+// which enumerates them instead of guessing.
+//
+// Returns the number of credentials revoked. Fires one RevocationNotifier event
+// per affected JTI, like the owner and identity cascades.
+func (s *CredentialService) RevokeAllActiveForPrincipal(
+	ctx context.Context, accountID, principalIss, principalSub, reason string,
+) (int64, error) {
+	// Trim-aware, mirroring RevokeAllActiveForOwner: a padded or whitespace
+	// subject matches no stored row, so the revocation would "succeed" with
+	// zero rows and a broken offboarding integration would look healthy. An
+	// empty issuer would widen the match across issuers, which is the exact
+	// cross-person hazard this signature exists to prevent. Both fail loudly.
+	for name, v := range map[string]string{
+		"account_id": accountID, "principal_iss": principalIss, "principal_sub": principalSub,
+	} {
+		if strings.TrimSpace(v) == "" || strings.TrimSpace(v) != v {
+			return 0, fmt.Errorf(
+				"%w: RevokeAllActiveForPrincipal requires a trimmed, non-empty %s (got %q): "+
+					"an empty issuer matches across issuers and a padded value silently matches nothing",
+				ErrInvalidOwnerArgument, name, v)
+		}
+	}
+
+	if reason == "" {
+		reason = "principal_revoked"
+	}
+
+	revoked, err := s.repo.RevokeAllActiveForPrincipal(ctx, accountID, principalIss, principalSub, reason)
+	if err != nil {
+		return 0, err
+	}
+
+	s.dispatchRevocations(ctx, revoked, reason)
+
+	// Refresh families after the access tokens, not before: if this fails, the
+	// access tokens are already dead and the caller retries an idempotent call.
+	// The reverse order would leave live access tokens behind on a failure.
+	familiesRevoked := 0
+
+	if s.principalRefreshRevoker != nil {
+		families, ferr := s.principalRefreshRevoker.RevokeAllActiveForPrincipal(ctx, accountID, principalIss, principalSub)
+		if ferr != nil {
+			// No PrincipalRevocationEvent here, deliberately. A CAEP
+			// session-revoked says the person's sessions are gone; emitting it
+			// while refresh families still live would be a false statement a
+			// receiver acts on. The whole call is idempotent, so the retry
+			// emits it once the revocation is actually complete.
+			return int64(len(revoked)), fmt.Errorf(
+				"revoked %d credentials for principal, but refresh families survive (retry, idempotent): %w",
+				len(revoked), ferr)
+		}
+
+		familiesRevoked = len(families)
+
+		log.Info().
+			Str("account_id", accountID).
+			Str("principal_iss", principalIss).
+			Int("credentials_revoked", len(revoked)).
+			Int("refresh_families_revoked", familiesRevoked).
+			Msg("revoked every chain acting for principal")
+	} else {
+		log.Warn().
+			Str("account_id", accountID).
+			Str("principal_iss", principalIss).
+			Int("credentials_revoked", len(revoked)).
+			Msg("revoked access tokens for principal, but no refresh revoker is attached: refresh families survive")
+	}
+
+	// One event naming the person, for a CAEP receiver. The per-JTI stream
+	// above already fired for a deny-set subscriber; this is the other shape,
+	// and both are wanted.
+	s.notifyPrincipalRevoked(ctx, PrincipalRevocationEvent{
+		AccountID:              accountID,
+		Subject:                PrincipalSubject{Format: "iss_sub", Iss: principalIss, Sub: principalSub},
+		Reason:                 reason,
+		RevokedAt:              time.Now().UTC(),
+		CredentialsRevoked:     len(revoked),
+		RefreshFamiliesRevoked: familiesRevoked,
+	})
+
+	return int64(len(revoked)), nil
+}
+
+// RevokeAllActiveForPrincipalSubject revokes every chain acting for
+// principalSub in accountID, under EVERY issuer that subject currently holds
+// live credentials under. It enumerates the issuers and calls
+// RevokeAllActiveForPrincipal once per issuer, so the exact-match guarantee
+// holds on each call.
+//
+// Why enumerate: one person can have chains under more than one issuer — their
+// IdP's for federated sessions, ZeroID's own for locally resolved ones (see
+// resolvePrincipal). Revoking a single issuer leaves the rest alive.
+//
+// CAVEAT, and it is the reason this is a separate method rather than the
+// default: if two issuers' subjects collide inside one account, this revokes
+// both people's chains. That is acceptable for offboarding, which is explicit,
+// account-scoped and admin-initiated, and far less harmful than leaving a
+// departed person's chains alive. It is NOT acceptable for an automatic path.
+// Automatic callers name the issuer.
+//
+// Returns the total revoked and the issuers it touched, so the caller can log
+// and report what it actually covered.
+func (s *CredentialService) RevokeAllActiveForPrincipalSubject(
+	ctx context.Context, accountID, principalSub, reason string,
+) (int64, []string, error) {
+	issuers, err := s.repo.ListPrincipalIssuersForSubject(ctx, accountID, principalSub)
+	if err != nil {
+		return 0, nil, err
+	}
+
+	var total int64
+
+	for _, iss := range issuers {
+		n, rerr := s.RevokeAllActiveForPrincipal(ctx, accountID, iss, principalSub, reason)
+		total += n
+
+		if rerr != nil {
+			// Partial: report what was revoked so far alongside the error. The
+			// whole operation is idempotent, so the caller retries.
+			return total, issuers, fmt.Errorf("revoking chains for principal under issuer %q: %w", iss, rerr)
+		}
+	}
+
+	return total, issuers, nil
+}
+
 // dispatchRevocations maps the repository's affected-row projection into
 // RevocationEvents and hands them to the shared dispatcher. The dispatcher
 // itself owns the async/sync decision, the notifier-installed check, and the
@@ -1654,6 +1909,12 @@ func (s *CredentialService) RotateCredential(ctx context.Context, credID, accoun
 	// "rotate" would degrade to minting a fresh token off a dead row.
 	if time.Now().After(old.ExpiresAt) {
 		return nil, nil, fmt.Errorf("%w: issue a new credential instead of rotating", domain.ErrCredentialExpired)
+	}
+
+	// AAuth tokens are re-issued by their own endpoints. Refused before
+	// anything is revoked, so a refused rotation leaves the token alive.
+	if old.GrantType.IsAAuth() {
+		return nil, nil, fmt.Errorf("%w: %s tokens are re-issued by their AAuth endpoint", ErrCredentialNotRotatable, old.GrantType)
 	}
 
 	// A credential carrying ciba:approve is rotated only by a trusted
@@ -1739,4 +2000,12 @@ func clampDefaultTTLToPolicy(ttl int, requested bool, policy *domain.CredentialP
 		return ttl
 	}
 	return policy.MaxTTLSeconds
+}
+
+// CredentialByJTI returns the credential row for jti. Unlike IntrospectToken
+// it keeps storage errors apart from absence: a missing row wraps
+// sql.ErrNoRows, anything else is a failure to read. For grants that must not
+// answer "revoked" because the database blinked (the AAuth endpoints).
+func (s *CredentialService) CredentialByJTI(ctx context.Context, jti string) (*domain.IssuedCredential, error) {
+	return s.repo.GetByJTI(ctx, jti)
 }

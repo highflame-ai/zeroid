@@ -1,0 +1,216 @@
+// Package aauth is ZeroID's AAuth Agent Provider: it turns a workload's
+// platform identity token into an AAuth agent token (aa-agent+jwt) bound to
+// the agent's own key, and lets that agent token be exchanged for a
+// DPoP-bound OAuth access token at the token endpoint (bridge.go).
+//
+// Everything AAuth lives here. It reuses ZeroID rather than running beside
+// it: the workload checks are the federated grant's (service.VerifyWorkload-
+// Assertion), and agent tokens are issued through IssueCredential, so they
+// are ordinary issued_credentials rows that policy, listing, revocation and
+// audit already cover.
+//
+// Spec baseline: the AAuth protocol and bootstrap editor's drafts linked from
+// aauth.dev, and draft-hardt-httpbis-signature-key-09.
+package aauth
+
+import (
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"encoding/json"
+	"errors"
+	"fmt"
+
+	"github.com/lestrrat-go/jwx/v4/jwk"
+
+	"github.com/highflame-ai/zeroid/pkg/dpop"
+)
+
+// Algorithm identifiers (fully specified, per the AAuth signature profile).
+// Every party must support Ed25519; ES256 is a SHOULD. The polymorphic EdDSA
+// identifier is refused.
+const (
+	AlgEd25519 = "Ed25519"
+	AlgES256   = "ES256"
+)
+
+// SupportedAlgs is the exact set this server verifies, in the order it
+// advertises them in Accept-Signature-Alg. Each has an entry in algKeys.
+var SupportedAlgs = []string{AlgEd25519, AlgES256}
+
+// algKeys is AAuth's algorithm rule, the one thing this file decides: the
+// algs a request may use, and the key type each needs. Parsing keys and
+// verifying signatures is jwx's (jwk, jws/jwsbb). Supporting another
+// algorithm is an entry here and in SupportedAlgs, once jwx implements it.
+var algKeys = map[string]func(crypto.PublicKey) bool{
+	AlgEd25519: func(k crypto.PublicKey) bool { _, ok := k.(ed25519.PublicKey); return ok },
+	AlgES256: func(k crypto.PublicKey) bool {
+		ec, ok := k.(*ecdsa.PublicKey)
+		return ok && ec.Curve == elliptic.P256()
+	},
+}
+
+// errUnsupportedAlg marks an alg the profile does not support, answered
+// unsupported_algorithm; any other key failure, errKeyMismatch included, is
+// invalid_key.
+var (
+	errUnsupportedAlg = errors.New("unsupported algorithm")
+	errKeyMismatch    = errors.New("key does not match its alg")
+)
+
+// JWK is a public key as AAuth carries it: in an hwk Signature-Key, a token's
+// cnf.jwk, a request body or a JWKS. The key itself is a jwx key holding only
+// its key members; alg, kid and use are kept beside it. A key that did not
+// parse is kept with its error, which PublicKey and Thumbprint return, so a
+// request with a bad key is refused as invalid_key rather than as a bad body.
+type JWK struct {
+	key           jwk.Key // public key members only; nil when absent or unparseable
+	err           error   // why the key did not parse
+	alg, kid, use string
+}
+
+// absent reports a JWK with nothing in it (no cnf.jwk, for one).
+func (k JWK) absent() bool { return k.key == nil && k.err == nil }
+
+// Alg is the key's alg member.
+func (k JWK) Alg() string { return k.alg }
+
+// Kid is the key's kid member.
+func (k JWK) Kid() string { return k.kid }
+
+// UnmarshalJSON parses a JWK. Only the public key and its alg, kid and use
+// are kept: a private part (d) or any other member is dropped, so it never
+// reaches a token's cnf or a JWKS.
+func (k *JWK) UnmarshalJSON(b []byte) error {
+	*k = JWK{}
+	if string(b) == "null" {
+		return nil
+	}
+	var meta struct {
+		Alg string `json:"alg"`
+		Kid string `json:"kid"`
+		Use string `json:"use"`
+	}
+	if err := json.Unmarshal(b, &meta); err != nil {
+		return err
+	}
+	k.alg, k.kid, k.use = meta.Alg, meta.Kid, meta.Use
+	parsed, err := jwk.ParseKey(b)
+	if err != nil {
+		k.err = err
+		return nil
+	}
+	if k.key, k.err = publicMembers(parsed); k.err == nil {
+		k.err = canonical(b, k.key)
+	}
+	return nil
+}
+
+// keyMembers are the JWK members that encode a key (RFC 7517, 7518, 8037).
+var keyMembers = []string{"kty", "crv", "x", "y", "n", "e", "k", "pub"}
+
+// canonical checks that the key members in b are exactly key's canonical
+// encoding: no base64 padding or spare bits, and no member the key type does
+// not have (y on an OKP key). A lax encoding would let one key arrive in
+// several spellings, which another implementation reading the members as
+// written could see as different keys.
+func canonical(b []byte, key jwk.Key) error {
+	var in, canon map[string]any
+	cb, err := json.Marshal(key)
+	if err != nil {
+		return err
+	}
+	if json.Unmarshal(b, &in) != nil || json.Unmarshal(cb, &canon) != nil {
+		return errors.New("unreadable key")
+	}
+	for _, name := range keyMembers {
+		if in[name] != canon[name] {
+			return fmt.Errorf("member %s is not the key's canonical encoding", name)
+		}
+	}
+	return nil
+}
+
+// MarshalJSON writes the key members, then alg, kid and use when set.
+func (k JWK) MarshalJSON() ([]byte, error) {
+	if k.key == nil {
+		return []byte("null"), nil
+	}
+	b, err := json.Marshal(k.key)
+	if err != nil {
+		return nil, err
+	}
+	m := map[string]any{}
+	if err := json.Unmarshal(b, &m); err != nil {
+		return nil, err
+	}
+	for name, v := range map[string]string{"alg": k.alg, "kid": k.kid, "use": k.use} {
+		if v != "" {
+			m[name] = v
+		}
+	}
+	return json.Marshal(m)
+}
+
+// publicMembers rebuilds key from its raw public key, so the result has the
+// key members alone: no private part and none of the members it arrived with.
+func publicMembers(key jwk.Key) (jwk.Key, error) {
+	raw, err := jwk.PublicRawKeyOf(key)
+	if err != nil {
+		return nil, err
+	}
+	return jwk.Import[jwk.Key](raw)
+}
+
+// PublicKey returns the key, after checking that alg is one AAuth supports
+// and the key is a well-formed key of the type it needs.
+func (k JWK) PublicKey() (crypto.PublicKey, error) {
+	matches, ok := algKeys[k.alg]
+	switch {
+	case k.alg == "":
+		return nil, fmt.Errorf("%w: alg is absent", errUnsupportedAlg)
+	case !ok:
+		return nil, fmt.Errorf("%w: %q", errUnsupportedAlg, k.alg)
+	case k.err != nil:
+		return nil, fmt.Errorf("%w: %v", errKeyMismatch, k.err)
+	case k.key == nil:
+		return nil, fmt.Errorf("%w: no key", errKeyMismatch)
+	}
+	pub, err := jwk.Export[crypto.PublicKey](k.key)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errKeyMismatch, err)
+	}
+	if !matches(pub) {
+		return nil, fmt.Errorf("%w: a %T key cannot sign %s", errKeyMismatch, pub, k.alg)
+	}
+	return pub, nil
+}
+
+// Thumbprint is the RFC 7638 SHA-256 thumbprint, base64url without padding.
+// Only the key members take part, so alg, kid and use never change it: the
+// same key has the same thumbprint in cnf.jwk, in a DPoP proof and in an hwk
+// header. It is the DPoP package's, so the bridge compares a DPoP proof's key
+// and an agent token's cnf key by one implementation.
+func (k JWK) Thumbprint() (string, error) {
+	if k.err != nil {
+		return "", fmt.Errorf("%w: %v", errKeyMismatch, k.err)
+	}
+	if k.key == nil {
+		return "", fmt.Errorf("%w: no key", errKeyMismatch)
+	}
+	return dpop.JKT(k.key)
+}
+
+// PublicJWK is k without the members that name or scope a key, as carried in
+// cnf.jwk: the key and its alg.
+func (k JWK) PublicJWK() JWK { return JWK{key: k.key, err: k.err, alg: k.alg} }
+
+// withID is k published under kid for use.
+func (k JWK) withID(kid, use string) JWK { k.kid, k.use = kid, use; return k }
+
+// Ed25519JWK returns the JWK of an Ed25519 public key.
+func Ed25519JWK(pub ed25519.PublicKey) JWK {
+	key, err := jwk.Import[jwk.Key](pub)
+	return JWK{key: key, err: err, alg: AlgEd25519}
+}

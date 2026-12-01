@@ -68,6 +68,32 @@ type OffboardByOwnerOutput struct {
 	Body struct {
 		IdentitiesDeactivated int   `json:"identities_deactivated" doc:"Identities deactivated this call — the field to key offboarding evidence and zero-alerts on"`
 		CredentialsRevoked    int64 `json:"credentials_revoked" doc:"Stragglers caught by the final owner-scoped sweep only; ~0 on a healthy run because each identity's deactivation already cascade-revoked its credentials and descendants"`
+		// Unlike CredentialsRevoked, a non-zero value here is the normal,
+		// healthy case whenever the person had live sessions: nothing else in
+		// the offboarding path reaches these rows. Report this one as
+		// "sessions revoked".
+		ChainsRevokedActingFor int64    `json:"chains_revoked_acting_for" doc:"Credentials revoked because their PRINCIPAL was this person: chains acting FOR them, as opposed to agents they own. Non-zero is the healthy case when the person had live sessions."`
+		PrincipalIssuers       []string `json:"principal_issuers" doc:"Issuers the per-principal cascade covered, in the order revoked. Empty means the person held no live chains, not that the cascade was skipped."`
+	}
+}
+
+// RevokeUserChainsInput is the request for POST /users/{id}/revoke.
+//
+// {id} is the principal SUBJECT — the person a chain acts for — not an
+// identity id and not an owner. account_id comes from tenant context, never
+// the body, like every other route on this surface.
+type RevokeUserChainsInput struct {
+	ID   string `path:"id" doc:"Principal subject: the person whose chains to revoke (the token sub, not an identity id)"`
+	Body struct {
+		Issuer string `json:"issuer,omitempty" doc:"Issuer of the principal. Supply it to revoke exactly one issuer's chains. Omit it to revoke every issuer this subject holds live chains under — correct for offboarding, but it over-revokes if two issuers use the same subject string in one account."`
+		Reason string `json:"reason,omitempty" maxLength:"256" doc:"Audit reason recorded on the revocations (defaults to principal_revoked)"`
+	}
+}
+
+type RevokeUserChainsOutput struct {
+	Body struct {
+		CredentialsRevoked int64    `json:"credentials_revoked" doc:"Credentials revoked, including delegated descendants"`
+		Issuers            []string `json:"issuers" doc:"Issuers actually covered, in the order revoked. Empty means the person held no live chains, not that the call was skipped."`
 	}
 }
 
@@ -140,6 +166,8 @@ type UpdateIdentityInput struct {
 		// expiry), RFC3339 timestamp to set. The "Extend access" flow PATCHes
 		// a new RFC3339 value here.
 		ExpiresAt *string `json:"expires_at,omitempty" doc:"RFC3339 expiry, or empty string to clear"`
+		// AAuthPersonServer tri-state: omit to leave unchanged, "" to clear.
+		AAuthPersonServer *string `json:"aauth_person_server,omitempty" doc:"This agent's AAuth person server (https, host only), which wins over its credential policy's: the ps claim of its agent tokens and where ZeroID revokes them. Empty string clears it. Not settable by a calling identity."`
 	}
 }
 
@@ -190,6 +218,20 @@ func (a *API) registerIdentityRoutes(api huma.API) {
 			"safe to retry until 200. Intended caller: admin's SCIM deactivation outbox worker.",
 		Tags: []string{"Identities"},
 	}, a.offboardByOwnerOp)
+
+	huma.Register(api, huma.Operation{
+		OperationID: "revoke-user-chains",
+		Method:      http.MethodPost,
+		Path:        "/users/{id}/revoke",
+		Summary:     "Revoke every chain acting for a person",
+		Description: "Revokes every live credential whose PRINCIPAL is the given person in the caller's account, " +
+			"cascading through delegated descendants, and revokes their refresh families. This is the companion " +
+			"to /identities/offboard-by-owner, which revokes the agents a person OWNS: a different set that " +
+			"misses every chain rooted in the person's own session. Supply `issuer` to revoke one issuer exactly; " +
+			"omit it to cover every issuer the subject holds live chains under. Idempotent: safe to retry until 200. " +
+			"Emits one CAEP session-revoked event per issuer covered, alongside the per-JTI revocation stream.",
+		Tags: []string{"Identities"},
+	}, a.revokeUserChainsOp)
 
 	huma.Register(api, huma.Operation{
 		OperationID: "get-identity",
@@ -577,6 +619,7 @@ func (a *API) updateIdentityOp(ctx context.Context, input *UpdateIdentityInput) 
 		RiskTier:           input.Body.RiskTier,
 		IAL:                input.Body.IAL,
 		ExpiresAt:          input.Body.ExpiresAt,
+		AAuthPersonServer:  input.Body.AAuthPersonServer,
 	})
 	if err != nil {
 		if herr := approvalChannelWriteError(err); herr != nil {
@@ -651,6 +694,67 @@ func (a *API) offboardByOwnerOp(ctx context.Context, input *OffboardByOwnerInput
 	out := &OffboardByOwnerOutput{}
 	out.Body.IdentitiesDeactivated = result.IdentitiesDeactivated
 	out.Body.CredentialsRevoked = result.CredentialsRevoked
+	out.Body.ChainsRevokedActingFor = result.ChainsRevokedActingFor
+	out.Body.PrincipalIssuers = result.PrincipalIssuers
+
+	return out, nil
+}
+
+// revokeUserChainsOp revokes every chain ACTING FOR a person. This is the
+// companion to offboard-by-owner, not a duplicate of it: that one revokes the
+// agents a person OWNS, which is a different set and misses every chain rooted
+// in the person's own session.
+//
+// With an issuer in the body the match is exact. Without one, the service
+// enumerates the issuers the subject actually holds live chains under and
+// revokes each, because one person can hold chains under their IdP's issuer
+// and under ZeroID's own.
+func (a *API) revokeUserChainsOp(ctx context.Context, input *RevokeUserChainsInput) (*RevokeUserChainsOutput, error) {
+	tenant, err := internalMiddleware.GetTenant(ctx)
+	if err != nil {
+		return nil, huma.Error401Unauthorized("missing tenant context")
+	}
+
+	out := &RevokeUserChainsOutput{}
+
+	if iss := input.Body.Issuer; iss != "" {
+		revoked, rerr := a.credSvc.RevokeAllActiveForPrincipal(ctx, tenant.AccountID, iss, input.ID, input.Body.Reason)
+		out.Body.CredentialsRevoked = revoked
+		out.Body.Issuers = []string{iss}
+
+		if rerr != nil {
+			log.Error().Err(rerr).
+				Str("account_id", tenant.AccountID).
+				Str("principal_iss", iss).
+				Msg("per-principal revocation failed")
+
+			return nil, mapErr(rerr)
+		}
+
+		return out, nil
+	}
+
+	revoked, issuers, rerr := a.credSvc.RevokeAllActiveForPrincipalSubject(ctx, tenant.AccountID, input.ID, input.Body.Reason)
+	out.Body.CredentialsRevoked = revoked
+	out.Body.Issuers = issuers
+
+	if rerr != nil {
+		log.Error().Err(rerr).
+			Str("account_id", tenant.AccountID).
+			Int("issuers_found", len(issuers)).
+			Int64("credentials_revoked", revoked).
+			Msg("per-principal revocation failed or partially applied")
+
+		// Partially applied across issuers: the caller must retry, and the
+		// whole operation is idempotent. Same retry-oriented mapping as
+		// offboard-by-owner, and a fixed message, because the wrapped chain
+		// can carry DB driver text.
+		if revoked > 0 {
+			return nil, huma.Error502BadGateway("revocation partially applied; retry (the operation is idempotent)")
+		}
+
+		return nil, mapErr(rerr)
+	}
 
 	return out, nil
 }
