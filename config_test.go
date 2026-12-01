@@ -1375,3 +1375,20 @@ func TestLoadAAuthIssuerFromEnv(t *testing.T) {
 		t.Fatalf("aauth.agent_provider.issuer from env: %q", cfg.AAuth.AgentProvider.Issuer)
 	}
 }
+
+// TestValidateAAuthEnrollmentOutlivesCredentials: a refresh reads the
+// enrollment's first agent token, so an enrollment may not outlast how long
+// credential rows are kept.
+func TestValidateAAuthEnrollmentOutlivesCredentials(t *testing.T) {
+	cfg := baseValidConfig(t)
+	cfg.Federation.IssuerStore = "db"
+	cfg.AAuth.AgentProvider = AAuthAgentProviderConfig{Enabled: true, SigningKeyPath: "/keys/aauth.pem", EnrollmentTTLSeconds: 7 * 24 * 3600}
+	cfg.Token.MaxTTL, cfg.Token.AuditRetentionDays = 24*3600, 1
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "must not exceed how long credential rows are kept") {
+		t.Fatalf("want the enrollment lifetime refused, got %v", err)
+	}
+	cfg.Token.AuditRetentionDays = 30
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("30 days of retention covers a 7-day enrollment: %v", err)
+	}
+}

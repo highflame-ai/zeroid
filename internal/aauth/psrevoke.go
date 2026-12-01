@@ -183,6 +183,7 @@ func (p *Provider) markDue(ctx context.Context) error {
 		WHERE jti IN (
 			SELECT jti FROM aauth_ps_revocations
 			WHERE notified_at IS NULL AND NOT due AND expires_at > ? AND next_check_at <= ?
+			AND EXISTS (SELECT 1 FROM issued_credentials c WHERE c.jti = aauth_ps_revocations.jti)
 			ORDER BY next_check_at
 			LIMIT ?
 			FOR UPDATE SKIP LOCKED)

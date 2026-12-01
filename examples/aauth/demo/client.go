@@ -1,6 +1,7 @@
 package demo
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
@@ -62,6 +63,18 @@ var (
 )
 
 func (t *AutoTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	// A request may be sent twice (AAuth, then DPoP), so its body must be
+	// replayable.
+	if req.Body != nil && req.Body != http.NoBody && req.GetBody == nil {
+		b, err := io.ReadAll(req.Body)
+		_ = req.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		req = req.Clone(req.Context())
+		req.Body = io.NopCloser(bytes.NewReader(b))
+		req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(b)), nil }
+	}
 	origin := req.URL.Scheme + "://" + req.URL.Host
 	if tok, ok := t.cached(origin); ok {
 		res, err := t.sendDPoP(req, tok)

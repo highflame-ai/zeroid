@@ -1129,6 +1129,20 @@ func (c *Config) Validate() error {
 		if t := c.AAuth.AgentProvider.EnrollmentTTLSeconds; t != 0 && (t < 600 || t > 7*24*3600) {
 			return fmt.Errorf("aauth.agent_provider.enrollment_ttl_seconds must be 600 to 604800 (7 days), got %d", t)
 		}
+		// A refresh reads the enrollment's first agent token, whose row the
+		// cleanup worker keeps only until token.max_ttl and the audit
+		// retention have both passed after it expires.
+		enrollment := c.AAuth.AgentProvider.EnrollmentTTLSeconds
+		if enrollment == 0 {
+			enrollment = 8 * 3600
+		}
+		auditDays := c.Token.AuditRetentionDays
+		if auditDays == 0 {
+			auditDays = domain.DefaultAuditRetentionDays
+		}
+		if kept := max(c.Token.MaxTTL, auditDays*24*3600); enrollment > kept {
+			return fmt.Errorf("aauth.agent_provider.enrollment_ttl_seconds (%d) must not exceed how long credential rows are kept (token.max_ttl or token.audit_retention_days, the longer: %ds)", enrollment, kept)
+		}
 		if c.AAuth.AgentProvider.RequestsPerMinute < 0 {
 			return fmt.Errorf("aauth.agent_provider.requests_per_minute must be 0 (the default, 60) or more, got %d", c.AAuth.AgentProvider.RequestsPerMinute)
 		}

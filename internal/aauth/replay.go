@@ -59,6 +59,10 @@ const (
 // claim returns the result, and for claimPending how long ago the claim was
 // made.
 func (s *redemptions) claim(ctx context.Context, replayKey, jkt string, expiresAt time.Time) (claimResult, time.Duration, error) {
+	return s.claimOnce(ctx, replayKey, jkt, expiresAt, true)
+}
+
+func (s *redemptions) claimOnce(ctx context.Context, replayKey, jkt string, expiresAt time.Time, retry bool) (claimResult, time.Duration, error) {
 	res, err := s.db.NewRaw(
 		`INSERT INTO aauth_bootstrap_redemptions (replay_key, jkt, expires_at) VALUES (?, ?, ?)
 		 ON CONFLICT (replay_key) DO NOTHING`, replayKey, jkt, expiresAt).Exec(ctx)
@@ -77,8 +81,14 @@ func (s *redemptions) claim(ctx context.Context, replayKey, jkt string, expiresA
 	err = s.db.NewRaw(`SELECT jkt, minted, refused, (EXTRACT(EPOCH FROM NOW() - created_at) * 1000000000)::bigint AS age
 		FROM aauth_bootstrap_redemptions WHERE replay_key = ?`, replayKey).Scan(ctx, &row)
 	if errors.Is(err, sql.ErrNoRows) {
-		// Swept between the insert and the read: the assertion has expired.
-		return claimExpired, 0, nil
+		// Gone between the insert and the read: swept because the assertion
+		// expired, or forgotten after another request's server-side failure,
+		// which leaves the assertion redeemable. Only an expired one is
+		// refused; otherwise claim it again, once.
+		if !retry || !time.Now().Before(expiresAt) {
+			return claimExpired, 0, nil
+		}
+		return s.claimOnce(ctx, replayKey, jkt, expiresAt, false)
 	}
 	if err != nil {
 		return claimRefused, 0, err

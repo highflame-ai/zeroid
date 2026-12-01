@@ -51,6 +51,20 @@ func (p *Provider) agentTokenTTL(policy *domain.CredentialPolicy) int {
 	return ttl
 }
 
+// keyRevoked reports whether an agent token identity was issued for key jkt
+// at /ap/token, or one refreshed from such a token, has been revoked.
+func (p *Provider) keyRevoked(ctx context.Context, identityID, jkt string) (bool, error) {
+	agent := string(domain.GrantTypeAAuthAgent)
+	issued := p.db.NewSelect().Table("issued_credentials").Column("jti").
+		Where("identity_id = ? AND dpop_key_thumbprint = ? AND grant_type = ?", identityID, jkt, agent)
+	return p.db.NewSelect().Table("issued_credentials").
+		Where("is_revoked AND identity_id = ? AND grant_type = ?", identityID, agent).
+		WhereGroup(" AND ", func(q *bun.SelectQuery) *bun.SelectQuery {
+			return q.Where("dpop_key_thumbprint = ?", jkt).WhereOr("parent_jti IN (?)", issued)
+		}).
+		Exists(ctx)
+}
+
 // personServer is the agent's AAuth person server: its own, else its
 // credential policy's, else none.
 func personServer(identity *domain.Identity, policy *domain.CredentialPolicy) string {
@@ -450,6 +464,19 @@ func (p *Provider) bootstrap(ctx context.Context, attestation string, key JWK) (
 			cleanup()
 		}
 		return "", 0, refused(failure)
+	}
+	// A repeat redemption hands the key what it already had, so a revocation
+	// stands: once an agent token of this key, or one refreshed from it, was
+	// revoked, the key cannot mint its way back in with the same platform
+	// token. A fresh platform token is a new attestation and may enroll it.
+	if !fresh {
+		switch revoked, err := p.keyRevoked(ctx, identity.ID, jkt); {
+		case err != nil:
+			return "", 0, fmt.Errorf("checking the key's agent tokens: %w", err)
+		case revoked:
+			return "", 0, &refusal{code: "invalid_grant",
+				description: "an agent token of this key was revoked; enroll with a fresh platform token"}
+		}
 	}
 	policy, err := p.oauth.ResolveWorkloadPolicy(ctx, identity)
 	if err != nil {

@@ -1377,6 +1377,30 @@ func TestAAuthRefresh(t *testing.T) {
 		assert.Equal(t, http.StatusOK, a.refresh(t, eph3, namingJWT(t, durable, eph3, time.Now().Add(5*time.Minute))).status)
 	})
 
+	t.Run("a revocation stands against a repeat redemption by the same key", func(t *testing.T) {
+		durable := newAgentKey(t)
+		platform := a.assertion(t, nil)
+		res := a.bootstrap(t, durable, platform)
+		require.Equal(t, http.StatusOK, res.status, "body=%v", res.body)
+		again := a.bootstrap(t, durable, platform)
+		require.Equal(t, http.StatusOK, again.status, "the same key may redeem its platform token again: %v", again.body)
+		eph := newAgentKey(t)
+		refreshed := a.refresh(t, eph, namingJWT(t, durable, eph, time.Now().Add(5*time.Minute)))
+		require.Equal(t, http.StatusOK, refreshed.status, "body=%v", refreshed.body)
+
+		// Revoke the refreshed token, as for a leaked key.
+		row := a.credential(t, decodeJWTPayload(t, refreshed.body["agent_token"].(string))["jti"].(string))
+		status, body := a.f.call(t, http.MethodPost, "/credentials/"+row["id"].(string)+"/revoke",
+			map[string]any{"reason": "key compromised"}, a.tn.headers)
+		require.Contains(t, []int{http.StatusOK, http.StatusNoContent}, status, "revoke: %v", body)
+
+		repeat := a.bootstrap(t, durable, platform)
+		assert.Equal(t, http.StatusForbidden, repeat.status, "the same platform token must not undo the revocation: %v", repeat.body)
+		assert.Equal(t, "invalid_grant", repeat.body["error"])
+		fresh := a.bootstrap(t, durable, a.assertion(t, nil))
+		assert.Equal(t, http.StatusOK, fresh.status, "a fresh platform token is a new attestation: %v", fresh.body)
+	})
+
 	t.Run("disabling the binding stops refresh", func(t *testing.T) {
 		sub := "system:serviceaccount:agents:" + uid("sa")
 		status, b := a.f.bind(t, a.tn, a.rowID, sub, a.agent, false)
