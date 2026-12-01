@@ -268,3 +268,35 @@ func TestRevokeUserChains_EmitsOneEventPerRevokedJTI(t *testing.T) {
 	assert.Equal(t, tn.account, e.AccountID, "the event names the tenant it happened in")
 	assert.False(t, e.ExpiresAt.IsZero(), "subscribers size their deny set from ExpiresAt")
 }
+
+// The offboarding path must revoke the chains acting for the departing person,
+// not only the agents they own. That is the whole reason the per-principal
+// cascade exists: a chain rooted in a person's own session has no owning
+// identity, so the owner sweep never reaches it.
+//
+// OffboardOwner runs both cascades and reports the second as
+// chains_revoked_acting_for. Nothing covered that field before this test.
+func TestOffboardByOwner_RevokesChainsActingForThePerson(t *testing.T) {
+	tn := newTenant(t, "rfc8693")
+	scopes := []string{"data:read"}
+	policyID := tn.policy(t, scopes)
+
+	// The person's own session, and one hop delegated from it. Neither has an
+	// owning identity, so only the principal cascade can reach them.
+	person := uid("leaver")
+	root := personRoot(t, tn, person, scopes)
+	hopBody, _ := tn.exchange(t, policyID, uid("leaver-hop"), scopes, root)
+	hop := hopBody["access_token"].(string)
+
+	resp := post(t, adminPath("/identities/offboard-by-owner"),
+		map[string]any{"owner_user_id": person, "reason": "left the company"}, tn.headers)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	body := decode(t, resp)
+	_ = resp.Body.Close()
+
+	assert.Equal(t, float64(2), body["chains_revoked_acting_for"],
+		"the person's own session and its delegated hop")
+	assert.True(t, credentialIsRevoked(t, jtiOf(t, root)), "the person's session must be revoked")
+	assert.True(t, credentialIsRevoked(t, jtiOf(t, hop)), "the delegated hop must be revoked")
+}
