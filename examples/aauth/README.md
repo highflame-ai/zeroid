@@ -322,7 +322,7 @@ the agent's credential policy.
 | Enrollment | `POST /ap/token` | listing `aauth_agent` in `allowed_grant_types` | Trades a platform token, in a request signed by the agent's key, for an agent token bound to that key |
 | Refresh | `POST /ap/refresh` | also listing `aauth_refresh` | Lets an enrolled key move its identity to a fresh key without a new platform token, for up to 8 hours. Every refresh re-checks the issuer, the binding and the agent's status |
 | Sub-agents | `POST /ap/subagent` | also listing `aauth_subagent` | Lets an agent get tokens for helper agents with keys of their own. They never outlive the parent, can't have sub-agents of their own, and are revoked with it |
-| Person server | none | setting `aauth_person_server` | Puts the agent's person server in its tokens (the `ps` claim), and revokes the agent there whenever ZeroID revokes it |
+| Person server | none | setting `aauth_person_server` on the policy, or on one agent (`PATCH /identities/{id}`), which wins over the policy's | Puts the agent's person server in its tokens (the `ps` claim), and revokes the agent there whenever ZeroID revokes it |
 | OAuth bridge | `POST /oauth2/token` | also listing `aauth_bridge` | Exchanges an agent token for a DPoP-bound OAuth token for one resource |
 
 ZeroID publishes `/.well-known/aauth-agent.json` and its signing keys. It

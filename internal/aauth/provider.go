@@ -51,6 +51,18 @@ func (p *Provider) agentTokenTTL(policy *domain.CredentialPolicy) int {
 	return ttl
 }
 
+// personServer is the agent's AAuth person server: its own, else its
+// credential policy's, else none.
+func personServer(identity *domain.Identity, policy *domain.CredentialPolicy) string {
+	if identity.AAuthPersonServer != "" {
+		return identity.AAuthPersonServer
+	}
+	if policy != nil {
+		return policy.AAuthPersonServer
+	}
+	return ""
+}
+
 // agentID is the agent identifier for a local part on this provider.
 func (p *Provider) agentID(local string) string { return "aauth:" + local + "@" + p.authority }
 
@@ -454,10 +466,7 @@ func (p *Provider) bootstrap(ctx context.Context, attestation string, key JWK) (
 			description: fmt.Sprintf("the identity's credential policy allows tokens of at most %ds; an agent token needs over %ds", ttl, minAgentTokenTTL)})
 	}
 	sub := p.agentID(identity.ID)
-	ps := ""
-	if policy != nil {
-		ps = policy.AAuthPersonServer
-	}
+	ps := personServer(identity, policy)
 	// Issued on a detached context: a disconnect after the row commits must
 	// not run cleanup() and release a spend that already minted.
 	ictx, icancel := detached(ctx, 10*time.Second)

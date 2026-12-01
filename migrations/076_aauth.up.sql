@@ -30,6 +30,9 @@ CREATE INDEX IF NOT EXISTS idx_aauth_bootstrap_redemptions_expires_at
 -- The person server of the agents a policy governs: the ps claim of their
 -- agent tokens. NULL for agents with no person server.
 ALTER TABLE credential_policies ADD COLUMN IF NOT EXISTS aauth_person_server TEXT;
+-- One agent's own person server, which wins over its policy's. NULL: the
+-- policy's.
+ALTER TABLE identities ADD COLUMN IF NOT EXISTS aauth_person_server TEXT;
 
 -- One row per agent or sub-agent token issued with a ps claim. A worker
 -- checks each live one at most every next_check_at interval and marks it due

@@ -1695,3 +1695,52 @@ func TestAAuthTrackingFailure(t *testing.T) {
 	}
 	assert.Equal(t, 1, agentTokens, "the failed attempt issued nothing")
 }
+
+// TestAAuthAgentPersonServer: an agent's own person server wins over its
+// policy's, an empty one falls back to the policy's, and only the deployer
+// may set it.
+func TestAAuthAgentPersonServer(t *testing.T) {
+	a := newAAuthFed(t, "aauth_agent")
+	setPolicy := func(ps string) {
+		status, body := a.f.call(t, http.MethodPatch, "/credential-policies/"+a.policy,
+			map[string]any{"aauth_person_server": ps}, a.tn.headers)
+		require.Equal(t, http.StatusOK, status, "%v", body)
+	}
+	setAgent := func(ps string) (int, map[string]any) {
+		return a.f.call(t, http.MethodPatch, "/identities/"+a.agent, map[string]any{"aauth_person_server": ps}, a.tn.headers)
+	}
+	psOf := func() any {
+		res := a.bootstrap(t, newAgentKey(t), a.assertion(t, nil))
+		require.Equal(t, http.StatusOK, res.status, "body=%v", res.body)
+		return decodeJWTPayload(t, res.body["agent_token"].(string))["ps"]
+	}
+
+	setPolicy("https://policy-ps.example")
+	status, body := setAgent("https://agent-ps.example")
+	require.Equal(t, http.StatusOK, status, "%v", body)
+	assert.Equal(t, "https://agent-ps.example", body["aauth_person_server"])
+	assert.Equal(t, "https://agent-ps.example", psOf(), "the agent's own person server wins")
+
+	status, body = setAgent("")
+	require.Equal(t, http.StatusOK, status, "%v", body)
+	assert.Equal(t, "https://policy-ps.example", psOf(), "cleared, the policy's applies")
+
+	for _, bad := range []string{"http://ps.example", "https://ps.example/path", "https://PS.example"} {
+		status, _ = setAgent(bad)
+		assert.Equal(t, http.StatusBadRequest, status, bad)
+	}
+}
+
+// TestAAuthAgentPersonServerDeployerOnly: a calling identity cannot set a
+// person server, even on its own child: it names who governs the agent and
+// where its revocations go.
+func TestAAuthAgentPersonServerDeployerOnly(t *testing.T) {
+	tn := newTreeTenant()
+	parent := mustTreeIdentity(t, tn.headers(), map[string]any{"owner_user_id": "owner-alice"})
+	child := mustTreeIdentity(t, tn.as(parent.ID), map[string]any{})
+	body := map[string]any{"aauth_person_server": "https://ps.example"}
+	status, raw := treeRequest(t, http.MethodPatch, adminPath("/identities/"+child.ID), body, tn.as(parent.ID))
+	assert.Equal(t, http.StatusForbidden, status, "%s", raw)
+	status, raw = treeRequest(t, http.MethodPatch, adminPath("/identities/"+child.ID), body, tn.headers())
+	assert.Equal(t, http.StatusOK, status, "the deployer sets it: %s", raw)
+}
