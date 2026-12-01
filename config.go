@@ -123,8 +123,8 @@ type AAuthAgentProviderConfig struct {
 	// host to ZeroID.
 	Issuer string `koanf:"issuer"`
 	// SigningKeyPath is a PKCS#8 PEM Ed25519 private key that signs agent
-	// tokens and nothing else. Required when enabled; there is no ephemeral
-	// fallback.
+	// tokens and the Agent Provider's own requests to person servers, and
+	// nothing else. Required when enabled; there is no ephemeral fallback.
 	SigningKeyPath string `koanf:"signing_key_path"`
 	// SigningKeyID is the key's kid in /ap/jwks.json. Empty means its RFC 7638
 	// thumbprint.
