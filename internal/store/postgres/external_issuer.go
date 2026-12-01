@@ -85,7 +85,7 @@ func (r *ExternalIssuerRepository) CountBindingsWrittenBySince(ctx context.Conte
 	if err != nil {
 		return 0, fmt.Errorf("failed to count bindings: %w", err)
 	}
-	return n, nil
+	return int(n), nil
 }
 
 // SetAuditActor names who makes this transaction's writes, for the audit
@@ -136,7 +136,7 @@ func (r *ExternalIssuerRepository) CountByAccount(ctx context.Context, accountID
 	if err != nil {
 		return 0, fmt.Errorf("failed to count issuers: %w", err)
 	}
-	return n, nil
+	return int(n), nil
 }
 
 // Insert writes a new row.

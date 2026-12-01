@@ -34,7 +34,7 @@ func countServiceKeysForPolicy(t *testing.T, policyID, accountID, projectID stri
 		Where("project_id = ?", projectID).
 		Count(context.Background())
 	require.NoError(t, err)
-	return n
+	return int(n)
 }
 
 // TestDeleteCredentialPolicy_Unreferenced_Succeeds is the primary regression

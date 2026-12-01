@@ -663,7 +663,7 @@ func TestFirstContact_IDJAG(t *testing.T) {
 		// never be redeemed later, once the agent is adopted.
 		n, err := testDB.NewSelect().Table("id_jag_jti").Where("jti = ?", decodeJWTPayload(t, assertion)["jti"]).Count(context.Background())
 		require.NoError(t, err)
-		assert.Equal(t, 1, n, "the jti is spent")
+		assert.Equal(t, int64(1), n, "the jti is spent")
 		replay := p.redeem(t, assertion, p.keyed)
 		requireRefused(t, replay, "invalid_grant")
 		assert.Len(t, bindingsFor(t, p.f, p.tn.tiTenant, p.rowID, agent), 1, "a replay registers nothing")

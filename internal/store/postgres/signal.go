@@ -36,7 +36,7 @@ func (r *SignalRepository) List(ctx context.Context, accountID, projectID string
 		Where("project_id = ?", projectID).
 		OrderExpr("created_at DESC")
 	if limit > 0 {
-		q = q.Limit(limit)
+		q = q.Limit(int64(limit))
 	}
 	if err := q.Scan(ctx); err != nil {
 		return nil, fmt.Errorf("failed to list CAE signals: %w", err)

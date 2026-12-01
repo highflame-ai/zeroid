@@ -1,4 +1,4 @@
-FROM golang:1.27.0-alpine3.23 AS build-stage
+FROM golang:1.27.4-alpine3.24 AS build-stage
 LABEL maintainer="Highflame Team"
 
 ENV CGO_ENABLED=0
@@ -24,7 +24,7 @@ RUN go mod download
 COPY . .
 RUN go build -ldflags="-s -w" -trimpath -o /app/zeroid ./cmd/zeroid
 
-FROM alpine:3.22 AS run-stage
+FROM alpine:3.24 AS run-stage
 LABEL maintainer="Highflame Team"
 
 ARG APP_USER="highflame"
