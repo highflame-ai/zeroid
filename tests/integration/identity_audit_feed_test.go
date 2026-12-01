@@ -7,6 +7,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/uptrace/bun"
 
 	"github.com/highflame-ai/zeroid"
 )
@@ -242,9 +243,12 @@ func TestAuditTriggers_SkipBookkeepingUpdates(t *testing.T) {
 	assert.Equal(t, 1, count("credential_policies", policyID))
 }
 
-// Deleting a credential policy clears it from the identities that used it
-// (ON DELETE SET NULL). Those identity rows name whoever deleted the policy,
-// not the identity's last editor.
+// The API refuses to delete a credential policy an identity names, and the
+// refusal writes no identity audit row. The foreign key is still ON DELETE SET
+// NULL (009) for a delete made outside the API: such a delete clears the
+// policy from the identities that used it, and those identity rows name
+// whoever deleted the policy (zeroid.audit_actor), not the identity's last
+// editor.
 func TestIdentityAudit_PolicyDeleteCascadeNamesTheDeleter(t *testing.T) {
 	ctx := context.Background()
 	acct, proj := uid("acct-cascade"), uid("proj-cascade")
@@ -263,14 +267,28 @@ func TestIdentityAudit_PolicyDeleteCascadeNamesTheDeleter(t *testing.T) {
 	require.Equal(t, http.StatusCreated, resp.StatusCode)
 	identityID := decode(t, resp)["id"].(string)
 
-	require.Equal(t, http.StatusNoContent, deleteCredentialPolicy(t, policyID, b))
+	require.Equal(t, http.StatusConflict, deleteCredentialPolicy(t, policyID, b))
 
-	var rows []zeroid.AuditFeedEntry
-	err := testDB.NewSelect().Model(&rows).
-		Where("table_name = 'identities' AND identity_id = ?", identityID).
-		OrderExpr("ial.txid, ial.seq").
-		Scan(ctx)
+	feed := func() []zeroid.AuditFeedEntry {
+		var rows []zeroid.AuditFeedEntry
+		require.NoError(t, testDB.NewSelect().Model(&rows).
+			Where("table_name = 'identities' AND identity_id = ?", identityID).
+			OrderExpr("ial.txid, ial.seq").
+			Scan(ctx))
+		return rows
+	}
+	require.Len(t, feed(), 1, "a refused delete must not touch the identity")
+
+	err := testDB.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.ExecContext(ctx, "SELECT set_config('zeroid.audit_actor', ?, true)", "user-cascade-b"); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, "DELETE FROM credential_policies WHERE id = ?", policyID)
+		return err
+	})
 	require.NoError(t, err)
+
+	rows := feed()
 	require.Len(t, rows, 2)
 	assert.Equal(t, "CREATE", rows[0].Action)
 	assert.Equal(t, "user-cascade-a", rows[0].UserID)

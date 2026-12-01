@@ -406,6 +406,13 @@ func (a *API) getIdentityOp(ctx context.Context, input *IdentityIDInput) (*Ident
 		return nil, huma.Error401Unauthorized("missing tenant context")
 	}
 
+	if ok, err := a.callerMayRead(ctx, input.ID, tenant.AccountID, tenant.ProjectID); err != nil || !ok {
+		if err != nil {
+			return nil, err
+		}
+		return nil, huma.Error404NotFound("identity not found")
+	}
+
 	identity, err := a.identitySvc.GetIdentity(ctx, input.ID, tenant.AccountID, tenant.ProjectID)
 	if err != nil {
 		return nil, huma.Error404NotFound("identity not found")
@@ -450,6 +457,16 @@ func (a *API) getIdentityByWIMSEOp(ctx context.Context, input *GetIdentityByWIMS
 		log.Error().Err(err).Str("wimse_uri", input.URI).Msg("failed to resolve identity by wimse uri")
 		return nil, huma.Error500InternalServerError("failed to resolve identity")
 	}
+	if ok, err := a.callerMayRead(ctx, identity.ID, tenant.AccountID, tenant.ProjectID); err != nil || !ok {
+		if err != nil {
+			return nil, err
+		}
+		return nil, huma.Error404NotFound("identity_not_found", &huma.ErrorDetail{
+			Message:  "no identity matches the supplied WIMSE URI in this tenant",
+			Location: "query.uri",
+			Value:    input.URI,
+		})
+	}
 
 	return &IdentityOutput{Body: identity}, nil
 }
@@ -491,7 +508,7 @@ func (a *API) listIdentitiesOp(ctx context.Context, input *ListIdentitiesInput) 
 	if input.Ownerless != "" && input.Ownerless != "true" && input.Ownerless != "false" {
 		return nil, huma.Error400BadRequest("invalid ownerless filter: must be true or false")
 	}
-	parentID, herr := parentFilter(input.ParentID)
+	parentID, herr := a.listParentFilter(ctx, tenant.AccountID, tenant.ProjectID, input.ParentID)
 	if herr != nil {
 		return nil, herr
 	}
