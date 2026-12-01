@@ -237,8 +237,10 @@ func (r *IdentityRepository) InsertIdentityAudit(ctx context.Context, identity *
 // are deleted when loser has another origin), one
 // identity.merged audit row names winner (winner.ProjectID is the project
 // the winner ends in, so the caller places it first) plus auditExtra, and
-// loser is deleted (the trigger audits the delete). The caller has locked
-// both rows and checked that loser holds no credential.
+// loser is deleted (the trigger audits the delete). A winner without a
+// source_id takes a same-origin loser's, in memory: the caller writes the
+// winner's row. The caller has locked both rows and checked that loser holds
+// no credential and is no approval channel.
 func (r *IdentityRepository) MergeDiscoveredInto(ctx context.Context, winner, loser *domain.Identity, reason string, auditExtra map[string]any) error {
 	if !hasTx(ctx) {
 		return errors.New("MergeDiscoveredInto requires a transaction")
@@ -273,6 +275,12 @@ func (r *IdentityRepository) MergeDiscoveredInto(ctx context.Context, winner, lo
 		WHERE identity_id = ? AND deleted_at IS NULL`,
 		winner.ID, actor, loser.ID).Exec(ctx); err != nil {
 		return fmt.Errorf("merge: re-point bindings: %w", err)
+	}
+	if winner.SourceID == "" && loser.SourceID != "" && loser.Origin == winner.Origin {
+		// The winner takes the connector that listed the loser, so source
+		// sweeps and locate by source still find the agent. The caller
+		// writes the winner's row.
+		winner.SourceID = loser.SourceID
 	}
 	if err := r.InsertIdentityAudit(ctx, loser, loser.ProjectID, AuditActionIdentityMerged, withAuditExtra(map[string]any{
 		"merged_into":       winner.ID,

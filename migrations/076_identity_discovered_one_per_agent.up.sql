@@ -28,8 +28,9 @@
 --     a discovered row should never have either: deleting it would drop a
 --     binding that authenticates traffic, drop a registered child out of its
 --     parent's tree, or orphan the children (parent_identity_id has no
---     foreign key). The application's merges refuse the same rows. Recover with `migrate force 75`, fix or retire the
---     row, and run it again.
+--     foreign key). The application's merges refuse the same rows. Recover
+--     with `migrate force 75`, fix or retire the row, and run it again. Run
+--     the PREFLIGHT query below first, so an abort never surprises a deploy.
 --   * what else goes with a loser: revoked service keys, proof tokens and
 --     attestation records cascade away (the service key trigger audits the
 --     keys); revoked issued credentials, refresh tokens and CAE signals keep
@@ -59,6 +60,44 @@
 -- unique violation and answers 409 for that agent (it used to create a
 -- duplicate) until it is replaced. Rolling the application back past this
 -- release means running this migration down first.
+--
+-- PREFLIGHT. AuthN runs this migration as it boots and stops on an error,
+-- so an abort keeps every new AuthN pod from starting. Before the deploy,
+-- run this read-only query against the database: every row it returns is a
+-- loser the migration would abort on, with the reasons. Zero rows means the
+-- merge goes through. (The test suite runs the query between the markers.)
+-- PREFLIGHT BEGIN
+--   WITH ranked AS (
+--       SELECT i.id, i.account_id, i.project_id, i.parent_identity_id,
+--              first_value(i.id) OVER w AS winner_id,
+--              row_number() OVER w AS rn
+--       FROM identities i
+--       WHERE i.status = 'discovered'
+--       WINDOW w AS (PARTITION BY i.account_id, i.origin, i.external_id
+--                    ORDER BY i.updated_at DESC, i.created_at ASC, i.id ASC)
+--   ), losers AS (
+--       SELECT r.id AS loser_id, r.account_id, r.project_id, r.winner_id,
+--              EXISTS (SELECT 1 FROM service_keys sk WHERE sk.identity_id = r.id AND sk.state = 'active') AS active_service_key,
+--              EXISTS (SELECT 1 FROM issued_credentials ic WHERE ic.identity_id = r.id AND NOT ic.is_revoked) AS unrevoked_issued_credential,
+--              EXISTS (SELECT 1 FROM refresh_tokens rt WHERE rt.identity_id = r.id AND rt.state = 'active') AS active_refresh_token,
+--              EXISTS (SELECT 1 FROM oauth_clients oc WHERE oc.identity_id = r.id) AS oauth_client,
+--              EXISTS (SELECT 1 FROM external_issuer_bindings b
+--                      WHERE b.identity_id = r.id AND b.enabled AND b.deleted_at IS NULL) AS enabled_binding,
+--              r.parent_identity_id IS NOT NULL AS has_parent,
+--              EXISTS (SELECT 1 FROM identities c
+--                      WHERE c.account_id = r.account_id AND c.project_id = r.project_id
+--                        AND c.parent_identity_id = r.id) AS has_children
+--       FROM ranked r
+--       WHERE r.rn > 1
+--   )
+--   SELECT * FROM losers
+--   WHERE active_service_key OR unrevoked_issued_credential OR active_refresh_token
+--      OR oauth_client OR enabled_binding OR has_parent OR has_children
+--   ORDER BY account_id, loser_id;
+-- PREFLIGHT END
+--
+-- NUMBERING. zeroid#512 also holds 076 and 077: whichever of the two PRs
+-- merges second renumbers its migrations past the other's.
 SET LOCAL lock_timeout = '3s';
 SET LOCAL statement_timeout = '60s';
 

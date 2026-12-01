@@ -283,8 +283,9 @@ parent's account and project, and every walk above is scoped to it. So an
 identity that has a parent or any child is never moved to another project.
 `adopt-into-project`, a dismiss with `return_to_project_id`, the relocation of
 discovered identities and a standing adoption that moves an agent into an
-`adopt` row's mapped project all refuse it (`409 identity_has_relatives`, or a
-`skipped` entry for relocate; see
+`adopt` row's mapped project all refuse it (`409 identity_has_relatives`, a
+`skipped` entry for relocate, or first-contact outcome `other_project` for a
+standing adoption; see
 [identity-lifecycle.md](identity-lifecycle.md#adopting-into-a-project)). A moved
 identity therefore has no relatives, in the project it leaves or the one it
 joins.
@@ -568,6 +569,16 @@ During the rollout, a pod on the previous release that ingests an agent
 already discovered in another project of the account gets a unique violation
 and answers 409 for that agent until it is replaced. Rolling the application
 back past this release means running 076 down first.
+
+Because AuthN applies migrations as it boots and stops on an error, an abort
+keeps every new AuthN pod from starting. Before deploying 076, run the
+read-only preflight query in the header of
+`migrations/076_identity_discovered_one_per_agent.up.sql` (between
+`PREFLIGHT BEGIN` and `PREFLIGHT END`; strip the leading `--   `) against the
+database. Each row it returns is a duplicate the migration would abort on,
+with one boolean column per reason (active service key, unrevoked issued
+credential, active refresh token, OAuth client, enabled binding, parent,
+children). Fix or retire those rows until it returns none, then deploy.
 
 On a large `identities` table, build the index by hand first and let 076 find
 it:

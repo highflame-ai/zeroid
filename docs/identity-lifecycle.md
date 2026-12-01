@@ -176,7 +176,8 @@ SDK / Cedar / DB contract for no functional gain).
   project's default policy. With `return_to_project_id` the identity also moves back to
   that project (the inbox) in the same transaction.
 - Both adoption transitions stamp `adopted_at`; reverting an adoption (`pending →
-  discovered`, via dismiss) clears it. Connector syncs never touch it, unlike
+  discovered`, via dismiss) clears it; `PATCH /identities/{id}` cannot set `discovered`
+  (422: its schema does not offer it), since only dismiss reverts an adoption fully. Connector syncs never touch it, unlike
   `updated_at`, so inventory lists order by `COALESCE(adopted_at, created_at)`:
   newest adoption first, with native identities keeping their creation time.
 - All existing transitions (`pending→active`, `active→suspended|deactivated|expired`,
@@ -244,7 +245,9 @@ project, body `{"project_id", "owner_user_id", "credential_policy_id"?}`. Under 
 every row of the account with the identity's `external_id`, it requires that the identity
 is `discovered`, holds no credential (no active service key, no unrevoked issued
 credential or refresh token, no OAuth client), has no parent and no children in the
-registration tree, and that the target project has no row with its `external_id`. Then, in
+registration tree, is no approval channel (unless the write is trusted), and that the
+target project has no row with its `external_id`. The identity is read and checked before
+the policy is resolved, so a refused request creates nothing in the target. Then, in
 one transaction: `project_id` := target; WIMSE URI rebuilt for it; `credential_policy_id`
 := the given policy (an active, unexpired policy of the target) or the target's default;
 the owner; `pending`; `adopted_at`; and an `identity.adopted` audit row with
@@ -256,12 +259,15 @@ projects an account owns, but never changes `account_id`.
 | Status | `code` | When |
 | --- | --- | --- |
 | 200 | | the identity, now in the target project |
-| 400 | `invalid_field` | `project_id` missing, the current project, or not a WIMSE path segment; `owner_user_id` missing |
-| 400 | `credential_policy_not_found` | `credential_policy_id` is not an active policy of the target |
+| 400 | `invalid_field` | `project_id` missing, the current project, longer than 255 bytes or not a WIMSE path segment; `owner_user_id` missing or longer than 255 bytes |
+| 400 | `credential_policy_not_found` | `credential_policy_id` is not an active policy of the target, or the policy was deleted while the request was applied |
+| 403 | `caller_identity_not_allowed` | the request is authenticated as an identity |
+| 403 | | the policy (given, or the target's default) grants `ciba:approve` and the write is not trusted |
 | 404 | `identity_not_found` | the identity is not in the request's account and project |
 | 409 | `identity_not_discovered` | it is not `discovered` |
 | 409 | `identity_has_credentials` | it holds a credential |
 | 409 | `identity_has_relatives` | it has a parent or children |
+| 409 | `identity_is_approval_channel` | it is an approval channel and the write is not trusted |
 | 409 | `external_id_taken` | the target already holds its `external_id` |
 | 409 | `identity_changed` | a concurrent write moved it or changed its status first |
 
@@ -276,9 +282,15 @@ both projects. Without the body the revert happens in
 place, as before; on a `discovered` identity the body is ignored and the identity is
 deactivated where it is. Either way another `discovered` row of the same agent in the
 account is merged into the returning one, which wins; one that holds a credential, has
-relatives or has an enabled binding refuses the dismiss (409 `identity_has_credentials`,
-`identity_has_relatives` or `identity_has_enabled_binding`), and a request authenticated
-as an identity that would merge one is refused (403 `caller_identity_not_allowed`).
+relatives, has an enabled binding or is an approval channel refuses the dismiss (409
+`identity_has_credentials`, `identity_has_relatives`, `identity_has_enabled_binding` or
+`identity_is_approval_channel`; a merge never deletes an approval channel, trusted or
+not), and a request authenticated as an identity that would merge one is refused (403
+`caller_identity_not_allowed`). A pending identity that is itself an approval channel is
+moved only by a trusted write (409 `identity_is_approval_channel`), and the revert refuses
+to attach a destination default that grants `ciba:approve` unless the write is trusted
+(the same 409). A policy deleted while the dismiss was applied is 400
+`credential_policy_not_found`.
 
 **`POST /identities/discovered/relocate`**, `X-Project-ID` = the destination, body
 `{"dry_run": false, "limit": 500}` (`limit` at most 1000). It works through every
@@ -300,16 +312,22 @@ as an identity that would merge one is refused (403 `caller_identity_not_allowed
   IdP's.
 
 A row holding a credential (`identity_has_credentials`), with relatives
-(`identity_has_relatives`) or with an enabled binding (`identity_has_enabled_binding`),
-and a group whose `external_id` the destination holds on a row that is not `discovered`
+(`identity_has_relatives`), with an enabled binding (`identity_has_enabled_binding`) or
+that is an approval channel (`identity_is_approval_channel`), and a group whose
+`external_id` the destination holds on a row that is not `discovered`, or on a
+`discovered` row that would lose the merge and is itself one of those
 (`external_id_taken`), are left where they are and listed in `skipped: [{"id",
 "reason"}]`. So is a group a concurrent write wins between its lock and its move (a row
 with its `external_id` created in the destination: `external_id_taken`; the winner
-changed: `identity_changed`): that group's transaction rolls back, the others go on, and
-the next call retries it. The merge and superseded audit rows of a relocation carry
-`requested_by` too. The answer is `{"moved", "merged", "superseded",
-"remaining", "skipped"}`; `remaining` counts the groups beyond `limit`, so the caller
-repeats until it is 0. A group that only has skipped rows does not count towards `limit`.
+changed, or the destination's default policy was deleted meanwhile: `identity_changed`):
+that group's transaction rolls back, the others go on, it lists the winner and the rows
+the group skipped anyway, and it counts in `remaining`, so the next call retries it. The
+merge and superseded audit rows of a relocation carry `requested_by` too. A destination
+whose default policy grants `ciba:approve` is refused outright (409
+`identity_is_approval_channel`) rather than turn moved rows into approval channels; a
+dry run does not check it. The answer is `{"moved", "merged", "superseded",
+"remaining", "skipped"}`; `remaining` counts the groups beyond `limit` and the groups
+rolled back by a race, so the caller repeats until it is 0. A group that only has skipped rows does not count towards `limit`.
 With `dry_run` nothing is written and the counts are what would happen. Repeating the call
 is safe: with nothing left outside the destination it answers zeros (and lists the skipped
 rows again).
@@ -327,6 +345,14 @@ is not of the account and origin it asked about.
   whose `source_id` is one of those ids: status `pending`, `active` or `suspended`, or any
   status but `discovered` with `adopted_at` set. A connector uses it to find the agents it
   adopted that its source no longer lists, wherever they were adopted.
+
+A move leaves behind the identity's `attestation_records` and `proof_tokens`, which
+carry the project they were made in: they stay with that `project_id`, pointing at an
+identity now elsewhere. They mint nothing (attestation verification looks the identity up
+in the record's project), so this is stale tenant data only, and accepted.
+
+A merge keeps the agent's connector: a winner without a `source_id` takes a merged
+same-origin row's.
 
 No move and no reconcile ever clears `source_id`: adopt-into-project, dismiss,
 relocate and a standing adoption keep it, and a reconcile sets it only on a row that has

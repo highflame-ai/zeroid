@@ -268,6 +268,9 @@ func (s *OAuthService) firstContactFor(row *domain.ExternalIssuer, subjectKey, g
 var (
 	errFirstContactTaken = errors.New("first contact: external_id taken")
 	errFirstContactRace  = errors.New("first contact: binding created or enabled concurrently")
+	// errFirstContactPolicyGone: the credential policy a standing adoption's
+	// move assigned was deleted after it was read.
+	errFirstContactPolicyGone = errors.New("first contact: credential policy deleted concurrently")
 )
 
 // arrive applies first contact to a in one transaction under the account's
@@ -336,6 +339,8 @@ func (r *FirstContactRegistrar) arrive(ctx context.Context, a firstContactArriva
 		return firstContactResult{outcome: firstContactExternalIDTaken}, nil
 	case errors.Is(err, errFirstContactRace):
 		return firstContactResult{outcome: firstContactAlreadyBound}, nil
+	case errors.Is(err, errFirstContactPolicyGone):
+		return firstContactResult{outcome: firstContactRowChanged}, nil
 	case err != nil:
 		return firstContactResult{}, err
 	}
@@ -505,7 +510,7 @@ func (r *FirstContactRegistrar) adoptLocked(ctx context.Context, a firstContactA
 		// A discovered identity elsewhere in the account (the inbox) moves
 		// into the mapped project in this transaction, before it is adopted
 		// there, as adopt-into-project moves one.
-		moved, outcome, err := r.identities.moveForStandingAdoption(ctx, identity, fresh.FirstContactProjectID)
+		moved, outcome, err := r.identities.moveForStandingAdoption(ctx, identity, fresh.FirstContactProjectID, fresh.FirstContactCredentialPolicyID)
 		if err != nil {
 			return firstContactResult{}, err
 		}
