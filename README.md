@@ -147,30 +147,6 @@ Tokens are typed `at+jwt` (RFC 9068 §2.1; a credential policy can choose `JWT` 
 
 ---
 
-## Coding Agent Scope Vocabulary
-
-Standard scopes for coding agents and MCP servers. Using this vocabulary ensures `CredentialPolicy` configs, MCP server `require_scope()` checks, and `allowed_tools` claims are consistent across teams and tools.
-
-| Scope | Covers |
-|-------|--------|
-| `tools:read` | Read-only tool calls (Read, Glob, Grep, WebFetch, WebSearch) |
-| `tools:write` | File mutation (Write, Edit, NotebookEdit) |
-| `tools:execute` | Shell execution (Bash) |
-| `tools:network` | Outbound network (WebFetch, WebSearch) |
-| `tools:agent` | Spawning sub-agents |
-| `tools:vcs` | Git operations |
-
-**Common agent personas:**
-
-| Persona | Scopes | Max delegation depth |
-|---------|--------|---------------------|
-| `read-only-reviewer` | `tools:read` | 1 |
-| `code-editor` | `tools:read tools:write tools:vcs` | 2 |
-| `test-runner` | `tools:read tools:execute` | 1 |
-| `full-autonomy` | `tools:read tools:write tools:execute tools:network tools:agent tools:vcs` | 5 |
-
----
-
 ## Quick Start
 
 **Install the SDK:**
