@@ -167,14 +167,8 @@ func (s *IdentityService) AdoptIntoProject(ctx context.Context, id, accountID, p
 		return nil, moveInvalid("owner_user_id is longer than 255 bytes")
 	}
 
-	// The policy is resolved before the transaction: a default created
-	// inside it would abort the transaction on a concurrent creation instead
-	// of being read back.
-	policyID, err := s.targetPolicy(ctx, accountID, target, req.CredentialPolicyID)
-	if err != nil {
-		return nil, err
-	}
-
+	// The identity is found first, so a request that names no discovered
+	// identity creates nothing in the target (no default policy either).
 	before, err := s.repo.GetByID(ctx, id, accountID, projectID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -184,6 +178,14 @@ func (s *IdentityService) AdoptIntoProject(ctx context.Context, id, accountID, p
 	}
 	if before.Status != domain.IdentityStatusDiscovered {
 		return nil, moveConflict(MoveCodeIdentityNotDiscovered, "the identity is %s, not discovered; only a discovered identity is adopted into a project", before.Status)
+	}
+
+	// The policy is resolved before the transaction: a default created
+	// inside it would abort the transaction on a concurrent creation instead
+	// of being read back.
+	policyID, err := s.targetPolicy(ctx, accountID, target, req.CredentialPolicyID)
+	if err != nil {
+		return nil, err
 	}
 
 	var moved *domain.Identity
@@ -227,7 +229,9 @@ func (s *IdentityService) AdoptIntoProject(ctx context.Context, id, accountID, p
 
 // targetPolicy returns the credential policy a move into target assigns:
 // supplied, which must be an active, unexpired policy of (accountID, target),
-// or the target's default, created when missing.
+// or the target's default, created when missing. Either is refused when it
+// is an approval-channel policy and the write is not trusted: the default
+// may have been edited to grant ciba:approve.
 func (s *IdentityService) targetPolicy(ctx context.Context, accountID, target, supplied string) (string, error) {
 	if s.policySvc == nil {
 		return "", errors.New("identity service is missing credential policy dependency")
@@ -236,6 +240,9 @@ func (s *IdentityService) targetPolicy(ctx context.Context, accountID, target, s
 		p, err := s.policySvc.EnsureDefaultPolicy(ctx, accountID, target)
 		if err != nil {
 			return "", fmt.Errorf("ensure the target project's default credential policy: %w", err)
+		}
+		if err := requireTrustedPolicyAttachment(ctx, s.policySvc, p.ID, accountID, target); err != nil {
+			return "", err
 		}
 		return p.ID, nil
 	}
@@ -397,6 +404,13 @@ func (s *IdentityService) revertAdoption(ctx context.Context, before *domain.Ide
 			}
 		}
 		next := *identity
+		// Placed before the merges, so their audit rows name the project the
+		// winner ends in.
+		if moving {
+			if err := s.placeInProject(&next, dest); err != nil {
+				return err
+			}
+		}
 		for _, other := range locked.others {
 			if !sameDiscoveredAgent(&next, other) {
 				continue
@@ -427,12 +441,7 @@ func (s *IdentityService) revertAdoption(ctx context.Context, before *domain.Ide
 			if enabled {
 				return moveConflict(MoveCodeIdentityHasEnabledBind, "another discovered identity of the same agent has an enabled issuer binding and cannot be merged")
 			}
-			if err := s.repo.MergeDiscoveredInto(ctx, &next, other, "unadopted"); err != nil {
-				return err
-			}
-		}
-		if moving {
-			if err := s.placeInProject(&next, dest); err != nil {
+			if err := s.repo.MergeDiscoveredInto(ctx, &next, other, "unadopted", nil); err != nil {
 				return err
 			}
 		}
@@ -576,9 +585,13 @@ func (s *IdentityService) RelocateDiscovered(ctx context.Context, accountID, des
 }
 
 // relocateGroup relocates one external_id group in its own transaction,
-// rolled back on a dry run.
+// rolled back on a dry run. A concurrent write that wins the group between
+// its lock and its move (a row with its external_id inserted into dest, or
+// the winner changed) rolls the group back, which is then listed as skipped
+// with the refusal's code rather than failing the whole relocation.
 func (s *IdentityService) relocateGroup(ctx context.Context, accountID, dest, externalID, policyID string, dryRun bool) (*RelocateResult, error) {
 	out := &RelocateResult{}
+	winnerID := ""
 	err := s.repo.RunInTx(ctx, func(ctx context.Context) error {
 		rows, err := s.repo.ListByExternalIDInAccountForUpdate(ctx, accountID, externalID)
 		if err != nil {
@@ -597,26 +610,34 @@ func (s *IdentityService) relocateGroup(ctx context.Context, accountID, dest, ex
 		if dryRun {
 			return errRelocateDryRun
 		}
+		requestedBy := map[string]any{"requested_by": relocateRequester(ctx)}
 		for _, sup := range plan.supersede {
-			if err := s.repo.SupersedeDiscovered(ctx, sup.row, sup.adopted); err != nil {
+			if err := s.repo.SupersedeDiscovered(ctx, sup.row, sup.adopted, sup.reason, requestedBy); err != nil {
 				return err
 			}
 		}
 		if plan.winner == nil {
 			return nil
 		}
-		for _, loser := range plan.losers {
-			if err := s.repo.MergeDiscoveredInto(ctx, plan.winner, loser, "relocated"); err != nil {
+		winnerID = plan.winner.ID
+		from := plan.winner.ProjectID
+		moving := from != dest
+		next := *plan.winner
+		// Placed before the merges, so their audit rows name the project the
+		// winner ends in. The losers are deleted before the winner's row
+		// moves, so one already in dest frees its external_id first.
+		if moving {
+			if err := s.placeInProject(&next, dest); err != nil {
 				return err
 			}
 		}
-		if plan.winner.ProjectID == dest {
-			return nil
+		for _, loser := range plan.losers {
+			if err := s.repo.MergeDiscoveredInto(ctx, &next, loser, "relocated", requestedBy); err != nil {
+				return err
+			}
 		}
-		from := plan.winner.ProjectID
-		next := *plan.winner
-		if err := s.placeInProject(&next, dest); err != nil {
-			return err
+		if !moving {
+			return nil
 		}
 		next.CredentialPolicyID = policyID
 		if err := s.moveRow(ctx, &next, from, domain.IdentityStatusDiscovered); err != nil {
@@ -630,14 +651,42 @@ func (s *IdentityService) relocateGroup(ctx context.Context, accountID, dest, ex
 		})
 	})
 	if err != nil && !errors.Is(err, errRelocateDryRun) {
+		var me *IdentityMoveError
+		if winnerID != "" && errors.As(err, &me) &&
+			(me.Code == MoveCodeExternalIDTaken || me.Code == MoveCodeIdentityChanged) {
+			return &RelocateResult{Skipped: []RelocateSkip{{ID: winnerID, Reason: me.Code}}}, nil
+		}
 		return nil, err
 	}
 	return out, nil
 }
 
+// Reasons recorded on an identity.superseded audit row.
+const (
+	// supersededAdoptedElsewhere: a row of the agent is adopted (it was
+	// adopted at some point, or is pending, active, suspended or expired).
+	supersededAdoptedElsewhere = "adopted_elsewhere"
+	// supersededDismissedElsewhere: the only other rows of the agent were
+	// dismissed (deactivated) without ever being adopted; a dismissal holds
+	// across the account (ADR 0009 Amendment 2, decision 7).
+	supersededDismissedElsewhere = "dismissed_elsewhere"
+)
+
 type supersededRow struct {
 	row     *domain.Identity
 	adopted []string
+	reason  string
+}
+
+// supersedeReason names why rows shadow a discovered row: adopted when any
+// of them was ever adopted, else dismissed.
+func supersedeReason(shadowing []*domain.Identity) string {
+	for _, row := range shadowing {
+		if row.AdoptedAt != nil || row.Status != domain.IdentityStatusDeactivated {
+			return supersededAdoptedElsewhere
+		}
+	}
+	return supersededDismissedElsewhere
 }
 
 type relocationPlan struct {
@@ -665,9 +714,11 @@ func (s *IdentityService) planRelocation(ctx context.Context, rows []*domain.Ide
 			continue
 		}
 		var adopted []string
+		var shadowing []*domain.Identity
 		for _, other := range rows {
 			if other.Status != domain.IdentityStatusDiscovered && other.Origin == row.Origin {
 				adopted = append(adopted, other.ID)
+				shadowing = append(shadowing, other)
 			}
 		}
 		movable, reason, err := s.relocatable(ctx, row)
@@ -679,7 +730,7 @@ func (s *IdentityService) planRelocation(ctx context.Context, rows []*domain.Ide
 			continue
 		}
 		if len(adopted) > 0 {
-			plan.supersede = append(plan.supersede, supersededRow{row: row, adopted: adopted})
+			plan.supersede = append(plan.supersede, supersededRow{row: row, adopted: adopted, reason: supersedeReason(shadowing)})
 			continue
 		}
 		outside = append(outside, row)

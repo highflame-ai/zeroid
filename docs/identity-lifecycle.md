@@ -221,8 +221,8 @@ existed: per group, the row refreshed most recently wins (then the oldest, then 
 id) and stays in its project; each loser's bindings move to the winner (or are deleted
 where the winner already has one for the same issuer and subject), an `identity.merged`
 audit row names the winner, and the loser is deleted. A loser holding any credential, or
-with an enabled binding or children in the registration tree, aborts the migration with
-its id. Its lock posture is in
+with an enabled binding, a parent or children in the registration tree, aborts the
+migration with its id. Its lock posture is in
 [identity-tree.md](identity-tree.md#migrations-that-lock-identities).
 
 Prune, release-source and purge-source (`POST /identities/discovered/{prune,release-source,
@@ -234,8 +234,10 @@ other connector's rows.
 ## Adopting into a project
 
 The caller keeps unadopted agents in one project (Highflame's inbox) and chooses the
-project at adoption. Every route below needs `X-Account-ID` and `X-Project-ID`; none is
-open to a request authenticated as an identity (403 `caller_identity_not_allowed`).
+project at adoption. Every route below needs `X-Account-ID` and `X-Project-ID`.
+Adopt-into-project, relocate and locate refuse a request authenticated as an identity
+(403 `caller_identity_not_allowed`); dismiss refuses one only when it would move the
+identity or merge another row, and otherwise keeps its usual caller checks.
 
 **`POST /identities/{id}/adopt-into-project`**, `X-Project-ID` = the identity's current
 project, body `{"project_id", "owner_user_id", "credential_policy_id"?}`. Under a lock on
@@ -284,8 +286,10 @@ as an identity that would merge one is refused (403 `caller_identity_not_allowed
 `external_id`:
 
 - a `discovered` row whose agent has a row of the same origin that is not `discovered` is
-  **superseded**: deleted, with an `identity.superseded` audit row naming the adopted
-  row(s), its disabled bindings going with it;
+  **superseded**: deleted, with an `identity.superseded` audit row naming those row(s),
+  its disabled bindings going with it. The row's `reason` is `adopted_elsewhere`, or
+  `dismissed_elsewhere` when every such row is `deactivated` and was never adopted (a
+  dismissal holds across the account);
 - otherwise the group's `discovered` rows, with any already in the destination, are merged
   into a winner by migration 076's rule, which moves into the destination (WIMSE URI
   rebuilt, the destination's default policy, everything else kept) with an
@@ -299,7 +303,11 @@ A row holding a credential (`identity_has_credentials`), with relatives
 (`identity_has_relatives`) or with an enabled binding (`identity_has_enabled_binding`),
 and a group whose `external_id` the destination holds on a row that is not `discovered`
 (`external_id_taken`), are left where they are and listed in `skipped: [{"id",
-"reason"}]`. The answer is `{"moved", "merged", "superseded",
+"reason"}]`. So is a group a concurrent write wins between its lock and its move (a row
+with its `external_id` created in the destination: `external_id_taken`; the winner
+changed: `identity_changed`): that group's transaction rolls back, the others go on, and
+the next call retries it. The merge and superseded audit rows of a relocation carry
+`requested_by` too. The answer is `{"moved", "merged", "superseded",
 "remaining", "skipped"}`; `remaining` counts the groups beyond `limit`, so the caller
 repeats until it is 0. A group that only has skipped rows does not count towards `limit`.
 With `dry_run` nothing is written and the counts are what would happen. Repeating the call

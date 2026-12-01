@@ -58,7 +58,7 @@ func registerIdentityInboxRoutes(api huma.API, a *API) {
 		Path:        "/identities/discovered/relocate",
 		Summary:     "Move the account's discovered identities into the request's project",
 		Description: "X-Project-ID is the destination. For each external_id with a discovered identity outside it, in its own transaction: a discovered row whose agent is adopted elsewhere in the account (same origin, not discovered) is deleted with an identity.superseded audit row; otherwise the group's winner (most recently refreshed, then oldest, then lowest id; a discovered row already in the destination takes part) moves in, WIMSE URI rebuilt and the destination's default policy, and the others are merged into it. " +
-			"Rows holding a credential or with relatives in the registration tree, and groups whose external_id the destination holds on a governed row, are skipped and listed. remaining counts the groups left beyond limit; repeat until it is 0. Idempotent. With dry_run nothing is written and the counts are what would happen.",
+			"Rows holding a credential, with relatives in the registration tree or with an enabled issuer binding, groups whose external_id the destination holds on a governed row, and a group a concurrent write won (rolled back alone; the next call retries it), are skipped and listed. remaining counts the groups left beyond limit; repeat until it is 0. Idempotent. With dry_run nothing is written and the counts are what would happen.",
 		Tags: []string{"Identities"},
 	}, a.relocateDiscoveredOp)
 

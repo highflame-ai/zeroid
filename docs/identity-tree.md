@@ -544,8 +544,8 @@ partial, so the lock is short; `lock_timeout` is 3 seconds and
 `statement_timeout` 60 seconds, so a table too large for an in-place build
 aborts the migration instead of holding writes up. A timeout or an abort
 leaves `(76, dirty)`: `migrate force 75` and run it again. It refuses to
-finish on an INVALID index of the same name (a failed hand-built
-`CONCURRENTLY`). Run it with discovery syncs paused: a transaction that holds
+start, before merging anything, on an INVALID index of the same name (a
+failed hand-built `CONCURRENTLY`). Run it with discovery syncs paused: a transaction that holds
 a duplicate's row lock and then writes `identities` deadlocks with it, and
 PostgreSQL aborts one of the two.
 

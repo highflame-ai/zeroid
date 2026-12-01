@@ -235,10 +235,11 @@ func (r *IdentityRepository) InsertIdentityAudit(ctx context.Context, identity *
 // loser's live bindings are re-pointed to winner where winner has none for
 // the same (issuer_id, subject_key) and deleted where it has (all of them
 // are deleted when loser has another origin), one
-// identity.merged audit row names winner, and loser is deleted (the trigger
-// audits the delete). The caller has locked both rows and checked that loser
-// holds no credential.
-func (r *IdentityRepository) MergeDiscoveredInto(ctx context.Context, winner, loser *domain.Identity, reason string) error {
+// identity.merged audit row names winner (winner.ProjectID is the project
+// the winner ends in, so the caller places it first) plus auditExtra, and
+// loser is deleted (the trigger audits the delete). The caller has locked
+// both rows and checked that loser holds no credential.
+func (r *IdentityRepository) MergeDiscoveredInto(ctx context.Context, winner, loser *domain.Identity, reason string, auditExtra map[string]any) error {
 	if !hasTx(ctx) {
 		return errors.New("MergeDiscoveredInto requires a transaction")
 	}
@@ -273,11 +274,11 @@ func (r *IdentityRepository) MergeDiscoveredInto(ctx context.Context, winner, lo
 		winner.ID, actor, loser.ID).Exec(ctx); err != nil {
 		return fmt.Errorf("merge: re-point bindings: %w", err)
 	}
-	if err := r.InsertIdentityAudit(ctx, loser, loser.ProjectID, AuditActionIdentityMerged, map[string]any{
+	if err := r.InsertIdentityAudit(ctx, loser, loser.ProjectID, AuditActionIdentityMerged, withAuditExtra(map[string]any{
 		"merged_into":       winner.ID,
 		"winner_project_id": winner.ProjectID,
 		"reason":            reason,
-	}); err != nil {
+	}, auditExtra)); err != nil {
 		return err
 	}
 	if err := r.Delete(ctx, loser.ID, loser.AccountID, loser.ProjectID); err != nil {
@@ -286,11 +287,22 @@ func (r *IdentityRepository) MergeDiscoveredInto(ctx context.Context, winner, lo
 	return nil
 }
 
+// withAuditExtra adds extra's keys to data, never replacing one data has.
+func withAuditExtra(data, extra map[string]any) map[string]any {
+	for k, v := range extra {
+		if _, taken := data[k]; !taken {
+			data[k] = v
+		}
+	}
+	return data
+}
+
 // SupersedeDiscovered deletes a still-discovered identity whose agent is
-// already adopted elsewhere in the account (adoptedIDs), in the caller's
-// transaction, with an identity.superseded audit row naming them. Its
-// bindings, all disabled, go with it (ON DELETE CASCADE).
-func (r *IdentityRepository) SupersedeDiscovered(ctx context.Context, row *domain.Identity, adoptedIDs []string) error {
+// already governed elsewhere in the account (adoptedIDs: adopted, or
+// dismissed), in the caller's transaction, with an identity.superseded audit
+// row naming them, reason and auditExtra. Its bindings, all disabled, go with
+// it (ON DELETE CASCADE).
+func (r *IdentityRepository) SupersedeDiscovered(ctx context.Context, row *domain.Identity, adoptedIDs []string, reason string, auditExtra map[string]any) error {
 	if !hasTx(ctx) {
 		return errors.New("SupersedeDiscovered requires a transaction")
 	}
@@ -299,10 +311,10 @@ func (r *IdentityRepository) SupersedeDiscovered(ctx context.Context, row *domai
 			return fmt.Errorf("supersede: set the audit actor: %w", err)
 		}
 	}
-	if err := r.InsertIdentityAudit(ctx, row, row.ProjectID, AuditActionIdentitySuperseded, map[string]any{
+	if err := r.InsertIdentityAudit(ctx, row, row.ProjectID, AuditActionIdentitySuperseded, withAuditExtra(map[string]any{
 		"superseded_by": adoptedIDs,
-		"reason":        "adopted_elsewhere",
-	}); err != nil {
+		"reason":        reason,
+	}, auditExtra)); err != nil {
 		return err
 	}
 	if err := r.Delete(ctx, row.ID, row.AccountID, row.ProjectID); err != nil {

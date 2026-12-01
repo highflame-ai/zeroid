@@ -457,6 +457,46 @@ func TestDiscoveryInbox_AdoptIntoProject(t *testing.T) {
 			assert.Equal(t, tn.inbox, onlyRow(t, tn.account, aext).ProjectID)
 		})
 
+		t.Run("a target default policy that grants ciba:approve needs a trusted write", func(t *testing.T) {
+			tn := newInboxTenant(t)
+			// The target's default exists (a discovered row there carries it)
+			// and has been edited to grant ciba:approve.
+			tn.ingest(t, tn.b, uid("seed"), nil)
+			_, err := testDB.NewUpdate().Table("credential_policies").
+				Set("allowed_scopes = array_append(allowed_scopes, 'ciba:approve')").
+				Where("id = ?", defaultPolicyID(t, tn.account, tn.b)).Exec(context.Background())
+			require.NoError(t, err)
+			ext := uid("agent")
+			aid := tn.ingest(t, tn.inbox, ext, nil)["identity"].(map[string]any)["id"].(string)
+			status, body := tn.adoptInto(t, tn.inbox, aid, map[string]any{"project_id": tn.b, "owner_user_id": "u"})
+			assert.Equal(t, http.StatusForbidden, status, "%v", body)
+			row := onlyRow(t, tn.account, ext)
+			assert.Equal(t, tn.inbox, row.ProjectID)
+			assert.Equal(t, domain.IdentityStatusDiscovered, row.Status)
+		})
+
+		t.Run("a refused request creates no default policy in the target", func(t *testing.T) {
+			pid, _ := ingest()
+			resp := post(t, adminPath("/identities/"+pid+"/adopt"), map[string]any{"owner_user_id": "u"}, tn.headers(tn.inbox))
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			_ = resp.Body.Close()
+			for name, tc := range map[string]struct {
+				id     string
+				status int
+			}{
+				"an identity that is not there": {newUUID(t), http.StatusNotFound},
+				"an identity not discovered":    {pid, http.StatusConflict},
+			} {
+				fresh := uid("fresh")
+				status, body := tn.adoptInto(t, tn.inbox, tc.id, map[string]any{"project_id": fresh, "owner_user_id": "u"})
+				assert.Equal(t, tc.status, status, "%s: %v", name, body)
+				n, err := testDB.NewSelect().Table("credential_policies").
+					Where("account_id = ? AND project_id = ?", tn.account, fresh).Count(context.Background())
+				require.NoError(t, err)
+				assert.Zero(t, n, "%s: nothing is created in the target", name)
+			}
+		})
+
 		t.Run("a calling identity may not move identities", func(t *testing.T) {
 			h := tn.headers(tn.inbox)
 			h[testCallerIdentityIDHeader] = newUUID(t)
@@ -603,6 +643,7 @@ func TestDiscoveryInbox_DismissReturnsToProject(t *testing.T) {
 		merged := auditActions(t, stale.ID, "identity.merged")
 		require.Len(t, merged, 1)
 		assert.Equal(t, id, merged[0]["merged_into"])
+		assert.Equal(t, tn.inbox, merged[0]["winner_project_id"], "names the project the winner ends in")
 
 		var subjects []string
 		require.NoError(t, testDB.NewSelect().Table("external_issuer_bindings").Column("subject_key").
@@ -700,12 +741,17 @@ func TestDiscoveryInbox_Relocate(t *testing.T) {
 	superseded := auditActions(t, shadowID, "identity.superseded")
 	require.Len(t, superseded, 1)
 	assert.Equal(t, []any{adoptedCopy.ID}, superseded[0]["superseded_by"])
+	assert.Equal(t, "adopted_elsewhere", superseded[0]["reason"])
+	assert.Equal(t, "admin@"+tn.account, superseded[0]["requested_by"])
 
 	crossRows := agentRows(t, tn.account, cross)
 	require.Len(t, crossRows, 1)
 	assert.Equal(t, crossEntra, crossRows[0].ID, "the most recently refreshed wins")
 	assert.Equal(t, tn.inbox, crossRows[0].ProjectID)
-	require.Len(t, auditActions(t, crossOkta, "identity.merged"), 1)
+	crossMerged := auditActions(t, crossOkta, "identity.merged")
+	require.Len(t, crossMerged, 1)
+	assert.Equal(t, tn.inbox, crossMerged[0]["winner_project_id"], "names the project the winner ends in")
+	assert.Equal(t, "admin@"+tn.account, crossMerged[0]["requested_by"])
 	n, err := testDB.NewSelect().Table("external_issuer_bindings").Where("identity_id = ?", crossEntra).Count(ctx)
 	require.NoError(t, err)
 	assert.Zero(t, n, "another origin's binding is never moved onto the winner")
@@ -744,6 +790,66 @@ func TestDiscoveryInbox_Relocate(t *testing.T) {
 		status, res := tn.call(t, tn.inbox, "/identities/discovered/relocate", nil)
 		require.Equal(t, http.StatusOK, status)
 		assert.Equal(t, []any{map[string]any{"id": id, "reason": "external_id_taken"}}, res["skipped"])
+	})
+
+	t.Run("a row shadowed only by a dismissal is superseded as dismissed", func(t *testing.T) {
+		tn := newInboxTenant(t)
+		ext := uid("dismissed")
+		id := tn.ingest(t, tn.a, ext, nil)["identity"].(map[string]any)["id"].(string)
+		dismissed := cloneInto(t, id, tn.b, domain.IdentityStatusDeactivated)
+		_, err := testDB.NewUpdate().Table("identities").Set("adopted_at = NULL, owner_user_id = ''").
+			Where("id = ?", dismissed.ID).Exec(context.Background())
+		require.NoError(t, err)
+		status, res := tn.call(t, tn.inbox, "/identities/discovered/relocate", nil)
+		require.Equal(t, http.StatusOK, status, "%v", res)
+		assert.EqualValues(t, 1, res["superseded"])
+		superseded := auditActions(t, id, "identity.superseded")
+		require.Len(t, superseded, 1)
+		assert.Equal(t, "dismissed_elsewhere", superseded[0]["reason"])
+		assert.Equal(t, []any{dismissed.ID}, superseded[0]["superseded_by"])
+	})
+
+	t.Run("a group a concurrent write wins is skipped, and the others still move", func(t *testing.T) {
+		tn := newInboxTenant(t)
+		ctx := context.Background()
+		lostExt, wonExt := uid("lost"), uid("won")
+		lost := tn.ingest(t, tn.a, lostExt, nil)["identity"].(map[string]any)["id"].(string)
+		won := tn.ingest(t, tn.a, wonExt, nil)["identity"].(map[string]any)["id"].(string)
+		// Stands in for a row with lostExt created in the destination after
+		// the group was locked: the move of that one row hits a unique
+		// violation.
+		fn := "zz_test_race_" + strings.ReplaceAll(newUUID(t), "-", "")
+		_, err := testDB.ExecContext(ctx, fmt.Sprintf(`CREATE FUNCTION %s() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN
+				RAISE EXCEPTION 'simulated race' USING ERRCODE = 'unique_violation';
+			END $$`, fn))
+		require.NoError(t, err)
+		_, err = testDB.ExecContext(ctx, fmt.Sprintf(`CREATE TRIGGER %s BEFORE UPDATE ON identities FOR EACH ROW
+			WHEN (OLD.id = '%s' AND NEW.project_id IS DISTINCT FROM OLD.project_id) EXECUTE FUNCTION %s()`, fn, lost, fn))
+		require.NoError(t, err)
+		dropped := false
+		drop := func() {
+			if !dropped {
+				_, _ = testDB.ExecContext(ctx, fmt.Sprintf("DROP TRIGGER IF EXISTS %s ON identities; DROP FUNCTION IF EXISTS %s()", fn, fn))
+				dropped = true
+			}
+		}
+		defer drop()
+
+		status, res := tn.call(t, tn.inbox, "/identities/discovered/relocate", nil)
+		require.Equal(t, http.StatusOK, status, "%v", res)
+		assert.EqualValues(t, 1, res["moved"])
+		assert.Equal(t, []any{map[string]any{"id": lost, "reason": "external_id_taken"}}, res["skipped"])
+		assert.Equal(t, tn.inbox, onlyRow(t, tn.account, wonExt).ProjectID)
+		assert.Equal(t, won, onlyRow(t, tn.account, wonExt).ID)
+		assert.Equal(t, tn.a, onlyRow(t, tn.account, lostExt).ProjectID, "the lost group rolled back")
+		assert.Empty(t, auditActions(t, lost, "identity.moved"))
+
+		drop()
+		status, res = tn.call(t, tn.inbox, "/identities/discovered/relocate", nil)
+		require.Equal(t, http.StatusOK, status, "%v", res)
+		assert.EqualValues(t, 1, res["moved"], "the next call retries it")
+		assert.Equal(t, tn.inbox, onlyRow(t, tn.account, lostExt).ProjectID)
 	})
 }
 
@@ -1034,6 +1140,11 @@ func TestMigration076_AbortsOnALoserThatCannotBeMerged(t *testing.T) {
 			issuer := seedIssuer(t, ctx, tx, account)
 			_, err := tx.ExecContext(ctx, `INSERT INTO external_issuer_bindings (account_id, issuer_id, subject_key, identity_id, enabled) VALUES (?, ?, 'sub', ?, true)`,
 				account, issuer, loser.ID)
+			require.NoError(t, err)
+		},
+		"a parent": func(ctx context.Context, tx bun.Tx, account string, loser *domain.Identity) {
+			parent := seedIdentity(t, ctx, tx, account, loser.ProjectID, uid("parent"), domain.IdentityStatusActive, time.Now(), time.Now())
+			_, err := tx.ExecContext(ctx, "UPDATE identities SET parent_identity_id = ? WHERE id = ?", parent.ID, loser.ID)
 			require.NoError(t, err)
 		},
 		"a child": func(ctx context.Context, tx bun.Tx, account string, loser *domain.Identity) {

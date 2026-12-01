@@ -24,10 +24,11 @@
 --     issued credential or refresh token, an OAuth client), which a
 --     discovered row should never have, is not merged: the migration aborts
 --     and names it, so a person looks. So does a loser with an enabled
---     binding or with children in the registration tree, which a discovered
---     row should never have either: deleting it would drop a binding that
---     authenticates traffic, or orphan the children (parent_identity_id has
---     no foreign key). Recover with `migrate force 75`, fix or retire the
+--     binding or with a parent or children in the registration tree, which
+--     a discovered row should never have either: deleting it would drop a
+--     binding that authenticates traffic, drop a registered child out of its
+--     parent's tree, or orphan the children (parent_identity_id has no
+--     foreign key). The application's merges refuse the same rows. Recover with `migrate force 75`, fix or retire the
 --     row, and run it again.
 --   * what else goes with a loser: revoked service keys, proof tokens and
 --     attestation records cascade away (the service key trigger audits the
@@ -122,13 +123,15 @@ BEGIN
     FROM identity_discovered_merge m
     WHERE EXISTS (SELECT 1 FROM external_issuer_bindings b
                   WHERE b.identity_id = m.loser_id AND b.enabled AND b.deleted_at IS NULL)
+       OR EXISTS (SELECT 1 FROM identities l
+                  WHERE l.id = m.loser_id AND l.parent_identity_id IS NOT NULL)
        OR EXISTS (SELECT 1 FROM identities c
                   WHERE c.account_id = m.account_id AND c.project_id = m.project_id
                     AND c.parent_identity_id = m.loser_id)
     ORDER BY m.loser_id
     LIMIT 1;
     IF FOUND THEN
-        RAISE EXCEPTION 'migration 076: discovered identity % (account %, project %) has an enabled binding or children in the registration tree and cannot be merged into %; a discovered identity should have neither, so fix it and run the migration again',
+        RAISE EXCEPTION 'migration 076: discovered identity % (account %, project %) has an enabled binding, a parent or children in the registration tree and cannot be merged into %; a discovered identity should have none of them, so fix it and run the migration again',
             bad.loser_id, bad.account_id, bad.project_id, bad.winner_id;
     END IF;
 END $$;
