@@ -60,6 +60,11 @@ func (p *Provider) agentID(local string) string { return "aauth:" + local + "@" 
 // deployments.
 const DefaultAgentTokenTTL = 15 * time.Minute
 
+// MaxAgentTokenTTL is the longest agent token the protocol allows: it SHOULD
+// NOT exceed 24 hours (protocol draft, "Agent Token"). New refuses a longer
+// AgentTokenTTL, and a credential policy can only shorten it.
+const MaxAgentTokenTTL = 24 * time.Hour
+
 // Config configures the Agent Provider.
 type Config struct {
 	// Issuer is ZeroID's issuer. It is also the Agent Provider's issuer and
@@ -141,6 +146,9 @@ func New(cfg Config, deps Deps) (*Provider, error) {
 	host, err := domain.ValidateServerIdentifier(cfg.Issuer)
 	if err != nil {
 		return nil, fmt.Errorf("aauth: the Agent Provider issuer %q (aauth.issuer, else token.issuer) is not an AAuth server identifier: %w", cfg.Issuer, err)
+	}
+	if cfg.AgentTokenTTL > MaxAgentTokenTTL {
+		return nil, fmt.Errorf("aauth: the agent token lifetime %s is over the protocol's %s", cfg.AgentTokenTTL, MaxAgentTokenTTL)
 	}
 	if cfg.SigningKeyPath == "" {
 		return nil, errors.New("aauth: signing_key_path is required")
