@@ -1,8 +1,10 @@
 // Command demo-agent is a workload that holds no secrets: it gets its
 // platform token, keeps one Ed25519 key for its pod, enrolls at ZeroID's
-// AAuth Agent Provider with aauth-go's client, calls an AAuth resource with
-// aauth-go's signing transport, then bridges to an OAuth-only MCP resource.
-// It narrates each step.
+// AAuth Agent Provider with aauth-go's client, then calls two resources with
+// one HTTP client that does not know which protocol each speaks: an AAuth
+// resource accepts the signed agent token, and an OAuth-only MCP resource
+// answers with a challenge the client meets by bridging at ZeroID (see
+// demo.AutoTransport). It narrates each step.
 //
 // PLATFORM chooses where the platform token comes from: mockidp (local, the
 // default), k8s (a projected token file) or aws (STS web identity token). Only
@@ -69,26 +71,37 @@ func main() {
 	fmt.Printf("    agent %v\n    iss   %v\n    cnf   bound to this pod's key\n    exp   in %ds\n",
 		ac["sub"], ac["iss"], int64(ac["exp"].(float64))-time.Now().Unix())
 
-	step(4, "Call an AAuth resource (aauth-go signs; the resource verifies via ZeroID's JWKS)")
-	transport := aauth.NewTransport(agent, nil)
-	transport.Base = client.Transport
-	resp, err := (&http.Client{Transport: transport, Timeout: 15 * time.Second}).Get(resource + "/whoami")
+	// One client for every resource: it tries AAuth, and bridges to OAuth
+	// when a resource's challenge asks for it.
+	signer := aauth.NewTransport(agent, nil)
+	signer.Base = client.Transport
+	auto := &demo.AutoTransport{AAuth: signer, Base: client.Transport, Issuer: issuer, Key: key, AgentToken: agent.MintToken,
+		OnBridge: func(resource, access string) {
+			bc := payload(access)
+			fmt.Printf("    401 with an OAuth challenge, so the client bridged at ZeroID for %s\n      sub %v\n      aauth_agent %v\n      aud %v\n",
+				resource, bc["sub"], bc["aauth_agent"], bc["aud"])
+		}}
+	hc := &http.Client{Transport: auto, Timeout: 30 * time.Second}
+
+	step(4, "Call the agent-identity API (the client doesn't know what it speaks)")
+	resp, err := hc.Get(resource + "/whoami")
 	must(err)
 	var who map[string]any
 	_ = json.NewDecoder(resp.Body).Decode(&who)
 	_ = resp.Body.Close()
-	fmt.Printf("    %d %v\n", resp.StatusCode, who)
+	fmt.Printf("    %d via AAuth: the resource accepted the signed agent token\n    %v\n", resp.StatusCode, who)
 
-	step(5, "Bridge to OAuth for an MCP server (DPoP-bound, one resource)")
-	access, err := demo.Bridge(ctx, client, issuer, agentToken, key, resource, "tools:read")
+	step(5, "Call the MCP tool (the same client)")
+	resp, err = hc.Post(resource+"/mcp", "application/json",
+		strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search"}}`))
 	must(err)
-	bc := payload(access)
-	fmt.Printf("    sub %v\n    aauth_agent %v\n    aud %v\n", bc["sub"], bc["aauth_agent"], bc["aud"])
-
-	step(6, "Call the MCP tool")
-	out, err := demo.CallMCP(ctx, client, resource+"/mcp", access, key, "search")
-	must(err)
-	fmt.Printf("    %v\n", out["result"])
+	var out map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	_ = resp.Body.Close()
+	fmt.Printf("    %d via OAuth, retried with the DPoP-bound access token\n    %v\n", resp.StatusCode, out["result"])
+	if resp.StatusCode != 200 {
+		log.Fatalf("MCP call: status %d", resp.StatusCode)
+	}
 	fmt.Println("\nDone: no secret was stored, shipped or exchanged.")
 }
 

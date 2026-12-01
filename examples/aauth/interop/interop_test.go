@@ -122,6 +122,28 @@ func TestAAuthInterop(t *testing.T) {
 	require.NoError(t, err, "the bridged token works at the OAuth resource")
 	assert.Contains(t, fmt.Sprint(out["result"]), "ran search")
 
+	// 3b. One client for both resources, told nothing about either: AAuth
+	// where the resource accepts it, and a bridge where its OAuth challenge
+	// asks for one, once per resource.
+	var bridged []string
+	auto := &http.Client{Timeout: 10 * time.Second, Transport: &demo.AutoTransport{
+		AAuth: transport, Base: e.client.Transport, Issuer: issuer, Key: key, AgentToken: agent.MintToken,
+		OnBridge: func(res, _ string) { bridged = append(bridged, res) },
+	}}
+	resp, err = auto.Get(resource + "/whoami")
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, resp.StatusCode, "body=%v", readJSON(t, resp))
+	assert.Empty(t, bridged, "an AAuth resource needs no bridge")
+	for range 2 {
+		resp, err = auto.Post(resource+"/mcp", "application/json",
+			strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search"}}`))
+		require.NoError(t, err)
+		body = readJSON(t, resp)
+		require.Equal(t, http.StatusOK, resp.StatusCode, "body=%v", body)
+		assert.Contains(t, fmt.Sprint(body["result"]), "ran search")
+	}
+	assert.Equal(t, []string{resource}, bridged, "one bridge for the OAuth resource, then the cached token")
+
 	// A stolen bridged token without the key is useless.
 	_, otherKey, _ := ed25519.GenerateKey(rand.Reader)
 	_, err = demo.CallMCP(ctx, e.client, resource+"/mcp", access, otherKey, "search")

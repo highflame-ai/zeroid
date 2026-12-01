@@ -40,7 +40,9 @@ type ResourceConfig struct {
 //     metadata, and answers with the caller.
 //   - POST /mcp stands in for an MCP server that only speaks OAuth: it takes
 //     a DPoP-bound access token from ZeroID's bridge grant, checks the DPoP
-//     proof against the token's cnf.jkt, and introspects the token.
+//     proof against the token's cnf.jkt, and introspects the token. Without
+//     one it answers 401 with a challenge naming its RFC 9728 metadata, as
+//     MCP requires, which is how an agent learns to bridge.
 func NewResource(cfg ResourceConfig) (http.Handler, error) {
 	if cfg.HTTPClient == nil {
 		cfg.HTTPClient = http.DefaultClient
@@ -61,6 +63,14 @@ func NewResource(cfg ResourceConfig) (http.Handler, error) {
 	mux.Handle("GET /whoami", guard.Require(aauth.Access{Level: aauth.AccessAgent}, http.HandlerFunc(whoami)))
 	mux.Handle("POST /mcp", &mcpResource{cfg: cfg, dpop: verifier})
 	mux.Handle("GET /.well-known/aauth-resource.json", guard.WellKnown())
+	mux.HandleFunc("GET "+protectedResourcePath, func(w http.ResponseWriter, _ *http.Request) {
+		writeJSONResponse(w, http.StatusOK, map[string]any{
+			"resource":                          cfg.Resource,
+			"authorization_servers":             []string{cfg.ZeroIDIssuer},
+			"scopes_supported":                  []string{mcpScope},
+			"dpop_bound_access_tokens_required": true,
+		})
+	})
 	return mux, nil
 }
 
@@ -95,6 +105,13 @@ func (t trustedProviders) RefreshKey(ctx context.Context, iss, dwk, kid string, 
 	return t.inner.RefreshKey(ctx, iss, dwk, kid, jwk)
 }
 
+// protectedResourcePath is the resource's RFC 9728 metadata, and mcpScope
+// the scope /mcp asks for.
+const (
+	protectedResourcePath = "/.well-known/oauth-protected-resource"
+	mcpScope              = "tools:read"
+)
+
 type mcpResource struct {
 	cfg  ResourceConfig
 	dpop *dpop.Verifier
@@ -103,7 +120,8 @@ type mcpResource struct {
 func (m *mcpResource) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	scheme, token, ok := strings.Cut(r.Header.Get("Authorization"), " ")
 	if !ok || !strings.EqualFold(scheme, "DPoP") || token == "" {
-		w.Header().Set("WWW-Authenticate", `DPoP algs="EdDSA ES256"`)
+		w.Header().Set("WWW-Authenticate", fmt.Sprintf(`DPoP algs="EdDSA ES256", resource_metadata="%s", scope="%s"`,
+			m.cfg.Resource+protectedResourcePath, mcpScope))
 		writeJSONResponse(w, http.StatusUnauthorized, map[string]string{"error": "invalid_token", "error_description": "a DPoP-bound access token is required"})
 		return
 	}

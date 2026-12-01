@@ -153,30 +153,41 @@ ZeroID accepts the platform token and issues an AAuth agent identity. The
 token lasts 15 minutes and works only together with the agent's key.
 
 ```text
-[4] Call an AAuth resource (aauth-go signs; the resource verifies via ZeroID's JWKS)
-    200 map[agent:aauth:dbea2cd6-…@auth.zeroid.test agent_issuer:https://auth.zeroid.test agent_jkt:xOmGL_… token_type:aa-agent+jwt]
+[4] Call the agent-identity API (the client doesn't know what it speaks)
+    200 via AAuth: the resource accepted the signed agent token
+    map[agent:aauth:dbea2cd6-…@auth.zeroid.test agent_issuer:https://auth.zeroid.test agent_jkt:xOmGL_… token_type:aa-agent+jwt]
 ```
 
-An AAuth resource recognizes the agent. It verified the signature and the
-agent token itself, with no call back to ZeroID beyond fetching its public
-keys.
+The agent uses one HTTP client for every resource, and it isn't told what
+each one speaks. Every request goes out signed with the agent token. This
+resource speaks AAuth, so it accepts the request. It checked the signature
+and the agent token itself, with no call back to ZeroID beyond fetching its
+public keys.
 
 ```text
-[5] Bridge to OAuth for an MCP server (DPoP-bound, one resource)
-    sub spiffe://zeroid.test/acme/prod/agent/planner
-    aauth_agent aauth:dbea2cd6-b084-4d63-a52b-762bd3b93314@auth.zeroid.test
-    aud [https://resource.zeroid.test]
-
-[6] Call the MCP tool
+[5] Call the MCP tool (the same client)
+    401 with an OAuth challenge, so the client bridged at ZeroID for https://resource.zeroid.test
+      sub spiffe://zeroid.test/acme/prod/agent/planner
+      aauth_agent aauth:dbea2cd6-b084-4d63-a52b-762bd3b93314@auth.zeroid.test
+      aud [https://resource.zeroid.test]
+    200 via OAuth, retried with the DPoP-bound access token
     map[content:[map[text:ran search for spiffe://zeroid.test/acme/prod/agent/planner type:text]]]
 
 Done: no secret was stored, shipped or exchanged.
 ```
 
-For an MCP server that only accepts OAuth, the agent gets an access token
-limited to that one server and bound to its key, then calls a tool. The token
-carries both the agent's ZeroID identity and its AAuth identity, so the call
-can be audited back to the workload that made it.
+The MCP server only accepts OAuth. It answers the signed request with `401`
+and a challenge that points to its metadata (RFC 9728, which MCP requires).
+The metadata names the resource and the authorization server it trusts:
+ZeroID. The client exchanges its agent token at ZeroID for an access token
+that works only at that server and only with the agent's key, then sends the
+request again. Later calls go straight through with that token until it's
+about to expire.
+
+The token carries both the agent's ZeroID identity and its AAuth identity, so
+the call can be audited back to the workload that made it. The agent code
+never decided between AAuth and OAuth: `demo.AutoTransport` does it from each
+resource's answer.
 
 ## Try it with your own AWS identity
 
