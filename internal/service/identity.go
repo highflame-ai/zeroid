@@ -1814,7 +1814,15 @@ func (s *IdentityService) OffboardOwner(ctx context.Context, ownerUserID, accoun
 	// external ids that differ from its owner ids will not match here, and must
 	// revoke those chains through CredentialService.RevokeAllActiveForPrincipal
 	// with the issuer named.
-	actingFor, issuers, err := s.credentialSvc.RevokeAllActiveForPrincipalSubject(ctx, ownerUserID, accountID, reason)
+	//
+	// MIND THE ARGUMENT ORDER. RevokeAllActiveForOwner above takes
+	// (owner, account); this one takes (account, subject). The two read the
+	// same at the call site and both parameters are plain strings, so copying
+	// the line above compiles and then matches nothing: every offboarding
+	// reports chains_revoked_acting_for = 0 and leaves the person's own
+	// sessions running. That is exactly what happened, and what
+	// TestOffboardByOwner_RevokesChainsActingForThePerson now catches.
+	actingFor, issuers, err := s.credentialSvc.RevokeAllActiveForPrincipalSubject(ctx, accountID, ownerUserID, reason)
 	result.ChainsRevokedActingFor = actingFor
 	result.PrincipalIssuers = issuers
 
