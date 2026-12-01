@@ -110,18 +110,22 @@ func TestFederatedClientAssertion(t *testing.T) {
 	})
 
 	t.Run("an aud naming this server's token endpoint is accepted", func(t *testing.T) {
+		// The row lists only the issuer. The token endpoint names the same server
+		// (RFC 7523 §3), so the row accepts it without listing it: some platforms
+		// always put the token endpoint in aud and ignore the requested audience.
 		resp := w.clientCredentials(t, w.assertion(t, map[string]any{"aud": federationIssuer + "/oauth2/token"}), nil)
-		// The row must list it too; it lists only the issuer, so this is the
-		// row's refusal, after verification, not the server-audience one.
-		requireRefused(t, resp, "invalid_client")
+		assert.Equal(t, http.StatusOK, resp.StatusCode, "body=%s", resp.RawBody)
+	})
+
+	t.Run("a row that lists only the token endpoint accepts the issuer", func(t *testing.T) {
 		status, _ := w.f.call(t, http.MethodPatch, "/external-issuers/"+w.rowID,
-			map[string]any{"audiences": []string{federationIssuer, federationIssuer + "/oauth2/token"}}, w.tn.headers)
+			map[string]any{"audiences": []string{federationIssuer + "/oauth2/token"}}, w.tn.headers)
 		require.Equal(t, http.StatusOK, status)
 		t.Cleanup(func() {
 			_, _ = w.f.call(t, http.MethodPatch, "/external-issuers/"+w.rowID,
 				map[string]any{"audiences": []string{federationIssuer}}, w.tn.headers)
 		})
-		resp = w.clientCredentials(t, w.assertion(t, map[string]any{"aud": federationIssuer + "/oauth2/token"}), nil)
+		resp := w.clientCredentials(t, w.assertion(t, map[string]any{"aud": federationIssuer}), nil)
 		assert.Equal(t, http.StatusOK, resp.StatusCode, "body=%s", resp.RawBody)
 	})
 

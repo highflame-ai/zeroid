@@ -433,12 +433,16 @@ func TestBackchannelApproverConfig(t *testing.T) {
 		if cfg.Backchannel.ResolvedRetention != "720h" {
 			t.Errorf("backchannel.resolved_retention must default to 720h, got %q", cfg.Backchannel.ResolvedRetention)
 		}
+		if cfg.Backchannel.AllowUnauthenticatedPublicClients {
+			t.Error("backchannel.allow_unauthenticated_public_clients must default to false")
+		}
 	})
 
 	t.Run("env", func(t *testing.T) {
 		t.Setenv("ZEROID_BACKCHANNEL_REQUIRE_APPROVER_IDENTITY", "true")
 		t.Setenv("ZEROID_BACKCHANNEL_ENFORCE_HINTS", "shadow")
 		t.Setenv("ZEROID_BACKCHANNEL_RESOLVED_RETENTION", "48h")
+		t.Setenv("ZEROID_BACKCHANNEL_ALLOW_UNAUTHENTICATED_PUBLIC_CLIENTS", "true")
 		cfg, err := LoadConfig("")
 		if err != nil {
 			t.Fatalf("LoadConfig failed: %v", err)
@@ -451,6 +455,9 @@ func TestBackchannelApproverConfig(t *testing.T) {
 		}
 		if cfg.Backchannel.EnforceHints != "shadow" {
 			t.Errorf("ZEROID_BACKCHANNEL_ENFORCE_HINTS=shadow did not reach backchannel, got %q", cfg.Backchannel.EnforceHints)
+		}
+		if !cfg.Backchannel.AllowUnauthenticatedPublicClients {
+			t.Error("ZEROID_BACKCHANNEL_ALLOW_UNAUTHENTICATED_PUBLIC_CLIENTS=true did not reach backchannel")
 		}
 	})
 
@@ -511,6 +518,51 @@ func TestBackchannelApproverConfig(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "backchannel.enforce_hints") ||
 				!strings.Contains(err.Error(), "backchannel.require_approver_identity") {
 				t.Errorf("enforce_hints=%q without require_approver_identity must be rejected naming both keys, got %v", mode, err)
+			}
+		}
+	})
+}
+
+// token.scope_rules: off by default, the env var reaches it, and Validate
+// refuses anything but off, shadow or enforce, naming the key, so a typo never runs as
+// off unnoticed.
+func TestScopeRulesConfig(t *testing.T) {
+	t.Run("default", func(t *testing.T) {
+		cfg, err := LoadConfig("")
+		if err != nil {
+			t.Fatalf("LoadConfig failed: %v", err)
+		}
+		if cfg.Token.ScopeRules != "off" {
+			t.Errorf("token.scope_rules must default to off, got %q", cfg.Token.ScopeRules)
+		}
+	})
+
+	t.Run("env", func(t *testing.T) {
+		for _, mode := range []string{"shadow", "enforce"} {
+			t.Setenv("ZEROID_SCOPE_RULES", mode)
+			cfg, err := LoadConfig("")
+			if err != nil {
+				t.Fatalf("LoadConfig failed: %v", err)
+			}
+			if cfg.Token.ScopeRules != mode {
+				t.Errorf("ZEROID_SCOPE_RULES=%s did not reach token.scope_rules, got %q", mode, cfg.Token.ScopeRules)
+			}
+		}
+	})
+
+	t.Run("validate", func(t *testing.T) {
+		for _, mode := range []string{"", "off", "shadow", "enforce"} {
+			cfg := baseValidConfig(t)
+			cfg.Token.ScopeRules = mode
+			if err := cfg.Validate(); err != nil {
+				t.Errorf("scope_rules=%q must validate, got %v", mode, err)
+			}
+		}
+		for _, mode := range []string{"on", "SHADOW", "Enforce"} {
+			cfg := baseValidConfig(t)
+			cfg.Token.ScopeRules = mode
+			if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "token.scope_rules") {
+				t.Errorf("scope_rules=%q must be rejected naming the key, got %v", mode, err)
 			}
 		}
 	})
@@ -858,6 +910,38 @@ func TestConfig_FederationIssuerStore(t *testing.T) {
 	}
 }
 
+// TestConfig_FirstContactBounds: the first-contact bounds default from the
+// loader, read from the environment, and refuse a negative value.
+func TestConfig_FirstContactBounds(t *testing.T) {
+	cfg := baseValidConfig(t)
+	cfg.Federation.FirstContact = FirstContactConfig{RatePerMinute: -1}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "first_contact") {
+		t.Fatalf("a negative rate: err = %v", err)
+	}
+	cfg.Federation.FirstContact = FirstContactConfig{}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("zero means the defaults: %v", err)
+	}
+
+	t.Setenv("ZEROID_HMAC_SECRET", "this-is-a-sufficiently-long-secret-key")
+	loaded, err := LoadConfig("")
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if got := loaded.Federation.FirstContact; got.RatePerMinute != 10 || got.MaxDiscoveredPerAccount != 500 {
+		t.Fatalf("defaults = %+v, want 10 and 500", got)
+	}
+	t.Setenv("ZEROID_FEDERATION_FIRST_CONTACT_RATE_PER_MINUTE", "3")
+	t.Setenv("ZEROID_FEDERATION_FIRST_CONTACT_MAX_DISCOVERED_PER_ACCOUNT", "40")
+	loaded, err = LoadConfig("")
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if got := loaded.Federation.FirstContact; got.RatePerMinute != 3 || got.MaxDiscoveredPerAccount != 40 {
+		t.Fatalf("from the environment = %+v, want 3 and 40", got)
+	}
+}
+
 // TestForwardedHeadersMode pins resolution of the forwarded-header trust mode,
 // including the deprecated all-or-nothing flag it replaces.
 func TestForwardedHeadersMode(t *testing.T) {
@@ -1039,4 +1123,130 @@ func TestLoadForwardedHeaders(t *testing.T) {
 			t.Fatalf("legacy flag resolved to %q, want proto_host", m)
 		}
 	})
+}
+
+func TestValidateReservedClientIDs(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		names    []string
+		prefixes []string
+		wantErr  bool
+	}{
+		{"none", nil, nil, false},
+		{"names and prefixes", []string{"billing"}, []string{"svc-"}, false},
+		{"empty name", []string{" "}, nil, true},
+		{"name with #", []string{"https://iss#sub"}, nil, true},
+		{"empty prefix reserves everything", nil, []string{""}, true},
+		{"invisible-only prefix reserves everything", nil, []string{"\u200b"}, true},
+		{"invisible-only name", []string{"\u00a0\u200d"}, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := baseValidConfig(t)
+			cfg.ReservedClientIDs = ReservedClientIDsConfig{Names: tc.names, Prefixes: tc.prefixes}
+			err := cfg.Validate()
+			if tc.wantErr != (err != nil) {
+				t.Fatalf("Validate() = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// The external-principal subject verification is on unless a deployment
+// opts out, and the opt-out is reachable from the environment.
+func TestAllowUnverifiedExternalPrincipalSubjectConfig(t *testing.T) {
+	cfg, err := LoadConfig("")
+	if err != nil {
+		t.Fatalf("LoadConfig failed: %v", err)
+	}
+	if cfg.Token.AllowUnverifiedExternalPrincipalSubject {
+		t.Fatal("allow_unverified_external_principal_subject must default to false")
+	}
+
+	t.Setenv("ZEROID_ALLOW_UNVERIFIED_EXTERNAL_PRINCIPAL_SUBJECT", "true")
+	cfg, err = LoadConfig("")
+	if err != nil {
+		t.Fatalf("LoadConfig failed: %v", err)
+	}
+	if !cfg.Token.AllowUnverifiedExternalPrincipalSubject {
+		t.Error("ZEROID_ALLOW_UNVERIFIED_EXTERNAL_PRINCIPAL_SUBJECT=true did not reach token")
+	}
+
+	t.Setenv("ZEROID_ALLOW_UNVERIFIED_EXTERNAL_PRINCIPAL_SUBJECT", "ture")
+	if _, err := LoadConfig(""); err == nil {
+		t.Error("a typo'd bool must fail the load, not keep the default")
+	}
+}
+
+func TestValidateServiceTokens(t *testing.T) {
+	tenant := ServiceTokensConfig{AccountID: "platform", ProjectID: "services"}
+	with := func(f func(*ServiceTokensConfig)) ServiceTokensConfig {
+		c := tenant
+		f(&c)
+		return c
+	}
+	for _, tc := range []struct {
+		name    string
+		cfg     ServiceTokensConfig
+		wantErr bool
+	}{
+		{"off", ServiceTokensConfig{}, false},
+		{"tenant only", tenant, false},
+		{"full", with(func(c *ServiceTokensConfig) {
+			c.AssertedTenantClients = []string{"svc-jobs"}
+			c.SessionBrokerClients = []string{"svc-broker"}
+			c.ServedResources = map[string][]string{"svc-gw": {"https://mcp.example.test/", "urn:svc:x"}}
+		}), false},
+		{"half a tenant", ServiceTokensConfig{AccountID: "platform"}, true},
+		{"spaced tenant", ServiceTokensConfig{AccountID: " platform", ProjectID: "services"}, true},
+		{"lists with no tenant", ServiceTokensConfig{AssertedTenantClients: []string{"svc-jobs"}}, true},
+		{"brokers with no tenant", ServiceTokensConfig{SessionBrokerClients: []string{"svc-broker"}}, true},
+		{"served with no tenant", ServiceTokensConfig{ServedResources: map[string][]string{"svc-gw": {"urn:x"}}}, true},
+		{"empty client", with(func(c *ServiceTokensConfig) { c.AssertedTenantClients = []string{""} }), true},
+		{"spaced client", with(func(c *ServiceTokensConfig) { c.SessionBrokerClients = []string{"svc-broker "} }), true},
+		{"relative resource", with(func(c *ServiceTokensConfig) { c.ServedResources = map[string][]string{"svc-gw": {"/mcp/"}} }), true},
+		{"resource with fragment", with(func(c *ServiceTokensConfig) { c.ServedResources = map[string][]string{"svc-gw": {"https://x.test/#a"}} }), true},
+		{"empty served client", with(func(c *ServiceTokensConfig) { c.ServedResources = map[string][]string{"": {"urn:x"}} }), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := baseValidConfig(t)
+			cfg.ServiceTokens = tc.cfg
+			err := cfg.Validate()
+			if tc.wantErr != (err != nil) {
+				t.Fatalf("Validate() = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestLoadServiceTokensFromYAML(t *testing.T) {
+	path := t.TempDir() + "/zeroid.yaml"
+	yml := `service_tokens:
+  account_id: platform
+  project_id: services
+  asserted_tenant_clients: ["svc-jobs"]
+  session_broker_clients: ["svc-broker"]
+  served_resources:
+    svc-gw: ["https://mcp.example.test/"]
+`
+	if err := os.WriteFile(path, []byte(yml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	st := cfg.ServiceTokens
+	if st.AccountID != "platform" || st.ProjectID != "services" ||
+		len(st.AssertedTenantClients) != 1 || len(st.SessionBrokerClients) != 1 ||
+		len(st.ServedResources["svc-gw"]) != 1 || st.ServedResources["svc-gw"][0] != "https://mcp.example.test/" {
+		t.Fatalf("service_tokens did not load: %+v", st)
+	}
+
+	off, err := LoadConfig("")
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if off.ServiceTokens.AccountID != "" {
+		t.Fatal("service_tokens must be off by default")
+	}
 }

@@ -9,7 +9,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
@@ -27,8 +30,21 @@ import (
 // omission is caller-fixable, so handlers map this to 400.
 var ErrIdentityLinkRequired = errors.New("identity_id or product is required")
 
+// ErrScopeHasWhitespace is returned by CreateKey for a scope containing
+// whitespace. A scope is one token (RFC 6749 §3.3); "a highflame.x" would be
+// checked as one string here but read as two wherever the space-delimited
+// `scope` claim is split. Handlers map it to 400.
+var ErrScopeHasWhitespace = errors.New("a scope must not contain whitespace")
+
+// ErrKeyScopeOutsideIdentityCeiling is returned by CreateKey for a scope that
+// the key's identity, registered by another identity, does not list in its
+// allowed_scopes. Such an identity's empty list lists no scope, so a key for
+// it can carry none. Handlers map it to 400.
+var ErrKeyScopeOutsideIdentityCeiling = errors.New("the identity's allowed_scopes does not list the key's scope")
+
 // APIKeyService handles CRUD operations for API keys (zid_sk_* keys).
 type APIKeyService struct {
+	reserved            *ReservedScopes
 	repo                *postgres.APIKeyRepository
 	credentialPolicySvc *CredentialPolicyService
 	identitySvc         *IdentityService
@@ -87,12 +103,23 @@ type CreateAPIKeyResponse struct {
 // policy; the tenant's default policy is auto-created and assigned only when the
 // identity has no policy of its own.
 func (s *APIKeyService) CreateKey(ctx context.Context, req CreateAPIKeyRequest) (*CreateAPIKeyResponse, error) {
+	for _, sc := range req.Scopes {
+		if strings.ContainsFunc(sc, unicode.IsSpace) {
+			return nil, fmt.Errorf("%w: %q", ErrScopeHasWhitespace, sc)
+		}
+	}
 	// Approval-channel grants need a trusted caller (approval_channel_write.go).
 	if err := requireTrustedApprovalChannelWrite(ctx, "", req.Scopes); err != nil {
 		return nil, err
 	}
 	if err := requireTrustedPolicyAttachment(ctx, s.credentialPolicySvc, req.CredentialPolicyID, req.AccountID, req.ProjectID); err != nil {
 		return nil, err
+	}
+	// Reserved scopes (the deployer's own, see ReservedScopes) go onto a key
+	// only from the deployer's trusted path. Keys have no scope-update path,
+	// so this create is the only place a key's scopes are written.
+	if len(s.reserved.in(req.Scopes)) > 0 && !ReservedScopeWrite(ctx) {
+		return nil, ErrReservedScopeWriteNotTrusted
 	}
 	// Every key has an identity link, and the caller supplies one of the two
 	// ways to establish it. Reject the empty case here rather than letting an
@@ -123,6 +150,17 @@ func (s *APIKeyService) CreateKey(ctx context.Context, req CreateAPIKeyRequest) 
 	// channel's ceiling, needs a trusted caller (approval_channel_write.go).
 	if err := s.identitySvc.RequireTrustedCredentialWrite(ctx, identity); err != nil {
 		return nil, err
+	}
+	// A key for an identity registered by another identity carries only
+	// scopes that identity lists: its allowed_scopes always restricts, and
+	// when empty lists none (domain.Identity.ScopeCeilingRestricts). Any
+	// other identity's keys are checked at issuance only, as before.
+	if identity.ParentIdentityID != "" {
+		for _, sc := range req.Scopes {
+			if !slices.Contains(identity.AllowedScopes, sc) {
+				return nil, fmt.Errorf("%w: %q", ErrKeyScopeOutsideIdentityCeiling, sc)
+			}
+		}
 	}
 
 	// Ensure the key has a credential policy.
@@ -277,17 +315,24 @@ func (s *APIKeyService) ListExpiringSoon(ctx context.Context, accountID, project
 	return s.repo.ListExpiringSoon(ctx, accountID, projectID, now, within)
 }
 
-// ListKeys returns paginated API keys for an account/project.
-func (s *APIKeyService) ListKeys(ctx context.Context, accountID, projectID, applicationID, product, state, label string, page, limit int) ([]*domain.APIKey, int, error) {
+// KeyListPage is the page and limit ListKeys actually uses for a request's
+// page and limit: page at least 1, limit 1-100 (20 when out of range).
+func KeyListPage(page, limit int) (int, int) {
 	if page < 1 {
 		page = 1
 	}
 	if limit < 1 || limit > 100 {
 		limit = 20
 	}
+	return page, limit
+}
+
+// ListKeys returns paginated API keys for an account/project, narrowed by f.
+func (s *APIKeyService) ListKeys(ctx context.Context, accountID, projectID string, f domain.APIKeyListFilter, page, limit int) ([]*domain.APIKey, int, error) {
+	page, limit = KeyListPage(page, limit)
 	offset := (page - 1) * limit
 
-	return s.repo.ListByAccountProject(ctx, accountID, projectID, applicationID, product, state, label, limit, offset)
+	return s.repo.ListByAccountProject(ctx, accountID, projectID, f, limit, offset)
 }
 
 // GetKey returns an API key by ID, scoped to the given tenant. Cross-tenant

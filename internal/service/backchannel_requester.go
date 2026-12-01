@@ -230,6 +230,12 @@ func (s *BackchannelService) requestingChainIssue(ctx context.Context, row *doma
 	// The approval extends the chain, so the token holds the chain's scopes,
 	// never more (RFC 8693: a child never exceeds its parent). The approval
 	// itself grants the authorization_details entry, not scopes.
+	//
+	// A step-up that names no scope beside openid keeps the chain's scopes;
+	// for the stricter rules' shadow count that is a request naming none.
+	trace := scopeTraceFrom(ctx)
+	trace.ask(authorityScopes(req.Scopes), true)
+	trace.strictCeiling(ceilingRequestingToken, cred.Scopes)
 	scopes, err := requestingChainScopes(cred.Scopes, req.Scopes)
 	if err != nil {
 		return true, err
@@ -254,10 +260,12 @@ func (s *BackchannelService) requestingChainIssue(ctx context.Context, row *doma
 	if ident.IsExpired() {
 		return true, oauthBadRequest(oautherror.InvalidGrant, "identity_expired")
 	}
+	trace.setIdentity(ident)
 	if refused := scopeRefusedForIdentityType(ident.IdentityType, req.Scopes); refused != "" {
 		return true, oauthBadRequest(oautherror.InvalidScope, fmt.Sprintf("scope %q is not issued to this identity", refused))
 	}
-	if err := requireScopesWithin(req.Scopes, ident.AllowedScopes, "the requesting identity's allowed_scopes"); err != nil {
+	trace.identityCeiling(ceilingRequesterScopes, ident)
+	if err := requireScopesWithinIdentity(req.Scopes, ident, "the requesting identity's allowed_scopes"); err != nil {
 		return true, err
 	}
 
@@ -280,6 +288,7 @@ func (s *BackchannelService) requestingChainIssue(ctx context.Context, row *doma
 	if userGrant {
 		policyCeiling, ceilingName = policy.UserGrantScopes, "the requesting identity's credential policy user_grant_scopes"
 	}
+	trace.ceiling(policyCeilingName(ownerRequestingIdentity, userGrant), policyCeiling)
 	if err := requireScopesWithin(req.Scopes, policyCeiling, ceilingName); err != nil {
 		return true, err
 	}
@@ -378,7 +387,9 @@ func (s *BackchannelService) boundAnchorGates(ctx context.Context, req *IssueReq
 	if refused := scopeRefusedForIdentityType(req.Identity.IdentityType, req.Scopes); refused != "" {
 		return oauthBadRequest(oautherror.InvalidScope, fmt.Sprintf("scope %q is not issued to the bound identity", refused))
 	}
-	if err := requireScopesWithin(req.Scopes, req.Identity.AllowedScopes, "the bound identity's allowed_scopes"); err != nil {
+	trace := scopeTraceFrom(ctx)
+	trace.identityCeiling(ceilingBoundScopes, req.Identity)
+	if err := requireScopesWithinIdentity(req.Scopes, req.Identity, "the bound identity's allowed_scopes"); err != nil {
 		return err
 	}
 	if req.IdentityPolicyID == "" || s.credentialSvc.policySvc == nil {
@@ -402,6 +413,7 @@ func (s *BackchannelService) boundAnchorGates(ctx context.Context, req *IssueReq
 		PrincipalType:    req.PrincipalType,
 		UserGrantBounded: req.UserGrantBounded,
 	}
+	trace.ceiling(policyCeilingName(ownerBoundIdentity, req.UserGrantBounded && req.PrincipalType == domain.PrincipalUser), scopeCeiling(policy, enforce))
 	if err := requireScopesWithin(req.Scopes, scopeCeiling(policy, enforce), "the bound identity's credential policy"); err != nil {
 		return err
 	}
@@ -458,6 +470,75 @@ func requestingChainScopes(chainScopes, requested []string) ([]string, error) {
 // authentication request.
 const cibaProtocolScope = "openid"
 
+// requireAuthenticatedInitiator refuses a bc-authorize request from a caller
+// that did not authenticate, unless the deployment opted into the legacy
+// behaviour. It is reached only when callerAuthenticated is false: the client
+// is public and the deployer's TrustedServiceValidator did not accept the
+// caller.
+//
+// CIBA Core 1.0 §7.1 has the client authenticate to the backchannel
+// authentication endpoint. A public client cannot, so without this anyone who
+// knows its client_id could start a request in its name — choosing the tenant,
+// the user to prompt, and the binding_message and authorization_details the
+// approver is shown — and, the client being public, poll for the approved
+// token themselves. A deployment that fronts public CIBA clients with its own
+// service authenticates that service through TrustedServiceValidator, which
+// callerAuthenticated already accepts.
+func (s *BackchannelService) requireAuthenticatedInitiator(client *domain.OAuthClient) error {
+	if s.cfg.AllowUnauthenticatedPublicClients {
+		log.Warn().
+			Str("client_id", client.ClientID).
+			Msg("bc-authorize accepted from an unauthenticated public client (backchannel.allow_unauthenticated_public_clients=true)")
+		return nil
+	}
+	// 400 invalid_client, matching this endpoint's other client-authentication
+	// refusals.
+	return oauthBadRequest(oautherror.InvalidClient,
+		"client authentication is required for bc-authorize; a public client's requests must come from a trusted service")
+}
+
+// requireCIBAScopeWithinClient refuses a bc-authorize scope that names
+// anything the client was not registered for. The approver is shown the
+// requested scope and the token is minted with it, so the client's
+// registration is the ceiling on what a request through it may ask for:
+// without one, any caller entitled to use the client could have a human
+// approve authority the client was never granted.
+//
+// openid is the CIBA protocol scope; it asks for authentication, not
+// authority, and is always permitted (the same reading requestingChainScopes
+// and the person ceiling give it).
+//
+// A client registered with no scopes:
+//   - public: may request openid only. Deny-by-default, because a public
+//     client has no credential of its own and its registration is the only
+//     statement of what it was meant to obtain.
+//   - confidential: keeps the long-standing reading of an empty registration
+//     as "no client-level ceiling" (RFC 6749 §3.3, as authorization_code
+//     applies it). The client authenticated, and the bound identity's policy
+//     and the person ceiling still bound the result.
+//
+// A scope outside the ceiling is refused with invalid_scope rather than
+// dropped: a silently narrower token would leave the client believing it
+// holds authority it does not, and the approver would have been shown more
+// than was granted.
+func requireCIBAScopeWithinClient(client *domain.OAuthClient, rawScope string) error {
+	ceiling := client.Scopes
+	if len(ceiling) == 0 && client.RequiresClientAuthentication() {
+		return nil
+	}
+	allowed := make(map[string]bool, len(ceiling)+1)
+	allowed[cibaProtocolScope] = true
+	for _, sc := range ceiling {
+		allowed[sc] = true
+	}
+	for _, sc := range parseScopeString(rawScope) {
+		if !allowed[sc] {
+			return oauthBadRequest(oautherror.InvalidScope, fmt.Sprintf("scope %q is not registered for this client", sc))
+		}
+	}
+	return nil
+}
+
 // requestingChainPrincipal returns the principal of the chain a step-up is
 // approved into. A requesting credential minted since migration 048 records
 // it; an older one does not, and the exchange's legacy rule applies (see
@@ -476,6 +557,17 @@ func requestingChainPrincipal(cred *domain.IssuedCredential, sub, issuer string)
 	default:
 		return resolvedPrincipal{Type: domain.PrincipalUser, Sub: sub, Iss: issuer}
 	}
+}
+
+// requireScopesWithinIdentity is requireScopesWithin for an identity's own
+// allowed_scopes, which restricts even when empty on an identity registered
+// by another identity (domain.Identity.ScopeCeilingRestricts): there it
+// admits no scope.
+func requireScopesWithinIdentity(requested []string, ident *domain.Identity, what string) error {
+	if ident.ListsNoScope() && len(requested) > 0 {
+		return oauthBadRequest(oautherror.InvalidScope, fmt.Sprintf("scope %q is not permitted by %s", requested[0], what))
+	}
+	return requireScopesWithin(requested, ident.AllowedScopes, what)
 }
 
 // requireScopesWithin refuses any requested scope outside a non-empty ceiling.

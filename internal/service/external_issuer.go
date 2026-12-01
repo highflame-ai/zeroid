@@ -90,6 +90,21 @@ type ExternalIssuerServiceConfig struct {
 	// against. VerifyIDToken uses its JWKS clients, so the ownership proof
 	// verifies with the same keys a grant would; nil refuses that route.
 	Registry *ExternalIssuerRegistry
+	// CredentialPolicies reads the credential policy an adopt row's
+	// first-contact mapping names (*postgres.CredentialPolicyRepository);
+	// nil refuses a write that names one.
+	CredentialPolicies IssuerPolicyReader
+}
+
+// IssuerPolicyReader reads the credential policy an issuer row's first-contact
+// mapping names, in the row's account and first_contact_project_id;
+// *postgres.CredentialPolicyRepository. sql.ErrNoRows (wrapped) when there is
+// none. GetByIDForShare runs in the row write's transaction and holds a share
+// lock on the policy until it ends, so a concurrent delete of the policy
+// either sees the row's reference or commits first and is seen.
+type IssuerPolicyReader interface {
+	GetByID(ctx context.Context, id, accountID, projectID string) (*domain.CredentialPolicy, error)
+	GetByIDForShare(ctx context.Context, id, accountID, projectID string) (*domain.CredentialPolicy, error)
 }
 
 // ExternalIssuerService manages trusted issuers and bindings for the admin
@@ -153,6 +168,12 @@ type IssuerInput struct {
 	Source           domain.IssuerSource
 	SourceRef        string
 	Enabled          *bool
+	// FirstContact and its mapping. Empty FirstContact is off. The credential
+	// policy is for adopt only.
+	FirstContact                   domain.FirstContactMode
+	FirstContactProjectID          string
+	FirstContactOwnerUserID        string
+	FirstContactCredentialPolicyID string
 }
 
 // IssuerPatch is an update. Nil fields are unchanged; issuer, kind, source,
@@ -168,6 +189,13 @@ type IssuerPatch struct {
 	JWKSCacheTTL     *int
 	TrustEmail       *bool
 	Enabled          *bool
+	// FirstContact and its mapping. An empty string clears a mapping field.
+	// Setting FirstContact to anything but adopt also clears the credential
+	// policy, which applies to adopt only.
+	FirstContact                   *domain.FirstContactMode
+	FirstContactProjectID          *string
+	FirstContactOwnerUserID        *string
+	FirstContactCredentialPolicyID *string
 	// IfUpdatedAt, when set, applies the patch only if the row's updated_at
 	// still equals it (409 issuer_changed otherwise). A deployer that checked
 	// the row before enabling it (a workload row's proof of control) enables
@@ -197,13 +225,20 @@ func (s *ExternalIssuerService) Create(ctx context.Context, accountID, actor str
 		Source:              in.Source,
 		SourceRef:           in.SourceRef,
 		Enabled:             in.Enabled == nil || *in.Enabled,
-		CreatedBy:           actor,
-		UpdatedBy:           actor,
+		// Stored whether or not the row is enabled; it acts only once the
+		// row is.
+		FirstContact:                   in.FirstContact,
+		FirstContactProjectID:          in.FirstContactProjectID,
+		FirstContactOwnerUserID:        in.FirstContactOwnerUserID,
+		FirstContactCredentialPolicyID: in.FirstContactCredentialPolicyID,
+		CreatedBy:                      actor,
+		UpdatedBy:                      actor,
 	}
 	if err := domain.ApplyIssuerPreset(row, in.Preset); err != nil {
 		return nil, nil, validationToAPIError(err)
 	}
 	row.Normalize()
+	stampFirstContact(row, nil, actor)
 	// Trusting ZeroID's own issuer would let its tokens (or ID-JAGs it might
 	// be tricked into signing) federate back in as an external person.
 	if s.cfg.SelfIssuer != "" && domain.CanonicalIssuer(row.Issuer) == domain.CanonicalIssuer(s.cfg.SelfIssuer) {
@@ -213,6 +248,11 @@ func (s *ExternalIssuerService) Create(ctx context.Context, accountID, actor str
 	pin := s.sharedPin(row.Issuer)
 	if err := row.Validate(domain.IssuerValidation{AllowHTTP: s.cfg.AllowPrivateEndpoints, PinClaim: pin, JWKSURIPending: true}); err != nil {
 		return nil, nil, validationToAPIError(err)
+	}
+	// Answered before anything is fetched; the transaction below reads the
+	// policy again, locked.
+	if err := s.checkFirstContactPolicy(ctx, row, nil, false); err != nil {
+		return nil, nil, err
 	}
 	row.ConstraintsKey = row.UniquenessKey(pin)
 
@@ -262,6 +302,9 @@ func (s *ExternalIssuerService) Create(ctx context.Context, accountID, actor str
 		if n >= MaxExternalIssuersPerAccount {
 			return issuerErr(http.StatusConflict, "issuer_limit_reached",
 				fmt.Sprintf("an account may trust at most %d issuers", MaxExternalIssuersPerAccount))
+		}
+		if err := s.checkFirstContactPolicy(ctx, row, nil, true); err != nil {
+			return err
 		}
 		if err := s.repo.Insert(ctx, row); err != nil {
 			if isDuplicateKeyError(err) {
@@ -355,6 +398,9 @@ func staticIssuerView(c domain.ExternalIssuerConfig, accountID string) *domain.E
 		TrustEmail:          c.TrustEmail,
 		Source:              domain.IssuerSourceConfig,
 		Enabled:             true,
+		// First contact registers through bindings on rows; a static entry
+		// has neither.
+		FirstContact: domain.FirstContactOff,
 	}
 }
 
@@ -413,14 +459,17 @@ func (s *ExternalIssuerService) Update(ctx context.Context, accountID, id, actor
 		if p.IfUpdatedAt != nil && !r.UpdatedAt.Equal(*p.IfUpdatedAt) {
 			return errIssuerChanged
 		}
+		before := *r
 		applyIssuerPatch(r, p)
 		r.UpdatedBy = actor
 		r.Normalize()
-		// A rename or a disable changes nothing uniqueness or validation
-		// decide on. Skipping both keeps such rows manageable when the
-		// deployment's rules moved under them (an issuer dropped from the
-		// shared list leaves rows in several accounts).
-		if !p.onlyNameOrDisable() {
+		stampFirstContact(r, &before, actor)
+		// A rename, a disable or a first-contact change touches nothing
+		// uniqueness or the token checks decide on. Skipping both keeps such
+		// rows manageable when the deployment's rules moved under them (an
+		// issuer dropped from the shared list leaves rows in several
+		// accounts); the first-contact fields are still checked on their own.
+		if !p.onlyNameFirstContactOrDisable() {
 			pin := s.sharedPin(r.Issuer)
 			if err := r.Validate(domain.IssuerValidation{AllowHTTP: s.cfg.AllowPrivateEndpoints, PinClaim: pin}); err != nil {
 				return validationToAPIError(err)
@@ -433,8 +482,16 @@ func (s *ExternalIssuerService) Update(ctx context.Context, accountID, id, actor
 			if uniquenessConflict(existing, r, pin) {
 				return errIssuerAlreadyTrusted
 			}
-		} else if r.DisplayName = strings.TrimSpace(r.DisplayName); len(r.DisplayName) > 255 {
-			return issuerErr(http.StatusBadRequest, "invalid_request", "display_name is at most 255 characters")
+		} else {
+			if r.DisplayName = strings.TrimSpace(r.DisplayName); len(r.DisplayName) > 255 {
+				return issuerErr(http.StatusBadRequest, "invalid_request", "display_name is at most 255 characters")
+			}
+			if err := r.ValidateFirstContact(); err != nil {
+				return validationToAPIError(err)
+			}
+		}
+		if err := s.checkFirstContactPolicy(ctx, r, &before, true); err != nil {
+			return err
 		}
 		if err := s.repo.Update(ctx, r); err != nil {
 			if isDuplicateKeyError(err) {
@@ -451,13 +508,80 @@ func (s *ExternalIssuerService) Update(ctx context.Context, accountID, id, actor
 	return row, check, nil
 }
 
-// onlyNameOrDisable reports whether p changes nothing but display_name and,
-// at most, disables the row. An enable is re-checked: re-enabling a row
-// stranded in conflict would make grants for both accounts ambiguous.
-func (p IssuerPatch) onlyNameOrDisable() bool {
+// onlyNameFirstContactOrDisable reports whether p changes nothing but
+// display_name and the first-contact settings and, at most, disables the
+// row. An enable is re-checked: re-enabling a row stranded in conflict would
+// make grants for both accounts ambiguous.
+func (p IssuerPatch) onlyNameFirstContactOrDisable() bool {
 	return p.Audiences == nil && p.Algorithms == nil && p.ClaimMapping == nil && p.PropagateClaims == nil &&
 		p.ClaimConstraints == nil && p.MaxTokenAge == nil && p.JWKSCacheTTL == nil && p.TrustEmail == nil &&
 		(p.Enabled == nil || !*p.Enabled)
+}
+
+// stampFirstContact names actor as the last to change r's first-contact mode
+// or mapping (project, owner, credential policy), when the write changes any
+// of them from before (a new row is compared with the defaults, before ==
+// nil). A standing adoption records who that was on every identity it
+// activates.
+func stampFirstContact(r, before *domain.ExternalIssuer, actor string) {
+	mode, project, owner, policy := domain.FirstContactOff, "", "", ""
+	if before != nil {
+		mode, project, owner, policy = before.FirstContact, before.FirstContactProjectID, before.FirstContactOwnerUserID,
+			before.FirstContactCredentialPolicyID
+	}
+	if r.FirstContact == mode && r.FirstContactProjectID == project && r.FirstContactOwnerUserID == owner &&
+		r.FirstContactCredentialPolicyID == policy {
+		return
+	}
+	now := time.Now().UTC()
+	r.FirstContactUpdatedBy = actor
+	r.FirstContactUpdatedAt = &now
+}
+
+// checkFirstContactPolicy refuses (400 first_contact_policy_invalid) a write
+// that leaves r naming a first-contact credential policy that does not exist
+// in r's account and first_contact_project_id, or cannot be assigned there
+// (firstContactPolicyProblem). The policy is read only when the write names
+// it or moves the row to another project (before is nil on create): a stored
+// policy that became unusable since then fails closed when an agent is
+// adopted, and must not stop the row from being renamed or disabled. With
+// forShare, in the write's transaction, the policy is read with a share lock
+// (IssuerPolicyReader).
+func (s *ExternalIssuerService) checkFirstContactPolicy(ctx context.Context, r, before *domain.ExternalIssuer, forShare bool) error {
+	id := r.FirstContactCredentialPolicyID
+	if id == "" {
+		return nil
+	}
+	if before != nil && before.FirstContactCredentialPolicyID == id && before.FirstContactProjectID == r.FirstContactProjectID {
+		return nil
+	}
+	if s.cfg.CredentialPolicies == nil {
+		return errors.New("no credential policy store to check first_contact_credential_policy_id against")
+	}
+	refuse := func(format string, args ...any) error {
+		return issuerErr(http.StatusBadRequest, "first_contact_policy_invalid",
+			"first_contact_credential_policy_id "+fmt.Sprintf(format, args...))
+	}
+	missing := refuse("%q names no credential policy in first_contact_project_id %q (a credential policy belongs to one project)",
+		id, r.FirstContactProjectID)
+	if !validUUID(id) {
+		return missing
+	}
+	read := s.cfg.CredentialPolicies.GetByID
+	if forShare {
+		read = s.cfg.CredentialPolicies.GetByIDForShare
+	}
+	policy, err := read(ctx, id, r.AccountID, r.FirstContactProjectID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return missing
+	}
+	if err != nil {
+		return err
+	}
+	if problem := firstContactPolicyProblem(policy); problem != "" {
+		return refuse("names credential policy %q, which %s", policy.Name, problem)
+	}
+	return nil
 }
 
 func applyIssuerPatch(r *domain.ExternalIssuer, p IssuerPatch) {
@@ -490,6 +614,24 @@ func applyIssuerPatch(r *domain.ExternalIssuer, p IssuerPatch) {
 	}
 	if p.Enabled != nil {
 		r.Enabled = *p.Enabled
+	}
+	if p.FirstContact != nil {
+		r.FirstContact = *p.FirstContact
+		// The credential policy applies to adopt only, so moving a row off
+		// adopt clears it. A patch that also names one is refused by
+		// validation instead.
+		if r.FirstContact != domain.FirstContactAdopt {
+			r.FirstContactCredentialPolicyID = ""
+		}
+	}
+	if p.FirstContactProjectID != nil {
+		r.FirstContactProjectID = *p.FirstContactProjectID
+	}
+	if p.FirstContactOwnerUserID != nil {
+		r.FirstContactOwnerUserID = *p.FirstContactOwnerUserID
+	}
+	if p.FirstContactCredentialPolicyID != nil {
+		r.FirstContactCredentialPolicyID = *p.FirstContactCredentialPolicyID
 	}
 }
 
@@ -814,6 +956,14 @@ func (s *ExternalIssuerService) ensurePresentingClient(ctx context.Context, iden
 	clientID := strings.TrimSpace(in.ClientID)
 	if clientID == "" {
 		clientID = subjectKey
+	}
+	// Checked before the lookup, so a reserved id is refused even when a row
+	// registered under it before it was reserved is this identity's: a
+	// binding must never confirm, let alone create, a client under a name the
+	// deployment keeps for its own services.
+	if s.oauthClientSvc.IsReservedClientID(clientID) {
+		return nil, issuerErr(http.StatusBadRequest, "reserved_client_id",
+			"this client_id is reserved and cannot be registered through a binding")
 	}
 	existing, err := s.oauthClientSvc.GetClientByClientID(ctx, clientID)
 	switch {

@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -24,6 +26,7 @@ import (
 
 // CredentialService handles JWT issuance, rotation, and revocation.
 type CredentialService struct {
+	reserved        *ReservedScopes
 	repo            *postgres.CredentialRepository
 	jwksSvc         *signing.JWKSService
 	policySvc       *CredentialPolicyService
@@ -49,6 +52,133 @@ type CredentialService struct {
 	// personGrant is the deployer's person-grant ceiling (ADR 0041 D15),
 	// consulted for every person root. Nil-safe: unset, nothing changes.
 	personGrant personGrantState
+	// tree reads registration-tree ancestors and credential lineages for
+	// the issuance and introspection guards (SetIdentityTree). Unset, every
+	// check that needs it refuses: the guards fail closed.
+	tree identityTreeReader
+	// scopeRules is the stricter scope rules' mode. Off by default; shadow
+	// only counts what they would change.
+	scopeRules scopeRulesState
+}
+
+// identityTreeReader is what the tree guards read: an identity's ancestor
+// chain (the identity first), and the identities a credential and the
+// credentials it was delegated from were issued to.
+// postgres.IdentityRepository implements it.
+type identityTreeReader interface {
+	AncestorChain(ctx context.Context, fromID, accountID, projectID string) ([]postgres.Ancestor, error)
+	CredentialLineage(ctx context.Context, jti string) ([]postgres.LineageIdentity, error)
+}
+
+// SetIdentityTree wires the reads the issuance and introspection guards use
+// to refuse a token that speaks for, or acts as, an identity at or below one
+// that is not active. Wired once at server construction.
+func (s *CredentialService) SetIdentityTree(t identityTreeReader) {
+	s.tree = t
+}
+
+// checkAncestorsUsable refuses issuance to an identity any of whose ancestors
+// in the registration tree is not active, is suspended, or has expired, so a
+// stopped tree stops minting at once, before (and whether or not) the
+// deactivation walk reaches the identities below. One statement of at most
+// postgres.MaxTreeDepth primary-key lookups, run only for an identity that
+// has a parent; any failure to read the chain refuses.
+func (s *CredentialService) checkAncestorsUsable(ctx context.Context, identity *domain.Identity) error {
+	if identity.ParentIdentityID == "" {
+		return nil
+	}
+	if s.tree == nil {
+		return fmt.Errorf("%w: the registration tree above it cannot be checked", domain.ErrIdentityNotUsable)
+	}
+	chain, err := s.tree.AncestorChain(ctx, identity.ParentIdentityID, identity.AccountID, identity.ProjectID)
+	if err != nil {
+		log.Warn().Err(err).Str("identity_id", identity.ID).Msg("issuance: could not read the registration tree above the identity; refusing")
+		return fmt.Errorf("%w: the registration tree above it could not be read", domain.ErrIdentityNotUsable)
+	}
+	if err := usableChain(chain); err != nil {
+		return fmt.Errorf("%w: %w, above it in the registration tree", domain.ErrIdentityNotUsable, err)
+	}
+	return nil
+}
+
+// identityChainRefusal reports why a token may not speak for, or act as, the
+// identity id in its tenant: the identity, or an identity above it in the
+// registration tree, is not active and unexpired, or the identity no longer
+// exists. "" means it may. err is a failure to read, never a refusal.
+func (s *CredentialService) identityChainRefusal(ctx context.Context, id, accountID, projectID string) (string, error) {
+	chain, err := s.tree.AncestorChain(ctx, id, accountID, projectID)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return fmt.Sprintf("identity %s no longer exists", id), nil
+	case errors.Is(err, postgres.ErrBrokenAncestorChain):
+		return fmt.Sprintf("the registration tree above identity %s is broken", id), nil
+	case err != nil:
+		return "", err
+	}
+	if err := usableChain(chain); err != nil {
+		return fmt.Sprintf("%s, at or above identity %s in the registration tree", err, id), nil
+	}
+	return "", nil
+}
+
+// lineageRefusal reports why a token delegated from the credential jti may
+// not be issued or honoured: an identity that credential, or any credential
+// it was delegated from, was issued to (the chain's principal and every
+// actor) is not usable, or sits below an identity that is not. "" means
+// every one is usable. err is a failure to read, never a refusal.
+func (s *CredentialService) lineageRefusal(ctx context.Context, jti string) (string, error) {
+	ids, err := s.tree.CredentialLineage(ctx, jti)
+	if errors.Is(err, postgres.ErrBrokenLineage) {
+		return err.Error(), nil
+	}
+	if err != nil {
+		return "", err
+	}
+	for _, li := range ids {
+		if reason, err := s.identityChainRefusal(ctx, li.IdentityID, li.AccountID, li.ProjectID); reason != "" || err != nil {
+			return reason, err
+		}
+	}
+	return "", nil
+}
+
+// checkLineageUsable refuses a delegated issuance whose parent credential
+// (parentJTI) speaks for or acts as an identity that is stopped: not active,
+// expired, or below one that is. The actor the new token is issued to is
+// checked separately (checkAncestorsUsable and the status checks). Any
+// failure to read refuses.
+func (s *CredentialService) checkLineageUsable(ctx context.Context, parentJTI string) error {
+	if s.tree == nil {
+		return fmt.Errorf("%w: the delegation chain cannot be checked", domain.ErrIdentityNotUsable)
+	}
+	reason, err := s.lineageRefusal(ctx, parentJTI)
+	if err != nil {
+		log.Warn().Err(err).Str("parent_jti", parentJTI).Msg("issuance: could not read the identities the delegation chain speaks for; refusing")
+		return fmt.Errorf("%w: the delegation chain could not be checked", domain.ErrIdentityNotUsable)
+	}
+	if reason != "" {
+		return fmt.Errorf("%w: the token it is delegated from speaks for or acts as a stopped identity: %s", domain.ErrIdentityNotUsable, reason)
+	}
+	return nil
+}
+
+// credentialTreeRefusal reports why an issued, unrevoked, unexpired
+// credential is no longer active: the identity it was issued to, an identity
+// a credential it was delegated from was issued to, or an identity above any
+// of them in the registration tree, is not active and unexpired.
+func (s *CredentialService) credentialTreeRefusal(ctx context.Context, cred *domain.IssuedCredential) (string, error) {
+	if s.tree == nil {
+		return "the registration tree cannot be checked", nil
+	}
+	if cred.IdentityID != nil && *cred.IdentityID != "" {
+		if reason, err := s.identityChainRefusal(ctx, *cred.IdentityID, cred.AccountID, cred.ProjectID); reason != "" || err != nil {
+			return reason, err
+		}
+	}
+	if cred.ParentJTI != "" {
+		return s.lineageRefusal(ctx, cred.ParentJTI)
+	}
+	return "", nil
 }
 
 // SetTenantSettingsService wires the per-tenant settings the issuance
@@ -172,6 +302,18 @@ type IssueRequest struct {
 	// marked with WithTrustedApprovalChannelWrite. ciba:approve is issued only
 	// when it is set; grants that present no such credential leave it false.
 	ChannelTrustedCredential bool
+	// APIKeyID is the API key the api_key grant resolved, emitted as the
+	// reserved api_key_id claim. Empty on every other grant.
+	APIKeyID string
+
+	// ReservedScopesAuthorized is set only by the api_key grant after it has
+	// applied the reserved-scope rules (see ReservedScopes). Without it,
+	// IssueCredential refuses any reserved scope.
+	ReservedScopesAuthorized bool
+
+	// MaxTTL caps the token's lifetime in seconds after every other clamp.
+	// 0 = no extra cap. Set by the api_key grant for reserved scopes.
+	MaxTTL int
 
 	// FederatedClientAuth marks a token whose client authenticated with a
 	// federated client assertion (ADR 0042 D8); see ClientAuthClaim.
@@ -279,6 +421,24 @@ type IssueRequest struct {
 	IdPIssuer  string
 	IdPSubject string
 
+	// ServiceAct is the `act` of an internal service token: the service the
+	// grant authenticated as a client, outermost, carrying act.client_id, with
+	// the subject token's own act (if any) nested beneath it unchanged. Only
+	// the on-behalf exchange and the asserted-tenant grant set it. It is
+	// emitted as built under either token profile, and takes precedence over
+	// Actors, ActClaim, DelegatedBy and ActingUserID, because receivers must
+	// find the calling service in the same place whatever the tenant's
+	// profile.
+	ServiceAct map[string]any
+
+	// TenantSource, SubjectKind, ResolvedUserID and ResolvedUserSource are the
+	// reserved claims of the same name, written only from these fields, after
+	// CustomClaims. Only the internal service grants set them.
+	TenantSource       string
+	SubjectKind        string
+	ResolvedUserID     string
+	ResolvedUserSource string
+
 	// personGrant is the person-grant decision already made for these scopes
 	// by a grant that had to decide before burning a single-use credential.
 	personGrant *personGrantDecision
@@ -307,6 +467,9 @@ func actorChainClaim(actors []domain.Actor) map[string]any {
 			if actors[i].ExternalID != "" {
 				a["external_id"] = actors[i].ExternalID
 			}
+			if actors[i].ClientID != "" {
+				a["client_id"] = actors[i].ClientID
+			}
 		}
 		if nested != nil {
 			a["act"] = nested
@@ -330,9 +493,30 @@ func rfc8693Act(actors []domain.Actor, actClaim map[string]any) map[string]any {
 		return actorChainClaim(actors)
 	}
 	if carriesActorAttributes(actClaim) {
-		return actClaim
+		return withoutActorClientID(actClaim)
 	}
 	return nil
+}
+
+// withoutActorClientID returns act without its outermost `client_id`. An `act`
+// copied verbatim from an earlier token (a CIBA step-up into a requesting
+// chain) keeps its actor, but `act.client_id` records the client the actor
+// authenticated as in the grant that minted that earlier token, and nothing
+// authenticated it as a client in this one. Copying it would let a token
+// carry an actor client authentication its own grant never performed. Nested
+// levels never carry it (prior actors carry only `sub`). act itself is not
+// modified, since the caller's map may be shared.
+func withoutActorClientID(act map[string]any) map[string]any {
+	if _, ok := act["client_id"]; !ok {
+		return act
+	}
+	out := make(map[string]any, len(act))
+	for k, v := range act {
+		if k != "client_id" {
+			out[k] = v
+		}
+	}
+	return out
 }
 
 // carriesActorAttributes reports whether an `act` claim's outermost level
@@ -372,7 +556,7 @@ func (s *CredentialService) recordUnboundedScope(ctx context.Context, req IssueR
 		root = "workload"
 	case req.RequestBoundedRoot && principal.Type == domain.PrincipalUser:
 		// An enforced person-grant ceiling bounds the root (ADR 0041 D15).
-		bounded := len(req.Identity.AllowedScopes) > 0 || (req.personGrant != nil && req.personGrant.enforced)
+		bounded := req.Identity.ScopeCeilingRestricts() || (req.personGrant != nil && req.personGrant.enforced)
 		if identityPolicy != nil {
 			bounded = bounded || len(identityPolicy.AllowedScopes) > 0 || len(identityPolicy.UserGrantScopes) > 0
 		}
@@ -512,34 +696,16 @@ func (s *CredentialService) cibaApproveListed(ctx context.Context, req IssueRequ
 	return false
 }
 
-// IssueCredential issues a short-lived JWT for an identity.
-//
-// Gate: identities not in a usable status never receive a fresh credential.
-// This is the authoritative chokepoint — every issuance path in the codebase
-// (admin /credentials/issue, oauth grants, RotateCredential, attestation
-// verification) funnels through here. Per-grant checks elsewhere remain as
-// defense-in-depth and for better error messages, but this gate is the
-// guarantee that bypasses via a new or forgotten path still fail closed.
-func (s *CredentialService) IssueCredential(ctx context.Context, req IssueRequest) (*domain.AccessToken, *domain.IssuedCredential, error) {
-	if req.Identity == nil {
-		return nil, nil, fmt.Errorf("identity is required")
-	}
-	if !req.Identity.Status.IsUsable() {
-		return nil, nil, fmt.Errorf("%w (status: %s)", domain.ErrIdentityNotUsable, req.Identity.Status)
-	}
-	if req.Identity.IsExpired() {
-		// Fail-closed even when the cleanup worker hasn't yet swept the
-		// identity into status=deactivated. The check at this chokepoint
-		// is what guarantees no grant path can mint a token past the
-		// authority's expiry window, regardless of worker timing.
-		return nil, nil, fmt.Errorf("%w: identity expired at %s", domain.ErrIdentityExpired, req.Identity.ExpiresAt.Format(time.RFC3339))
-	}
-
-	ttl := req.TTL
+// issueTTL is IssueCredential's token lifetime in seconds: the request's or the
+// default, capped by the service maximum, the identity's and credential's
+// remaining lifetimes, and req.MaxTTL. requested reports whether the caller
+// named a lifetime.
+func (s *CredentialService) issueTTL(req IssueRequest) (ttl int, requested bool, err error) {
+	ttl = req.TTL
 	// A grant that names no lifetime gets the server default, which a stricter
 	// policy shortens (clampDefaultTTLToPolicy) instead of refusing. Only a
 	// lifetime the caller asked for is held to the policy as a hard limit.
-	ttlRequested := ttl > 0
+	requested = ttl > 0
 	if ttl <= 0 {
 		ttl = s.defaultTTL
 	}
@@ -555,14 +721,14 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 	//
 	// Both bounds (identity + per-credential) are min-combined with the
 	// requested TTL. Already-expired authority short-circuits to error
-	// — the IsExpired() check above caught the identity case; here we
-	// defend against per-credential expiry that the chokepoint doesn't
-	// otherwise see.
+	// — IssueCredential's IsExpired() check normally catches the identity
+	// case first; here we also defend against per-credential expiry that
+	// the chokepoint doesn't otherwise see.
 	clampNow := time.Now()
 	if req.Identity.ExpiresAt != nil {
 		remaining := int(req.Identity.ExpiresAt.Sub(clampNow).Seconds())
 		if remaining <= 0 {
-			return nil, nil, fmt.Errorf("%w: identity expired at %s", domain.ErrIdentityExpired, req.Identity.ExpiresAt.Format(time.RFC3339))
+			return 0, false, fmt.Errorf("%w: identity expired at %s", domain.ErrIdentityExpired, req.Identity.ExpiresAt.Format(time.RFC3339))
 		}
 		if ttl > remaining {
 			// Debug level: a busy agent making frequent requests near its
@@ -581,7 +747,7 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 	if req.CredentialExpiresAt != nil {
 		remaining := int(req.CredentialExpiresAt.Sub(clampNow).Seconds())
 		if remaining <= 0 {
-			return nil, nil, fmt.Errorf("%w: credential expired at %s", domain.ErrCredentialExpired, req.CredentialExpiresAt.Format(time.RFC3339))
+			return 0, false, fmt.Errorf("%w: credential expired at %s", domain.ErrCredentialExpired, req.CredentialExpiresAt.Format(time.RFC3339))
 		}
 		if ttl > remaining {
 			log.Debug().
@@ -591,6 +757,55 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 				Msg("clamping token TTL to credential remaining lifetime")
 			ttl = remaining
 		}
+	}
+	if req.MaxTTL > 0 && ttl > req.MaxTTL {
+		ttl = req.MaxTTL
+	}
+	return ttl, requested, nil
+}
+
+// IssueCredential issues a short-lived JWT for an identity.
+//
+// Gate: identities not in a usable status never receive a fresh credential.
+// This is the authoritative chokepoint — every issuance path in the codebase
+// (admin /credentials/issue, oauth grants, RotateCredential, attestation
+// verification) funnels through here. Per-grant checks elsewhere remain as
+// defense-in-depth and for better error messages, but this gate is the
+// guarantee that bypasses via a new or forgotten path still fail closed.
+func (s *CredentialService) IssueCredential(ctx context.Context, req IssueRequest) (*domain.AccessToken, *domain.IssuedCredential, error) {
+	if req.Identity == nil {
+		return nil, nil, fmt.Errorf("identity is required")
+	}
+	// The stricter scope rules' shadow count (nil when off) attributes the
+	// request to the identity and client the token is for.
+	trace := scopeTraceFrom(ctx)
+	trace.setIdentity(req.Identity)
+	trace.setClientID(req.ClientID)
+	if !req.Identity.Status.IsUsable() {
+		return nil, nil, fmt.Errorf("%w (status: %s)", domain.ErrIdentityNotUsable, req.Identity.Status)
+	}
+	if req.Identity.IsExpired() {
+		// Fail-closed even when the cleanup worker hasn't yet swept the
+		// identity into status=deactivated. The check at this chokepoint
+		// is what guarantees no grant path can mint a token past the
+		// authority's expiry window, regardless of worker timing.
+		return nil, nil, fmt.Errorf("%w: identity expired at %s", domain.ErrIdentityExpired, req.Identity.ExpiresAt.Format(time.RFC3339))
+	}
+	// Nor does an identity below one that is no longer active, nor a token
+	// delegated from one that speaks for or acts as such an identity
+	// (docs/identity-tree.md).
+	if err := s.checkAncestorsUsable(ctx, req.Identity); err != nil {
+		return nil, nil, err
+	}
+	if req.ParentJTI != "" {
+		if err := s.checkLineageUsable(ctx, req.ParentJTI); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	ttl, ttlRequested, err := s.issueTTL(req)
+	if err != nil {
+		return nil, nil, err
 	}
 	if req.GrantType == "" {
 		req.GrantType = domain.GrantTypeClientCredentials
@@ -626,6 +841,13 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 		return nil, nil, fmt.Errorf("%w: %q is issued only from a credential created by a trusted approval-channel write", ErrScopesNotAllowed, domain.ScopeCIBAApprove)
 	}
 
+	// Reserved scopes are issued only through the api_key grant's checks; an
+	// unbounded ceiling, an exchange or any other grant never yields one.
+	if r := s.reserved.in(req.Scopes); len(r) > 0 && !req.ReservedScopesAuthorized {
+		trace.refusedByReservedScopes()
+		return nil, nil, fmt.Errorf("%w: %q is issued only on the api_key grant, from a key that lists it", ErrScopesNotAllowed, r[0])
+	}
+
 	// The identity's allowed_scopes is its absolute ceiling (RFC 7591 §2 client
 	// `scope`): no token for this identity may carry a scope outside it, under
 	// any grant and whether the identity acts on its own authority or for a
@@ -633,14 +855,17 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 	// chain acting for a person) only narrow within it. The grants narrow to it
 	// first (grantScopes); this re-check is the chokepoint, and covers the
 	// grants that take their scopes from a person's grant rather than computing
-	// them. See docs/scope-ceilings.md.
-	if len(req.Identity.AllowedScopes) > 0 && len(req.Scopes) > 0 {
+	// them. See docs/scope-ceilings.md. An identity registered by another
+	// identity is restricted by its list even when the list is empty, which
+	// then admits no scope (domain.Identity.ScopeCeilingRestricts).
+	if req.Identity.ScopeCeilingRestricts() && len(req.Scopes) > 0 {
 		allowed := make(map[string]bool, len(req.Identity.AllowedScopes))
 		for _, s := range req.Identity.AllowedScopes {
 			allowed[s] = true
 		}
 		for _, requested := range req.Scopes {
 			if !allowed[requested] {
+				trace.identityCeiling(ceilingIdentityScopes, req.Identity)
 				return nil, nil, fmt.Errorf("%w: %q not in allowed_scopes", ErrScopesNotAllowed, requested)
 			}
 		}
@@ -684,7 +909,8 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 	//
 	// The identity's governing policy, kept for choices beyond enforcement
 	// (the token's typ header). Nil when no identity policy governs the grant.
-	var identityPolicy *domain.CredentialPolicy
+	// keyPolicy is the API key's own policy, when distinct from it.
+	var identityPolicy, keyPolicy *domain.CredentialPolicy
 	if s.policySvc != nil {
 		var attestationLevel string
 		if s.attestationRepo != nil && req.Identity.ID != "" {
@@ -743,6 +969,7 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 					Str("policy_id", identityPolicyID).
 					Str("policy_layer", "identity").
 					Msg("Identity policy enforcement denied issuance")
+				trace.policyRefused(err, policy, enforceReq, identityPolicyOwner(req.Identity))
 				return nil, nil, err
 			}
 			identityPolicy = policy
@@ -767,13 +994,35 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 					Str("policy_id", req.CredentialPolicyID).
 					Str("policy_layer", "credential").
 					Msg("Credential policy enforcement denied issuance")
+				trace.policyRefused(err, policy, enforceReq, ownerAPIKey)
 				return nil, nil, err
 			}
+			keyPolicy = policy
 		}
 	}
 
 	if identityPolicy == nil && req.EnforcedIdentityPolicy != nil {
 		identityPolicy = req.EnforcedIdentityPolicy
+	}
+
+	// With token.scope_rules=enforce the stricter scope rules decide the
+	// token's scopes here, after every check above and before anything is
+	// signed or stored: they judge the request exactly as shadow mode judges
+	// the token minted below, refusing it (rules B and C) or dropping the
+	// default a request that named no scope was given (rule A). A no-op in
+	// any other mode.
+	var listings [][]string
+	if trace != nil {
+		listings = scopeListings(req, principal, identityPolicy, keyPolicy)
+	}
+	if trace.enforcing() {
+		trace.chokepoint(listings)
+		trace.listableAt(req, principal, identityPolicy, keyPolicy)
+		scopes, err := trace.enforceScopes(req.Scopes)
+		if err != nil {
+			return nil, nil, err
+		}
+		req.Scopes = scopes
 	}
 
 	now := time.Now()
@@ -795,10 +1044,12 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 	// Under rfc8693 a delegated token's top level describes the principal,
 	// so the actor's own attributes move inside the outermost `act`.
 	var rfc8693ActClaim map[string]any
-	if rfc8693 {
+	if rfc8693 && req.ServiceAct == nil {
 		rfc8693ActClaim = rfc8693Act(req.Actors, req.ActClaim)
 	}
-	actorsInAct := rfc8693ActClaim != nil
+	// An internal service token's actor is in its ServiceAct, so under
+	// rfc8693 its top level describes the principal, as on any delegated token.
+	actorsInAct := rfc8693ActClaim != nil || (rfc8693 && req.ServiceAct != nil)
 
 	// Resolve mission_id (issue #81). Caller (token_exchange) propagates it
 	// from the subject_token; first-issuance grants leave it empty and we
@@ -904,15 +1155,13 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 	if req.ApplicationID != "" {
 		_ = token.Set("application_id", req.ApplicationID)
 	}
-	// RFC 9068 §2.2. Emitted alongside `application_id` rather than replacing
-	// it: the authorization_code path has been setting `application_id` to the
+	// RFC 9068 §2.2 `client_id` is set after CustomClaims, below. It is emitted
+	// alongside `application_id` rather than replacing it: the
+	// authorization_code path has been setting `application_id` to the
 	// client_id since long before this claim existed, so anything already
 	// keying on that keeps working. New consumers should read `client_id` —
 	// the registered name, and the one a resource server that has never seen
 	// our stack will look for.
-	if req.ClientID != "" {
-		_ = token.Set("client_id", req.ClientID)
-	}
 	if req.FederatedClientAuth {
 		_ = token.Set(ClientAuthClaim, ClientAuthFederatedAssertion)
 	}
@@ -927,12 +1176,47 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 	for k, v := range req.CustomClaims {
 		_ = token.Set(k, v)
 	}
+	// client_id and act identify the client and the actor a resource server
+	// attributes the call to, so they are only ever the grant's own values,
+	// never CustomClaims (every grant filters caller input against
+	// reservedClaims, but internal callers pass CustomClaims too). act is set
+	// below, from the grant, or not at all.
+	_ = token.Remove("client_id")
+	if req.ClientID != "" {
+		_ = token.Set("client_id", req.ClientID)
+	}
+	_ = token.Remove("act")
 
 	// mission_id is set after CustomClaims, not before: every grant filters
 	// caller input against reservedClaims, but internal callers also pass
 	// CustomClaims, and the lineage a token is grafted onto must come from the
 	// exchange's own resolution of the parent and nothing else.
 	_ = token.Set("mission_id", missionID)
+
+	// api_key_id: like mission_id, only ever the grant's own value, so neither
+	// CustomClaims nor a later exchange from this token can carry one.
+	_ = token.Remove("api_key_id")
+	if req.APIKeyID != "" {
+		_ = token.Set("api_key_id", req.APIKeyID)
+	}
+
+	// tenant_source and resolved_user_id/_source: like mission_id, never from
+	// CustomClaims. Every grant filters caller input against reservedClaims,
+	// but internal callers pass CustomClaims too, and a receiver trusts these
+	// claims to describe how ZeroID itself chose the tenant and the user, and
+	// what the subject was. Only the internal service grants set them, from
+	// their own resolution.
+	for k, v := range map[string]string{
+		"tenant_source":        req.TenantSource,
+		"subject_kind":         req.SubjectKind,
+		"resolved_user_id":     req.ResolvedUserID,
+		"resolved_user_source": req.ResolvedUserSource,
+	} {
+		_ = token.Remove(k)
+		if v != "" {
+			_ = token.Set(k, v)
+		}
+	}
 
 	// user_idp_iss / user_idp_sub: like mission_id, only ever the grant's own values.
 	_ = token.Remove("user_idp_iss")
@@ -987,16 +1271,21 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 		// api-key token is a workload-subject token with no actor; the creator
 		// stays identity metadata, carried in owner_user_id and returned by
 		// introspection.
-		if rfc8693ActClaim != nil {
+		if req.ServiceAct != nil {
+			_ = token.Set("act", req.ServiceAct)
+		} else if rfc8693ActClaim != nil {
 			_ = token.Set("act", rfc8693ActClaim)
 		}
+	} else if req.ServiceAct != nil {
+		// An internal service token carries the same act under either profile.
+		_ = token.Set("act", req.ServiceAct)
 	} else {
 		// Legacy "act" claim — two use cases:
 		//   1. NHI delegation: orchestrator delegates to sub-agent. act.sub = orchestrator WIMSE URI.
 		//   2. User context: NHI acts on behalf of an end user. act.sub = user ID.
 		// These are mutually exclusive per token — a delegated token already has act from the orchestrator.
 		if req.ActClaim != nil {
-			_ = token.Set("act", req.ActClaim)
+			_ = token.Set("act", withoutActorClientID(req.ActClaim))
 		} else if req.DelegatedBy != "" {
 			_ = token.Set("act", map[string]string{"sub": req.DelegatedBy})
 		} else if req.ActingUserID != "" {
@@ -1073,6 +1362,9 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 		Msg("Credential issued")
 
 	s.recordUnboundedScope(ctx, req, principal, identityPolicy)
+	if trace != nil {
+		trace.minted(req.Scopes, listings...)
+	}
 
 	tokenType := "Bearer"
 	if req.DPoPKeyThumbprint != "" {
@@ -1407,7 +1699,11 @@ func stringPtrOrNil(s string) *string {
 	return &s
 }
 
-// IntrospectToken checks the validity of a JTI against the credential store.
+// IntrospectToken checks the validity of a JTI against the credential store:
+// a token is active while it is unrevoked, unexpired, and its identity, every
+// identity a token it was delegated from was issued to, and every identity
+// above any of them in the registration tree is active and unexpired. A
+// failure to read those returns an error with active false.
 func (s *CredentialService) IntrospectToken(ctx context.Context, jti string) (*domain.IssuedCredential, bool, error) {
 	cred, err := s.repo.GetByJTI(ctx, jti)
 	if err != nil {
@@ -1417,6 +1713,19 @@ func (s *CredentialService) IntrospectToken(ctx context.Context, jti string) (*d
 		return cred, false, nil
 	}
 	if time.Now().After(cred.ExpiresAt) {
+		return cred, false, nil
+	}
+	// Nor is a token whose identity, or an identity a token it was
+	// delegated from was issued to, is stopped or sits below a stopped
+	// identity in the registration tree (docs/identity-tree.md). Suspending
+	// an identity does not revoke the tokens of the identities below it, so
+	// this is what makes them inactive.
+	reason, err := s.credentialTreeRefusal(ctx, cred)
+	if err != nil {
+		return cred, false, fmt.Errorf("check the identities the token speaks for: %w", err)
+	}
+	if reason != "" {
+		log.Debug().Str("jti", jti).Str("reason", reason).Msg("introspection: token inactive, its identity chain is stopped")
 		return cred, false, nil
 	}
 	return cred, true, nil

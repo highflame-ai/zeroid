@@ -53,7 +53,20 @@ type Config struct {
 	CIMD        CIMDConfig        `koanf:"cimd"`
 	ClientAuth  ClientAuthConfig  `koanf:"client_auth"`
 
+	// ReservedClientIDs names OAuth client ids that only the operator may
+	// register, through Server.EnsureClient. See ReservedClientIDsConfig.
+	ReservedClientIDs ReservedClientIDsConfig `koanf:"reserved_client_ids"`
+
+	// ServiceTokens enables the grants a deployment's own services use to
+	// call each other on a tenant's behalf. See ServiceTokensConfig. Off by
+	// default.
+	ServiceTokens ServiceTokensConfig `koanf:"service_tokens"`
+
 	SigningCreds SigningCredsConfig `koanf:"signing_credentials"`
+
+	// IdentityTree bounds the trees identities build by registering other
+	// identities. See IdentityTreeConfig and docs/identity-tree.md.
+	IdentityTree IdentityTreeConfig `koanf:"identity_tree"`
 
 	// WIMSEDomain is the domain prefix for SPIFFE/WIMSE URIs (e.g. "zeroid.dev").
 	WIMSEDomain string `koanf:"wimse_domain"`
@@ -79,6 +92,28 @@ type Config struct {
 	Federation FederationConfig `koanf:"federation"`
 }
 
+// IdentityTreeConfig bounds registration trees: the identities an identity
+// registers while acting as itself, theirs, and so on. A registration that
+// would exceed a limit is refused with 409. Zero takes the default.
+type IdentityTreeConfig struct {
+	// MaxDepth is the most identities that may sit above any identity (an
+	// identity registered by an admin is at depth 0). Default 8, at most 64.
+	MaxDepth int `koanf:"max_depth"`
+	// MaxChildren is the most children, not deactivated, one identity may
+	// have. Default 1000.
+	MaxChildren int `koanf:"max_children"`
+}
+
+func (c IdentityTreeConfig) validate() error {
+	if c.MaxDepth < 0 || c.MaxDepth > postgres.MaxTreeDepth {
+		return fmt.Errorf("identity_tree.max_depth must be between 1 and %d (0 for the default), got %d", postgres.MaxTreeDepth, c.MaxDepth)
+	}
+	if c.MaxChildren < 0 {
+		return fmt.Errorf("identity_tree.max_children must be positive (0 for the default), got %d", c.MaxChildren)
+	}
+	return nil
+}
+
 // FederationConfig governs per-account trusted issuers.
 type FederationConfig struct {
 	// IssuerStore is "config" (default: the static external_issuers list,
@@ -97,6 +132,24 @@ type FederationConfig struct {
 	// every row on it must pin that claim. Empty means the built-in list
 	// (domain.DefaultSharedIssuers).
 	SharedIssuers []domain.SharedIssuer `koanf:"shared_issuers"`
+
+	// FirstContact bounds first-contact registration, which an issuer row
+	// switches on with first_contact (docs/external-issuers.md, "First
+	// contact"). Database rows only.
+	FirstContact FirstContactConfig `koanf:"first_contact"`
+}
+
+// FirstContactConfig bounds first contact. Past either bound a credential
+// that would register or adopt an agent is refused as without first contact
+// instead, and the reason is logged.
+type FirstContactConfig struct {
+	// RatePerMinute caps the agents first contact registers or adopts under
+	// one issuer row in any minute. 0 means the default, 10.
+	RatePerMinute int `koanf:"rate_per_minute"`
+	// MaxDiscoveredPerAccount caps an account's first-contact identities that
+	// are still discovered (unadopted), so a discover row cannot fill an
+	// account's adoption queue without end. 0 means the default, 500.
+	MaxDiscoveredPerAccount int `koanf:"max_discovered_per_account"`
 }
 
 // ClientAuthConfig governs OAuth CLIENT authentication — specifically RFC 7523
@@ -140,6 +193,133 @@ type ClientAuthConfig struct {
 	// memory. 0 (default) ⇒ 256. Least-recently-used entries are evicted and
 	// closed.
 	JWKSCacheSize int `koanf:"jwks_cache_size"`
+}
+
+// ReservedClientIDsConfig reserves OAuth client ids for the operator.
+//
+// A client_id is a globally unique name chosen by whoever registers it first,
+// and a resource server that attributes a call to a client reads that name.
+// A deployment whose own services authenticate as OAuth clients, and whose
+// resource servers recognise those services by client_id, must stop anyone
+// else from taking those names first. A reserved id can be registered only
+// through Server.EnsureClient (the operator's seeding path); the admin
+// /oauth/clients route, dynamic registration and trusted-issuer bindings
+// refuse it, whoever the caller.
+//
+// On a token exchange, where client_id comes from the actor identity's
+// external_id rather than from an authenticated client, a reserved id is
+// written only when the reserved client is linked to that very identity.
+// client_id is still only a name: a resource server identifying one of the
+// deployment's services pairs it with something the deployer controls, such
+// as the account the token was issued in.
+//
+// Matching ignores case, surrounding space, invisible format characters and
+// Unicode compatibility forms (NFKC), so "Billing" or a fullwidth "billing" is
+// refused when "billing" is reserved. Letters of another script that only look
+// alike (Cyrillic for Latin) are not: a resource server compares client_id
+// byte for byte, so such an id never reads as the reserved one. Empty (the
+// default) reserves nothing. Reserving an id does not remove a client already
+// registered under it. A seed linked to an identity refuses such a row with
+// ErrClientNotOwned; an unlinked seed adopts an unlinked, non-dynamic row
+// alike in whether it authenticates, and logs that it did. Seed the deployment's own services
+// with OAuthClientConfig.IdentityID.
+type ReservedClientIDsConfig struct {
+	// Names are reserved client ids, matched whole.
+	Names []string `koanf:"names"`
+	// Prefixes reserve every client id that starts with one of them.
+	Prefixes []string `koanf:"prefixes"`
+}
+
+// ServiceTokensConfig configures internal service tokens: the tokens a
+// deployment's own services present to each other, bound to one receiver by
+// an RFC 8707 resource and living at most five minutes.
+//
+// A service is a service identity (Server.EnsureServiceIdentity) in the
+// service tenant named here, with a client linked to it (EnsureClient with
+// OAuthClientConfig.IdentityID) whose client id is reserved
+// (ReservedClientIDsConfig) and which authenticates with private_key_jwt.
+// Only such a client may use the grants below; ZeroID checks every condition
+// on each request.
+//
+// With AccountID and ProjectID set:
+//
+//   - client_credentials into the service tenant needs such a client, and
+//     its token lives at most five minutes.
+//   - The on-behalf exchange is enabled: an RFC 8693 token exchange with no
+//     actor_token, an access_token subject_token and a client authentication.
+//     It returns a token for the subject's tenant with the calling service as
+//     the outermost actor (act.sub and act.client_id). The client must list
+//     urn:ietf:params:oauth:grant-type:token-exchange in its grant_types.
+//
+// Empty AccountID (the default) disables all of it, and every list below.
+type ServiceTokensConfig struct {
+	// AccountID and ProjectID name the service tenant: the tenant that holds
+	// the deployment's service identities and nothing else. No tenant may be
+	// given access to it.
+	AccountID string `koanf:"account_id"`
+	ProjectID string `koanf:"project_id"`
+	// AssertedTenantClients are the client ids allowed the asserted-tenant
+	// grant (urn:highflame:params:oauth:grant-type:asserted-tenant), in which
+	// the service names the tenant itself. For background work with no caller
+	// to act for. Its tokens carry tenant_source=asserted, which a receiver
+	// refuses wherever the tenant must be proven. The client must also list
+	// the grant in its grant_types. Settable only here, never through the
+	// client registration routes. Empty (the default) disables the grant.
+	AssertedTenantClients []string `koanf:"asserted_tenant_clients"`
+	// SessionBrokerClients are the client ids that start a person's session:
+	// they may call the external-principal exchange by authenticating as
+	// themselves, with no trusted-service validator, and the token then
+	// carries client_id and trusted_by naming the client. Only such a token
+	// counts as a person's own session on the on-behalf exchange; an
+	// external-principal token issued any other way is refused as its
+	// subject. Empty (the default): none.
+	SessionBrokerClients []string `koanf:"session_broker_clients"`
+	// ServedResources maps a client id to the RFC 8707 resources its service
+	// serves. A subject_token bound to a resource may be exchanged on behalf
+	// only by a client that serves every resource the subject is bound to.
+	// An entry ending in "/" matches every resource under it; any other entry
+	// matches exactly. A resource-bound subject is refused when no entry
+	// covers it, which is the default.
+	ServedResources map[string][]string `koanf:"served_resources"`
+}
+
+// validate refuses a service_tokens block that would not mean what it says:
+// half a tenant, a list with no tenant to give it effect, or an empty entry.
+func (c ServiceTokensConfig) validate() error {
+	if c.AccountID != strings.TrimSpace(c.AccountID) || c.ProjectID != strings.TrimSpace(c.ProjectID) {
+		return fmt.Errorf("service_tokens: account_id and project_id must not have surrounding space")
+	}
+	if (c.AccountID == "") != (c.ProjectID == "") {
+		return fmt.Errorf("service_tokens: account_id and project_id must be set together")
+	}
+	if c.AccountID == "" {
+		if len(c.AssertedTenantClients) > 0 || len(c.SessionBrokerClients) > 0 || len(c.ServedResources) > 0 {
+			return fmt.Errorf("service_tokens: asserted_tenant_clients, session_broker_clients and served_resources need account_id and project_id")
+		}
+		return nil
+	}
+	for name, list := range map[string][]string{
+		"asserted_tenant_clients": c.AssertedTenantClients,
+		"session_broker_clients":  c.SessionBrokerClients,
+	} {
+		for _, id := range list {
+			if strings.TrimSpace(id) == "" || id != strings.TrimSpace(id) {
+				return fmt.Errorf("service_tokens.%s: %q is not a client id", name, id)
+			}
+		}
+	}
+	for clientID, resources := range c.ServedResources {
+		if strings.TrimSpace(clientID) == "" || clientID != strings.TrimSpace(clientID) {
+			return fmt.Errorf("service_tokens.served_resources: %q is not a client id", clientID)
+		}
+		for _, r := range resources {
+			u, err := url.Parse(r)
+			if err != nil || u.Scheme == "" || u.Fragment != "" || r != strings.TrimSpace(r) {
+				return fmt.Errorf("service_tokens.served_resources[%s]: %q is not an absolute URI without a fragment", clientID, r)
+			}
+		}
+	}
+	return nil
 }
 
 // BackchannelConfig governs CIBA (OpenID CIBA Core 1.0) behavior. All fields
@@ -189,6 +369,20 @@ type BackchannelConfig struct {
 	// Default "720h" (30 days); values below the 10-minute post-approval
 	// redemption grace act as that floor.
 	ResolvedRetention string `koanf:"resolved_retention"`
+
+	// AllowUnauthenticatedPublicClients lets a PUBLIC client start a CIBA
+	// request on /oauth2/bc-authorize without authenticating, as releases
+	// before this setting allowed. Default false: a public client's request
+	// is accepted only when the deployer's TrustedServiceValidator accepts
+	// the caller (Server.SetTrustedServiceValidator), and is otherwise
+	// refused with invalid_client. Confidential clients authenticate with
+	// their secret either way.
+	//
+	// A migration aid for deployments whose public CIBA clients are called
+	// directly rather than through a service the validator recognises; turn
+	// it off once those callers authenticate. The client's registered scopes
+	// bound every request whatever this is set to.
+	AllowUnauthenticatedPublicClients bool `koanf:"allow_unauthenticated_public_clients"`
 }
 
 // resolvedRetention parses ResolvedRetention; empty means the default.
@@ -534,6 +728,18 @@ type TokenConfig struct {
 	// the broker. 0 ⇒ the built-in default (12h).
 	ExternalPrincipalRefreshTokenTTL int `koanf:"external_principal_refresh_token_ttl"`
 
+	// AllowUnverifiedExternalPrincipalSubject restores the external-principal
+	// exchange's old handling of a subject_token: accepted without being
+	// verified. By default (false) a presented subject_token must be an active
+	// token this server issued, for the tenant (account_id, project_id) and
+	// the person (user_id) the request names; otherwise the exchange fails
+	// with invalid_grant. A request with no subject_token is unaffected.
+	//
+	// Set it only for a deployment whose trusted services present tokens from
+	// another issuer on that exchange, and only until they move to the
+	// ID-token exchange (subject_token_type id_token) or stop sending one.
+	AllowUnverifiedExternalPrincipalSubject bool `koanf:"allow_unverified_external_principal_subject"`
+
 	// RefreshReuseGraceSeconds is how long after a refresh token is rotated
 	// out a second presentation of it is refused as a concurrent retry rather
 	// than treated as reuse. Within the window the rotated-out token is
@@ -592,6 +798,33 @@ type TokenConfig struct {
 	// isolation should authenticate these endpoints at its own edge
 	// (Server.Use) rather than serving them unauthenticated from ZeroID.
 	AllowUnauthenticatedTokenInspection bool `koanf:"allow_unauthenticated_token_inspection"`
+
+	// ScopeRules is what the stricter scope issuance rules do (see
+	// docs/scope-ceilings.md, "Stricter scope rules"):
+	//
+	//   off     (default) no rule is evaluated, and nothing is logged or
+	//           counted.
+	//   shadow  every grant is evaluated against the stricter rules, and each
+	//           request whose outcome they would change is logged as
+	//           scope_rule_would_change and counted in
+	//           zeroid_scope_rule_would_change_total. Nothing is enforced:
+	//           tokens and responses are exactly as with off.
+	//   enforce the same evaluation decides the outcome. A request that names
+	//           no scope is issued only an API key's own scopes or an
+	//           audience profile's, and otherwise none; a scope no
+	//           deployer-controlled ceiling lists, or a request that would be
+	//           narrowed, is refused whole; a delegation that names no scope
+	//           is issued none; and every scope refusal at the token endpoint
+	//           answers invalid_scope. Any other request refused with off
+	//           stays refused. Each request changed is logged and counted as
+	//           in shadow, with mode=enforce.
+	//
+	// Roll out off, then shadow, then enforce once shadow records nothing
+	// that should keep working.
+	// Empty means off. Any other value is refused at startup. Can also be
+	// changed at runtime with Server.SetScopeRulesMode. Env var:
+	// ZEROID_SCOPE_RULES.
+	ScopeRules string `koanf:"scope_rules"`
 }
 
 // TelemetryConfig holds OpenTelemetry settings.
@@ -659,6 +892,23 @@ func (c *Config) Validate() error {
 	if c.Database.URL == "" {
 		return fmt.Errorf("database URL is required: provide ZEROID_DATABASE_URL or individual DB_ vars")
 	}
+	for _, n := range c.ReservedClientIDs.Names {
+		if service.ReservedClientIDKey(n) == "" || strings.Contains(n, "#") {
+			return fmt.Errorf("reserved_client_ids.names: %q is not a client id (empty, or contains '#')", n)
+		}
+	}
+	for _, p := range c.ReservedClientIDs.Prefixes {
+		if service.ReservedClientIDKey(p) == "" {
+			return fmt.Errorf("reserved_client_ids.prefixes: an empty prefix would reserve every client id")
+		}
+	}
+	if err := c.IdentityTree.validate(); err != nil {
+		return err
+	}
+	if err := c.ServiceTokens.validate(); err != nil {
+		return err
+	}
+
 	if c.Keys.PrivateKeyPath == "" {
 		return fmt.Errorf("keys.private_key_path is required")
 	}
@@ -712,6 +962,10 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	if _, err := service.ParseScopeRulesMode(c.Token.ScopeRules); err != nil {
+		return fmt.Errorf("token.scope_rules: %w", err)
+	}
+
 	if !service.ValidEnforceHints(c.Backchannel.EnforceHints) {
 		return fmt.Errorf("backchannel.enforce_hints must be one of off, shadow, on (got %q)", c.Backchannel.EnforceHints)
 	}
@@ -753,6 +1007,9 @@ func (c *Config) Validate() error {
 
 	if err := domain.ValidateSharedIssuers(c.Federation.SharedIssuers, c.Federation.AllowPrivateEndpoints); err != nil {
 		return fmt.Errorf("federation.%w", err)
+	}
+	if c.Federation.FirstContact.RatePerMinute < 0 || c.Federation.FirstContact.MaxDiscoveredPerAccount < 0 {
+		return fmt.Errorf("federation.first_contact.rate_per_minute and max_discovered_per_account must not be negative (0 = default)")
 	}
 	switch c.Federation.IssuerStore {
 	case "", "config":
@@ -1086,6 +1343,9 @@ func loadDefaults(k *koanf.Koanf) error {
 		"token.allow_unauthenticated_token_inspection": true,
 		// Refresh-token reuse grace (seconds) after a rotation; 0 = strict.
 		"token.refresh_reuse_grace_seconds": domain.DefaultRefreshTokenReuseGraceSeconds,
+		// The stricter scope rules evaluate nothing until a deployment opts
+		// into counting what they would change.
+		"token.scope_rules": string(service.ScopeRulesModeOff),
 
 		// Telemetry
 		"telemetry.enabled":       false,
@@ -1120,6 +1380,8 @@ func loadDefaults(k *koanf.Koanf) error {
 		"backchannel.require_approver_identity": false,
 		"backchannel.enforce_hints":             "off",
 		"backchannel.resolved_retention":        "720h",
+		// Public CIBA clients must come through a trusted service.
+		"backchannel.allow_unauthenticated_public_clients": false,
 
 		"cimd.enabled":                          true,
 		"cimd.allow_private_metadata_endpoints": false,
@@ -1128,6 +1390,9 @@ func loadDefaults(k *koanf.Koanf) error {
 		// into account rows.
 		"federation.issuer_store":            "config",
 		"federation.allow_private_endpoints": false,
+		// First-contact bounds, per issuer row and per account.
+		"federation.first_contact.rate_per_minute":            10,
+		"federation.first_contact.max_discovered_per_account": 500,
 
 		// Workload-attested signing credentials. Operational signing
 		// window is short (1h, keys are ephemeral + rotated); the public
@@ -1204,6 +1469,12 @@ var envMapping = map[string]string{
 	// Seconds after a rotation in which re-presenting the rotated-out refresh
 	// token is a benign retry, not reuse. 0 = strict RFC 9700; max 300.
 	"ZEROID_REFRESH_REUSE_GRACE_SECONDS": "token.refresh_reuse_grace_seconds",
+	// The stricter scope rules: off (default), shadow (count what they would
+	// change, enforce nothing) or enforce.
+	"ZEROID_SCOPE_RULES": "token.scope_rules",
+	// Accept an external-principal subject_token without verifying it, as
+	// before subject verification. Default false.
+	"ZEROID_ALLOW_UNVERIFIED_EXTERNAL_PRINCIPAL_SUBJECT": "token.allow_unverified_external_principal_subject",
 
 	// WIMSE
 	"ZEROID_WIMSE_DOMAIN": "wimse_domain",
@@ -1214,10 +1485,11 @@ var envMapping = map[string]string{
 
 	// Backchannel (CIBA) — SSRF guard relaxation for single-tenant
 	// test/dev deployments only. Production MUST leave this false.
-	"ZEROID_BACKCHANNEL_ALLOW_PRIVATE_ENDPOINTS":   "backchannel.allow_private_notification_endpoints",
-	"ZEROID_BACKCHANNEL_REQUIRE_APPROVER_IDENTITY": "backchannel.require_approver_identity",
-	"ZEROID_BACKCHANNEL_ENFORCE_HINTS":             "backchannel.enforce_hints",
-	"ZEROID_BACKCHANNEL_RESOLVED_RETENTION":        "backchannel.resolved_retention",
+	"ZEROID_BACKCHANNEL_ALLOW_PRIVATE_ENDPOINTS":              "backchannel.allow_private_notification_endpoints",
+	"ZEROID_BACKCHANNEL_REQUIRE_APPROVER_IDENTITY":            "backchannel.require_approver_identity",
+	"ZEROID_BACKCHANNEL_ENFORCE_HINTS":                        "backchannel.enforce_hints",
+	"ZEROID_BACKCHANNEL_RESOLVED_RETENTION":                   "backchannel.resolved_retention",
+	"ZEROID_BACKCHANNEL_ALLOW_UNAUTHENTICATED_PUBLIC_CLIENTS": "backchannel.allow_unauthenticated_public_clients",
 
 	// CIMD (Client ID Metadata Documents). Enabled by default; disable with
 	// ZEROID_CIMD_ENABLED=false. The private-endpoint relaxation is for
@@ -1235,6 +1507,9 @@ var envMapping = map[string]string{
 	// rows). The private-endpoint relaxation is for local development only.
 	"ZEROID_FEDERATION_ISSUER_STORE":            "federation.issuer_store",
 	"ZEROID_FEDERATION_ALLOW_PRIVATE_ENDPOINTS": "federation.allow_private_endpoints",
+	// First-contact bounds.
+	"ZEROID_FEDERATION_FIRST_CONTACT_RATE_PER_MINUTE":            "federation.first_contact.rate_per_minute",
+	"ZEROID_FEDERATION_FIRST_CONTACT_MAX_DISCOVERED_PER_ACCOUNT": "federation.first_contact.max_discovered_per_account",
 
 	"ZEROID_CIMD_ENABLED":                 "cimd.enabled",
 	"ZEROID_CIMD_ALLOW_PRIVATE_ENDPOINTS": "cimd.allow_private_metadata_endpoints",
@@ -1271,7 +1546,8 @@ func loadEnvVars(k *koanf.Koanf) error {
 			strings.HasSuffix(configPath, ".allow_private_jwks_endpoints") ||
 			strings.HasSuffix(configPath, ".bcrypt_client_secrets") ||
 			strings.HasSuffix(configPath, ".allow_private_endpoints") ||
-			strings.HasSuffix(configPath, ".allow_unauthenticated_token_inspection"):
+			strings.HasSuffix(configPath, ".allow_unauthenticated_token_inspection") ||
+			strings.HasSuffix(configPath, ".allow_unverified_external_principal_subject"):
 			boolVal, err := strconv.ParseBool(value)
 			if err != nil {
 				return fmt.Errorf("%s=%q: not a valid bool (use true/false)", envVar, value)

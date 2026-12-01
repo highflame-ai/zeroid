@@ -21,13 +21,42 @@ var ErrPolicyNotFound = errors.New("credential policy not found")
 // ErrPolicyViolation is returned when a credential issuance request violates the policy.
 var ErrPolicyViolation = errors.New("credential policy violation")
 
+// policyScopeViolation marks a policy refusal on its scope axis, so a scope
+// refusal can be told from a refusal on the policy's other axes (TTL, grant
+// type, trust level) without reading its text. Its text and errors.Is are the
+// wrapped error's, so the refusal reads exactly as it did without the mark.
+type policyScopeViolation struct{ err error }
+
+func (e policyScopeViolation) Error() string { return e.err.Error() }
+func (e policyScopeViolation) Unwrap() error { return e.err }
+
+// isPolicyScopeViolation reports whether err is a policy refusal on its scope
+// axis.
+func isPolicyScopeViolation(err error) bool {
+	var v policyScopeViolation
+	return errors.As(err, &v)
+}
+
 // ErrPolicyNameConflict is returned when a policy with the same name already exists in the tenant.
 var ErrPolicyNameConflict = errors.New("credential policy with this name already exists")
 
 // ErrPolicyInUse is returned by DeletePolicy when the policy is still
-// referenced by one or more service keys. Maps to 409 Conflict at the HTTP
+// referenced by one or more service keys, by the first-contact mapping of an
+// issuer row, or by one or more identities. Maps to 409 Conflict at the HTTP
 // boundary — the delete is refused, the policy is left intact.
 var ErrPolicyInUse = errors.New("credential policy is still in use")
+
+// ErrPolicyInUseByIdentity is returned by DeletePolicy, wrapped with
+// ErrPolicyInUse, when the reference is an identity's credential_policy_id.
+// Deleting the policy would move those identities onto the tenant default
+// policy, so it is refused until they are assigned another one.
+var ErrPolicyInUseByIdentity = errors.New("credential policy is the identity policy of an identity")
+
+// ErrPolicyInUseByFirstContact is returned by DeletePolicy, wrapped with
+// ErrPolicyInUse, when the reference is an adopt issuer row's
+// first_contact_credential_policy_id in the policy's tenant: the policy the
+// row assigns to every agent it adopts (docs/external-issuers.md).
+var ErrPolicyInUseByFirstContact = errors.New("credential policy is the first-contact credential policy of a trusted issuer")
 
 // ErrInvalidPolicyField marks caller-fixable input errors emitted by
 // UpdatePolicy when the tri-state expires_at PATCH string fails to parse
@@ -380,19 +409,32 @@ func (s *CredentialPolicyService) UpdatePolicy(ctx context.Context, id, accountI
 	return policy, nil
 }
 
-// DeletePolicy deletes a credential policy if no service keys reference it.
+// DeletePolicy deletes a credential policy if nothing references it: no
+// service key, no adopt issuer row's first-contact mapping, and no identity.
 // It translates the store-layer sentinels into the service-layer sentinels the
 // handler maps to HTTP status codes:
-//   - ErrPolicyInUse     → still referenced by at least one service key (409)
+//   - ErrPolicyInUse     → still referenced by at least one service key, or
+//     (also wrapping ErrPolicyInUseByFirstContact) by the first-contact
+//     mapping of an issuer row, or (also wrapping ErrPolicyInUseByIdentity)
+//     by at least one identity (409)
 //   - ErrPolicyNotFound  → no policy with this id in the tenant (404)
 func (s *CredentialPolicyService) DeletePolicy(ctx context.Context, id, accountID, projectID string) error {
 	defer memoForget(ctx)
 	err := s.repo.Audited(ctx, middleware.GetCallerName(ctx), func(ctx context.Context) error {
 		return s.repo.Delete(ctx, id, accountID, projectID)
 	})
+	return policyDeleteError(err)
+}
+
+// policyDeleteError maps the store's delete result onto the service sentinels.
+func policyDeleteError(err error) error {
 	switch {
 	case err == nil:
 		return nil
+	case errors.Is(err, postgres.ErrCredentialPolicyFirstContactReference):
+		return fmt.Errorf("%w: %w: %w", ErrPolicyInUse, ErrPolicyInUseByFirstContact, err)
+	case errors.Is(err, postgres.ErrCredentialPolicyIdentityReference):
+		return fmt.Errorf("%w: %w: %w", ErrPolicyInUse, ErrPolicyInUseByIdentity, err)
 	case errors.Is(err, postgres.ErrCredentialPolicyInUse):
 		return fmt.Errorf("%w: %w", ErrPolicyInUse, err)
 	case errors.Is(err, postgres.ErrCredentialPolicyNotFound):
@@ -448,7 +490,7 @@ func (s *CredentialPolicyService) EnforcePolicy(ctx context.Context, policy *dom
 		}
 		for _, requested := range req.Scopes {
 			if !policyScopes[requested] {
-				return fmt.Errorf("%w: scope %q is not permitted by the policy's %s", ErrPolicyViolation, requested, field)
+				return policyScopeViolation{fmt.Errorf("%w: scope %q is not permitted by the policy's %s", ErrPolicyViolation, requested, field)}
 			}
 		}
 	}
