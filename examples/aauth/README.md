@@ -90,11 +90,14 @@ resource can trust it. ZeroID connects the two.
                                                   │  Provider)   │
                                                   └──────┬───────┘
                                                          │
+                  4. every request goes out signed with the agent token
              ┌───────────────────────────────────────────┴───────────────┐
              ▼                                                           ▼
-  4. AAuth resource                                  5. OAuth-only MCP server
-     verifies the agent token against                   gets a DPoP-bound OAuth token
-     ZeroID's published keys                            from ZeroID's bridge
+  AAuth resource                                     OAuth-only MCP server
+  checks the agent token against                     5. answers 401, pointing to its metadata
+  ZeroID's published keys: 200                       6. the agent swaps its agent token at
+                                                        ZeroID for an OAuth token for this
+                                                        server, bound to its key, and retries: 200
 ```
 
 1. The platform hands the agent a short-lived identity token: a Kubernetes
@@ -103,11 +106,29 @@ resource can trust it. ZeroID connects the two.
    signed with the key.
 3. ZeroID checks the token against the issuer and binding an administrator set
    up, then returns an AAuth agent token tied to the agent's key.
-4. The agent calls an AAuth resource, signing each request with its key. The
-   resource checks the agent token against ZeroID's public keys.
-5. For a resource that only understands OAuth, the agent swaps its agent token
-   for an OAuth access token scoped to that one resource, and proves it holds
-   the key on every call.
+4. The agent signs every request with its key and sends its agent token. An
+   AAuth resource checks the token against ZeroID's public keys and answers.
+5. A resource that only understands OAuth answers `401` with a challenge that
+   points to its metadata (RFC 9728, which MCP servers publish). The metadata
+   names the authorization server it trusts: ZeroID.
+6. The agent swaps its agent token at ZeroID for an OAuth access token scoped
+   to that one resource, then sends the request again, proving it holds the key.
+   Later calls to that resource reuse the token until it's about to expire.
+
+### Why two steps
+
+The agent token says **who the agent is**. The OAuth token says **what it may
+do at one resource**.
+
+| | Agent token | OAuth token from the bridge |
+| --- | --- | --- |
+| Accepted by | Any AAuth resource. It checks ZeroID's public keys and needs no call to ZeroID. | Any OAuth or MCP server that trusts ZeroID |
+| Good for | Any resource, with no setup on the resource's side for this agent | One resource, with only the scopes the agent's policy allows |
+| Needed | Always | Only for resources that don't speak AAuth yet |
+
+The agent doesn't decide which one a resource gets: the resource's answer
+does. In the demo, `demo.AutoTransport` handles this, so the agent code only
+makes ordinary HTTP calls.
 
 ## Try it in three minutes
 
