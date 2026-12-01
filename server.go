@@ -205,7 +205,7 @@ type ServerOption func(*serverOptions)
 type serverOptions struct {
 	externalIssuerJWKSOpts   []jwks.Option
 	externalIssuerHTTPClient *http.Client
-	aauthPersonServerClient  *http.Client
+	aauthRevocationClient    *http.Client
 	cimdHTTPClient           *http.Client
 }
 
@@ -230,14 +230,15 @@ func WithExternalIssuerHTTPClient(c *http.Client) ServerOption {
 	}
 }
 
-// WithAAuthPersonServerHTTPClient replaces the HTTP client the AAuth Agent
-// Provider uses for person servers (metadata discovery and revocations), whose
+// WithAAuthRevocationHTTPClient replaces the HTTP client the AAuth Agent
+// Provider uses to revoke agent tokens at person servers (reading each one's
+// metadata for its revocation_endpoint, then posting the revocation), whose
 // URLs come from credential policies and the person servers' own metadata.
 // For tests against httptest.NewTLSServer. SUPPLYING ONE REPLACES THE SSRF
 // GUARD; federation.allow_private_endpoints is the supported relaxation.
-func WithAAuthPersonServerHTTPClient(c *http.Client) ServerOption {
+func WithAAuthRevocationHTTPClient(c *http.Client) ServerOption {
 	return func(o *serverOptions) {
-		o.aauthPersonServerClient = c
+		o.aauthRevocationClient = c
 	}
 }
 
@@ -724,7 +725,7 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 		}, aauth.Deps{OAuth: oauthSvc, Credentials: credentialSvc, Identities: identitySvc, DB: db,
 			// Person servers are tenant-configured URLs: SSRF-guarded unless
 			// the embedder supplies its own client for them.
-			PersonServerClient: personServerClient(options.aauthPersonServerClient, cfg.Federation.AllowPrivateEndpoints)})
+			RevocationClient: revocationClient(options.aauthRevocationClient, cfg.Federation.AllowPrivateEndpoints)})
 		if err != nil {
 			return nil, err
 		}
@@ -1888,9 +1889,10 @@ func (s *Server) RunAAuthPersonServerRevocationsOnce(ctx context.Context) (int, 
 	return s.aauthProvider.SendPersonServerRevocations(ctx)
 }
 
-// personServerClient is the HTTP client for AAuth person servers: the one
-// WithAAuthPersonServerHTTPClient supplied, else an SSRF-guarded one.
-func personServerClient(embedder *http.Client, allowPrivate bool) *http.Client {
+// revocationClient is the HTTP client that revokes agent tokens at person
+// servers: the one WithAAuthRevocationHTTPClient supplied, else an
+// SSRF-guarded one.
+func revocationClient(embedder *http.Client, allowPrivate bool) *http.Client {
 	if embedder != nil {
 		return embedder
 	}

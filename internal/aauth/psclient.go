@@ -65,7 +65,7 @@ func (p *Provider) revokeAtPersonServer(ctx context.Context, endpoint string, r 
 	if err := p.key.signAsServer(req, body, p.cfg.Issuer, p.now()); err != nil {
 		return "", &errPSRetry{err: err}
 	}
-	res, err := p.psClient.Do(req)
+	res, err := p.revocationClient.Do(req)
 	if err != nil {
 		return classifyTransport(fmt.Errorf("revocation request: %w", err))
 	}
@@ -96,7 +96,7 @@ func (p *Provider) revokeAtPersonServer(ctx context.Context, endpoint string, r 
 		if err := p.key.signAsServer(poll, nil, p.cfg.Issuer, p.now()); err != nil {
 			return "", &errPSRetry{err: err}
 		}
-		if res, err = p.psClient.Do(poll); err != nil {
+		if res, err = p.revocationClient.Do(poll); err != nil {
 			return classifyTransport(fmt.Errorf("polling the revocation: %w", err))
 		}
 	}
@@ -132,7 +132,7 @@ func (p *Provider) psRevocationEndpoint(ctx context.Context, ps string) (string,
 	if err != nil {
 		return "", err
 	}
-	res, err := p.psClient.Do(req)
+	res, err := p.revocationClient.Do(req)
 	if err != nil {
 		return "", &errPSRetry{err: fmt.Errorf("person server metadata: %w", err)}
 	}

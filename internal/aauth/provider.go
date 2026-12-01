@@ -119,24 +119,26 @@ type Deps struct {
 	Credentials *service.CredentialService
 	Identities  *service.IdentityService
 	DB          *bun.DB
-	// PersonServerClient makes the requests to person servers (metadata,
-	// revocations). Required; the caller passes an SSRF-guarded client.
-	PersonServerClient *http.Client
+	// RevocationClient revokes agent tokens at person servers: it reads each
+	// person server's metadata for its revocation_endpoint and posts the
+	// revocation. It sends nothing else. Required; the caller passes an
+	// SSRF-guarded client.
+	RevocationClient *http.Client
 }
 
 // Provider is ZeroID's AAuth Agent Provider.
 type Provider struct {
-	cfg         Config
-	authority   string // the issuer's host: the domain of every agent identifier
-	key         *signingKey
-	oauth       *service.OAuthService
-	creds       *service.CredentialService
-	identities  *service.IdentityService
-	redemptions *redemptions
-	db          *bun.DB
-	psClient    *http.Client
-	limits      *limiter
-	now         func() time.Time
+	cfg              Config
+	authority        string // the issuer's host: the domain of every agent identifier
+	key              *signingKey
+	oauth            *service.OAuthService
+	creds            *service.CredentialService
+	identities       *service.IdentityService
+	redemptions      *redemptions
+	db               *bun.DB
+	revocationClient *http.Client
+	limits           *limiter
+	now              func() time.Time
 }
 
 // New builds the Agent Provider. It refuses to start without a usable key or
@@ -169,7 +171,7 @@ func New(cfg Config, deps Deps) (*Provider, error) {
 			return nil, fmt.Errorf("aauth: %w", err)
 		}
 	}
-	if deps.OAuth == nil || deps.Credentials == nil || deps.Identities == nil || deps.DB == nil || deps.PersonServerClient == nil {
+	if deps.OAuth == nil || deps.Credentials == nil || deps.Identities == nil || deps.DB == nil || deps.RevocationClient == nil {
 		return nil, errors.New("aauth: missing dependencies")
 	}
 	if cfg.AgentTokenTTL <= 0 {
@@ -182,16 +184,16 @@ func New(cfg Config, deps Deps) (*Provider, error) {
 		cfg.MaxLiveSubagents = DefaultMaxLiveSubagents
 	}
 	p := &Provider{
-		cfg:         cfg,
-		authority:   host,
-		key:         key,
-		oauth:       deps.OAuth,
-		creds:       deps.Credentials,
-		identities:  deps.Identities,
-		redemptions: &redemptions{db: deps.DB},
-		db:          deps.DB,
-		psClient:    deps.PersonServerClient,
-		now:         time.Now,
+		cfg:              cfg,
+		authority:        host,
+		key:              key,
+		oauth:            deps.OAuth,
+		creds:            deps.Credentials,
+		identities:       deps.Identities,
+		redemptions:      &redemptions{db: deps.DB},
+		db:               deps.DB,
+		revocationClient: deps.RevocationClient,
+		now:              time.Now,
 	}
 	p.limits = newLimiter(cfg.RequestsPerMinute, func() time.Time { return p.now() })
 	p.registerBridge(deps.OAuth)

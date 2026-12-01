@@ -163,7 +163,7 @@ func newAAuthServer(t *testing.T, mutate func(*zeroid.Config)) (*zeroid.Server, 
 	srv, err := zeroid.NewServer(cfg,
 		zeroid.WithExternalIssuerHTTPClient(insecure),
 		zeroid.WithExternalIssuerJWKSOption(authjwt.WithHTTPClient(insecure)),
-		zeroid.WithAAuthPersonServerHTTPClient(insecure))
+		zeroid.WithAAuthRevocationHTTPClient(insecure))
 	require.NoError(t, err)
 	httpSrv := httptest.NewServer(srv.Router())
 	t.Cleanup(httpSrv.Close)
