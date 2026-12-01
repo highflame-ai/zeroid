@@ -141,7 +141,7 @@ func newAAuthServer(t *testing.T, mutate func(*zeroid.Config)) (*zeroid.Server, 
 		Logging:     zeroid.LoggingConfig{Level: "warn"},
 		WIMSEDomain: testWIMSE,
 		Federation:  zeroid.FederationConfig{IssuerStore: "db", AllowPrivateEndpoints: true},
-		AAuth:       zeroid.AAuthConfig{Enabled: true, SigningKeyPath: keyPath, Name: "ZeroID test AP", LogoURI: "https://zeroid.test/logo.svg"},
+		AAuth:       zeroid.AAuthConfig{AgentProvider: zeroid.AAuthAgentProviderConfig{Enabled: true, SigningKeyPath: keyPath, Name: "ZeroID test AP", LogoURI: "https://zeroid.test/logo.svg"}},
 	}
 	if mutate != nil {
 		mutate(&cfg)
@@ -1207,7 +1207,7 @@ func TestAAuthPersonServer(t *testing.T) {
 }
 
 func TestAAuthRateLimits(t *testing.T) {
-	a := newAAuthFedWith(t, func(c *zeroid.Config) { c.AAuth.RequestsPerMinute = 3 }, "aauth_agent", "aauth_subagent")
+	a := newAAuthFedWith(t, func(c *zeroid.Config) { c.AAuth.AgentProvider.RequestsPerMinute = 3 }, "aauth_agent", "aauth_subagent")
 
 	t.Run("one workload subject's enrollments are limited", func(t *testing.T) {
 		var last apResponse
@@ -1422,7 +1422,7 @@ func TestAAuthRefresh(t *testing.T) {
 // signs new tokens with the new key.
 func TestAAuthKeyRotation(t *testing.T) {
 	var oldPath string
-	a := newAAuthFedWith(t, func(c *zeroid.Config) { oldPath = c.AAuth.SigningKeyPath }, "aauth_agent", "aauth_bridge")
+	a := newAAuthFedWith(t, func(c *zeroid.Config) { oldPath = c.AAuth.AgentProvider.SigningKeyPath }, "aauth_agent", "aauth_bridge")
 	k := newAgentKey(t)
 	res := a.bootstrap(t, k, a.assertion(t, nil))
 	require.Equal(t, http.StatusOK, res.status, "body=%v", res.body)
@@ -1431,7 +1431,7 @@ func TestAAuthKeyRotation(t *testing.T) {
 
 	// The same database, a new key, the old one retired.
 	f := &dbFederation{idp: a.f.idp, idpSrv: a.f.idpSrv, idpURL: a.f.idpURL, members: map[string]string{}}
-	f.srv, f.http = newAAuthServer(t, func(c *zeroid.Config) { c.AAuth.RetiredSigningKeyPaths = []string{oldPath} })
+	f.srv, f.http = newAAuthServer(t, func(c *zeroid.Config) { c.AAuth.AgentProvider.RetiredSigningKeyPaths = []string{oldPath} })
 	wf := *a.workloadFed
 	wf.f = f
 	b := &aauthFed{workloadFed: &wf}
@@ -1456,7 +1456,7 @@ func TestAAuthKeyRotation(t *testing.T) {
 // server once.
 func TestAAuthPersonServerReplicas(t *testing.T) {
 	var keyPath string
-	a := newAAuthFedWith(t, func(c *zeroid.Config) { keyPath = c.AAuth.SigningKeyPath }, "aauth_agent")
+	a := newAAuthFedWith(t, func(c *zeroid.Config) { keyPath = c.AAuth.AgentProvider.SigningKeyPath }, "aauth_agent")
 	ps := newFakePS(t, a)
 	status, body := a.f.call(t, http.MethodPatch, "/credential-policies/"+a.policy,
 		map[string]any{"aauth_person_server": "https://" + fakePSHost}, a.tn.headers)
@@ -1473,7 +1473,7 @@ func TestAAuthPersonServerReplicas(t *testing.T) {
 	}
 
 	// A second instance: the same database and signing key.
-	replica, _ := newAAuthServer(t, func(c *zeroid.Config) { c.AAuth.SigningKeyPath = keyPath })
+	replica, _ := newAAuthServer(t, func(c *zeroid.Config) { c.AAuth.AgentProvider.SigningKeyPath = keyPath })
 	var wg sync.WaitGroup
 	done := make([]int, 2)
 	for i, srv := range []*zeroid.Server{a.f.srv, replica} {
@@ -1496,7 +1496,10 @@ func TestAAuthPersonServerReplicas(t *testing.T) {
 // TestAAuthConcurrency: parallel enrollments and sub-agent requests all
 // succeed, with no server errors.
 func TestAAuthConcurrency(t *testing.T) {
-	a := newAAuthFedWith(t, func(c *zeroid.Config) { c.AAuth.RequestsPerMinute = 1000; c.AAuth.MaxLiveSubagents = 1000 },
+	a := newAAuthFedWith(t, func(c *zeroid.Config) {
+		c.AAuth.AgentProvider.RequestsPerMinute = 1000
+		c.AAuth.AgentProvider.MaxLiveSubagents = 1000
+	},
 		"aauth_agent", "aauth_subagent")
 	const n = 40
 	statuses := make([]int, n)
@@ -1622,14 +1625,14 @@ func TestAAuthSharedWorkloadIssuer(t *testing.T) {
 	assert.Equal(t, "the attestation was not accepted", stranger.body["detail"])
 }
 
-// TestAAuthSeparateIssuer: with aauth.issuer, the Agent Provider has its own
+// TestAAuthSeparateIssuer: with aauth.agent_provider.issuer, the Agent Provider has its own
 // host while ZeroID's OAuth issuer stays as it is. A workload mints its
 // platform token for the Agent Provider, enrolls at that host, gets an agent
 // token under that issuer, and bridges at the OAuth token endpoint.
 func TestAAuthSeparateIssuer(t *testing.T) {
 	const apHost = "agents.zeroid.test"
 	const apIssuer = "https://" + apHost
-	a := newAAuthFedWith(t, func(c *zeroid.Config) { c.AAuth.Issuer = apIssuer }, "aauth_agent", "aauth_bridge")
+	a := newAAuthFedWith(t, func(c *zeroid.Config) { c.AAuth.AgentProvider.Issuer = apIssuer }, "aauth_agent", "aauth_bridge")
 	status, body := a.f.call(t, http.MethodPatch, "/external-issuers/"+a.rowID,
 		map[string]any{"audiences": []string{federationIssuer, apIssuer}}, a.tn.headers)
 	require.Equal(t, http.StatusOK, status, "the row trusts the Agent Provider's issuer as an audience: %v", body)

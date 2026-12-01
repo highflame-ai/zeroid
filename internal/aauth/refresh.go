@@ -29,7 +29,7 @@ import (
 // the ephemeral key. No platform token is presented, so everything it proved
 // is re-checked from the enrollment: the issuer row and binding still map the
 // subject to the same identity, no agent token of the enrollment has been
-// revoked, and the enrollment is younger than aauth.enrollment_ttl_seconds.
+// revoked, and the enrollment is younger than aauth.agent_provider.enrollment_ttl_seconds.
 // A policy opts in by listing aauth_refresh. A workload can always enroll
 // again with a fresh platform token instead.
 

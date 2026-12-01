@@ -163,7 +163,7 @@ type Server struct {
 	// Cleanup
 	cleanupWorker *worker.CleanupWorker
 	workerCancel  context.CancelFunc
-	// aauthProvider is the AAuth Agent Provider when aauth.enabled; Start
+	// aauthProvider is the AAuth Agent Provider when aauth.agent_provider.enabled; Start
 	// runs its person-server revocation worker.
 	aauthProvider *aauth.Provider
 
@@ -707,20 +707,20 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	// AAuth Agent Provider (internal/aauth), on the public router behind
 	// RequestURLMiddleware, which records the authority a signature covers.
 	var aauthProvider *aauth.Provider
-	if cfg.AAuth.Enabled {
+	if cfg.AAuth.AgentProvider.Enabled {
 		provider, err := aauth.New(aauth.Config{
-			Issuer:                 cfg.AAuthIssuer(),
-			SigningKeyPath:         cfg.AAuth.SigningKeyPath,
-			SigningKeyID:           cfg.AAuth.SigningKeyID,
-			RetiredSigningKeyPaths: cfg.AAuth.RetiredSigningKeyPaths,
-			RetiredSigningKeyIDs:   cfg.AAuth.RetiredSigningKeyIDs,
-			AgentTokenTTL:          time.Duration(cfg.AAuth.AgentTokenTTLSeconds) * time.Second,
-			MaxLiveSubagents:       cfg.AAuth.MaxLiveSubagents,
-			RequestsPerMinute:      cfg.AAuth.RequestsPerMinute,
-			EnrollmentTTL:          time.Duration(cfg.AAuth.EnrollmentTTLSeconds) * time.Second,
+			Issuer:                 cfg.AAuthAgentProviderIssuer(),
+			SigningKeyPath:         cfg.AAuth.AgentProvider.SigningKeyPath,
+			SigningKeyID:           cfg.AAuth.AgentProvider.SigningKeyID,
+			RetiredSigningKeyPaths: cfg.AAuth.AgentProvider.RetiredSigningKeyPaths,
+			RetiredSigningKeyIDs:   cfg.AAuth.AgentProvider.RetiredSigningKeyIDs,
+			AgentTokenTTL:          time.Duration(cfg.AAuth.AgentProvider.AgentTokenTTLSeconds) * time.Second,
+			MaxLiveSubagents:       cfg.AAuth.AgentProvider.MaxLiveSubagents,
+			RequestsPerMinute:      cfg.AAuth.AgentProvider.RequestsPerMinute,
+			EnrollmentTTL:          time.Duration(cfg.AAuth.AgentProvider.EnrollmentTTLSeconds) * time.Second,
 			Display: aauth.DisplayMetadata{
-				Name: cfg.AAuth.Name, Description: cfg.AAuth.Description, LogoURI: cfg.AAuth.LogoURI, LogoDarkURI: cfg.AAuth.LogoDarkURI,
-				DocumentationURI: cfg.AAuth.DocumentationURI, TOSURI: cfg.AAuth.TOSURI, PolicyURI: cfg.AAuth.PolicyURI,
+				Name: cfg.AAuth.AgentProvider.Name, Description: cfg.AAuth.AgentProvider.Description, LogoURI: cfg.AAuth.AgentProvider.LogoURI, LogoDarkURI: cfg.AAuth.AgentProvider.LogoDarkURI,
+				DocumentationURI: cfg.AAuth.AgentProvider.DocumentationURI, TOSURI: cfg.AAuth.AgentProvider.TOSURI, PolicyURI: cfg.AAuth.AgentProvider.PolicyURI,
 			},
 		}, aauth.Deps{OAuth: oauthSvc, Credentials: credentialSvc, Identities: identitySvc, DB: db,
 			// Person servers are tenant-configured URLs: SSRF-guarded unless
@@ -731,7 +731,7 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 		}
 		provider.Mount(r)
 		aauthProvider = provider
-		log.Info().Str("issuer", cfg.AAuthIssuer()).Msg("AAuth Agent Provider enabled")
+		log.Info().Str("issuer", cfg.AAuthAgentProviderIssuer()).Msg("AAuth Agent Provider enabled")
 	}
 
 	// AgentAuthMiddleware config — verifies an agent's own ZeroID-issued ES256

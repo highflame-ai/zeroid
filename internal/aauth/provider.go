@@ -159,7 +159,7 @@ type Provider struct {
 func New(cfg Config, deps Deps) (*Provider, error) {
 	host, err := domain.ValidateServerIdentifier(cfg.Issuer)
 	if err != nil {
-		return nil, fmt.Errorf("aauth: the Agent Provider issuer %q (aauth.issuer, else token.issuer) is not an AAuth server identifier: %w", cfg.Issuer, err)
+		return nil, fmt.Errorf("aauth: the Agent Provider issuer %q (aauth.agent_provider.issuer, else token.issuer) is not an AAuth server identifier: %w", cfg.Issuer, err)
 	}
 	if cfg.AgentTokenTTL > MaxAgentTokenTTL {
 		return nil, fmt.Errorf("aauth: the agent token lifetime %s is over the protocol's %s", cfg.AgentTokenTTL, MaxAgentTokenTTL)
@@ -356,7 +356,7 @@ func (p *Provider) bootstrap(ctx context.Context, attestation string, key JWK) (
 		return "", 0, notAccepted(errors.New("the attestation's issuer is not a workload issuer"))
 	}
 	// The Agent Provider's own issuer names this server too, when it has its
-	// own host (aauth.issuer): a workload mints its platform token for it.
+	// own host (aauth.agent_provider.issuer): a workload mints its platform token for it.
 	wa, err := p.oauth.VerifyWorkloadAssertion(ctx, attestation, entry, "attestation", nil, p.cfg.Issuer)
 	if err != nil {
 		if failure := refusalOrFailure(err); !isRefusal(failure) {

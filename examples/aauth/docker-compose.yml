@@ -59,9 +59,9 @@ services:
       ZEROID_FEDERATION_ALLOW_PRIVATE_ENDPOINTS: "true"
       # The demo resource introspects without client credentials (dev only).
       ZEROID_ALLOW_UNAUTHENTICATED_TOKEN_INSPECTION: "true"
-      ZEROID_AAUTH_ENABLED: "true"
-      ZEROID_AAUTH_SIGNING_KEY_PATH: /keys/aauth_ed25519.pem
-      ZEROID_AAUTH_NAME: ZeroID demo Agent Provider
+      ZEROID_AAUTH_AGENT_PROVIDER_ENABLED: "true"
+      ZEROID_AAUTH_AGENT_PROVIDER_SIGNING_KEY_PATH: /keys/aauth_ed25519.pem
+      ZEROID_AAUTH_AGENT_PROVIDER_NAME: ZeroID demo Agent Provider
     volumes:
       - keys:/keys:ro
     healthcheck:

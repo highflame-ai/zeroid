@@ -316,7 +316,7 @@ func newEnv(t *testing.T) *env {
 		Logging:     zeroid.LoggingConfig{Level: "warn"},
 		WIMSEDomain: "zeroid.test",
 		Federation:  zeroid.FederationConfig{IssuerStore: "db", AllowPrivateEndpoints: true},
-		AAuth:       zeroid.AAuthConfig{Enabled: true, SigningKeyPath: writeEd25519Key(t, dir), Name: "ZeroID interop"},
+		AAuth:       zeroid.AAuthConfig{AgentProvider: zeroid.AAuthAgentProviderConfig{Enabled: true, SigningKeyPath: writeEd25519Key(t, dir), Name: "ZeroID interop"}},
 	}
 	// One client that reaches every host by name over verified TLS: ZeroID,
 	// the resource and the person server under the test CA, and the mock

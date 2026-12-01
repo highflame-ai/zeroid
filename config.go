@@ -98,12 +98,20 @@ type Config struct {
 	AAuth AAuthConfig `koanf:"aauth"`
 }
 
-// AAuthConfig configures the AAuth Agent Provider. A workload presents its
+// AAuthConfig configures the AAuth roles ZeroID plays. Each role is its own
+// section and is turned on by itself; today ZeroID plays the Agent Provider.
+type AAuthConfig struct {
+	// AgentProvider issues agent tokens to workloads (POST /ap/token and the
+	// endpoints around it).
+	AgentProvider AAuthAgentProviderConfig `koanf:"agent_provider"`
+}
+
+// AAuthAgentProviderConfig configures the AAuth Agent Provider. A workload presents its
 // platform token (federation.issuer_store=db workload rows and bindings) and
 // gets an AAuth agent token bound to its own key. Each tenant still opts in
 // through a credential policy's allowed_grant_types: aauth_agent to bootstrap,
 // and aauth_bridge as well to exchange agent tokens for OAuth tokens.
-type AAuthConfig struct {
+type AAuthAgentProviderConfig struct {
 	// Enabled turns the Agent Provider on (default off). Even on, it issues
 	// nothing until a credential policy lists aauth_agent.
 	Enabled bool `koanf:"enabled"`
@@ -1093,46 +1101,46 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("federation.issuer_store must be config or db, got %q", c.Federation.IssuerStore)
 	}
 
-	if c.AAuth.Enabled {
-		if c.AAuth.Issuer != "" {
-			if _, err := domain.ValidateServerIdentifier(c.AAuth.Issuer); err != nil {
-				return fmt.Errorf("aauth.issuer must be an AAuth server identifier (https, host only, lower case), got %q: %w", c.AAuth.Issuer, err)
+	if c.AAuth.AgentProvider.Enabled {
+		if c.AAuth.AgentProvider.Issuer != "" {
+			if _, err := domain.ValidateServerIdentifier(c.AAuth.AgentProvider.Issuer); err != nil {
+				return fmt.Errorf("aauth.agent_provider.issuer must be an AAuth server identifier (https, host only, lower case), got %q: %w", c.AAuth.AgentProvider.Issuer, err)
 			}
 		} else if _, err := domain.ValidateServerIdentifier(c.Token.Issuer); err != nil {
-			return fmt.Errorf("aauth.enabled needs an AAuth server identifier (https, host only, lower case) as its issuer: token.issuer %q is not one (%v); set aauth.issuer", c.Token.Issuer, err)
+			return fmt.Errorf("aauth.agent_provider.enabled needs an AAuth server identifier (https, host only, lower case) as its issuer: token.issuer %q is not one (%v); set aauth.agent_provider.issuer", c.Token.Issuer, err)
 		}
-		if c.AAuth.SigningKeyPath == "" {
-			return fmt.Errorf("aauth.signing_key_path is required when aauth.enabled is true")
+		if c.AAuth.AgentProvider.SigningKeyPath == "" {
+			return fmt.Errorf("aauth.agent_provider.signing_key_path is required when aauth.agent_provider.enabled is true")
 		}
-		if len(c.AAuth.RetiredSigningKeyIDs) > len(c.AAuth.RetiredSigningKeyPaths) {
-			return fmt.Errorf("aauth.retired_signing_key_ids has more entries than aauth.retired_signing_key_paths")
+		if len(c.AAuth.AgentProvider.RetiredSigningKeyIDs) > len(c.AAuth.AgentProvider.RetiredSigningKeyPaths) {
+			return fmt.Errorf("aauth.agent_provider.retired_signing_key_ids has more entries than aauth.agent_provider.retired_signing_key_paths")
 		}
-		if slices.Contains(c.AAuth.RetiredSigningKeyPaths, "") {
+		if slices.Contains(c.AAuth.AgentProvider.RetiredSigningKeyPaths, "") {
 			// Kids pair with paths by position, so a dropped entry would
 			// publish the keys after it under the wrong kids.
-			return fmt.Errorf("aauth.retired_signing_key_paths has an empty entry")
+			return fmt.Errorf("aauth.agent_provider.retired_signing_key_paths has an empty entry")
 		}
 		if c.Federation.IssuerStore != "db" {
-			return fmt.Errorf("aauth.enabled needs federation.issuer_store=db: agents bootstrap from workload issuer rows and bindings")
+			return fmt.Errorf("aauth.agent_provider.enabled needs federation.issuer_store=db: agents bootstrap from workload issuer rows and bindings")
 		}
-		if t := c.AAuth.AgentTokenTTLSeconds; t != 0 && (t <= 300 || t > 3600) {
-			return fmt.Errorf("aauth.agent_token_ttl_seconds must be over 300 and at most 3600, got %d", t)
+		if t := c.AAuth.AgentProvider.AgentTokenTTLSeconds; t != 0 && (t <= 300 || t > 3600) {
+			return fmt.Errorf("aauth.agent_provider.agent_token_ttl_seconds must be over 300 and at most 3600, got %d", t)
 		}
-		if t := c.AAuth.EnrollmentTTLSeconds; t != 0 && (t < 600 || t > 7*24*3600) {
-			return fmt.Errorf("aauth.enrollment_ttl_seconds must be 600 to 604800 (7 days), got %d", t)
+		if t := c.AAuth.AgentProvider.EnrollmentTTLSeconds; t != 0 && (t < 600 || t > 7*24*3600) {
+			return fmt.Errorf("aauth.agent_provider.enrollment_ttl_seconds must be 600 to 604800 (7 days), got %d", t)
 		}
-		if c.AAuth.RequestsPerMinute < 0 {
-			return fmt.Errorf("aauth.requests_per_minute must be 0 (the default, 60) or more, got %d", c.AAuth.RequestsPerMinute)
+		if c.AAuth.AgentProvider.RequestsPerMinute < 0 {
+			return fmt.Errorf("aauth.agent_provider.requests_per_minute must be 0 (the default, 60) or more, got %d", c.AAuth.AgentProvider.RequestsPerMinute)
 		}
-		if c.AAuth.MaxLiveSubagents < 0 || c.AAuth.MaxLiveSubagents > 1000 {
-			return fmt.Errorf("aauth.max_live_subagents must be 0 (the default, 16) to 1000, got %d", c.AAuth.MaxLiveSubagents)
+		if c.AAuth.AgentProvider.MaxLiveSubagents < 0 || c.AAuth.AgentProvider.MaxLiveSubagents > 1000 {
+			return fmt.Errorf("aauth.agent_provider.max_live_subagents must be 0 (the default, 16) to 1000, got %d", c.AAuth.AgentProvider.MaxLiveSubagents)
 		}
 		for name, v := range map[string]string{
-			"logo_uri": c.AAuth.LogoURI, "logo_dark_uri": c.AAuth.LogoDarkURI,
-			"documentation_uri": c.AAuth.DocumentationURI, "tos_uri": c.AAuth.TOSURI, "policy_uri": c.AAuth.PolicyURI,
+			"logo_uri": c.AAuth.AgentProvider.LogoURI, "logo_dark_uri": c.AAuth.AgentProvider.LogoDarkURI,
+			"documentation_uri": c.AAuth.AgentProvider.DocumentationURI, "tos_uri": c.AAuth.AgentProvider.TOSURI, "policy_uri": c.AAuth.AgentProvider.PolicyURI,
 		} {
 			if u, err := url.Parse(v); v != "" && (err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil) {
-				return fmt.Errorf("aauth.%s must be an https URL, got %q", name, v)
+				return fmt.Errorf("aauth.agent_provider.%s must be an https URL, got %q", name, v)
 			}
 		}
 	}
@@ -1503,7 +1511,7 @@ func loadDefaults(k *koanf.Koanf) error {
 		// Trusted issuers from static config unless the deployment opts
 		// into account rows.
 		"federation.issuer_store":            "config",
-		"aauth.enabled":                      false,
+		"aauth.agent_provider.enabled":       false,
 		"federation.allow_private_endpoints": false,
 		// First-contact bounds, per issuer row and per account.
 		"federation.first_contact.rate_per_minute":            10,
@@ -1623,24 +1631,24 @@ var envMapping = map[string]string{
 	"ZEROID_FEDERATION_ISSUER_STORE": "federation.issuer_store",
 
 	// AAuth Agent Provider (internal/aauth). Off by default.
-	"ZEROID_AAUTH_ENABLED":                      "aauth.enabled",
-	"ZEROID_AAUTH_SIGNING_KEY_PATH":             "aauth.signing_key_path",
-	"ZEROID_AAUTH_SIGNING_KEY_ID":               "aauth.signing_key_id",
-	"ZEROID_AAUTH_AGENT_TOKEN_TTL_SECONDS":      "aauth.agent_token_ttl_seconds",
-	"ZEROID_AAUTH_NAME":                         "aauth.name",
-	"ZEROID_AAUTH_ISSUER":                       "aauth.issuer",
-	"ZEROID_AAUTH_RETIRED_SIGNING_KEY_PATHS":    "aauth.retired_signing_key_paths",
-	"ZEROID_AAUTH_RETIRED_SIGNING_KEY_IDS":      "aauth.retired_signing_key_ids",
-	"ZEROID_AAUTH_ENROLLMENT_TTL_SECONDS":       "aauth.enrollment_ttl_seconds",
-	"ZEROID_AAUTH_REQUESTS_PER_MINUTE":          "aauth.requests_per_minute",
-	"ZEROID_AAUTH_MAX_LIVE_SUBAGENTS":           "aauth.max_live_subagents",
-	"ZEROID_AAUTH_DESCRIPTION":                  "aauth.description",
-	"ZEROID_AAUTH_LOGO_URI":                     "aauth.logo_uri",
-	"ZEROID_AAUTH_LOGO_DARK_URI":                "aauth.logo_dark_uri",
-	"ZEROID_AAUTH_DOCUMENTATION_URI":            "aauth.documentation_uri",
-	"ZEROID_AAUTH_TOS_URI":                      "aauth.tos_uri",
-	"ZEROID_AAUTH_POLICY_URI":                   "aauth.policy_uri",
-	"ZEROID_FEDERATION_ALLOW_PRIVATE_ENDPOINTS": "federation.allow_private_endpoints",
+	"ZEROID_AAUTH_AGENT_PROVIDER_ENABLED":                   "aauth.agent_provider.enabled",
+	"ZEROID_AAUTH_AGENT_PROVIDER_SIGNING_KEY_PATH":          "aauth.agent_provider.signing_key_path",
+	"ZEROID_AAUTH_AGENT_PROVIDER_SIGNING_KEY_ID":            "aauth.agent_provider.signing_key_id",
+	"ZEROID_AAUTH_AGENT_PROVIDER_AGENT_TOKEN_TTL_SECONDS":   "aauth.agent_provider.agent_token_ttl_seconds",
+	"ZEROID_AAUTH_AGENT_PROVIDER_NAME":                      "aauth.agent_provider.name",
+	"ZEROID_AAUTH_AGENT_PROVIDER_ISSUER":                    "aauth.agent_provider.issuer",
+	"ZEROID_AAUTH_AGENT_PROVIDER_RETIRED_SIGNING_KEY_PATHS": "aauth.agent_provider.retired_signing_key_paths",
+	"ZEROID_AAUTH_AGENT_PROVIDER_RETIRED_SIGNING_KEY_IDS":   "aauth.agent_provider.retired_signing_key_ids",
+	"ZEROID_AAUTH_AGENT_PROVIDER_ENROLLMENT_TTL_SECONDS":    "aauth.agent_provider.enrollment_ttl_seconds",
+	"ZEROID_AAUTH_AGENT_PROVIDER_REQUESTS_PER_MINUTE":       "aauth.agent_provider.requests_per_minute",
+	"ZEROID_AAUTH_AGENT_PROVIDER_MAX_LIVE_SUBAGENTS":        "aauth.agent_provider.max_live_subagents",
+	"ZEROID_AAUTH_AGENT_PROVIDER_DESCRIPTION":               "aauth.agent_provider.description",
+	"ZEROID_AAUTH_AGENT_PROVIDER_LOGO_URI":                  "aauth.agent_provider.logo_uri",
+	"ZEROID_AAUTH_AGENT_PROVIDER_LOGO_DARK_URI":             "aauth.agent_provider.logo_dark_uri",
+	"ZEROID_AAUTH_AGENT_PROVIDER_DOCUMENTATION_URI":         "aauth.agent_provider.documentation_uri",
+	"ZEROID_AAUTH_AGENT_PROVIDER_TOS_URI":                   "aauth.agent_provider.tos_uri",
+	"ZEROID_AAUTH_AGENT_PROVIDER_POLICY_URI":                "aauth.agent_provider.policy_uri",
+	"ZEROID_FEDERATION_ALLOW_PRIVATE_ENDPOINTS":             "federation.allow_private_endpoints",
 	// First-contact bounds.
 	"ZEROID_FEDERATION_FIRST_CONTACT_RATE_PER_MINUTE":            "federation.first_contact.rate_per_minute",
 	"ZEROID_FEDERATION_FIRST_CONTACT_MAX_DISCOVERED_PER_ACCOUNT": "federation.first_contact.max_discovered_per_account",
@@ -1748,11 +1756,11 @@ func buildDatabaseURL(db *DatabaseConfig) string {
 	return url
 }
 
-// AAuthIssuer is the Agent Provider's issuer: aauth.issuer, else
+// AAuthAgentProviderIssuer is the Agent Provider's issuer: aauth.agent_provider.issuer, else
 // token.issuer.
-func (c *Config) AAuthIssuer() string {
-	if c.AAuth.Issuer != "" {
-		return c.AAuth.Issuer
+func (c *Config) AAuthAgentProviderIssuer() string {
+	if c.AAuth.AgentProvider.Issuer != "" {
+		return c.AAuth.AgentProvider.Issuer
 	}
 	return c.Token.Issuer
 }
