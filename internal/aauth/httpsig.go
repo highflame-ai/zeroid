@@ -2,20 +2,18 @@ package aauth
 
 import (
 	"bytes"
-	"crypto"
-	"crypto/ecdsa"
-	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/sha512"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"math/big"
 	"net/http"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/dunglas/httpsfv"
+	"github.com/lestrrat-go/jwx/v4/jws/jwsbb"
 )
 
 // This file verifies RFC 9421 HTTP Message Signatures under the AAuth profile
@@ -276,7 +274,7 @@ func VerifyRequest(r *http.Request, body []byte, opt VerifyOptions) (*Verified, 
 	if !ok {
 		return nil, sigErr(ErrCodeInvalidSignature, "Signature %q is not a byte sequence", label)
 	}
-	if !verifySignature(jwk.Alg, pub, base, sig) {
+	if jwsbb.Verify(pub, jwk.Alg(), base, sig) != nil {
 		return nil, sigErr(ErrCodeInvalidSignature, "the signature does not verify")
 	}
 	return &Verified{Key: jwk, Scheme: string(schemeTok), Params: params, Created: createdAt}, nil
@@ -412,24 +410,6 @@ func checkContentDigest(values []string, body []byte) error {
 	return nil
 }
 
-func verifySignature(alg string, pub crypto.PublicKey, base, sig []byte) bool {
-	switch alg {
-	case AlgEd25519:
-		k, ok := pub.(ed25519.PublicKey)
-		return ok && ed25519.Verify(k, base, sig)
-	case AlgES256:
-		k, ok := pub.(*ecdsa.PublicKey)
-		if !ok || len(sig) != 64 {
-			return false
-		}
-		h := sha256.Sum256(base)
-		r := new(big.Int).SetBytes(sig[:32])
-		s := new(big.Int).SetBytes(sig[32:])
-		return ecdsa.Verify(k, h[:], r, s)
-	}
-	return false
-}
-
 // ResolveHWK reads the key an hwk Signature-Key member carries inline
 // (draft-hardt-httpbis-signature-key §3.4). kid must not be present.
 func ResolveHWK(params map[string]any) (JWK, error) {
@@ -440,9 +420,16 @@ func ResolveHWK(params map[string]any) (JWK, error) {
 		v, _ := params[name].(string)
 		return v
 	}
-	k := JWK{Kty: str("kty"), Crv: str("crv"), X: str("x"), Y: str("y"), Alg: str("alg")}
-	if k.Kty == "" || k.X == "" {
-		return JWK{}, sigErr(ErrCodeInvalidKey, "hwk needs kty and x")
+	if str("kty") == "" {
+		return JWK{}, sigErr(ErrCodeInvalidKey, "hwk needs kty")
+	}
+	b, err := json.Marshal(params)
+	if err != nil {
+		return JWK{}, sigErr(ErrCodeInvalidKey, "hwk is unreadable")
+	}
+	var k JWK
+	if err := json.Unmarshal(b, &k); err != nil {
+		return JWK{}, sigErr(ErrCodeInvalidKey, "hwk is unreadable")
 	}
 	return k, nil
 }

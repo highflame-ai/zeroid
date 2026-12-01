@@ -60,9 +60,13 @@ func (k *signingKey) addRetired(path, kid string) error {
 	if err != nil {
 		return err
 	}
+	jkt, err := jwk.Thumbprint()
+	if err != nil {
+		return err
+	}
 	for _, have := range k.published() {
-		if have.Kid == jwk.Kid || have.X == jwk.X {
-			return fmt.Errorf("the retired AAuth signing key %s repeats a published key or kid %q", path, jwk.Kid)
+		if hj, _ := have.Thumbprint(); have.Kid() == jwk.Kid() || hj == jkt {
+			return fmt.Errorf("the retired AAuth signing key %s repeats a published key or kid %q", path, jwk.Kid())
 		}
 	}
 	k.retired = append(k.retired, jwk)
@@ -107,8 +111,7 @@ func publishedJWK(pub ed25519.PublicKey, kid string) (JWK, error) {
 			return JWK{}, err
 		}
 	}
-	jwk.Kid, jwk.Use = kid, "sig"
-	return jwk, nil
+	return jwk.withID(kid, "sig"), nil
 }
 
 // jwks is the document served at /ap/jwks.json: the current key, then the
@@ -124,7 +127,7 @@ func (k *signingKey) published() []JWK { return append([]JWK{k.jwk}, k.retired..
 // publicKeyFor returns the published key a token's kid names.
 func (k *signingKey) publicKeyFor(kid string) (ed25519.PublicKey, bool) {
 	for _, j := range k.published() {
-		if j.Kid == kid {
+		if j.Kid() == kid {
 			pub, err := j.PublicKey()
 			if err != nil {
 				return nil, false
@@ -183,7 +186,7 @@ func (k *signingKey) sign(issuer, sub string, cnf JWK, jti string, iat, exp time
 		}
 	}
 	hdrs := jws.NewHeaders()
-	_ = hdrs.Set(jws.KeyIDKey, k.jwk.Kid)
+	_ = hdrs.Set(jws.KeyIDKey, k.jwk.Kid())
 	_ = hdrs.Set(jws.TypeKey, AgentTokenType)
 	signed, err := jwt.Sign(tok, jwt.WithKey(jwa.EdDSAEd25519(), k.priv, jws.WithProtectedHeaders(hdrs)))
 	if err != nil {
@@ -241,7 +244,7 @@ func (k *signingKey) verify(raw, issuer string, now time.Time) (*agentClaims, er
 		return nil, errors.New("cnf.jwk unreadable")
 	}
 	var key JWK
-	if err := json.Unmarshal(b, &key); err != nil || key.Kty == "" {
+	if err := json.Unmarshal(b, &key); err != nil || key.absent() {
 		return nil, errors.New("no cnf.jwk")
 	}
 	out := &agentClaims{Subject: sub, JTI: jti, ExpiresAt: exp, Cnf: key}

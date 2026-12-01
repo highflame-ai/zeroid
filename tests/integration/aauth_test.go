@@ -942,7 +942,7 @@ func (ps *fakePS) verify(r *http.Request, body []byte) error {
 				return aauthpkg.JWK{}, err
 			}
 			for _, k := range set.Keys {
-				if k.Kid == params["kid"] {
+				if k.Kid() == params["kid"] {
 					return k, nil
 				}
 			}

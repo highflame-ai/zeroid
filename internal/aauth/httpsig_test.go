@@ -139,8 +139,8 @@ func createdOf(t *testing.T, input string) int64 {
 // verifier's own signature base, which the vectors above pin to aauth-go's.
 func signHWK(t *testing.T, req *http.Request, body []byte, priv ed25519.PrivateKey, created time.Time, extra string) {
 	t.Helper()
-	jwk := Ed25519JWK(priv.Public().(ed25519.PublicKey))
-	req.Header.Set(HeaderSignatureKey, fmt.Sprintf(`sig=hwk;kty="OKP";crv="Ed25519";x="%s";alg="Ed25519"%s`, jwk.X, extra))
+	x := base64.RawURLEncoding.EncodeToString(priv.Public().(ed25519.PublicKey))
+	req.Header.Set(HeaderSignatureKey, fmt.Sprintf(`sig=hwk;kty="OKP";crv="Ed25519";x="%s";alg="Ed25519"%s`, x, extra))
 	sum := sha256.Sum256(body)
 	req.Header.Set("Content-Digest", "sha-256=:"+base64.StdEncoding.EncodeToString(sum[:])+":")
 	req.Header.Set(HeaderSignatureInput, fmt.Sprintf(`sig=("@method" "@authority" "@path" "signature-key" "content-digest" "content-type");created=%d`, created.Unix()))
@@ -184,8 +184,8 @@ func TestVerifyHWKEnrollment(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := Ed25519JWK(priv.Public().(ed25519.PublicKey))
-		if v.Key.X != want.X || v.Scheme != "hwk" {
+		want, _ := Ed25519JWK(priv.Public().(ed25519.PublicKey)).Thumbprint()
+		if got, _ := v.Key.Thumbprint(); got != want || v.Scheme != "hwk" {
 			t.Fatalf("verified key %+v, scheme %s", v.Key, v.Scheme)
 		}
 	})
@@ -274,7 +274,8 @@ func TestThumbprintIgnoresAlgAndKid(t *testing.T) {
 	_, priv, _ := ed25519.GenerateKey(rand.Reader)
 	k := Ed25519JWK(priv.Public().(ed25519.PublicKey))
 	a, _ := k.Thumbprint()
-	k.Kid, k.Alg = "kid-1", ""
+	k = k.withID("kid-1", "sig")
+	k.alg = ""
 	b, _ := k.Thumbprint()
 	if a != b || a == "" {
 		t.Fatalf("thumbprints differ: %s vs %s", a, b)

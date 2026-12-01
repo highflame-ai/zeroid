@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
@@ -18,8 +20,7 @@ func TestSignAsServerVerifies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	jwk := Ed25519JWK(pub)
-	jwk.Kid = "ap-key-1"
+	jwk := Ed25519JWK(pub).withID("ap-key-1", "sig")
 	k := &signingKey{priv: priv, jwk: jwk}
 
 	body := []byte(`{"jti":"abc","exp":1900000000}`)
@@ -77,14 +78,15 @@ func TestSignAsServerVerifies(t *testing.T) {
 // present several thumbprints.
 func TestJWKStrictBase64(t *testing.T) {
 	pub, _, _ := ed25519.GenerateKey(rand.Reader)
-	k := Ed25519JWK(pub)
-	if _, err := k.PublicKey(); err != nil {
-		t.Fatal(err)
-	}
-	last := k.X[len(k.X)-1]
+	x := base64.RawURLEncoding.EncodeToString(pub)
+	last := x[len(x)-1]
 	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 	i := strings.IndexByte(alphabet, last)
-	k.X = k.X[:len(k.X)-1] + string(alphabet[i^1]) // flip a spare bit
+	x = x[:len(x)-1] + string(alphabet[i^1]) // flip a spare bit
+	var k JWK
+	if err := json.Unmarshal([]byte(`{"kty":"OKP","crv":"Ed25519","alg":"Ed25519","x":"`+x+`"}`), &k); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := k.PublicKey(); err == nil {
 		t.Fatal("a non-canonical x was accepted")
 	}

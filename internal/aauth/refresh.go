@@ -85,7 +85,7 @@ func verifyNamingJWT(raw string, now time.Time) (*delegation, error) {
 		return nil, fmt.Errorf("typ is %q, not %s", hdr.Typ, namingJWTType)
 	}
 	durable := *hdr.JWK
-	if hdr.Alg != durable.Alg || !slices.Contains(SupportedAlgs, hdr.Alg) {
+	if hdr.Alg != durable.Alg() || !slices.Contains(SupportedAlgs, hdr.Alg) {
 		return nil, fmt.Errorf("alg %q must be the jwk's, and Ed25519 or ES256", hdr.Alg)
 	}
 	pub, err := durable.PublicKey()

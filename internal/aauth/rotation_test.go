@@ -53,7 +53,7 @@ func TestSigningKeyRotation(t *testing.T) {
 	now := time.Now()
 	mint := func(k *signingKey) string {
 		t.Helper()
-		tok, err := k.sign(issuer, "aauth:a@ap.example", cnf, "jti-"+k.jwk.Kid, now, now.Add(10*time.Minute), tokenExtras{})
+		tok, err := k.sign(issuer, "aauth:a@ap.example", cnf, "jti-"+k.jwk.Kid(), now, now.Add(10*time.Minute), tokenExtras{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -84,7 +84,7 @@ func TestSigningKeyRotation(t *testing.T) {
 		t.Fatal("the old key set accepted a token from a key it does not publish")
 	}
 	keys := after.jwks()["keys"].([]JWK)
-	if len(keys) != 2 || keys[0].Kid != after.jwk.Kid || keys[1].Kid != before.jwk.Kid || keys[1].Alg != AlgEd25519 {
+	if len(keys) != 2 || keys[0].Kid() != after.jwk.Kid() || keys[1].Kid() != before.jwk.Kid() || keys[1].Alg() != AlgEd25519 {
 		t.Fatalf("published keys: %+v", keys)
 	}
 
