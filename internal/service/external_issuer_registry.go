@@ -169,19 +169,28 @@ func (r *ExternalIssuerRegistry) ResolveAgentProvider(ctx context.Context, iss s
 	return r.resolveKind(ctx, iss, nil, domain.IssuerKindAAuthAgentProvider, errIssuerNotAgentProvider)
 }
 
+// IsIssuerLookupFailure reports whether a ResolveAgentProvider error is a
+// failure to read the issuer rows, not an untrusted issuer.
+func IsIssuerLookupFailure(err error) bool { return errors.Is(err, errIssuerLookupFailed) }
+
 // Ed25519Key returns the entry's published Ed25519 key with kid, fetching
 // the key set once more when kid is unknown (rate-limited by the client).
-func (e *ExternalIssuerEntry) Ed25519Key(ctx context.Context, kid string) (ed25519.PublicKey, bool) {
-	if kid == "" || e.JWKS.EnsureLoaded(ctx) != nil {
-		return nil, false
+// found is false for a kid the key set doesn't have; err is a failure to
+// fetch the key set at all.
+func (e *ExternalIssuerEntry) Ed25519Key(ctx context.Context, kid string) (pub ed25519.PublicKey, found bool, err error) {
+	if kid == "" {
+		return nil, false, nil
+	}
+	if err := e.JWKS.EnsureLoaded(ctx); err != nil {
+		return nil, false, err
 	}
 	e.JWKS.RefreshIfMissing(ctx, kid)
 	key, ok := e.JWKS.KeySet().LookupKeyID(kid)
 	if !ok || key.KeyType() != jwa.OKP() {
-		return nil, false
+		return nil, false, nil
 	}
-	pub, err := jwk.Export[ed25519.PublicKey](key)
-	return pub, err == nil
+	pub, err = jwk.Export[ed25519.PublicKey](key)
+	return pub, err == nil, nil
 }
 
 func (r *ExternalIssuerRegistry) resolveKind(ctx context.Context, iss string, claims map[string]any,

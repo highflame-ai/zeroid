@@ -221,6 +221,24 @@ func TestAAuthPersonServerRemoteAgentProvider(t *testing.T) {
 		assert.Equal(t, "unsupported_iss", res.body["error"])
 	})
 
+	t.Run("an unsigned revocation naming a trusted provider spends none of its budget", func(t *testing.T) {
+		counted := func() int {
+			var n int
+			require.NoError(t, testDB.NewRaw(`SELECT coalesce(sum(count), 0) FROM aauth_ps_rate_limits WHERE key = ?`, "revoke:"+federationIssuer).Scan(ctx, &n))
+			return n
+		}
+		before := counted()
+		for range 3 {
+			req, err := http.NewRequest(http.MethodPost, r.ps.URL+"/ps/revoke", strings.NewReader(`{"jti":"x","exp":9999999999}`))
+			require.NoError(t, err)
+			req.Host = remotePSHost
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Signature-Key", `sig=jwks_uri;id="`+federationIssuer+`";dwk="aauth-agent.json";kid="k"`)
+			assert.Equal(t, http.StatusUnauthorized, r.ap.do(t, req).status, "refused at the signature")
+		}
+		assert.Equal(t, before, counted(), "nothing counted against the provider")
+	})
+
 	t.Run("an inventoried agent is adopted with no person, then bound to its first approver", func(t *testing.T) {
 		k5, token5 := r.ap.otherAgent(t)
 		sub := decodeJWTPayload(t, token5)["sub"].(string)

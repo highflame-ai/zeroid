@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -37,17 +38,22 @@ func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	caller := signerID(r)
 	var entry *service.ExternalIssuerEntry
+	var err error
 	if caller != "" && s.issuers != nil {
-		entry, _ = s.issuers.ResolveAgentProvider(ctx, caller)
+		entry, err = s.issuers.ResolveAgentProvider(ctx, caller)
+	}
+	// A failure to read the rows is ours, and retried: a 403 here would be
+	// taken as final and the revocation lost.
+	if service.IsIssuerLookupFailure(err) {
+		serverError(w, "reading the Agent Provider's issuer row", err)
+		return
 	}
 	if entry == nil {
 		aauth.WriteError(w, http.StatusForbidden, "unsupported_iss", "this Person Server takes revocations only from Agent Providers it trusts")
 		return
 	}
-	if ok, wait := s.limits.Allow(ctx, "revoke:"+caller); !ok {
-		aauth.WriteRateLimited(w, "rate_limited", wait)
-		return
-	}
+	var fetchErr error
+	keyFor := ed25519Key(ctx, entry, &fetchErr)
 	body, _, ok := aauth.VerifySigned(w, r, maxRevokeBody, s.authority, s.now(), "jwks_uri", func(params map[string]any) (aauth.JWK, error) {
 		if id, _ := params["id"].(string); id != caller {
 			return aauth.JWK{}, aauth.SigErr(aauth.ErrCodeInvalidKey, "the signer is not the caller")
@@ -56,13 +62,22 @@ func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
 			return aauth.JWK{}, aauth.SigErr(aauth.ErrCodeInvalidKey, "an Agent Provider signs as %s", aauth.AgentMetadataDWK)
 		}
 		kid, _ := params["kid"].(string)
-		pub, ok := entry.Ed25519Key(ctx, kid)
+		pub, ok := keyFor(kid)
+		if fetchErr != nil {
+			return aauth.JWK{}, fmt.Errorf("%w: fetching the Agent Provider's keys: %w", aauth.ErrUnavailable, fetchErr)
+		}
 		if !ok {
 			return aauth.JWK{}, aauth.SigErr(aauth.ErrCodeInvalidKey, "not a key the Agent Provider publishes")
 		}
 		return aauth.Ed25519JWK(pub), nil
 	})
 	if !ok {
+		return
+	}
+	// Counted only once the caller is proven: an unsigned request naming a
+	// trusted provider must not spend its budget.
+	if ok, wait := s.limits.Allow(ctx, "revoke:"+caller); !ok {
+		aauth.WriteRateLimited(w, "rate_limited", wait)
 		return
 	}
 	var req struct {
@@ -147,7 +162,15 @@ func (s *Server) linkRemoteIssued(ctx context.Context, agentProvider, agentJTI, 
 	return !revoked, err
 }
 
-// ed25519Key adapts an issuer entry's key lookup for aauth.VerifyAgentToken.
-func ed25519Key(ctx context.Context, entry *service.ExternalIssuerEntry) func(string) (ed25519.PublicKey, bool) {
-	return func(kid string) (ed25519.PublicKey, bool) { return entry.Ed25519Key(ctx, kid) }
+// ed25519Key adapts an issuer entry's key lookup for aauth.VerifyAgentToken,
+// keeping a failure to fetch the key set in fetchErr, so the caller can
+// answer it as unavailable rather than as a bad key.
+func ed25519Key(ctx context.Context, entry *service.ExternalIssuerEntry, fetchErr *error) func(string) (ed25519.PublicKey, bool) {
+	return func(kid string) (ed25519.PublicKey, bool) {
+		pub, found, err := entry.Ed25519Key(ctx, kid)
+		if err != nil {
+			*fetchErr = err
+		}
+		return pub, found
+	}
 }
