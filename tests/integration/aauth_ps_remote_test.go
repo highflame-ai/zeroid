@@ -221,6 +221,31 @@ func TestAAuthPersonServerRemoteAgentProvider(t *testing.T) {
 		assert.Equal(t, "unsupported_iss", res.body["error"])
 	})
 
+	t.Run("an inventoried agent is adopted with no person, then bound to its first approver", func(t *testing.T) {
+		k5, token5 := r.ap.otherAgent(t)
+		sub := decodeJWTPayload(t, token5)["sub"].(string)
+		// An inventory sync found it first (discovered, no owner), and the
+		// deployer bound its agent identifier under the row: the binding
+		// starts disabled, as for any identity not yet active.
+		ingested := r.call(t, http.MethodPost, "/identities/discovered", map[string]any{
+			"external_id": uid("inv-agent"), "origin": "inventory", "name": "Inventoried remote agent",
+		}, http.StatusOK)["identity"].(map[string]any)
+		require.Equal(t, "discovered", ingested["status"])
+		binding := r.call(t, http.MethodPost, "/external-issuers/"+r.rowID+"/bindings",
+			map[string]any{"subject_key": sub, "identity_id": ingested["id"]}, http.StatusCreated)
+		require.Equal(t, false, binding["enabled"])
+
+		id := pendingID(t, r.person(t, k5, token5, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`))
+		r.call(t, http.MethodPost, "/aauth/person-server/pending/"+id+"/decision",
+			map[string]any{"user_id": "inventory-approver", "approve": true}, http.StatusOK)
+		assert.Equal(t, http.StatusOK, r.poll(t, k5, token5, id).status)
+
+		var status, owner string
+		require.NoError(t, testDB.NewRaw(`SELECT status, owner_user_id FROM identities WHERE id = ?`, ingested["id"]).Scan(ctx, &status, &owner))
+		assert.Equal(t, "active", status, "adopted on its first call")
+		assert.Equal(t, "inventory-approver", owner, "and bound to its first approver")
+	})
+
 	t.Run("a disabled row is refused at once, whatever keys are cached", func(t *testing.T) {
 		r.call(t, http.MethodPatch, "/external-issuers/"+r.rowID, map[string]any{"enabled": false}, http.StatusOK)
 		defer r.call(t, http.MethodPatch, "/external-issuers/"+r.rowID, map[string]any{"enabled": true}, http.StatusOK)
