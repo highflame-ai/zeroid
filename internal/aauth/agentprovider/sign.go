@@ -25,7 +25,7 @@ func (k *signingKey) signAsServer(req *http.Request, body []byte, issuer string,
 	params := httpsfv.NewParams()
 	params.Add("id", issuer)
 	params.Add("dwk", AgentProviderMetadataDWK)
-	params.Add("kid", k.jwk.Kid())
+	params.Add("kid", k.JWK.Kid())
 	sk.Add(aauth.SignatureLabel, httpsfv.Item{Value: httpsfv.Token("jwks_uri"), Params: params})
 	skv, err := httpsfv.Marshal(sk)
 	if err != nil {
@@ -60,7 +60,7 @@ func (k *signingKey) signAsServer(req *http.Request, body []byte, issuer string,
 		return fmt.Errorf("serializing Signature-Input: %w", err)
 	}
 	sigs := httpsfv.NewDictionary()
-	sigs.Add(aauth.SignatureLabel, httpsfv.NewItem(ed25519.Sign(k.priv, base)))
+	sigs.Add(aauth.SignatureLabel, httpsfv.NewItem(ed25519.Sign(k.Priv, base)))
 	sv, err := httpsfv.Marshal(sigs)
 	if err != nil {
 		return fmt.Errorf("serializing Signature: %w", err)
@@ -73,5 +73,5 @@ func (k *signingKey) signAsServer(req *http.Request, body []byte, issuer string,
 // outboundAuthority is @authority for a request this server sends: the
 // target's host, lower case, without the https default port.
 func outboundAuthority(req *http.Request) string {
-	return normalizeAuthority(req.URL.Host)
+	return aauth.NormalizeAuthority(req.URL.Host)
 }

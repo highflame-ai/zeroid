@@ -53,22 +53,7 @@ type subagentRequest struct {
 // revokes it. A sub-agent cannot have sub-agents.
 func (p *Provider) handleSubagent(w http.ResponseWriter, r *http.Request) {
 	now := p.now()
-	var parent *agentClaims
-	body, _, ok := p.verifySigned(w, r, maxSubagentBody, "jwt", func(params map[string]any) (aauth.JWK, error) {
-		raw, err := jwtParam(params, "jwt")
-		if err != nil {
-			return aauth.JWK{}, err
-		}
-		claims, err := p.key.verify(raw, p.cfg.Issuer, now)
-		if errors.Is(err, errAgentTokenExpired) {
-			return aauth.JWK{}, aauth.SigErr(aauth.ErrCodeExpiredJWT, "the parent's agent token has expired")
-		}
-		if err != nil {
-			return aauth.JWK{}, aauth.SigErr(aauth.ErrCodeInvalidJWT, "not an agent token from this Agent Provider: %v", err)
-		}
-		parent = claims
-		return claims.Cnf, nil
-	})
+	body, parent, ok := aauth.VerifyAgentRequest(w, r, maxSubagentBody, p.authority, now, p.VerifyAgentToken)
 	if !ok {
 		return
 	}
@@ -78,7 +63,7 @@ func (p *Provider) handleSubagent(w http.ResponseWriter, r *http.Request) {
 }
 
 // subagent issues a sub-agent token to the verified parent.
-func (p *Provider) subagent(ctx context.Context, parent *agentClaims, body []byte, now time.Time) (string, int, error) {
+func (p *Provider) subagent(ctx context.Context, parent *aauth.AgentClaims, body []byte, now time.Time) (string, int, error) {
 	// The protocol's single level: an Agent Provider MUST NOT issue a
 	// sub-agent token whose parent is itself a sub-agent. parent_agent is the
 	// authoritative marker, not the row's lineage (a refreshed agent token
@@ -89,21 +74,14 @@ func (p *Provider) subagent(ctx context.Context, parent *agentClaims, body []byt
 	// Per parent agent token: every agent of one identity shares its agent
 	// identifier, so keying on that would make the replicas of a workload
 	// share one budget.
-	if ok, wait := p.limits.allow("subagent:" + parent.JTI); !ok {
+	if ok, wait := p.limits.Allow("subagent:" + parent.JTI); !ok {
 		return "", 0, rateLimited(wait)
 	}
 	// The row, not only the signature: a revoked or unknown parent is
 	// refused, fail closed on a storage error.
-	row, err := p.creds.CredentialByJTI(ctx, parent.JTI)
-	switch {
-	case errors.Is(err, sql.ErrNoRows):
-		return "", 0, aauth.SigErr(aauth.ErrCodeRevokedJWT, "the parent's agent token is revoked or unknown")
-	case err != nil:
-		return "", 0, fmt.Errorf("reading the parent's agent token: %w", err)
-	case row.IsRevoked:
-		return "", 0, aauth.SigErr(aauth.ErrCodeRevokedJWT, "the parent's agent token is revoked")
-	case row.GrantType != domain.GrantTypeAAuthAgent || row.IdentityID == nil:
-		return "", 0, aauth.SigErr(aauth.ErrCodeInvalidJWT, "the parent's token is not an agent token")
+	row, err := p.agentRow(ctx, parent.JTI)
+	if err != nil {
+		return "", 0, err
 	}
 
 	var req subagentRequest
@@ -162,6 +140,8 @@ func (p *Provider) subagent(ctx context.Context, parent *agentClaims, body []byt
 	if err != nil {
 		return "", 0, fmt.Errorf("loading the parent's identity: %w", err)
 	}
+	// One policy read for this resolve and the issuance's enforcement.
+	ctx = service.WithPolicyMemo(ctx)
 	policy, err := p.oauth.ResolveWorkloadPolicy(ctx, identity)
 	if err != nil {
 		return "", 0, err
@@ -179,18 +159,18 @@ func (p *Provider) subagent(ctx context.Context, parent *agentClaims, body []byt
 	}
 	parentExp := parent.ExpiresAt
 
-	ictx, icancel := detached(ctx, 10*time.Second)
+	ictx, icancel := aauth.Detached(ctx, 10*time.Second)
 	defer icancel()
 	issued, issuedRow, err := p.creds.IssueCredential(ictx, service.IssueRequest{
 		Identity:            identity,
-		IdentityPolicyID:    policyID(policy),
+		IdentityPolicyID:    policy.GetID(),
 		TTL:                 ttl,
 		GrantType:           domain.GrantTypeAAuthSubagent,
 		ParentJTI:           parent.JTI, // revoking the parent revokes this token
 		MissionID:           row.MissionID,
 		CredentialExpiresAt: &parentExp,
 		DPoPKeyThumbprint:   childJKT,
-		AgentTokenSigner: p.signTracked(ictx, parent.PS, func(jti string, iat, exp time.Time) (string, error) {
+		AAuthTokenSigner: p.signTracked(ictx, parent.PS, func(jti string, iat, exp time.Time) (string, error) {
 			return p.key.sign(p.cfg.Issuer, sub, child, jti, iat, exp,
 				tokenExtras{PS: parent.PS, ParentAgent: parent.Subject}) // ps copied from the parent
 		}),

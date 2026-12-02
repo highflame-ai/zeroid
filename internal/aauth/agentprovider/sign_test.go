@@ -23,7 +23,7 @@ func TestSignAsServerVerifies(t *testing.T) {
 		t.Fatal(err)
 	}
 	jwk := aauth.Ed25519JWK(pub).WithID("ap-key-1", "sig")
-	k := &signingKey{priv: priv, jwk: jwk}
+	k := &signingKey{&aauth.SigningKey{Priv: priv, JWK: jwk}}
 
 	body := []byte(`{"jti":"abc","exp":1900000000}`)
 	req, _ := http.NewRequest(http.MethodPost, "https://ps.example/revoke", bytes.NewReader(body))

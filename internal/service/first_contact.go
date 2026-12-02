@@ -434,6 +434,9 @@ func firstContactRegistration(a firstContactArrival, fresh *domain.ExternalIssue
 	}
 	if fresh.FirstContact == domain.FirstContactAdopt {
 		req.adopted = true
+		// An AAuth Agent Provider's agent may be adopted ownerless: its
+		// first approver at the Person Server becomes its owner.
+		req.ownerFromApproval = fresh.Kind == domain.IssuerKindAAuthAgentProvider && fresh.FirstContactOwnerUserID == ""
 		req.TrustLevel = domain.TrustLevelVerifiedThirdParty
 		req.CredentialPolicyID = fresh.FirstContactCredentialPolicyID
 	}

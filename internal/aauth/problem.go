@@ -16,8 +16,8 @@ func WriteJSON(w http.ResponseWriter, status int, v any) {
 
 // WriteError writes an AAuth error response (protocol draft, "Error Response
 // Format"): an RFC 9457 problem body whose REQUIRED error member is the code,
-// with the explanation in detail. Every /ap/* error uses it. (The bridge
-// grant is an OAuth token endpoint and keeps RFC 6749 errors.)
+// with the explanation in detail. Every AAuth role endpoint uses it. (The
+// bridge grant is an OAuth token endpoint and keeps RFC 6749 errors.)
 func WriteError(w http.ResponseWriter, status int, code, detail string) {
 	w.Header().Set("Content-Type", "application/problem+json")
 	w.Header().Set("Cache-Control", "no-store")

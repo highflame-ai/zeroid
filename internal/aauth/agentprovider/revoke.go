@@ -13,12 +13,6 @@ import (
 	"github.com/highflame-ai/zeroid/internal/service"
 )
 
-// detached is a context that outlives the request (a client that
-// disconnects must not cut bookkeeping or issuance short), bounded by d.
-func detached(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithoutCancel(ctx), d)
-}
-
 // confirmParent re-checks, once a child token is issued but before it is
 // handed out, that what it hangs from is still live: a revoke's cascade may
 // have run between the first check and the child's insert, and missed it.
@@ -32,7 +26,7 @@ func detached(ctx context.Context, d time.Duration) (context.Context, context.Ca
 func (p *Provider) confirmParent(ctx context.Context, child *domain.IssuedCredential, reason string,
 	keepOnReadFailure bool, check func(context.Context) error,
 ) error {
-	bctx, cancel := detached(ctx, 5*time.Second)
+	bctx, cancel := aauth.Detached(ctx, 5*time.Second)
 	defer cancel()
 	err := check(bctx)
 	if err != nil && (parentDead(err) || !keepOnReadFailure) {

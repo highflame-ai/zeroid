@@ -163,16 +163,16 @@ A resource that answers `401` with a `WWW-Authenticate` challenge naming its RFC
 | `sub` | `aauth:<identity id>@<issuer host>`, stable across refreshes; a sub-agent's ends in `+<discriminator>` |
 | `jti`, `iat`, `exp` | `exp` is at most `agent_token_ttl_seconds` after `iat`, capped by the policy and, for a sub-agent, by its parent |
 | `cnf.jwk` | The agent's public key, with `alg` |
-| `ps` | The agent's person server, when one is set |
+| `ps` | The agent's person server, when it has one (see below) |
 | `parent_agent` | A sub-agent's parent identifier |
 
 ---
 
 ## Person servers
 
-An agent's person server is the `ps` claim of its agent tokens. It comes from the credential policy's `aauth_person_server`, or from the agent itself: `PATCH /identities/{id}` with `{"aauth_person_server": "https://ps.example.com"}`, which wins over the policy's for that agent. An empty string clears it. Only the deployer may set it on an identity (a request made as a registered identity is refused with 403), because it decides who governs the agent and where ZeroID sends its revocations. Sub-agents copy `ps` from their parent token.
+An agent's person server is the `ps` claim of its agent tokens. When ZeroID's own [Person Server](person-server.md) is on, it is that Person Server unless the policy or the agent names another. It comes from the credential policy's `aauth_person_server`, or from the agent itself: `PATCH /identities/{id}` with `{"aauth_person_server": "https://ps.example.com"}`, which wins over the policy's for that agent. An empty string clears it. Only the deployer may set it on an identity (a request made as a registered identity is refused with 403), because it decides who governs the agent and where ZeroID sends its revocations. Sub-agents copy `ps` from their parent token.
 
-ZeroID records every agent token issued with a `ps` claim before signing it. When ZeroID treats such a token as inactive (revoked, its identity no longer active, or an identity above it in the registration tree stopped), a background worker sends the revocation to the person server: it reads the person server's `/.well-known/aauth-person.json` for its `revocation_endpoint` and posts `{jti, exp}`, signed under the `jwks_uri` scheme as the Agent Provider. Failures are retried with backoff from 10 seconds up to 10 minutes; a person server that publishes no revocation endpoint is recorded as not supporting revocation. Requests to person servers go through the same SSRF guard as other outbound fetches, unless the embedder supplies its own client with `WithAAuthRevocationHTTPClient`.
+ZeroID records every agent token issued with a `ps` claim naming another person server before signing it; its own Person Server reads the token's credential row on every request, so it needs no message. When ZeroID treats such a token as inactive (revoked, its identity no longer active, or an identity above it in the registration tree stopped), a background worker sends the revocation to the person server: it reads the person server's `/.well-known/aauth-person.json` for its `revocation_endpoint` and posts `{jti, exp}`, signed under the `jwks_uri` scheme as the Agent Provider. Failures are retried with backoff from 10 seconds up to 10 minutes; a person server that publishes no revocation endpoint is recorded as not supporting revocation. Requests to person servers go through the same SSRF guard as other outbound fetches, unless the embedder supplies its own client with `WithAAuthRevocationHTTPClient`.
 
 ---
 
@@ -197,6 +197,6 @@ Metrics: `zeroid.aauth.requests` counts every Agent Provider response by `endpoi
 
 ## Limits and what is not supported
 
-- ZeroID implements the Agent Provider role only. Person tokens, auth tokens, missions and the person server role are not yet implemented.
+- Auth tokens and missions are not yet implemented. ZeroID's Person Server issues person tokens; see its [reference](person-server.md) for its limits.
 - AAuth events and deferred (`202`) responses from the Agent Provider are not supported.
 - Platform tokens are bearer tokens. ZeroID limits what a leaked one can do (audience, single use per key, maximum age), but the issuer row's claim constraints decide which workloads count as the agent; for GitHub Actions in particular, see [GitHub Actions rows](../external-issuers.md).

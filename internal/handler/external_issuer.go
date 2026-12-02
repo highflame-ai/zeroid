@@ -57,7 +57,7 @@ func issuerTenant(ctx context.Context) (string, string, error) {
 // ExternalIssuerCreateBody is POST /external-issuers.
 type ExternalIssuerCreateBody struct {
 	Preset                         string              `json:"preset,omitempty" enum:"entra,okta,gcp,generic" doc:"Check the issuer's shape and fill IdP-fixed fields: entra (RS256, user key oid, email_verified from xms_edov, tid pinned), okta (RS256, user key sub), or gcp (a workload row for Google-signed ID tokens: issuer https://accounts.google.com, RS256, max token age 3600 s; claim_constraints.email must list the service accounts it trusts). Never overrides a field the request sets. jwks_uri always comes from the issuer's discovery document. Neither needs audiences: bind each agent's app id instead."`
-	Kind                           string              `json:"kind" enum:"person,workload" doc:"person: an IdP whose ID-JAGs and ID tokens name people. workload: a client-assertion issuer."`
+	Kind                           string              `json:"kind" enum:"person,workload,aauth_agent_provider" doc:"person: an IdP whose ID-JAGs and ID tokens name people. workload: a client-assertion issuer. aauth_agent_provider: a remote AAuth Agent Provider whose agents ZeroID's Person Server acts for (keys from {issuer}/.well-known/aauth-agent.json, Ed25519 only, no audiences or claim settings); deployer-only."`
 	Issuer                         string              `json:"issuer" doc:"The iss value tokens carry, matched exactly. https. Its {issuer}/.well-known/openid-configuration must name this issuer and the jwks_uri ZeroID uses."`
 	DisplayName                    string              `json:"display_name,omitempty"`
 	Audiences                      []string            `json:"audiences,omitempty" doc:"Optional on a person row, required on a workload row. Extra accepted aud values: on the ID-token exchange an enabled binding already admits the presenting client's client_id, and an ID-JAG's aud must be ZeroID's issuer."`
@@ -170,6 +170,7 @@ type externalIssuerIDInput struct {
 type externalIssuerCheckInput struct {
 	Body struct {
 		Issuer string `json:"issuer" doc:"The issuer to probe: its discovery document, then the key set it names."`
+		Kind   string `json:"kind,omitempty" enum:"person,workload,aauth_agent_provider" doc:"The kind of row it would be: aauth_agent_provider reads aauth-agent.json and counts Ed25519 keys; the others read openid-configuration. Default person."`
 	}
 }
 
@@ -309,6 +310,9 @@ func (a *API) createExternalIssuerOp(ctx context.Context, input *struct {
 		return nil, err
 	}
 	b := input.Body
+	if err := refuseCallerOnAgentProvider(ctx, domain.IssuerKind(b.Kind)); err != nil {
+		return nil, err
+	}
 	row, check, err := a.externalIssuerSvc.Create(ctx, account, actor, service.IssuerInput{
 		Preset: b.Preset, Kind: domain.IssuerKind(b.Kind), Issuer: b.Issuer, DisplayName: b.DisplayName,
 		Audiences: b.Audiences, Algorithms: b.Algorithms, ClaimMapping: b.ClaimMapping,
@@ -328,7 +332,7 @@ func (a *API) checkExternalIssuerOp(ctx context.Context, input *externalIssuerCh
 	if _, _, err := issuerTenant(ctx); err != nil {
 		return nil, err
 	}
-	check, err := a.externalIssuerSvc.Check(ctx, input.Body.Issuer)
+	check, err := a.externalIssuerSvc.Check(ctx, input.Body.Issuer, domain.IssuerKind(input.Body.Kind))
 	if err != nil {
 		return nil, issuerProblemFrom(err, "check external issuer")
 	}
@@ -356,6 +360,9 @@ func (a *API) updateExternalIssuerOp(ctx context.Context, input *struct {
 		return nil, err
 	}
 	b := input.Body
+	if err := a.refuseCallerOnAgentProviderRow(ctx, account, input.ID); err != nil {
+		return nil, err
+	}
 	row, check, err := a.externalIssuerSvc.Update(ctx, account, input.ID, actor, service.IssuerPatch{
 		DisplayName: b.DisplayName, Audiences: b.Audiences, Algorithms: b.Algorithms,
 		ClaimMapping: b.ClaimMapping, PropagateClaims: b.PropagateClaims, ClaimConstraints: b.ClaimConstraints,
@@ -375,6 +382,9 @@ func (a *API) refreshExternalIssuerOp(ctx context.Context, input *externalIssuer
 	if err != nil {
 		return nil, err
 	}
+	if err := a.refuseCallerOnAgentProviderRow(ctx, account, input.ID); err != nil {
+		return nil, err
+	}
 	row, check, err := a.externalIssuerSvc.Refresh(ctx, account, input.ID, actor)
 	if err != nil {
 		return nil, issuerProblemFrom(err, "refresh external issuer")
@@ -385,6 +395,9 @@ func (a *API) refreshExternalIssuerOp(ctx context.Context, input *externalIssuer
 func (a *API) deleteExternalIssuerOp(ctx context.Context, input *externalIssuerIDInput) (*struct{}, error) {
 	account, actor, err := issuerTenant(ctx)
 	if err != nil {
+		return nil, err
+	}
+	if err := a.refuseCallerOnAgentProviderRow(ctx, account, input.ID); err != nil {
 		return nil, err
 	}
 	if err := a.externalIssuerSvc.Delete(ctx, account, input.ID, actor); err != nil {
@@ -523,6 +536,9 @@ func (a *API) createBindingOp(ctx context.Context, input *struct {
 	if input.Body.OAuthClient != nil {
 		in.Client = &service.BindingClientInput{ClientID: input.Body.OAuthClient.ClientID}
 	}
+	if err := a.refuseCallerOnAgentProviderRow(ctx, account, input.ID); err != nil {
+		return nil, err
+	}
 	b, client, err := a.externalIssuerSvc.CreateBinding(ctx, account, input.ID, actor, in)
 	if err != nil {
 		return nil, issuerProblemFrom(err, "create binding")
@@ -557,6 +573,9 @@ func (a *API) updateBindingOp(ctx context.Context, input *struct {
 	if err != nil {
 		return nil, err
 	}
+	if err := a.refuseCallerOnAgentProviderRow(ctx, account, input.ID); err != nil {
+		return nil, err
+	}
 	b, err := a.externalIssuerSvc.SetBindingEnabled(ctx, account, input.ID, input.BindingID, actor,
 		input.Body.Enabled, input.Body.OnlyIfNotExplicitlyDisabled)
 	if err != nil {
@@ -570,8 +589,35 @@ func (a *API) deleteBindingOp(ctx context.Context, input *bindingIDInput) (*stru
 	if err != nil {
 		return nil, err
 	}
+	if err := a.refuseCallerOnAgentProviderRow(ctx, account, input.ID); err != nil {
+		return nil, err
+	}
 	if err := a.externalIssuerSvc.DeleteBinding(ctx, account, input.ID, input.BindingID, actor); err != nil {
 		return nil, issuerProblemFrom(err, "delete binding")
 	}
 	return nil, nil
+}
+
+// refuseCallerOnAgentProvider refuses, with 403, a calling identity writing
+// an AAuth Agent Provider row: trusting an Agent Provider decides whose
+// agents the Person Server acts for, so only the deployer may.
+func refuseCallerOnAgentProvider(ctx context.Context, kind domain.IssuerKind) error {
+	if kind != domain.IssuerKindAAuthAgentProvider {
+		return nil
+	}
+	return refuseCallerIdentity(ctx)
+}
+
+// refuseCallerOnAgentProviderRow is refuseCallerOnAgentProvider for an
+// existing row, and its bindings. A row it cannot read is left to the call
+// that follows to answer.
+func (a *API) refuseCallerOnAgentProviderRow(ctx context.Context, account, id string) error {
+	if callerIdentity(ctx) == nil {
+		return nil
+	}
+	row, err := a.externalIssuerSvc.Get(ctx, account, id)
+	if err != nil {
+		return nil //nolint:nilerr // the write that follows answers it
+	}
+	return refuseCallerOnAgentProvider(ctx, row.Kind)
 }
