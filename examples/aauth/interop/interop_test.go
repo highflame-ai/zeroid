@@ -60,6 +60,7 @@ const (
 	resourceHost = "resource.test"
 	psHost       = "ps.test"
 	peopleHost   = "people.test" // an aauth-go resource that requires a person token
+	remoteAPHost = "agents.test" // aauth-go's own Agent Provider, which ZeroID's tenant trusts
 	people       = "https://" + peopleHost
 	personServer = "https://" + psHost
 	issuer       = "https://" + zeroidHost
@@ -272,6 +273,73 @@ func TestAAuthInteropPersonServer(t *testing.T) {
 	assert.Empty(t, prompts, "a remembered approval prompts no one")
 }
 
+// TestAAuthInteropPersonServerRemoteAgentProvider: ZeroID's Person Server
+// acts for the agents of aauth-go's own Agent Provider, which the tenant
+// trusts through an aauth_agent_provider issuer row. ZeroID discovers its
+// keys from its aauth-agent.json, adopts the agent on first contact with no
+// person, and the agent's first approver, reached through the interaction
+// code aauth-go's client surfaces, becomes its person.
+func TestAAuthInteropPersonServerRemoteAgentProvider(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+
+	_, apKey, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	remote, err := agentprovider.New(agentprovider.Config{Issuer: "https://" + remoteAPHost, Key: apKey})
+	require.NoError(t, err)
+	srv := e.ca.serve(t, remoteAPHost, remote)
+	e.addrs.Store(remoteAPHost+":443", srv.Listener.Addr().String())
+
+	e.admin(t, http.MethodPost, "/external-issuers", map[string]any{
+		"kind": "aauth_agent_provider", "issuer": "https://" + remoteAPHost, "enabled": true,
+		"first_contact": "adopt", "first_contact_project_id": e.headers["X-Project-ID"], "first_contact_credential_policy_id": e.policyID,
+	}, http.StatusCreated)
+
+	agentPub, agentKey, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	token, claims, err := remote.IssueAgentToken(ctx, agentprovider.AgentTokenParams{
+		Name: "helper", Key: aauth.NewEd25519JWK(agentPub), PS: issuer})
+	require.NoError(t, err)
+	id, err := aauth.ParseAgentIdentifier(claims.Subject)
+	require.NoError(t, err)
+	agent, err := aauth.NewAgent(id, aauth.WithKey(agentKey), aauth.WithIssuer("https://"+remoteAPHost),
+		aauth.WithTokenSource(func() (string, error) { return token, nil }))
+	require.NoError(t, err)
+
+	// The product: the person brings the code to its consent page, signs
+	// in, and approves.
+	codes := make(chan string, 1)
+	approved := make(chan error, 1)
+	go func() {
+		select {
+		case code := <-codes:
+			view, err := e.adminCall(http.MethodPost, "/aauth/person-server/pending/lookup", map[string]any{"code": code})
+			if err == nil {
+				_, err = e.adminCall(http.MethodPost, "/aauth/person-server/pending/"+view["id"].(string)+"/decision",
+					map[string]any{"user_id": "user-remote", "approve": true})
+			}
+			approved <- err
+		case <-time.After(15 * time.Second):
+			approved <- errors.New("no interaction code")
+		}
+	}()
+	ps := &aauth.PSClient{BaseURL: issuer, HTTPClient: e.client, Agent: agent,
+		OnRequirement: func(r aauth.Requirement) {
+			if r.Requirement == aauth.RequirementInteraction {
+				codes <- r.Code
+			}
+		}}
+	_, err = ps.Discover(ctx)
+	require.NoError(t, err)
+	res, err := ps.RequestPersonToken(ctx, aauth.PersonTokenRequest{Resource: people,
+		TokenRequestHints: aauth.TokenRequestHints{Capabilities: []string{"interaction"}}})
+	require.NoError(t, err, "a person token for aauth-go's agent once its first approver approves")
+	require.NoError(t, <-approved)
+	pc, err := aauth.VerifyPersonToken(ctx, res.PersonToken, people, aauth.TokenVerifyOptions{Resolver: aauth.NewJWKSResolver(e.client)})
+	require.NoError(t, err)
+	assert.Equal(t, issuer, pc.Issuer)
+}
+
 // TestAAuthInteropRefresh: aauth-go's client performs the two-key refresh
 // against ZeroID: the enrolled (durable) key names a fresh ephemeral key in a
 // jkt-jwt naming JWT, and the new agent token binds the ephemeral key.
@@ -398,7 +466,7 @@ func newEnv(t *testing.T) *env {
 		AAuth: zeroid.AAuthConfig{
 			AgentProvider: zeroid.AAuthAgentProviderConfig{Enabled: true, SigningKeyPath: writeEd25519Key(t, dir), Name: "ZeroID interop"},
 			PersonServer: zeroid.AAuthPersonServerConfig{Enabled: true, SigningKeyPath: writeEd25519Key(t, t.TempDir()),
-				SubjectSecret: strings.Repeat("p", 32)},
+				SubjectSecret: strings.Repeat("p", 32), InteractionURL: "https://consent.test/aauth"},
 		},
 	}
 	// One client that reaches every host by name over verified TLS: ZeroID,
@@ -532,6 +600,30 @@ func (e *env) decide(id, userID string) error {
 		return fmt.Errorf("decision: status %d", resp.StatusCode)
 	}
 	return nil
+}
+
+// adminCall is an admin request off the test goroutine.
+func (e *env) adminCall(method, path string, body any) (map[string]any, error) {
+	b, _ := json.Marshal(body)
+	req, err := http.NewRequest(method, e.zeroidURL+path, bytes.NewReader(b))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range e.headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := e.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	var out map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	if resp.StatusCode != http.StatusOK {
+		return out, fmt.Errorf("%s %s: status %d: %v", method, path, resp.StatusCode, out)
+	}
+	return out, nil
 }
 
 func (e *env) admin(t *testing.T, method, path string, body any, want int) map[string]any {
