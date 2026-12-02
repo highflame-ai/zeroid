@@ -1,7 +1,6 @@
 package personserver
 
 import (
-	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -27,6 +26,7 @@ import (
 const (
 	issuer = "https://zeroid.example"
 	host   = "zeroid.example"
+	secret = "0123456789abcdef0123456789abcdef"
 )
 
 func writeKey(t *testing.T) (string, ed25519.PrivateKey) {
@@ -46,21 +46,22 @@ func writeKey(t *testing.T) (string, ed25519.PrivateKey) {
 	return path, priv
 }
 
-// fakeAP accepts the agent token "good" (and "sub" as a sub-agent's) for
-// key, and refuses "expired" and anything else. rows answers revocation by
-// jti: errRevoked, or a storage error.
+// fakeAP accepts the agent tokens "good", "sub" (a sub-agent's) and
+// "elsewhere" (naming another Person Server) for key, and refuses "expired"
+// and anything else.
 type fakeAP struct {
 	key  aauth.JWK
 	keys []aauth.JWK
-	rows map[string]error
 }
 
 func (f fakeAP) VerifyAgentToken(raw string, now time.Time) (*aauth.AgentClaims, error) {
 	switch raw {
 	case "good":
-		return &aauth.AgentClaims{Subject: "aauth:a@" + host, JTI: "jti-good", ExpiresAt: now.Add(time.Hour), Cnf: f.key}, nil
+		return &aauth.AgentClaims{Subject: "aauth:a@" + host, JTI: "jti-good", ExpiresAt: now.Add(time.Hour), Cnf: f.key, PS: issuer}, nil
 	case "sub":
-		return &aauth.AgentClaims{Subject: "aauth:a+s@" + host, JTI: "jti-sub", ExpiresAt: now.Add(time.Hour), Cnf: f.key, ParentAgent: "aauth:a@" + host}, nil
+		return &aauth.AgentClaims{Subject: "aauth:a+s@" + host, JTI: "jti-sub", ExpiresAt: now.Add(time.Hour), Cnf: f.key, PS: issuer, ParentAgent: "aauth:a@" + host}, nil
+	case "elsewhere":
+		return &aauth.AgentClaims{Subject: "aauth:a@" + host, JTI: "jti-x", ExpiresAt: now.Add(time.Hour), Cnf: f.key, PS: "https://ps.example"}, nil
 	case "expired":
 		return nil, aauth.ErrAgentTokenExpired
 	}
@@ -69,20 +70,19 @@ func (f fakeAP) VerifyAgentToken(raw string, now time.Time) (*aauth.AgentClaims,
 
 func (f fakeAP) PublishedKeys() []aauth.JWK { return f.keys }
 
-var errRevoked = errors.New("revoked")
-
-func (f fakeAP) AgentTokenRevoked(_ context.Context, jti string) (bool, error) {
-	if err := f.rows[jti]; err != nil && !errors.Is(err, errRevoked) {
-		return false, err
-	}
-	return errors.Is(f.rows[jti], errRevoked), nil
-}
-
-// signed builds a POST to path signed with priv under sigKey for authority,
-// created at created (RFC 9421, the AAuth profile), written independently of
-// the package's signer.
+// signed builds a request to path signed with priv under sigKey for
+// authority, created at created (RFC 9421, the AAuth profile), written
+// independently of the package's signer: a POST with a JSON body, or a
+// bodiless GET for a pending URL, as an agent polls.
 func signed(t *testing.T, priv ed25519.PrivateKey, path, sigKey, authority string, created time.Time) *http.Request {
 	t.Helper()
+	if strings.HasPrefix(path, PathPending) {
+		req := httptest.NewRequest(http.MethodGet, "https://"+authority+path, nil)
+		req.Header.Set("Signature-Key", sigKey)
+		params := fmt.Sprintf(`("@method" "@authority" "@path" "signature-key");created=%d`, created.Unix())
+		sign(req, priv, params, `"@method": GET`, `"@authority": `+authority, `"@path": `+path, `"signature-key": `+sigKey)
+		return req
+	}
 	const body = `{"resource":"https://api.example"}`
 	req := httptest.NewRequest(http.MethodPost, "https://"+authority+path, strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
@@ -91,19 +91,22 @@ func signed(t *testing.T, priv ed25519.PrivateKey, path, sigKey, authority strin
 	req.Header.Set("Content-Digest", digest)
 	req.Header.Set("Signature-Key", sigKey)
 	params := fmt.Sprintf(`("@method" "@authority" "@path" "signature-key" "content-digest" "content-type");created=%d`, created.Unix())
-	base := strings.Join([]string{
-		`"@method": POST`, `"@authority": ` + authority, `"@path": ` + path, `"signature-key": ` + sigKey,
-		`"content-digest": ` + digest, `"content-type": application/json`, `"@signature-params": ` + params,
-	}, "\n")
+	sign(req, priv, params, `"@method": POST`, `"@authority": `+authority, `"@path": `+path, `"signature-key": `+sigKey,
+		`"content-digest": `+digest, `"content-type": application/json`)
+	return req
+}
+
+// sign sets Signature-Input and Signature over the base of lines and params.
+func sign(req *http.Request, priv ed25519.PrivateKey, params string, lines ...string) {
+	base := strings.Join(append(lines, `"@signature-params": `+params), "\n")
 	req.Header.Set("Signature-Input", "sig="+params)
 	req.Header.Set("Signature", "sig=:"+base64.StdEncoding.EncodeToString(ed25519.Sign(priv, []byte(base)))+":")
-	return req
 }
 
 func newServer(t *testing.T, ap AgentProvider) http.Handler {
 	t.Helper()
 	path, _ := writeKey(t)
-	s, err := New(Config{Issuer: issuer, SigningKeyPath: path}, ap)
+	s, err := New(Config{Issuer: issuer, SigningKeyPath: path, SubjectSecret: secret}, ap, Deps{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,21 +117,24 @@ func newServer(t *testing.T, ap AgentProvider) http.Handler {
 
 func TestNewRefuses(t *testing.T) {
 	path, priv := writeKey(t)
-	if _, err := New(Config{Issuer: "https://zeroid.example:8443", SigningKeyPath: path}, nil); err == nil {
+	if _, err := New(Config{Issuer: "https://zeroid.example:8443", SigningKeyPath: path, SubjectSecret: secret}, nil, Deps{}); err == nil {
 		t.Error("an issuer with a port")
 	}
-	if _, err := New(Config{Issuer: issuer}, nil); err == nil || !strings.Contains(err.Error(), "signing_key_path is required") {
+	if _, err := New(Config{Issuer: issuer, SubjectSecret: secret}, nil, Deps{}); err == nil || !strings.Contains(err.Error(), "signing_key_path is required") {
 		t.Errorf("no key: %v", err)
+	}
+	if _, err := New(Config{Issuer: issuer, SigningKeyPath: path, SubjectSecret: "short"}, nil, Deps{}); err == nil || !strings.Contains(err.Error(), "subject_secret") {
+		t.Errorf("a short subject secret: %v", err)
 	}
 	shared := aauth.Ed25519JWK(priv.Public().(ed25519.PublicKey))
 	other := aauth.Ed25519JWK(ed25519.PublicKey(make([]byte, ed25519.PublicKeySize)))
 	for name, keys := range map[string][]aauth.JWK{"current": {shared}, "retired": {other, shared}} {
-		_, err := New(Config{Issuer: issuer, SigningKeyPath: path}, fakeAP{keys: keys})
+		_, err := New(Config{Issuer: issuer, SigningKeyPath: path, SubjectSecret: secret}, fakeAP{keys: keys}, Deps{})
 		if err == nil || !strings.Contains(err.Error(), "must not be the Agent Provider's") {
 			t.Errorf("a key the Agent Provider publishes (%s): %v", name, err)
 		}
 	}
-	if _, err := New(Config{Issuer: issuer, SigningKeyPath: path}, fakeAP{keys: []aauth.JWK{other}}); err != nil {
+	if _, err := New(Config{Issuer: issuer, SigningKeyPath: path, SubjectSecret: secret}, fakeAP{keys: []aauth.JWK{other}}, Deps{}); err != nil {
 		t.Errorf("distinct keys: %v", err)
 	}
 }
@@ -163,6 +169,8 @@ func TestMetadataAndKeys(t *testing.T) {
 	}
 }
 
+// TestAuthenticate covers the refusals made before storage is read; those
+// that read it (revoked, unknown, inactive) are integration tests.
 func TestAuthenticate(t *testing.T) {
 	_, agentPriv := writeKey(t)
 	agentKey := aauth.Ed25519JWK(agentPriv.Public().(ed25519.PublicKey))
@@ -180,7 +188,6 @@ func TestAuthenticate(t *testing.T) {
 		status    int
 		code      string // Signature-Error code for a 401, else the body's error
 	}{
-		{name: "reaches the handler", sigKey: jwt("good"), status: http.StatusNotImplemented, code: "server_error"},
 		{name: "hwk refused", sigKey: `sig=hwk;kty="OKP";crv="Ed25519";x="` + base64.RawURLEncoding.EncodeToString(agentPriv.Public().(ed25519.PublicKey)) + `"`, status: 401, code: "unsupported_scheme"},
 		{name: "jwks_uri refused", sigKey: `sig=jwks_uri;id="https://ap.example";dwk="aauth-agent.json";kid="k"`, status: 401, code: "unsupported_scheme"},
 		{name: "untrusted agent token", sigKey: jwt("stranger"), status: 401, code: "invalid_jwt"},
@@ -189,9 +196,8 @@ func TestAuthenticate(t *testing.T) {
 		{name: "signed for another server", sigKey: jwt("good"), authority: "other.example", status: 401, code: "invalid_signature"},
 		{name: "created too long ago", sigKey: jwt("good"), created: now.Add(-2 * time.Minute), status: 401, code: "invalid_signature"},
 		{name: "created in the future", sigKey: jwt("good"), created: now.Add(2 * time.Minute), status: 401, code: "clock_skew"},
-		{name: "revoked agent token", ap: fakeAP{key: agentKey, rows: map[string]error{"jti-good": errRevoked}}, sigKey: jwt("good"), status: 401, code: "revoked_jwt"},
-		{name: "storage failure fails closed", ap: fakeAP{key: agentKey, rows: map[string]error{"jti-good": errors.New("db down")}}, sigKey: jwt("good"), status: 500, code: "server_error"},
 		{name: "sub-agent refused", sigKey: jwt("sub"), status: http.StatusBadRequest, code: "invalid_request"},
+		{name: "names another Person Server", sigKey: jwt("elsewhere"), status: http.StatusForbidden, code: "invalid_request"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tap := tc.ap
@@ -206,7 +212,7 @@ func TestAuthenticate(t *testing.T) {
 				created = now
 			}
 			h := newServer(t, tap)
-			for _, path := range []string{PathPersonToken, PathAuthToken} {
+			for _, path := range []string{PathPersonToken, PathAuthToken, PathPending + "p1"} {
 				w := httptest.NewRecorder()
 				h.ServeHTTP(w, signed(t, agentPriv, path, tc.sigKey, authority, created))
 				var body struct{ Error string }
@@ -222,5 +228,55 @@ func TestAuthenticate(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestDirectedSubject(t *testing.T) {
+	a := directedSubject([]byte(secret), "acct:alice", "https://a.example")
+	switch {
+	case a != directedSubject([]byte(secret), "acct:alice", "https://a.example"):
+		t.Error("not stable")
+	case a == directedSubject([]byte(secret), "acct:alice", "https://b.example"):
+		t.Error("the same at two resources")
+	case a == directedSubject([]byte(secret), "other:alice", "https://a.example"):
+		t.Error("the same person in two tenants")
+	case a == directedSubject([]byte(secret+"x"), "acct:alice", "https://a.example"):
+		t.Error("not keyed by the secret")
+	}
+	// Length-prefixed: moving bytes between the fields changes it.
+	if directedSubject([]byte(secret), "b", "ab") == directedSubject([]byte(secret), "ab", "b") {
+		t.Error("fields not separated")
+	}
+}
+
+func TestInteractionCode(t *testing.T) {
+	code, err := newCode()
+	if err != nil || len(code) != 9 || code[4] != '-' {
+		t.Fatalf("code %q: %v", code, err)
+	}
+	if hashCode(code) != hashCode(strings.ToLower(strings.ReplaceAll(code, "-", " "))) {
+		t.Error("lower case and a space instead of the dash do not find it")
+	}
+	if hashCode("1100-0000") != hashCode("il0o-OOOO") {
+		t.Error("lookalikes do not fold")
+	}
+	if other, _ := newCode(); other == code {
+		t.Error("two codes alike")
+	}
+}
+
+func TestWriteAccepted(t *testing.T) {
+	w := httptest.NewRecorder()
+	writeAccepted(w, "p1", "https://consent.example/aauth", "ABCD-EFGH")
+	if w.Code != http.StatusAccepted || w.Header().Get("Location") != "/ps/pending/p1" || w.Header().Get("Retry-After") != "5" {
+		t.Fatalf("%d %v", w.Code, w.Header())
+	}
+	if got, want := w.Header().Get("AAuth-Requirement"), `requirement=interaction;url="https://consent.example/aauth";code="ABCD-EFGH"`; got != want {
+		t.Errorf("AAuth-Requirement %s, want %s", got, want)
+	}
+	w = httptest.NewRecorder()
+	writeAccepted(w, "p1", "https://consent.example/aauth", "")
+	if got := w.Header().Get("AAuth-Requirement"); got != "requirement=approval" {
+		t.Errorf("without a code: %s", got)
 	}
 }

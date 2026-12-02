@@ -89,7 +89,7 @@ func (p *Provider) subagent(ctx context.Context, parent *aauth.AgentClaims, body
 	// Per parent agent token: every agent of one identity shares its agent
 	// identifier, so keying on that would make the replicas of a workload
 	// share one budget.
-	if ok, wait := p.limits.allow("subagent:" + parent.JTI); !ok {
+	if ok, wait := p.limits.Allow("subagent:" + parent.JTI); !ok {
 		return "", 0, rateLimited(wait)
 	}
 	// The row, not only the signature: a revoked or unknown parent is
@@ -190,7 +190,7 @@ func (p *Provider) subagent(ctx context.Context, parent *aauth.AgentClaims, body
 		MissionID:           row.MissionID,
 		CredentialExpiresAt: &parentExp,
 		DPoPKeyThumbprint:   childJKT,
-		AgentTokenSigner: p.signTracked(ictx, parent.PS, func(jti string, iat, exp time.Time) (string, error) {
+		AAuthTokenSigner: p.signTracked(ictx, parent.PS, func(jti string, iat, exp time.Time) (string, error) {
 			return p.key.sign(p.cfg.Issuer, sub, child, jti, iat, exp,
 				tokenExtras{PS: parent.PS, ParentAgent: parent.Subject}) // ps copied from the parent
 		}),

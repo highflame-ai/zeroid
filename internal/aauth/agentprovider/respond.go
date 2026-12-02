@@ -3,6 +3,7 @@ package agentprovider
 import (
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/rs/zerolog/log"
 
@@ -33,4 +34,11 @@ func respondIssued(w http.ResponseWriter, token string, ttl int, err error, f fa
 		log.Error().Err(err).Msg("aauth: " + f.what + " failed")
 		aauth.WriteError(w, f.status, f.code, f.message)
 	}
+}
+
+// rateLimited is the refusal past the limit: 429 rate_limited with
+// Retry-After (protocol draft, error codes).
+func rateLimited(wait time.Duration) *refusal {
+	return &refusal{code: "rate_limited", status: 429, retryAfter: aauth.RetrySeconds(wait),
+		description: "too many requests for this agent; retry later"}
 }

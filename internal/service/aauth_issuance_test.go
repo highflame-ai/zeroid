@@ -25,13 +25,15 @@ func TestAAuthGrantTypesStayAtTheirEndpoints(t *testing.T) {
 		req  IssueRequest
 	}{
 		{"agent grant without the agent token signer", IssueRequest{Identity: identity, GrantType: domain.GrantTypeAAuthAgent}},
-		{"agent token signer under another grant", IssueRequest{Identity: identity, GrantType: domain.GrantTypeClientCredentials, AgentTokenSigner: signer}},
-		{"agent token signer under the default grant", IssueRequest{Identity: identity, AgentTokenSigner: signer}},
+		{"agent token signer under another grant", IssueRequest{Identity: identity, GrantType: domain.GrantTypeClientCredentials, AAuthTokenSigner: signer}},
+		{"agent token signer under the default grant", IssueRequest{Identity: identity, AAuthTokenSigner: signer}},
 		{"bridge grant without its parent agent token", IssueRequest{Identity: identity, GrantType: domain.GrantTypeAAuthBridge}},
 		{"bridge grant by its URN, without its parent", IssueRequest{Identity: identity, GrantType: domain.GrantType(domain.GrantTypeAAuthBridgeURN)}},
 		{"sub-agent grant without the agent token signer", IssueRequest{Identity: identity, GrantType: domain.GrantTypeAAuthSubagent}},
 		{"the refresh opt-in is never issued", IssueRequest{Identity: identity, GrantType: domain.GrantTypeAAuthRefresh}},
-		{"sub-agent grant without its parent agent token", IssueRequest{Identity: identity, GrantType: domain.GrantTypeAAuthSubagent, AgentTokenSigner: signer}},
+		{"sub-agent grant without its parent agent token", IssueRequest{Identity: identity, GrantType: domain.GrantTypeAAuthSubagent, AAuthTokenSigner: signer}},
+		{"person grant without the AAuth token signer", IssueRequest{Identity: identity, GrantType: domain.GrantTypeAAuthPerson}},
+		{"person grant without its parent agent token", IssueRequest{Identity: identity, GrantType: domain.GrantTypeAAuthPerson, AAuthTokenSigner: signer}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -44,7 +46,7 @@ func TestAAuthGrantTypesStayAtTheirEndpoints(t *testing.T) {
 }
 
 func TestAAuthGrantTypesAreOptIn(t *testing.T) {
-	for _, g := range []domain.GrantType{domain.GrantTypeAAuthAgent, domain.GrantTypeAAuthBridge, domain.GrantTypeAAuthSubagent, domain.GrantTypeAAuthRefresh} {
+	for _, g := range []domain.GrantType{domain.GrantTypeAAuthAgent, domain.GrantTypeAAuthBridge, domain.GrantTypeAAuthSubagent, domain.GrantTypeAAuthPerson, domain.GrantTypeAAuthRefresh} {
 		if !domain.IsValidGrantType(string(g)) {
 			t.Errorf("%s must be a valid grant type, so a credential policy can list it", g)
 		}

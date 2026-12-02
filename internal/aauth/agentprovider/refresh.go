@@ -211,7 +211,7 @@ func (p *Provider) refresh(ctx context.Context, d *delegation, now time.Time) (s
 	// Limited once the key is known to be enrolled: a self-signed naming JWT
 	// from a fresh key costs one primary-key read and is refused, and never
 	// occupies a limiter slot.
-	if ok, wait := p.limits.allow("refresh:" + e.DurableJKT); !ok {
+	if ok, wait := p.limits.Allow("refresh:" + e.DurableJKT); !ok {
 		return "", 0, rateLimited(wait)
 	}
 	root, err := p.rootLive(ctx, e.RootJTI)
@@ -274,7 +274,7 @@ func (p *Provider) refresh(ctx context.Context, d *delegation, now time.Time) (s
 		return "", 0, err
 	}
 	sub := p.agentID(identity.ID)
-	ps := personServer(identity, policy)
+	ps := p.personServer(identity, policy)
 	ictx, icancel := detached(ctx, 10*time.Second)
 	defer icancel()
 	issued, issuedRow, err := p.creds.IssueCredential(ictx, service.IssueRequest{
@@ -285,7 +285,7 @@ func (p *Provider) refresh(ctx context.Context, d *delegation, now time.Time) (s
 		ParentJTI:         e.RootJTI,      // revoking the first token while it lives revokes every refresh
 		MissionID:         root.MissionID, // every refresh stays in the enrollment's delegation tree
 		DPoPKeyThumbprint: ephemeralJKT,
-		AgentTokenSigner: p.signTracked(ictx, ps, func(jti string, iat, exp time.Time) (string, error) {
+		AAuthTokenSigner: p.signTracked(ictx, ps, func(jti string, iat, exp time.Time) (string, error) {
 			return p.key.sign(p.cfg.Issuer, sub, d.ephemeral, jti, iat, exp, tokenExtras{PS: ps})
 		}),
 	})

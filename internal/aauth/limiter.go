@@ -1,17 +1,18 @@
-package agentprovider
+package aauth
 
 import (
 	"sync"
 	"time"
 )
 
-// DefaultRequestsPerMinute bounds each limited key's Agent Provider requests
-// when none is configured.
+// DefaultRequestsPerMinute bounds each limited key's requests when none is
+// configured.
 const DefaultRequestsPerMinute = 60
 
-// limiter is a fixed-window request limit per key: a workload subject at
-// /ap/token, a parent agent at /ap/subagent, an enrolled durable key at
-// /ap/refresh, each counted only once the key is known to ZeroID.
+// Limiter is a fixed-window request limit per key, counted only once the key
+// is known to ZeroID: for the Agent Provider a workload subject at /ap/token,
+// a parent agent at /ap/subagent, an enrolled durable key at /ap/refresh; for
+// the Person Server an agent, and a pending request's polls.
 // Keys are identities that have already authenticated, so a caller cannot
 // spread itself over fresh keys (anyone can make an hwk key, so a limit on
 // that would bound nothing), and an unauthenticated flood is left to the
@@ -19,7 +20,7 @@ const DefaultRequestsPerMinute = 60
 //
 // ponytail: in-process, so N replicas allow N times the limit; a shared
 // store if that matters.
-type limiter struct {
+type Limiter struct {
 	perMinute int
 	now       func() time.Time
 
@@ -33,16 +34,18 @@ type window struct {
 	count int
 }
 
-func newLimiter(perMinute int, now func() time.Time) *limiter {
+// NewLimiter allows perMinute requests per key (DefaultRequestsPerMinute when
+// zero or less) in each minute of now.
+func NewLimiter(perMinute int, now func() time.Time) *Limiter {
 	if perMinute <= 0 {
 		perMinute = DefaultRequestsPerMinute
 	}
-	return &limiter{perMinute: perMinute, now: now, windows: map[string]*window{}}
+	return &Limiter{perMinute: perMinute, now: now, windows: map[string]*window{}}
 }
 
-// allow counts a request for key and reports whether it is within the limit,
+// Allow counts a request for key and reports whether it is within the limit,
 // and if not, how long until the window resets.
-func (l *limiter) allow(key string) (bool, time.Duration) {
+func (l *Limiter) Allow(key string) (bool, time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
@@ -66,13 +69,8 @@ func (l *limiter) allow(key string) (bool, time.Duration) {
 	return true, 0
 }
 
-// rateLimited is the refusal past the limit: 429 rate_limited with
-// Retry-After (protocol draft, error codes).
-func rateLimited(wait time.Duration) *refusal {
-	secs := int((wait + time.Second - 1) / time.Second)
-	if secs < 1 {
-		secs = 1
-	}
-	return &refusal{code: "rate_limited", status: 429, retryAfter: secs,
-		description: "too many requests for this agent; retry later"}
+// RetrySeconds is wait as a Retry-After value: whole seconds, rounded up,
+// at least one.
+func RetrySeconds(wait time.Duration) int {
+	return max(int((wait+time.Second-1)/time.Second), 1)
 }

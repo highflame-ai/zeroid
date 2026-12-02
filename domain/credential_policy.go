@@ -109,9 +109,13 @@ type CredentialPolicy struct {
 	// ZeroID revokes those tokens (protocol draft, "Token Revocation"). An
 	// AAuth server identifier (https, host only), or empty for agents with
 	// no person server.
-	AAuthPersonServer string    `bun:"aauth_person_server,type:text,nullzero" json:"aauth_person_server,omitempty"`
-	CreatedAt         time.Time `bun:"created_at,nullzero,notnull,default:current_timestamp" json:"created_at"`
-	UpdatedAt         time.Time `bun:"updated_at,nullzero,notnull,default:current_timestamp" json:"updated_at"`
+	AAuthPersonServer string `bun:"aauth_person_server,type:text,nullzero" json:"aauth_person_server,omitempty"`
+	// AAuthConsentTTLSeconds is how long the ZeroID Person Server remembers
+	// a person's approval of an agent this policy governs, for a resource.
+	// Zero means the Person Server's default (aauth.person_server).
+	AAuthConsentTTLSeconds int       `bun:"aauth_consent_ttl_seconds,nullzero" json:"aauth_consent_ttl_seconds,omitempty"`
+	CreatedAt              time.Time `bun:"created_at,nullzero,notnull,default:current_timestamp" json:"created_at"`
+	UpdatedAt              time.Time `bun:"updated_at,nullzero,notnull,default:current_timestamp" json:"updated_at"`
 }
 
 // Access token `typ` header values a credential policy may choose.

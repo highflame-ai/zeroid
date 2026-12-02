@@ -7,6 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+
+	"github.com/lestrrat-go/jwx/v4/jwa"
+	"github.com/lestrrat-go/jwx/v4/jws"
+	"github.com/lestrrat-go/jwx/v4/jwt"
 )
 
 // SigningKey is one AAuth role's Ed25519 key: it signs that role's tokens
@@ -148,4 +152,23 @@ func (k *SigningKey) PublicKeyFor(kid string) (ed25519.PublicKey, bool) {
 		}
 	}
 	return nil, false
+}
+
+// SignJWT signs claims as a JWT of type typ with the current key (alg
+// Ed25519, kid in the header).
+func (k *SigningKey) SignJWT(typ string, claims map[string]any) (string, error) {
+	tok := jwt.New()
+	for name, v := range claims {
+		if err := tok.Set(name, v); err != nil {
+			return "", fmt.Errorf("%s claim %s: %w", typ, name, err)
+		}
+	}
+	hdrs := jws.NewHeaders()
+	_ = hdrs.Set(jws.KeyIDKey, k.JWK.Kid())
+	_ = hdrs.Set(jws.TypeKey, typ)
+	signed, err := jwt.Sign(tok, jwt.WithKey(jwa.EdDSAEd25519(), k.Priv, jws.WithProtectedHeaders(hdrs)))
+	if err != nil {
+		return "", fmt.Errorf("signing the %s: %w", typ, err)
+	}
+	return string(signed), nil
 }

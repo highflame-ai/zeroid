@@ -167,6 +167,7 @@ type Server struct {
 	// aauthProvider is the AAuth Agent Provider when aauth.agent_provider.enabled; Start
 	// runs its person-server revocation worker.
 	aauthProvider *agentprovider.Provider
+	personServer  *personserver.Server
 
 	// Extensibility
 	mu                 sync.RWMutex
@@ -737,6 +738,7 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 			MaxLiveSubagents:       cfg.AAuth.AgentProvider.MaxLiveSubagents,
 			RequestsPerMinute:      cfg.AAuth.AgentProvider.RequestsPerMinute,
 			EnrollmentTTL:          time.Duration(cfg.AAuth.AgentProvider.EnrollmentTTLSeconds) * time.Second,
+			PersonServer:           coHostedPersonServer(cfg),
 			Display: agentprovider.DisplayMetadata{
 				Name: cfg.AAuth.AgentProvider.Name, Description: cfg.AAuth.AgentProvider.Description, LogoURI: cfg.AAuth.AgentProvider.LogoURI, LogoDarkURI: cfg.AAuth.AgentProvider.LogoDarkURI,
 				DocumentationURI: cfg.AAuth.AgentProvider.DocumentationURI, TOSURI: cfg.AAuth.AgentProvider.TOSURI, PolicyURI: cfg.AAuth.AgentProvider.PolicyURI,
@@ -754,7 +756,9 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	}
 
 	// AAuth Person Server (internal/aauth/personserver), beside the Agent
-	// Provider on the public router. It trusts only that Agent Provider.
+	// Provider on the public router. It trusts only that Agent Provider. Its
+	// decision API joins the admin routes below.
+	var personSrv *personserver.Server
 	if cfg.AAuth.PersonServer.Enabled {
 		var ap personserver.AgentProvider // a nil *Provider must stay a nil interface
 		if aauthProvider != nil {
@@ -766,11 +770,16 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 			SigningKeyID:           cfg.AAuth.PersonServer.SigningKeyID,
 			RetiredSigningKeyPaths: cfg.AAuth.PersonServer.RetiredSigningKeyPaths,
 			RetiredSigningKeyIDs:   cfg.AAuth.PersonServer.RetiredSigningKeyIDs,
-		}, ap)
+			SubjectSecret:          cfg.AAuth.PersonServer.SubjectSecret,
+			ConsentTTL:             time.Duration(cfg.AAuth.PersonServer.ConsentTTLSeconds) * time.Second,
+			InteractionURL:         cfg.AAuth.PersonServer.InteractionURL,
+			RequestsPerMinute:      cfg.AAuth.PersonServer.RequestsPerMinute,
+		}, ap, personserver.Deps{Credentials: credentialSvc, Identities: identitySvc, DB: db})
 		if err != nil {
 			return nil, err
 		}
 		ps.Mount(r)
+		personSrv = ps
 		log.Info().Str("issuer", cfg.AAuthPersonServerIssuer()).Msg("AAuth Person Server enabled")
 	}
 
@@ -826,6 +835,9 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 		// the public OAuth paths from the served spec).
 		humaAdmin := handler.NewHumaAPIAdmin(r)
 		apiHandler.RegisterAdmin(humaAdmin, r)
+		if personSrv != nil {
+			personSrv.RegisterAdmin(humaAdmin)
+		}
 
 		// Agent-auth sub-group for proof generation (requires agent JWT). Reuses
 		// the agentAuthCfg defined above for the public self-service group.
@@ -854,6 +866,7 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 
 	srv := &Server{
 		aauthProvider:          aauthProvider,
+		personServer:           personSrv,
 		cfg:                    cfg,
 		db:                     db,
 		router:                 r,
@@ -1586,6 +1599,27 @@ func (s *Server) SetBackchannelNotifier(fn BackchannelNotifier) {
 			RequesterActor:       n.RequesterActor,
 		})
 	})
+}
+
+// SetAAuthConsentNotifier sets the notifier the AAuth Person Server calls
+// when a request waits on a person, to prompt them out of band. ZeroID ships
+// none. Without one (and without aauth.person_server.interaction_url), an
+// agent whose request needs its person is told user_unreachable. A no-op
+// when the Person Server is off. Safe to call at any time; nil clears it.
+func (s *Server) SetAAuthConsentNotifier(fn AAuthConsentNotifier) {
+	if s.personServer == nil {
+		return
+	}
+	s.personServer.SetNotifier(fn)
+}
+
+// coHostedPersonServer is the Person Server's issuer when it is on: the ps
+// of agents that name none.
+func coHostedPersonServer(cfg Config) string {
+	if !cfg.AAuth.PersonServer.Enabled {
+		return ""
+	}
+	return cfg.AAuthPersonServerIssuer()
 }
 
 // SetRevocationNotifier wires the RevocationNotifier called after every

@@ -172,6 +172,9 @@ type CreatePolicyRequest struct {
 	// AAuthPersonServer is the AAuth person server of the agents the policy
 	// governs: an AAuth server identifier, or empty for none.
 	AAuthPersonServer string
+	// AAuthConsentTTL is how long the Person Server remembers a person's
+	// approval for these agents, in seconds; zero for its default.
+	AAuthConsentTTL int
 }
 
 // CreatePolicy creates a new credential policy.
@@ -211,29 +214,33 @@ func (s *CredentialPolicyService) CreatePolicy(ctx context.Context, req CreatePo
 	if err := validateAAuthPersonServer(req.AAuthPersonServer); err != nil {
 		return nil, err
 	}
+	if err := validateAAuthConsentTTL(req.AAuthConsentTTL); err != nil {
+		return nil, err
+	}
 
 	policy := &domain.CredentialPolicy{
-		ID:                    uuid.New().String(),
-		AccountID:             req.AccountID,
-		ProjectID:             req.ProjectID,
-		Name:                  req.Name,
-		Description:           req.Description,
-		MaxTTLSeconds:         req.MaxTTLSeconds,
-		AllowedGrantTypes:     req.AllowedGrantTypes,
-		AllowedScopes:         req.AllowedScopes,
-		RequiredTrustLevel:    req.RequiredTrustLevel,
-		RequiredAttestation:   req.RequiredAttestation,
-		MaxDelegationDepth:    req.MaxDelegationDepth,
-		Source:                req.Source,
-		SourceKey:             req.SourceKey,
-		IsActive:              true,
-		ExpiresAt:             req.ExpiresAt,
-		JWTTyp:                req.JWTTyp,
-		RequiredPrincipalType: req.RequiredPrincipalType,
-		UserGrantScopes:       req.UserGrantScopes,
-		AAuthPersonServer:     req.AAuthPersonServer,
-		CreatedAt:             time.Now(),
-		UpdatedAt:             time.Now(),
+		ID:                     uuid.New().String(),
+		AccountID:              req.AccountID,
+		ProjectID:              req.ProjectID,
+		Name:                   req.Name,
+		Description:            req.Description,
+		MaxTTLSeconds:          req.MaxTTLSeconds,
+		AllowedGrantTypes:      req.AllowedGrantTypes,
+		AllowedScopes:          req.AllowedScopes,
+		RequiredTrustLevel:     req.RequiredTrustLevel,
+		RequiredAttestation:    req.RequiredAttestation,
+		MaxDelegationDepth:     req.MaxDelegationDepth,
+		Source:                 req.Source,
+		SourceKey:              req.SourceKey,
+		IsActive:               true,
+		ExpiresAt:              req.ExpiresAt,
+		JWTTyp:                 req.JWTTyp,
+		RequiredPrincipalType:  req.RequiredPrincipalType,
+		UserGrantScopes:        req.UserGrantScopes,
+		AAuthPersonServer:      req.AAuthPersonServer,
+		AAuthConsentTTLSeconds: req.AAuthConsentTTL,
+		CreatedAt:              time.Now(),
+		UpdatedAt:              time.Now(),
 	}
 
 	if req.SourceKey != "" {
@@ -325,6 +332,8 @@ type UpdatePolicyRequest struct {
 	UserGrantScopes []string
 	// AAuthPersonServer: nil leaves it unchanged; "" clears it.
 	AAuthPersonServer *string
+	// AAuthConsentTTL: nil leaves it unchanged; 0 resets it to the default.
+	AAuthConsentTTL *int
 }
 
 // UpdatePolicy updates mutable fields of an existing credential policy.
@@ -395,6 +404,12 @@ func (s *CredentialPolicyService) UpdatePolicy(ctx context.Context, id, accountI
 			return nil, err
 		}
 		policy.AAuthPersonServer = *req.AAuthPersonServer
+	}
+	if req.AAuthConsentTTL != nil {
+		if err := validateAAuthConsentTTL(*req.AAuthConsentTTL); err != nil {
+			return nil, err
+		}
+		policy.AAuthConsentTTLSeconds = *req.AAuthConsentTTL
 	}
 	if req.UserGrantScopes != nil {
 		policy.UserGrantScopes = req.UserGrantScopes
@@ -666,6 +681,15 @@ func scopeCeiling(policy *domain.CredentialPolicy, req EnforcePolicyRequest) []s
 		return policy.UserGrantScopes
 	}
 	return policy.AllowedScopes
+}
+
+// validateAAuthConsentTTL accepts zero (the Person Server's default) or 60
+// seconds to 90 days.
+func validateAAuthConsentTTL(v int) error {
+	if v != 0 && (v < 60 || v > 90*24*3600) {
+		return fmt.Errorf("%w: aauth_consent_ttl_seconds must be 60 to 7776000 (90 days), or 0 for the default, got %d", ErrInvalidPolicyField, v)
+	}
+	return nil
 }
 
 // validateAAuthPersonServer accepts an AAuth server identifier or empty. The

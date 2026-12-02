@@ -1384,7 +1384,7 @@ func TestValidateAAuthPersonServer(t *testing.T) {
 		cfg := baseValidConfig(t)
 		cfg.Federation.IssuerStore = "db"
 		cfg.AAuth.AgentProvider = AAuthAgentProviderConfig{Enabled: true, SigningKeyPath: "/keys/ap.pem", Issuer: "https://agents.example.com"}
-		cfg.AAuth.PersonServer = AAuthPersonServerConfig{Enabled: true, SigningKeyPath: "/keys/ps.pem"}
+		cfg.AAuth.PersonServer = AAuthPersonServerConfig{Enabled: true, SigningKeyPath: "/keys/ps.pem", SubjectSecret: strings.Repeat("s", 32)}
 		return cfg
 	}
 
@@ -1397,10 +1397,16 @@ func TestValidateAAuthPersonServer(t *testing.T) {
 		edit func(*Config)
 		want string
 	}{
-		"no key":         {func(c *Config) { c.AAuth.PersonServer.SigningKeyPath = "" }, "aauth.person_server.signing_key_path is required"},
-		"issuer w/ port": {func(c *Config) { c.AAuth.PersonServer.Issuer = "https://ps.example.com:8443" }, "set aauth.person_server.issuer"},
-		"retired kids":   {func(c *Config) { c.AAuth.PersonServer.RetiredSigningKeyIDs = []string{"k"} }, "aauth.person_server.retired_signing_key_ids has more entries"},
-		"empty retired":  {func(c *Config) { c.AAuth.PersonServer.RetiredSigningKeyPaths = []string{""} }, "aauth.person_server.retired_signing_key_paths has an empty entry"},
+		"no key":                {func(c *Config) { c.AAuth.PersonServer.SigningKeyPath = "" }, "aauth.person_server.signing_key_path is required"},
+		"issuer w/ port":        {func(c *Config) { c.AAuth.PersonServer.Issuer = "https://ps.example.com:8443" }, "set aauth.person_server.issuer"},
+		"retired kids":          {func(c *Config) { c.AAuth.PersonServer.RetiredSigningKeyIDs = []string{"k"} }, "aauth.person_server.retired_signing_key_ids has more entries"},
+		"empty retired":         {func(c *Config) { c.AAuth.PersonServer.RetiredSigningKeyPaths = []string{""} }, "aauth.person_server.retired_signing_key_paths has an empty entry"},
+		"short secret":          {func(c *Config) { c.AAuth.PersonServer.SubjectSecret = "short" }, "aauth.person_server.subject_secret must be at least 32 bytes"},
+		"long consent":          {func(c *Config) { c.AAuth.PersonServer.ConsentTTLSeconds = 91 * 24 * 3600 }, "aauth.person_server.consent_ttl_seconds must be"},
+		"negative limit":        {func(c *Config) { c.AAuth.PersonServer.RequestsPerMinute = -1 }, "aauth.person_server.requests_per_minute"},
+		"http interaction":      {func(c *Config) { c.AAuth.PersonServer.InteractionURL = "http://consent.example.com" }, "aauth.person_server.interaction_url must be an https URL"},
+		"private interaction":   {func(c *Config) { c.AAuth.PersonServer.InteractionURL = "https://10.0.0.5/consent" }, "must not name a loopback, private"},
+		"localhost interaction": {func(c *Config) { c.AAuth.PersonServer.InteractionURL = "https://localhost/consent" }, "must not name a loopback, private"},
 		"no usable issuer": {func(c *Config) {
 			c.AAuth.AgentProvider = AAuthAgentProviderConfig{}
 			c.Token.Issuer = "https://auth.example.com/zeroid"
@@ -1413,6 +1419,12 @@ func TestValidateAAuthPersonServer(t *testing.T) {
 				t.Fatalf("want %q, got %v", tc.want, err)
 			}
 		})
+	}
+
+	cfg = base(t)
+	cfg.AAuth.PersonServer.InteractionURL = "https://consent.example.com/aauth"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("a public interaction URL: %v", err)
 	}
 
 	cfg = base(t)
@@ -1433,12 +1445,17 @@ func TestLoadAAuthPersonServerFromEnv(t *testing.T) {
 	t.Setenv("ZEROID_AAUTH_PERSON_SERVER_ENABLED", "true")
 	t.Setenv("ZEROID_AAUTH_PERSON_SERVER_ISSUER", "https://people.example.com")
 	t.Setenv("ZEROID_AAUTH_PERSON_SERVER_RETIRED_SIGNING_KEY_PATHS", "/a.pem,/b.pem")
+	t.Setenv("ZEROID_AAUTH_PERSON_SERVER_SUBJECT_SECRET", "s3cret")
+	t.Setenv("ZEROID_AAUTH_PERSON_SERVER_CONSENT_TTL_SECONDS", "3600")
+	t.Setenv("ZEROID_AAUTH_PERSON_SERVER_INTERACTION_URL", "https://consent.example.com")
+	t.Setenv("ZEROID_AAUTH_PERSON_SERVER_REQUESTS_PER_MINUTE", "30")
 	cfg, err := LoadConfig("")
 	if err != nil {
 		t.Fatal(err)
 	}
 	ps := cfg.AAuth.PersonServer
-	if !ps.Enabled || ps.Issuer != "https://people.example.com" || len(ps.RetiredSigningKeyPaths) != 2 {
+	if !ps.Enabled || ps.Issuer != "https://people.example.com" || len(ps.RetiredSigningKeyPaths) != 2 ||
+		ps.SubjectSecret != "s3cret" || ps.ConsentTTLSeconds != 3600 || ps.InteractionURL != "https://consent.example.com" || ps.RequestsPerMinute != 30 {
 		t.Fatalf("aauth.person_server from env: %+v", ps)
 	}
 }

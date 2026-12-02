@@ -38,7 +38,6 @@ type tokenExtras struct {
 // common claims (iss, dwk, jti, iat, exp, cnf), sub, the agent identifier,
 // and the optional ps and parent_agent.
 func (k *signingKey) sign(issuer, sub string, cnf aauth.JWK, jti string, iat, exp time.Time, extra tokenExtras) (string, error) {
-	tok := jwt.New()
 	claims := map[string]any{
 		jwt.IssuerKey:     issuer,
 		"dwk":             AgentProviderMetadataDWK,
@@ -54,19 +53,7 @@ func (k *signingKey) sign(issuer, sub string, cnf aauth.JWK, jti string, iat, ex
 	if extra.ParentAgent != "" {
 		claims["parent_agent"] = extra.ParentAgent
 	}
-	for name, v := range claims {
-		if err := tok.Set(name, v); err != nil {
-			return "", fmt.Errorf("agent token claim %s: %w", name, err)
-		}
-	}
-	hdrs := jws.NewHeaders()
-	_ = hdrs.Set(jws.KeyIDKey, k.JWK.Kid())
-	_ = hdrs.Set(jws.TypeKey, AgentTokenType)
-	signed, err := jwt.Sign(tok, jwt.WithKey(jwa.EdDSAEd25519(), k.Priv, jws.WithProtectedHeaders(hdrs)))
-	if err != nil {
-		return "", fmt.Errorf("signing the agent token: %w", err)
-	}
-	return string(signed), nil
+	return k.SignJWT(AgentTokenType, claims)
 }
 
 // verify parses an agent token this Agent Provider issued: its signature

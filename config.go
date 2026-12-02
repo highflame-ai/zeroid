@@ -110,9 +110,9 @@ type AAuthConfig struct {
 }
 
 // AAuthPersonServerConfig configures the AAuth Person Server. It publishes
-// /.well-known/aauth-person.json and /ps/jwks.json and authenticates agent
-// requests to /ps/person and /ps/token. It trusts only the co-hosted Agent
-// Provider's agents, and does not issue tokens yet.
+// /.well-known/aauth-person.json and /ps/jwks.json, and issues person tokens
+// at /ps/person once the agent's person has consented. It trusts only the
+// co-hosted Agent Provider's agents, and does not issue auth tokens yet.
 type AAuthPersonServerConfig struct {
 	// Enabled turns the Person Server on (default off).
 	Enabled bool `koanf:"enabled"`
@@ -132,6 +132,23 @@ type AAuthPersonServerConfig struct {
 	// Agent Provider's do: published at /ps/jwks.json, never used to sign.
 	RetiredSigningKeyPaths []string `koanf:"retired_signing_key_paths"`
 	RetiredSigningKeyIDs   []string `koanf:"retired_signing_key_ids"`
+	// SubjectSecret keys the directed sub of the tokens the Person Server
+	// issues: each resource sees its own stable identifier for a person.
+	// At least 32 bytes; required when enabled. Changing it changes every
+	// person's sub at every resource, so set it once and keep it.
+	SubjectSecret string `koanf:"subject_secret"`
+	// ConsentTTLSeconds is how long a person's approval of an agent for a
+	// resource is remembered, so the agent's next request for it needs no
+	// prompt. Zero means 7 days.
+	ConsentTTLSeconds int `koanf:"consent_ttl_seconds"`
+	// InteractionURL is the deployer's consent page (https). When set, an
+	// agent that declares the interaction capability is told to send its
+	// person there with a code; the page looks the request up by that code.
+	// Empty means prompts go only through the consent notifier.
+	InteractionURL string `koanf:"interaction_url"`
+	// RequestsPerMinute bounds one agent's /ps/person requests, and one
+	// pending request's polls at twice that. Zero means 60.
+	RequestsPerMinute int `koanf:"requests_per_minute"`
 }
 
 // AAuthAgentProviderConfig configures the AAuth Agent Provider. A workload presents its
@@ -1187,6 +1204,18 @@ func (c *Config) Validate() error {
 		if err := validateAAuthKeys("aauth.person_server", ps.SigningKeyPath, ps.RetiredSigningKeyPaths, ps.RetiredSigningKeyIDs); err != nil {
 			return err
 		}
+		if len(ps.SubjectSecret) < 32 {
+			return fmt.Errorf("aauth.person_server.subject_secret must be at least 32 bytes, got %d", len(ps.SubjectSecret))
+		}
+		if t := ps.ConsentTTLSeconds; t < 0 || t > 90*24*3600 {
+			return fmt.Errorf("aauth.person_server.consent_ttl_seconds must be 0 (the default, 7 days) to 7776000 (90 days), got %d", t)
+		}
+		if ps.RequestsPerMinute < 0 {
+			return fmt.Errorf("aauth.person_server.requests_per_minute must be 0 (the default, 60) or more, got %d", ps.RequestsPerMinute)
+		}
+		if err := validateInteractionURL(ps.InteractionURL); err != nil {
+			return fmt.Errorf("aauth.person_server.interaction_url %w", err)
+		}
 	}
 
 	seen := make(map[string]struct{}, len(c.ExternalIssuers))
@@ -1699,6 +1728,10 @@ var envMapping = map[string]string{
 	"ZEROID_AAUTH_PERSON_SERVER_SIGNING_KEY_ID":            "aauth.person_server.signing_key_id",
 	"ZEROID_AAUTH_PERSON_SERVER_RETIRED_SIGNING_KEY_PATHS": "aauth.person_server.retired_signing_key_paths",
 	"ZEROID_AAUTH_PERSON_SERVER_RETIRED_SIGNING_KEY_IDS":   "aauth.person_server.retired_signing_key_ids",
+	"ZEROID_AAUTH_PERSON_SERVER_SUBJECT_SECRET":            "aauth.person_server.subject_secret",
+	"ZEROID_AAUTH_PERSON_SERVER_CONSENT_TTL_SECONDS":       "aauth.person_server.consent_ttl_seconds",
+	"ZEROID_AAUTH_PERSON_SERVER_INTERACTION_URL":           "aauth.person_server.interaction_url",
+	"ZEROID_AAUTH_PERSON_SERVER_REQUESTS_PER_MINUTE":       "aauth.person_server.requests_per_minute",
 	"ZEROID_FEDERATION_ALLOW_PRIVATE_ENDPOINTS":            "federation.allow_private_endpoints",
 	// First-contact bounds.
 	"ZEROID_FEDERATION_FIRST_CONTACT_RATE_PER_MINUTE":            "federation.first_contact.rate_per_minute",
@@ -1820,6 +1853,24 @@ func validateAAuthKeys(section, path string, retiredPaths, retiredIDs []string) 
 		// Kids pair with paths by position, so a dropped entry would
 		// publish the keys after it under the wrong kids.
 		return fmt.Errorf("%s.retired_signing_key_paths has an empty entry", section)
+	}
+	return nil
+}
+
+// validateInteractionURL accepts an empty URL or an https URL a person's
+// browser can reach: never a loopback, private or link-local address
+// (protocol draft -12, interaction URLs).
+func validateInteractionURL(v string) error {
+	if v == "" {
+		return nil
+	}
+	u, err := url.Parse(v)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
+		return fmt.Errorf("must be an https URL without userinfo or fragment, got %q", v)
+	}
+	host := u.Hostname()
+	if ip := net.ParseIP(host); host == "localhost" || ip != nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified()) {
+		return fmt.Errorf("must not name a loopback, private or link-local host, got %q", v)
 	}
 	return nil
 }

@@ -1,16 +1,20 @@
 package integration_test
 
 // AAuth Person Server (internal/aauth/personserver), co-hosted with the
-// Agent Provider: it publishes its own metadata and keys under the shared
-// issuer, and authenticates agent requests to its token endpoints. It issues
-// no tokens yet, so an authenticated request is answered 501.
+// Agent Provider: its own metadata and keys under the shared issuer, and
+// person tokens issued once the agent's person consents through the
+// decision API.
 
 import (
+	"context"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"maps"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,84 +24,464 @@ import (
 	"github.com/highflame-ai/zeroid"
 )
 
+const psOwner = "user-test-owner" // newAAuthFedWith's agent owner
+
 // withPersonServer turns the Person Server on with its own key.
 func withPersonServer(t *testing.T, issuer string) (func(*zeroid.Config), ed25519.PrivateKey) {
 	path, priv := writeAAuthKey(t)
 	return func(c *zeroid.Config) {
-		c.AAuth.PersonServer = zeroid.AAuthPersonServerConfig{Enabled: true, Issuer: issuer, SigningKeyPath: path}
+		c.AAuth.PersonServer = zeroid.AAuthPersonServerConfig{Enabled: true, Issuer: issuer, SigningKeyPath: path,
+			SubjectSecret: strings.Repeat("k", 32), InteractionURL: "https://consent.zeroid.test/aauth"}
 	}, priv
+}
+
+// psFed is an aauthFed with the Person Server on, a consent notifier that
+// records its prompts, and the test admin authentication (calling
+// identities).
+type psFed struct {
+	*aauthFed
+	mu      sync.Mutex
+	prompts []zeroid.AAuthConsentPrompt
+}
+
+func newPSFed(t *testing.T) (*psFed, ed25519.PrivateKey) {
+	t.Helper()
+	mutate, psPriv := withPersonServer(t, "")
+	p := &psFed{aauthFed: newAAuthFedWith(t, mutate, "aauth_agent", "aauth_subagent", "aauth_person")}
+	p.f.srv.SetAAuthConsentNotifier(func(_ context.Context, pr zeroid.AAuthConsentPrompt) error {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.prompts = append(p.prompts, pr)
+		return nil
+	})
+	p.f.srv.AdminAuth(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if id := r.Header.Get(testCallerIdentityIDHeader); id != "" {
+				r = r.WithContext(zeroid.WithCallerIdentity(r.Context(), zeroid.CallerIdentity{IdentityID: id}))
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	return p, psPriv
+}
+
+// prompted returns the prompt for pending id, waiting briefly for the
+// notifier, which runs off the request.
+func (p *psFed) prompted(t *testing.T, id string) (zeroid.AAuthConsentPrompt, bool) {
+	t.Helper()
+	for range 50 {
+		p.mu.Lock()
+		for _, pr := range p.prompts {
+			if pr.PendingID == id {
+				p.mu.Unlock()
+				return pr, true
+			}
+		}
+		p.mu.Unlock()
+		time.Sleep(20 * time.Millisecond)
+	}
+	return zeroid.AAuthConsentPrompt{}, false
+}
+
+func (p *psFed) promptCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.prompts)
+}
+
+// enroll bootstraps a fresh key for the fed's agent and returns its token.
+func (a *aauthFed) enroll(t *testing.T) (agentKey, string) {
+	t.Helper()
+	k := newAgentKey(t)
+	res := a.bootstrap(t, k, a.assertion(t, nil))
+	require.Equal(t, http.StatusOK, res.status, "body=%v", res.body)
+	return k, res.body["agent_token"].(string)
 }
 
 // psRequest signs a POST to a Person Server path under the jwt scheme.
 func (a *aauthFed) psRequest(t *testing.T, k agentKey, path, agentToken, authority string) apResponse {
 	t.Helper()
-	return a.do(t, a.signedAP(t, k, path, `sig=jwt;jwt="`+agentToken+`"`, `{"resource":"https://api.example"}`, authority, time.Now()))
+	return a.psPost(t, k, path, agentToken, authority, `{"resource":"https://api.example"}`)
+}
+
+func (a *aauthFed) psPost(t *testing.T, k agentKey, path, agentToken, authority, body string) apResponse {
+	t.Helper()
+	return a.do(t, a.signedAP(t, k, path, `sig=jwt;jwt="`+agentToken+`"`, body, authority, time.Now()))
+}
+
+// personToken asks POST /ps/person for resource.
+func (a *aauthFed) personToken(t *testing.T, k agentKey, agentToken, resource string, extra ...string) apResponse {
+	t.Helper()
+	body := `{"resource":"` + resource + `"` + strings.Join(extra, "") + `}`
+	return a.psPost(t, k, "/ps/person", agentToken, aauthHost, body)
+}
+
+// pendingCall makes a signed, bodiless GET (a poll) or DELETE (a cancel) of
+// a pending URL.
+func (a *aauthFed) pendingCall(t *testing.T, k agentKey, method, location, agentToken string) apResponse {
+	t.Helper()
+	return a.do(t, a.pendingReq(t, k, method, location, agentToken))
+}
+
+func (a *aauthFed) pendingReq(t *testing.T, k agentKey, method, location, agentToken string) *http.Request {
+	t.Helper()
+	req, err := http.NewRequest(method, a.f.http.URL+location, nil)
+	require.NoError(t, err)
+	req.Host = aauthHost
+	sigKey := `sig=jwt;jwt="` + agentToken + `"`
+	req.Header.Set("Signature-Key", sigKey)
+	params := fmt.Sprintf(`("@method" "@authority" "@path" "signature-key");created=%d`, time.Now().Unix())
+	base := strings.Join([]string{
+		`"@method": ` + method, `"@authority": ` + aauthHost, `"@path": ` + location,
+		`"signature-key": ` + sigKey, `"@signature-params": ` + params,
+	}, "\n")
+	req.Header.Set("Signature-Input", "sig="+params)
+	req.Header.Set("Signature", "sig=:"+base64.StdEncoding.EncodeToString(ed25519.Sign(k.priv, []byte(base)))+":")
+	return req
+}
+
+// decide posts the person's decision on pending id through the decision API.
+func (a *aauthFed) decide(t *testing.T, id, userID string, approve bool, headers map[string]string) (int, map[string]any) {
+	t.Helper()
+	return a.f.call(t, http.MethodPost, "/aauth/person-server/pending/"+id+"/decision",
+		map[string]any{"user_id": userID, "approve": approve}, headers)
+}
+
+func pendingID(t *testing.T, res apResponse) string {
+	t.Helper()
+	require.Equal(t, http.StatusAccepted, res.status, "body=%v", res.body)
+	loc := res.headers.Get("Location")
+	require.True(t, strings.HasPrefix(loc, "/ps/pending/"), "Location %q", loc)
+	return strings.TrimPrefix(loc, "/ps/pending/")
 }
 
 func TestAAuthPersonServerCoHosted(t *testing.T) {
-	mutate, psPriv := withPersonServer(t, "")
-	a := newAAuthFedWith(t, mutate, "aauth_agent", "aauth_subagent")
-	enroll := func(t *testing.T) (agentKey, string) {
-		t.Helper()
-		k := newAgentKey(t)
-		res := a.bootstrap(t, k, a.assertion(t, nil))
-		require.Equal(t, http.StatusOK, res.status, "body=%v", res.body)
-		return k, res.body["agent_token"].(string)
-	}
+	p, psPriv := newPSFed(t)
 
 	t.Run("one issuer, two metadata documents, two keys", func(t *testing.T) {
-		ps := a.getJSON(t, "/.well-known/aauth-person.json")
-		ap := a.getJSON(t, "/.well-known/aauth-agent.json")
+		ps := p.getJSON(t, "/.well-known/aauth-person.json")
+		ap := p.getJSON(t, "/.well-known/aauth-agent.json")
 		assert.Equal(t, federationIssuer, ps["issuer"])
 		assert.Equal(t, ap["issuer"], ps["issuer"], "co-hosted roles share the issuer")
 		assert.Equal(t, federationIssuer+"/ps/jwks.json", ps["jwks_uri"])
 
 		var psKeys, apKeys struct{ Keys []map[string]any }
-		require.NoError(t, json.Unmarshal(a.getRaw(t, "/ps/jwks.json"), &psKeys))
-		require.NoError(t, json.Unmarshal(a.getRaw(t, "/ap/jwks.json"), &apKeys))
+		require.NoError(t, json.Unmarshal(p.getRaw(t, "/ps/jwks.json"), &psKeys))
+		require.NoError(t, json.Unmarshal(p.getRaw(t, "/ap/jwks.json"), &apKeys))
 		require.Len(t, psKeys.Keys, 1)
 		assert.Equal(t, "Ed25519", psKeys.Keys[0]["alg"])
 		assert.Equal(t, base64.RawURLEncoding.EncodeToString(psPriv.Public().(ed25519.PublicKey)), psKeys.Keys[0]["x"])
 		assert.NotEqual(t, apKeys.Keys[0]["x"], psKeys.Keys[0]["x"], "each role has its own key")
 	})
 
-	t.Run("an agent from the Agent Provider reaches the token endpoints", func(t *testing.T) {
-		k, token := enroll(t)
-		for _, path := range []string{"/ps/person", "/ps/token"} {
-			res := a.psRequest(t, k, path, token, aauthHost)
-			assert.Equal(t, http.StatusNotImplemented, res.status, "%s: %v", path, res.body)
-			assert.Equal(t, "server_error", res.body["error"])
-		}
+	t.Run("agent tokens name the co-hosted Person Server", func(t *testing.T) {
+		_, token := p.enroll(t)
+		assert.Equal(t, federationIssuer, decodeJWTPayload(t, token)["ps"])
+	})
+
+	t.Run("the auth token endpoint is not there yet", func(t *testing.T) {
+		k, token := p.enroll(t)
+		res := p.psRequest(t, k, "/ps/token", token, aauthHost)
+		assert.Equal(t, http.StatusNotImplemented, res.status, "body=%v", res.body)
 	})
 
 	t.Run("an agent token signed with the Person Server's key is refused", func(t *testing.T) {
-		k, token := enroll(t)
-		forged := resign(t, token, psPriv)
-		res := a.psRequest(t, k, "/ps/person", forged, aauthHost)
+		k, token := p.enroll(t)
+		res := p.psRequest(t, k, "/ps/person", resign(t, token, psPriv), aauthHost)
 		assert.Equal(t, http.StatusUnauthorized, res.status, "body=%v", res.body)
 		assert.Contains(t, res.headers.Get("Signature-Error"), "invalid_jwt")
 	})
 
 	t.Run("a sub-agent is refused: its parent requests for it", func(t *testing.T) {
-		pk, parent := enroll(t)
+		pk, parent := p.enroll(t)
 		child := newAgentKey(t)
-		res := a.subagent(t, pk, parent, child, "ps1")
+		res := p.subagent(t, pk, parent, child, "ps1")
 		require.Equal(t, http.StatusOK, res.status, "body=%v", res.body)
-		got := a.psRequest(t, child, "/ps/person", res.body["agent_token"].(string), aauthHost)
+		got := p.psRequest(t, child, "/ps/person", res.body["agent_token"].(string), aauthHost)
 		assert.Equal(t, http.StatusBadRequest, got.status, "body=%v", got.body)
 		assert.Equal(t, "invalid_request", got.body["error"])
 	})
 
 	t.Run("a revoked agent token is refused", func(t *testing.T) {
-		k, token := enroll(t)
-		row := a.credential(t, decodeJWTPayload(t, token)["jti"].(string))
-		status, body := a.f.call(t, http.MethodPost, "/credentials/"+row["id"].(string)+"/revoke",
-			map[string]any{"reason": "test"}, a.tn.headers)
-		require.Contains(t, []int{http.StatusOK, http.StatusNoContent}, status, "revoke: %v", body)
-		res := a.psRequest(t, k, "/ps/person", token, aauthHost)
+		k, token := p.enroll(t)
+		p.revokeAgentToken(t, token)
+		res := p.psRequest(t, k, "/ps/person", token, aauthHost)
 		assert.Equal(t, http.StatusUnauthorized, res.status, "body=%v", res.body)
 		assert.Contains(t, res.headers.Get("Signature-Error"), "revoked_jwt")
 	})
+
+	t.Run("consent, then a person token", func(t *testing.T) {
+		k, token := p.enroll(t)
+		resource := "https://" + uid("res") + ".example"
+		first := p.personToken(t, k, token, resource, `,"justification":"to read your calendar"`)
+		id := pendingID(t, first)
+		assert.Equal(t, "requirement=approval", first.headers.Get("AAuth-Requirement"))
+		assert.Equal(t, "5", first.headers.Get("Retry-After"))
+
+		pr, ok := p.prompted(t, id)
+		require.True(t, ok, "the notifier was not called")
+		assert.Equal(t, psOwner, pr.PersonUserID)
+		assert.Equal(t, resource, pr.Resource)
+		assert.Equal(t, "to read your calendar", pr.Justification)
+		assert.Equal(t, p.agent, pr.AgentIdentityID)
+
+		poll := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+id, token)
+		assert.Equal(t, http.StatusAccepted, poll.status, "body=%v", poll.body)
+
+		status, view := p.f.call(t, http.MethodGet, "/aauth/person-server/pending/"+id, nil, p.tn.headers)
+		require.Equal(t, http.StatusOK, status, "%v", view)
+		assert.Equal(t, resource, view["resource"])
+		assert.Equal(t, "pending", view["status"])
+
+		status, body := p.decide(t, id, psOwner, true, p.tn.headers)
+		require.Equal(t, http.StatusOK, status, "%v", body)
+
+		got := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+id, token)
+		require.Equal(t, http.StatusOK, got.status, "body=%v", got.body)
+		pt := got.body["person_token"].(string)
+		assert.Equal(t, "aa-person+jwt", decodeJWTHeader(t, pt)["typ"])
+		claims := decodeJWTPayload(t, pt)
+		assert.Equal(t, federationIssuer, claims["iss"])
+		assert.Equal(t, "aauth-person.json", claims["dwk"])
+		assert.Equal(t, []any{resource}, claims["aud"], "one audience: the resource")
+		assert.Equal(t, k.x, claims["cnf"].(map[string]any)["jwk"].(map[string]any)["x"])
+		assert.NotContains(t, claims, "scope")
+		assert.NotEqual(t, psOwner, claims["sub"], "the sub is directed, never the user id")
+		agentExp := decodeJWTPayload(t, token)["exp"].(float64)
+		assert.LessOrEqual(t, claims["exp"].(float64), agentExp, "never past the agent token")
+
+		row := p.credential(t, claims["jti"].(string))
+		assert.Equal(t, "aauth_person", row["grant_type"])
+		assert.Equal(t, decodeJWTPayload(t, token)["jti"], row["parent_jti"])
+
+		gone := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+id, token)
+		assert.Equal(t, http.StatusGone, gone.status, "the answer is delivered once")
+
+		t.Run("remembered: the next request needs no prompt", func(t *testing.T) {
+			before := p.promptCount()
+			again := p.personToken(t, k, token, resource)
+			require.Equal(t, http.StatusOK, again.status, "body=%v", again.body)
+			assert.Equal(t, claims["sub"], decodeJWTPayload(t, again.body["person_token"].(string))["sub"])
+			assert.Equal(t, before, p.promptCount())
+		})
+
+		t.Run("the same sub after the agent moves to a new key", func(t *testing.T) {
+			k2, token2 := p.enroll(t)
+			again := p.personToken(t, k2, token2, resource)
+			require.Equal(t, http.StatusOK, again.status, "body=%v", again.body)
+			assert.Equal(t, claims["sub"], decodeJWTPayload(t, again.body["person_token"].(string))["sub"])
+		})
+
+		t.Run("another resource sees another sub", func(t *testing.T) {
+			other := "https://" + uid("res") + ".example"
+			id := pendingID(t, p.personToken(t, k, token, other))
+			status, body := p.decide(t, id, psOwner, true, p.tn.headers)
+			require.Equal(t, http.StatusOK, status, "%v", body)
+			got := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+id, token)
+			require.Equal(t, http.StatusOK, got.status, "body=%v", got.body)
+			assert.NotEqual(t, claims["sub"], decodeJWTPayload(t, got.body["person_token"].(string))["sub"])
+		})
+
+		t.Run("revoking the agent token revokes its person tokens", func(t *testing.T) {
+			p.revokeAgentToken(t, token)
+			assert.Equal(t, true, p.credential(t, claims["jti"].(string))["is_revoked"])
+		})
+	})
+
+	t.Run("two polls at once: one gets the token", func(t *testing.T) {
+		k, token := p.enroll(t)
+		id := pendingID(t, p.personToken(t, k, token, "https://"+uid("res")+".example"))
+		status, _ := p.decide(t, id, psOwner, true, p.tn.headers)
+		require.Equal(t, http.StatusOK, status)
+		var wg sync.WaitGroup
+		got := make([]int, 4)
+		for i := range got {
+			req := p.pendingReq(t, k, http.MethodGet, "/ps/pending/"+id, token)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if resp, err := http.DefaultClient.Do(req); err == nil {
+					got[i] = resp.StatusCode
+					_ = resp.Body.Close()
+				}
+			}()
+		}
+		wg.Wait()
+		assert.ElementsMatch(t, []int{http.StatusOK, http.StatusGone, http.StatusGone, http.StatusGone}, got)
+	})
+
+	t.Run("a repeat request reuses the open one", func(t *testing.T) {
+		k, token := p.enroll(t)
+		resource := "https://" + uid("res") + ".example"
+		id := pendingID(t, p.personToken(t, k, token, resource))
+		_, ok := p.prompted(t, id)
+		require.True(t, ok)
+		before := p.promptCount()
+		assert.Equal(t, id, pendingID(t, p.personToken(t, k, token, resource)))
+		time.Sleep(100 * time.Millisecond)
+		assert.Equal(t, before, p.promptCount(), "no second prompt")
+	})
+
+	t.Run("interaction: the agent sends its person with a code, which works once", func(t *testing.T) {
+		k, token := p.enroll(t)
+		resource := "https://" + uid("res") + ".example"
+		res := p.personToken(t, k, token, resource, `,"capabilities":["interaction"]`)
+		id := pendingID(t, res)
+		req := res.headers.Get("AAuth-Requirement")
+		require.True(t, strings.HasPrefix(req, `requirement=interaction;url="https://consent.zeroid.test/aauth";code="`), req)
+		code := strings.TrimSuffix(strings.SplitN(req, `code="`, 2)[1], `"`)
+
+		status, view := p.f.call(t, http.MethodPost, "/aauth/person-server/pending/lookup", map[string]any{"code": strings.ToLower(code)}, p.tn.headers)
+		require.Equal(t, http.StatusOK, status, "%v", view)
+		assert.Equal(t, id, view["id"])
+
+		status, body := p.decide(t, id, psOwner, true, p.tn.headers)
+		require.Equal(t, http.StatusOK, status, "%v", body)
+		status, _ = p.f.call(t, http.MethodPost, "/aauth/person-server/pending/lookup", map[string]any{"code": code}, p.tn.headers)
+		assert.Equal(t, http.StatusNotFound, status, "a used code")
+	})
+
+	t.Run("refused: a decision from anyone but the agent's person", func(t *testing.T) {
+		k, token := p.enroll(t)
+		id := pendingID(t, p.personToken(t, k, token, "https://"+uid("res")+".example"))
+		status, _ := p.decide(t, id, "someone-else", true, p.tn.headers)
+		assert.Equal(t, http.StatusForbidden, status)
+		poll := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+id, token)
+		assert.Equal(t, http.StatusAccepted, poll.status, "still pending")
+	})
+
+	t.Run("refused: the decision API called as a registered identity", func(t *testing.T) {
+		k, token := p.enroll(t)
+		id := pendingID(t, p.personToken(t, k, token, "https://"+uid("res")+".example"))
+		caller := maps.Clone(p.tn.headers)
+		caller[testCallerIdentityIDHeader] = p.agent
+		status, _ := p.decide(t, id, psOwner, true, caller)
+		assert.Equal(t, http.StatusForbidden, status)
+		status, _ = p.f.call(t, http.MethodGet, "/aauth/person-server/pending/"+id, nil, caller)
+		assert.Equal(t, http.StatusForbidden, status)
+	})
+
+	t.Run("refused: another tenant cannot see or decide the request", func(t *testing.T) {
+		k, token := p.enroll(t)
+		id := pendingID(t, p.personToken(t, k, token, "https://"+uid("res")+".example"))
+		other := newTITenant(t)
+		status, _ := p.f.call(t, http.MethodGet, "/aauth/person-server/pending/"+id, nil, other.headers)
+		assert.Equal(t, http.StatusNotFound, status)
+		status, _ = p.decide(t, id, psOwner, true, other.headers)
+		assert.Equal(t, http.StatusNotFound, status)
+	})
+
+	t.Run("refused: a poll by another agent", func(t *testing.T) {
+		k, token := p.enroll(t)
+		id := pendingID(t, p.personToken(t, k, token, "https://"+uid("res")+".example"))
+		ok, otherToken := p.otherAgent(t)
+		res := p.pendingCall(t, ok, http.MethodGet, "/ps/pending/"+id, otherToken)
+		assert.Equal(t, http.StatusNotFound, res.status, "body=%v", res.body)
+	})
+
+	t.Run("refused: denied, then refused at once for a while", func(t *testing.T) {
+		k, token := p.enroll(t)
+		resource := "https://" + uid("res") + ".example"
+		id := pendingID(t, p.personToken(t, k, token, resource))
+		status, _ := p.decide(t, id, psOwner, false, p.tn.headers)
+		require.Equal(t, http.StatusOK, status)
+		res := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+id, token)
+		assert.Equal(t, http.StatusForbidden, res.status)
+		assert.Equal(t, "denied", res.body["error"])
+		again := p.personToken(t, k, token, resource)
+		assert.Equal(t, http.StatusForbidden, again.status, "the denial is remembered")
+		assert.Equal(t, "denied", again.body["error"])
+	})
+
+	t.Run("refused: a request that times out", func(t *testing.T) {
+		k, token := p.enroll(t)
+		id := pendingID(t, p.personToken(t, k, token, "https://"+uid("res")+".example"))
+		_, err := testDB.NewRaw(`UPDATE aauth_ps_pending SET expires_at = NOW() - INTERVAL '1 second' WHERE id = ?`, id).Exec(context.Background())
+		require.NoError(t, err)
+		res := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+id, token)
+		assert.Equal(t, http.StatusRequestTimeout, res.status)
+		assert.Equal(t, "expired", res.body["error"])
+		status, _ := p.decide(t, id, psOwner, true, p.tn.headers)
+		assert.Equal(t, http.StatusConflict, status, "too late to decide")
+	})
+
+	t.Run("cancelled by the agent", func(t *testing.T) {
+		k, token := p.enroll(t)
+		id := pendingID(t, p.personToken(t, k, token, "https://"+uid("res")+".example"))
+		assert.Equal(t, http.StatusNoContent, p.pendingCall(t, k, http.MethodDelete, "/ps/pending/"+id, token).status)
+		assert.Equal(t, http.StatusGone, p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+id, token).status)
+		status, _ := p.decide(t, id, psOwner, true, p.tn.headers)
+		assert.Equal(t, http.StatusConflict, status)
+	})
+
+	t.Run("refused: the agent's person changed after the approval", func(t *testing.T) {
+		k, token := p.enroll(t)
+		id := pendingID(t, p.personToken(t, k, token, "https://"+uid("res")+".example"))
+		status, _ := p.decide(t, id, psOwner, true, p.tn.headers)
+		require.Equal(t, http.StatusOK, status)
+		p.setOwner(t, "someone-new")
+		defer p.setOwner(t, psOwner)
+		res := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+id, token)
+		assert.Equal(t, http.StatusForbidden, res.status, "body=%v", res.body)
+		assert.Equal(t, "denied", res.body["error"])
+	})
+
+	t.Run("refused: an agent with no person", func(t *testing.T) {
+		k, token := p.enroll(t)
+		p.setOwner(t, "")
+		defer p.setOwner(t, psOwner)
+		res := p.personToken(t, k, token, "https://"+uid("res")+".example")
+		assert.Equal(t, http.StatusForbidden, res.status)
+		assert.Equal(t, "user_unreachable", res.body["error"])
+	})
+
+	t.Run("refused: no way to reach the person", func(t *testing.T) {
+		p.f.srv.SetAAuthConsentNotifier(nil)
+		k, token := p.enroll(t)
+		res := p.personToken(t, k, token, "https://"+uid("res")+".example")
+		assert.Equal(t, http.StatusForbidden, res.status)
+		assert.Equal(t, "user_unreachable", res.body["error"])
+		// The interaction capability is a way.
+		res = p.personToken(t, k, token, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`)
+		assert.Equal(t, http.StatusAccepted, res.status, "body=%v", res.body)
+	})
+}
+
+// revokeAgentToken revokes an agent token's credential through the admin API.
+func (a *aauthFed) revokeAgentToken(t *testing.T, token string) {
+	t.Helper()
+	row := a.credential(t, decodeJWTPayload(t, token)["jti"].(string))
+	status, body := a.f.call(t, http.MethodPost, "/credentials/"+row["id"].(string)+"/revoke",
+		map[string]any{"reason": "test"}, a.tn.headers)
+	require.Contains(t, []int{http.StatusOK, http.StatusNoContent}, status, "revoke: %v", body)
+}
+
+// setOwner sets the fed's agent's owner straight in the database: an owner
+// change through the API is a separate, guarded path.
+func (a *aauthFed) setOwner(t *testing.T, owner string) {
+	t.Helper()
+	_, err := testDB.NewRaw(`UPDATE identities SET owner_user_id = ? WHERE id = ?`, owner, a.agent).Exec(context.Background())
+	require.NoError(t, err)
+}
+
+// otherAgent registers a second agent in the fed's tenant, bound to another
+// service account, and enrolls it.
+func (a *aauthFed) otherAgent(t *testing.T) (agentKey, string) {
+	t.Helper()
+	resp := post(t, adminPath("/identities"), map[string]any{
+		"external_id": uid("aauth-agent2"), "identity_type": "agent", "trust_level": "unverified",
+		"owner_user_id": psOwner, "credential_policy_id": a.policy,
+	}, a.tn.headers)
+	require.Equal(t, http.StatusCreated, resp.StatusCode)
+	id := decode(t, resp)["id"].(string)
+	_ = resp.Body.Close()
+	sub := "system:serviceaccount:agents:" + uid("sa2")
+	status, body := a.f.bind(t, a.tn, a.rowID, sub, id, false)
+	require.Equal(t, http.StatusCreated, status, "bind: %v", body)
+	k := newAgentKey(t)
+	res := a.bootstrap(t, k, a.assertion(t, map[string]any{"sub": sub}))
+	require.Equal(t, http.StatusOK, res.status, "body=%v", res.body)
+	return k, res.body["agent_token"].(string)
 }
 
 // resign returns token with its signature replaced by one from priv: the
@@ -111,22 +495,21 @@ func resign(t *testing.T, token string, priv ed25519.PrivateKey) string {
 }
 
 // TestAAuthPersonServerOwnIssuer: with aauth.person_server.issuer, requests
-// must be signed for the Person Server's host, not the Agent Provider's.
+// must be signed for the Person Server's host, not the Agent Provider's, and
+// agent tokens name it.
 func TestAAuthPersonServerOwnIssuer(t *testing.T) {
 	const psHost = "people.zeroid.test"
 	mutate, _ := withPersonServer(t, "https://"+psHost)
-	a := newAAuthFedWith(t, mutate, "aauth_agent")
+	a := newAAuthFedWith(t, mutate, "aauth_agent", "aauth_person")
 	assert.Equal(t, "https://"+psHost, a.getJSON(t, "/.well-known/aauth-person.json")["issuer"])
 
-	k := newAgentKey(t)
-	res := a.bootstrap(t, k, a.assertion(t, nil))
-	require.Equal(t, http.StatusOK, res.status, "body=%v", res.body)
-	token := res.body["agent_token"].(string)
+	k, token := a.enroll(t)
+	assert.Equal(t, "https://"+psHost, decodeJWTPayload(t, token)["ps"])
 
-	wrong := a.psRequest(t, k, "/ps/person", token, aauthHost)
+	wrong := a.psRequest(t, k, "/ps/token", token, aauthHost)
 	assert.Equal(t, http.StatusUnauthorized, wrong.status)
 	assert.Contains(t, wrong.headers.Get("Signature-Error"), "invalid_signature")
 
-	right := a.psRequest(t, k, "/ps/person", token, psHost)
+	right := a.psRequest(t, k, "/ps/token", token, psHost)
 	assert.Equal(t, http.StatusNotImplemented, right.status, "body=%v", right.body)
 }

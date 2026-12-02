@@ -1,0 +1,143 @@
+package personserver
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/highflame-ai/zeroid/internal/aauth"
+)
+
+// pending is a request waiting on a person, as stored.
+type pending struct {
+	ID            string    `bun:"id" json:"id"`
+	AccountID     string    `bun:"account_id" json:"-"`
+	ProjectID     string    `bun:"project_id" json:"-"`
+	IdentityID    string    `bun:"identity_id" json:"agent_identity_id"`
+	PersonUserID  string    `bun:"person_user_id" json:"person_user_id"`
+	Resource      string    `bun:"resource" json:"resource"`
+	Justification string    `bun:"justification" json:"justification"`
+	Status        string    `bun:"status" json:"status"`
+	CreatedAt     time.Time `bun:"created_at" json:"created_at"`
+	ExpiresAt     time.Time `bun:"expires_at" json:"expires_at"`
+}
+
+// Pending request statuses. A request moves from pending to approved or
+// denied (by its person) or cancelled (by its agent), then to delivered once
+// its agent has the answer.
+const (
+	statusPending   = "pending"
+	statusApproved  = "approved"
+	statusDenied    = "denied"
+	statusCancelled = "cancelled"
+	statusDelivered = "delivered"
+)
+
+// ownPending loads pending request id, only for the agent that made it:
+// ownership is the agent, not its token, so a refreshed token still polls.
+func (s *Server) ownPending(ctx context.Context, w http.ResponseWriter, r *http.Request, a *agent) (*pending, bool) {
+	var p pending
+	err := s.db.NewSelect().Table("aauth_ps_pending").Column("*").
+		Where("id = ? AND identity_id = ?", chi.URLParam(r, "id"), a.identity.ID).Scan(ctx, &p)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		aauth.WriteError(w, http.StatusNotFound, "invalid_request", "no such pending request")
+		return nil, false
+	case err != nil:
+		serverError(w, "reading a pending request", err)
+		return nil, false
+	}
+	return &p, true
+}
+
+// handlePoll is GET /ps/pending/{id} (protocol draft, "Deferred
+// Responses"): still waiting (202), the person token once approved, denied
+// (403) or expired (408), and 410 Gone once the answer was delivered or the
+// agent cancelled.
+func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
+	a, _, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	ctx := r.Context()
+	p, ok := s.ownPending(ctx, w, r, a)
+	if !ok {
+		return
+	}
+	if ok, wait := s.polls.Allow("poll:" + p.ID); !ok {
+		rateLimited(w, "slow_down", wait)
+		return
+	}
+	switch p.Status {
+	case statusPending:
+		if !s.now().Before(p.ExpiresAt) {
+			aauth.WriteError(w, http.StatusRequestTimeout, "expired", "the person did not answer in time")
+			return
+		}
+		// The requirement and its code were given once, in the first 202.
+		writePending(w, p.ID)
+	case statusApproved:
+		s.claim(ctx, w, p.ID, statusApproved, statusDelivered, func() {
+			// The binding is checked again: an agent whose owner changed
+			// since the approval is no longer that person's to act for.
+			if a.identity.OwnerUserID != p.PersonUserID {
+				aauth.WriteError(w, http.StatusForbidden, "denied", "the agent's person changed since the approval")
+				return
+			}
+			s.issue(w, r, a, p.Resource, p.PersonUserID)
+		})
+	case statusDenied:
+		s.claim(ctx, w, p.ID, statusDenied, statusDelivered, func() {
+			aauth.WriteError(w, http.StatusForbidden, "denied", "the person denied the request")
+		})
+	default:
+		writeGone(w)
+	}
+}
+
+// claim moves pending request id from status from to status to, then
+// answers with respond. Of two concurrent calls one wins; the other is told
+// 410.
+//
+// ponytail: an issuance that fails after the claim leaves the request
+// delivered; the agent asks again and is answered from the remembered
+// consent.
+func (s *Server) claim(ctx context.Context, w http.ResponseWriter, id, from, to string, respond func()) {
+	res, err := s.db.NewUpdate().Table("aauth_ps_pending").Set("status = ?", to).
+		Where("id = ? AND status = ?", id, from).Exec(ctx)
+	var n int64
+	if err == nil {
+		n, err = res.RowsAffected()
+	}
+	switch {
+	case err != nil:
+		serverError(w, "updating a pending request", err)
+	case n != 1:
+		writeGone(w)
+	default:
+		respond()
+	}
+}
+
+// handleCancel is DELETE /ps/pending/{id}: the agent withdraws a request
+// still waiting on its person.
+func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
+	a, _, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	ctx := r.Context()
+	p, ok := s.ownPending(ctx, w, r, a)
+	if !ok {
+		return
+	}
+	s.claim(ctx, w, p.ID, statusPending, statusCancelled, func() { w.WriteHeader(http.StatusNoContent) })
+}
+
+func writeGone(w http.ResponseWriter) {
+	aauth.WriteError(w, http.StatusGone, "invalid_request", "the request is no longer pending, or its answer was already delivered")
+}
