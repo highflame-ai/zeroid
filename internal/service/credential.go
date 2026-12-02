@@ -26,14 +26,20 @@ import (
 
 // CredentialService handles JWT issuance, rotation, and revocation.
 type CredentialService struct {
-	reserved        *ReservedScopes
-	repo            *postgres.CredentialRepository
-	jwksSvc         *signing.JWKSService
-	policySvc       *CredentialPolicyService
-	attestationRepo *postgres.AttestationRepository
-	issuer          string
-	defaultTTL      int
-	maxTTL          int
+	reserved *ReservedScopes
+	repo     *postgres.CredentialRepository
+	// principalRefreshRevoker revokes a principal's refresh families during
+	// per-principal revocation. Optional; see SetPrincipalRefreshRevoker.
+	principalRefreshRevoker PrincipalRefreshRevoker
+	// principalRevocationNotifier receives one event per person whose chains
+	// were revoked. Optional; see SetPrincipalRevocationNotifier.
+	principalRevocationNotifier PrincipalRevocationNotifierFunc
+	jwksSvc                     *signing.JWKSService
+	policySvc                   *CredentialPolicyService
+	attestationRepo             *postgres.AttestationRepository
+	issuer                      string
+	defaultTTL                  int
+	maxTTL                      int
 	// auditRetention is how long past expiry an issued_credentials row
 	// stays queryable (the evidence clock the cleanup worker prunes on),
 	// so the delegation graph survives token expiry. From
@@ -45,10 +51,6 @@ type CredentialService struct {
 	// wires every revocation path. Nil-safe: when no dispatcher is attached, or
 	// no notifier is set on it, revocation behaviour is unchanged.
 	revocationDispatcher *RevocationDispatcher
-	// tenantSettings resolves each tenant's token profile, which decides the
-	// claim shape of every token this service issues. Nil-safe: when unset,
-	// every tenant is on the legacy profile.
-	tenantSettings *TenantSettingsService
 	// personGrant is the deployer's person-grant ceiling (ADR 0041 D15),
 	// consulted for every person root. Nil-safe: unset, nothing changes.
 	personGrant personGrantState
@@ -188,12 +190,6 @@ func (s *CredentialService) credentialTreeRefusal(ctx context.Context, cred *dom
 	return "", nil
 }
 
-// SetTenantSettingsService wires the per-tenant settings the issuance
-// chokepoint reads (the token profile). Wired once at server construction.
-func (s *CredentialService) SetTenantSettingsService(ts *TenantSettingsService) {
-	s.tenantSettings = ts
-}
-
 // NewCredentialService creates a new CredentialService.
 func NewCredentialService(
 	repo *postgres.CredentialRepository,
@@ -282,10 +278,12 @@ type IssueRequest struct {
 	// for auto-provisioned service placeholders: those rows are shared by every
 	// key for a product, so their owner is only whoever created the first key.
 	OwnerUserIDOverride string
-	// ActingUserID is the end user the principal is acting on behalf of (runtime, per-request).
-	// Distinct from the identity owner (Identity.OwnerUserID) who registered the agent.
-	// For NHI tokens where an agent serves a specific user, this populates the RFC 8693 "act" claim.
-	// For human tokens, this is typically empty (the user IS the principal, not acting for someone else).
+	// ActingUserID is the human an api-key credential was created by. It is
+	// identity metadata, not an actor: it never reaches a token's `act` (D6,
+	// highflame-firehog#669), and since the legacy profile was retired no
+	// claim is written from it at all. The accountable human reaches the
+	// token as owner_user_id and introspection instead. Kept because the
+	// api_key grant still carries the key's creator through issuance.
 	ActingUserID string
 	// UserEmail and UserName are set for human user tokens.
 	UserEmail string
@@ -297,12 +295,10 @@ type IssueRequest struct {
 	// from caller input.
 	Groups []string
 	// ActClaim, when non-nil, is an existing chain's act as issued (a CIBA
-	// step-up approved into a requesting chain). Under the legacy profile it is
-	// emitted verbatim, nested actors included, taking precedence over
-	// DelegatedBy and ActingUserID. Under the rfc8693 profile Actors takes
-	// precedence over it, and it is emitted only when it is already in the
-	// rfc8693 shape (see rfc8693Act), since the chain may have been minted
-	// under the other profile.
+	// step-up approved into a requesting chain). Actors takes precedence over
+	// it, and it is emitted only when it is already in the rfc8693 shape (see
+	// rfc8693Act), since the chain may have been minted under the retired
+	// legacy profile and such an act names a delegator, not the current actor.
 	ActClaim map[string]any
 	// ChannelTrustedCredential reports that the credential presented for this
 	// issuance (API key, OAuth client or public key) was written by a caller
@@ -391,10 +387,9 @@ type IssueRequest struct {
 	PrincipalSub  string
 	PrincipalIss  string
 
-	// Actors is the RFC 8693 §4.1 actor chain for a delegated token under the
-	// rfc8693 profile: the current actor first, prior actors after it, most
-	// recent first. Ignored under the legacy profile, which keeps its
-	// single-level `act`. Capped at domain.MaxActorChainDepth.
+	// Actors is the RFC 8693 §4.1 actor chain for a delegated token: the
+	// current actor first, prior actors after it, most recent first. Capped
+	// at domain.MaxActorChainDepth.
 	Actors []domain.Actor
 
 	// UserGrantBounded marks a grant whose user principal's grant is itself
@@ -439,10 +434,9 @@ type IssueRequest struct {
 	// grant authenticated as a client, outermost, carrying act.client_id, with
 	// the subject token's own act (if any) nested beneath it unchanged. Only
 	// the on-behalf exchange and the asserted-tenant grant set it. It is
-	// emitted as built under either token profile, and takes precedence over
-	// Actors, ActClaim, DelegatedBy and ActingUserID, because receivers must
-	// find the calling service in the same place whatever the tenant's
-	// profile.
+	// emitted as built, and takes precedence over Actors and ActClaim, because
+	// receivers must find the calling service in the same place on every
+	// internal service token.
 	ServiceAct map[string]any
 
 	// TenantSource, SubjectKind, ResolvedUserID and ResolvedUserSource are the
@@ -1079,27 +1073,17 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 	expiresAt := now.Add(time.Duration(ttl) * time.Second)
 	jti := uuid.New().String()
 
-	// The tenant's token profile decides the claim shape. A read failure
-	// fails the issuance: minting in the wrong shape after a tenant has
-	// switched is the inconsistency a staged rollout has to rule out.
-	profile := domain.DefaultTokenProfile
-	if s.tenantSettings != nil {
-		p, err := s.tenantSettings.TokenProfile(ctx, req.Identity.AccountID, req.Identity.ProjectID)
-		if err != nil {
-			return nil, nil, err
-		}
-		profile = p
+	// Every token is minted in the RFC 8693 shape: the legacy profile is
+	// retired, so there is no tenant setting left to read here. A delegated
+	// token's top level describes the principal, so the actor's own
+	// attributes move inside the outermost `act`.
+	var actClaim map[string]any
+	if req.ServiceAct == nil {
+		actClaim = rfc8693Act(req.Actors, req.ActClaim)
 	}
-	rfc8693 := profile == domain.TokenProfileRFC8693
-	// Under rfc8693 a delegated token's top level describes the principal,
-	// so the actor's own attributes move inside the outermost `act`.
-	var rfc8693ActClaim map[string]any
-	if rfc8693 && req.ServiceAct == nil {
-		rfc8693ActClaim = rfc8693Act(req.Actors, req.ActClaim)
-	}
-	// An internal service token's actor is in its ServiceAct, so under
-	// rfc8693 its top level describes the principal, as on any delegated token.
-	actorsInAct := rfc8693ActClaim != nil || (rfc8693 && req.ServiceAct != nil)
+	// An internal service token's actor is in its ServiceAct, so its top
+	// level describes the principal too, as on any delegated token.
+	actorsInAct := actClaim != nil || req.ServiceAct != nil
 
 	// Resolve mission_id (issue #81). Caller (token_exchange) propagates it
 	// from the subject_token; first-issuance grants leave it empty and we
@@ -1114,17 +1098,12 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 	// Build JWT
 	token := jwt.New()
 	_ = token.Set(jwt.IssuerKey, s.issuer)
-	sub := req.Identity.WIMSEURI
-	if req.SubjectOverride != "" {
-		sub = req.SubjectOverride
-	}
-	if rfc8693 {
-		// RFC 8693 §4.1 / RFC 9068 §2.2: `sub` is the principal whose
-		// authority is used, fixed for the life of the chain. Equal to the
-		// legacy value on every non-exchange grant; on an exchange it is the
-		// parent's principal rather than the actor.
-		sub = principal.Sub
-	}
+	// RFC 8693 §4.1 / RFC 9068 §2.2: `sub` is the principal whose authority
+	// is used, fixed for the life of the chain. resolvePrincipal decides it
+	// once for every issuance path: the identity's own WIMSE URI on a
+	// workload grant, the person a SubjectOverride names, and on an exchange
+	// the parent's principal rather than the actor.
+	sub := principal.Sub
 	_ = token.Set(jwt.SubjectKey, sub)
 	_ = token.Set(jwt.IssuedAtKey, now)
 	_ = token.Set(jwt.ExpirationKey, expiresAt)
@@ -1134,8 +1113,8 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 	_ = token.Set("grant_type", string(req.GrantType))
 
 	// Identity claims. external_id, identity_type and trust_level are the
-	// actor's own attributes; on an rfc8693 exchange they are carried inside
-	// the outermost `act` instead, because the top level describes the person.
+	// actor's own attributes; on an exchange they are carried inside the
+	// outermost `act` instead, because the top level describes the person.
 	if !actorsInAct {
 		_ = token.Set("external_id", req.Identity.ExternalID)
 		_ = token.Set("identity_type", string(req.Identity.IdentityType))
@@ -1271,18 +1250,18 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 	// user_idp_iss / user_idp_sub: like mission_id, only ever the grant's own values.
 	_ = token.Remove("user_idp_iss")
 	_ = token.Remove("user_idp_sub")
-	// Only on a token whose sub is the person: under legacy an exchanged
-	// token's sub is the actor.
-	if req.IdPSubject != "" && principal.Type == domain.PrincipalUser && (rfc8693 || req.SubjectOverride != "") {
+	// Only on a token whose sub is the person, which `sub` being the chain's
+	// principal makes exactly a user-principal token.
+	if req.IdPSubject != "" && principal.Type == domain.PrincipalUser {
 		_ = token.Set("user_idp_iss", req.IdPIssuer)
 		_ = token.Set("user_idp_sub", req.IdPSubject)
 	}
 
 	// RFC 9068 §2.2.3.1 `groups`: the person's IdP groups, only ever the
-	// grant's own value and only on a token whose sub is the person (under
-	// legacy an exchanged token's sub is the actor), like user_idp_sub.
+	// grant's own value and only on a token whose sub is the person, like
+	// user_idp_sub.
 	_ = token.Remove("groups")
-	if len(req.Groups) > 0 && principal.Type == domain.PrincipalUser && (rfc8693 || req.SubjectOverride != "") {
+	if len(req.Groups) > 0 && principal.Type == domain.PrincipalUser {
 		_ = token.Set("groups", slices.Clone(req.Groups))
 	}
 
@@ -1294,53 +1273,38 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 		_ = token.Set("roles", req.personGrant.roles)
 	}
 
-	if rfc8693 {
-		// The principal's type is a private claim (RFC 7519 §4.3): no standard
-		// claim says whether `sub` is a person or a workload. Reserved, and set
-		// after CustomClaims, so it is only ever ZeroID's own derivation.
-		_ = token.Set("principal_type", string(principal.Type))
-		// With `sub`, the issuer forms the RFC 9493 iss_sub identifier, so two
-		// IdPs' `alice` never collide. Carried on every user-subject token,
-		// including exchanged ones, which previously dropped it.
-		if principal.Type == domain.PrincipalUser {
-			_ = token.Set("user_id_iss", principal.Iss)
-		}
-		// RFC 9068 §2.2.3 `scope`: the space-delimited string a 9068 resource
-		// server reads, emitted beside the `scopes` array until consumers move.
-		if len(req.Scopes) > 0 {
-			_ = token.Set("scope", strings.Join(req.Scopes, " "))
-		}
-		// RFC 8693 §4.1 `act`: the current actor outermost, prior actors
-		// nested. Only workloads appear; the person is `sub`, never an actor.
-		//
-		// ActingUserID never becomes `act` here (D6). Only the api_key grant
-		// sets it, to the key's creator, and the creator is not acting: §4.1
-		// reserves `act` for the party currently acting, and reading it as
-		// "the human" is what let one person's brokered credentials be used
-		// for every agent whose key they created (highflame-firehog#669). An
-		// api-key token is a workload-subject token with no actor; the creator
-		// stays identity metadata, carried in owner_user_id and returned by
-		// introspection.
-		if req.ServiceAct != nil {
-			_ = token.Set("act", req.ServiceAct)
-		} else if rfc8693ActClaim != nil {
-			_ = token.Set("act", rfc8693ActClaim)
-		}
-	} else if req.ServiceAct != nil {
-		// An internal service token carries the same act under either profile.
+	// The principal's type is a private claim (RFC 7519 §4.3): no standard
+	// claim says whether `sub` is a person or a workload. Reserved, and set
+	// after CustomClaims, so it is only ever ZeroID's own derivation. Its
+	// presence is also how every reader tells this shape from a legacy token
+	// still in flight, so it is emitted on every token ZeroID mints.
+	_ = token.Set("principal_type", string(principal.Type))
+	// With `sub`, the issuer forms the RFC 9493 iss_sub identifier, so two
+	// IdPs' `alice` never collide. Carried on every user-subject token,
+	// including exchanged ones.
+	if principal.Type == domain.PrincipalUser {
+		_ = token.Set("user_id_iss", principal.Iss)
+	}
+	// RFC 9068 §2.2.3 `scope`: the space-delimited string a 9068 resource
+	// server reads, emitted beside the `scopes` array until consumers move.
+	if len(req.Scopes) > 0 {
+		_ = token.Set("scope", strings.Join(req.Scopes, " "))
+	}
+	// RFC 8693 §4.1 `act`: the current actor outermost, prior actors
+	// nested. Only workloads appear; the person is `sub`, never an actor.
+	//
+	// ActingUserID never becomes `act` here (D6). Only the api_key grant
+	// sets it, to the key's creator, and the creator is not acting: §4.1
+	// reserves `act` for the party currently acting, and reading it as
+	// "the human" is what let one person's brokered credentials be used
+	// for every agent whose key they created (highflame-firehog#669). An
+	// api-key token is a workload-subject token with no actor; the creator
+	// stays identity metadata, carried in owner_user_id and returned by
+	// introspection.
+	if req.ServiceAct != nil {
 		_ = token.Set("act", req.ServiceAct)
-	} else {
-		// Legacy "act" claim — two use cases:
-		//   1. NHI delegation: orchestrator delegates to sub-agent. act.sub = orchestrator WIMSE URI.
-		//   2. User context: NHI acts on behalf of an end user. act.sub = user ID.
-		// These are mutually exclusive per token — a delegated token already has act from the orchestrator.
-		if req.ActClaim != nil {
-			_ = token.Set("act", withoutActorClientID(req.ActClaim))
-		} else if req.DelegatedBy != "" {
-			_ = token.Set("act", map[string]string{"sub": req.DelegatedBy})
-		} else if req.ActingUserID != "" {
-			_ = token.Set("act", map[string]string{"sub": req.ActingUserID})
-		}
+	} else if actClaim != nil {
+		_ = token.Set("act", actClaim)
 	}
 
 	// DPoP binding: embed cnf.jkt so resource servers can match the proof key (RFC 9449 §6.1).
@@ -1630,6 +1594,196 @@ func (s *CredentialService) RevokeAllActiveForOwner(ctx context.Context, ownerUs
 	}
 	s.dispatchRevocations(ctx, revoked, reason)
 	return int64(len(revoked)), nil
+}
+
+// PrincipalRefreshRevoker revokes the refresh families a principal holds.
+// *postgres.RefreshTokenRepository satisfies it. It is optional: when no
+// revoker is attached, per-principal revocation kills access tokens only, and
+// says so in its log line rather than reporting a complete revocation.
+type PrincipalRefreshRevoker interface {
+	RevokeAllActiveForPrincipal(ctx context.Context, accountID, principalIss, principalSub string) ([]*domain.RefreshToken, error)
+}
+
+// SetPrincipalRefreshRevoker attaches the refresh-family revoker used by
+// per-principal revocation. Set after construction, like the revocation
+// dispatcher, so neither NewCredentialService nor NewIdentityService changes
+// shape for deployers who do not use it.
+//
+// Attach it. Revoking a person's access tokens while their refresh families
+// live is not a revocation: the client simply refreshes and carries on, and the
+// offboarding looks successful.
+func (s *CredentialService) SetPrincipalRefreshRevoker(r PrincipalRefreshRevoker) {
+	s.principalRefreshRevoker = r
+}
+
+// SetPrincipalRevocationNotifier attaches the per-person revocation notifier.
+// Optional, like the refresh revoker: with none attached, per-principal
+// revocation behaves exactly as before and emits only the per-JTI stream.
+func (s *CredentialService) SetPrincipalRevocationNotifier(fn PrincipalRevocationNotifierFunc) {
+	s.principalRevocationNotifier = fn
+}
+
+// notifyPrincipalRevoked delivers one PrincipalRevocationEvent. It runs inline
+// rather than detached: unlike the per-JTI fan-out, this fires once per call,
+// so it cannot burst, and a CAEP receiver that has not yet acknowledged the
+// event is worth the bounded wait. A notifier error is logged and swallowed —
+// the revocation has already committed and must never be rolled back by a
+// failed fan-out, exactly as documented on RevocationNotifier.
+func (s *CredentialService) notifyPrincipalRevoked(ctx context.Context, e PrincipalRevocationEvent) {
+	if s.principalRevocationNotifier == nil {
+		return
+	}
+
+	nctx, cancel := context.WithTimeout(ctx, revocationNotifyTimeout)
+	defer cancel()
+
+	if err := s.principalRevocationNotifier(nctx, e); err != nil {
+		log.Warn().Err(err).
+			Str("account_id", e.AccountID).
+			Str("principal_iss", e.Subject.Iss).
+			Msg("principal revocation notifier failed; the revocation itself stands")
+	}
+}
+
+// RevokeAllActiveForPrincipal revokes every live credential whose PRINCIPAL is
+// (principalIss, principalSub) in accountID, cascading through parent_jti, and
+// revokes that principal's refresh families when a revoker is attached.
+//
+// This is the "revoke everything acting for this person" primitive. It is NOT
+// RevokeAllActiveForOwner with different arguments: that one anchors on the
+// human who OWNS an agent, this one on the human a chain ACTS FOR. A chain
+// rooted in a person's own session has no owning identity at all, which is why
+// owner revocation alone never reached it.
+//
+// The issuer is REQUIRED and the match is exact. Subjects are not globally
+// unique: SubjectOverride carries an EXTERNAL user id on some grants, so two
+// issuers' subjects can collide inside one account. Dropping the issuer here
+// would let one person's offboarding revoke another's chains. Callers that
+// must cover every issuer a person holds use RevokeAllActiveForPrincipalSubject,
+// which enumerates them instead of guessing.
+//
+// Returns the number of credentials revoked. Fires one RevocationNotifier event
+// per affected JTI, like the owner and identity cascades.
+func (s *CredentialService) RevokeAllActiveForPrincipal(
+	ctx context.Context, accountID, principalIss, principalSub, reason string,
+) (int64, error) {
+	// Trim-aware, mirroring RevokeAllActiveForOwner: a padded or whitespace
+	// subject matches no stored row, so the revocation would "succeed" with
+	// zero rows and a broken offboarding integration would look healthy. An
+	// empty issuer would widen the match across issuers, which is the exact
+	// cross-person hazard this signature exists to prevent. Both fail loudly.
+	for name, v := range map[string]string{
+		"account_id": accountID, "principal_iss": principalIss, "principal_sub": principalSub,
+	} {
+		if strings.TrimSpace(v) == "" || strings.TrimSpace(v) != v {
+			return 0, fmt.Errorf(
+				"%w: RevokeAllActiveForPrincipal requires a trimmed, non-empty %s (got %q): "+
+					"an empty issuer matches across issuers and a padded value silently matches nothing",
+				ErrInvalidOwnerArgument, name, v)
+		}
+	}
+
+	if reason == "" {
+		reason = "principal_revoked"
+	}
+
+	revoked, err := s.repo.RevokeAllActiveForPrincipal(ctx, accountID, principalIss, principalSub, reason)
+	if err != nil {
+		return 0, err
+	}
+
+	s.dispatchRevocations(ctx, revoked, reason)
+
+	// Refresh families after the access tokens, not before: if this fails, the
+	// access tokens are already dead and the caller retries an idempotent call.
+	// The reverse order would leave live access tokens behind on a failure.
+	familiesRevoked := 0
+
+	if s.principalRefreshRevoker != nil {
+		families, ferr := s.principalRefreshRevoker.RevokeAllActiveForPrincipal(ctx, accountID, principalIss, principalSub)
+		if ferr != nil {
+			// No PrincipalRevocationEvent here, deliberately. A CAEP
+			// session-revoked says the person's sessions are gone; emitting it
+			// while refresh families still live would be a false statement a
+			// receiver acts on. The whole call is idempotent, so the retry
+			// emits it once the revocation is actually complete.
+			return int64(len(revoked)), fmt.Errorf(
+				"revoked %d credentials for principal, but refresh families survive (retry, idempotent): %w",
+				len(revoked), ferr)
+		}
+
+		familiesRevoked = len(families)
+
+		log.Info().
+			Str("account_id", accountID).
+			Str("principal_iss", principalIss).
+			Int("credentials_revoked", len(revoked)).
+			Int("refresh_families_revoked", familiesRevoked).
+			Msg("revoked every chain acting for principal")
+	} else {
+		log.Warn().
+			Str("account_id", accountID).
+			Str("principal_iss", principalIss).
+			Int("credentials_revoked", len(revoked)).
+			Msg("revoked access tokens for principal, but no refresh revoker is attached: refresh families survive")
+	}
+
+	// One event naming the person, for a CAEP receiver. The per-JTI stream
+	// above already fired for a deny-set subscriber; this is the other shape,
+	// and both are wanted.
+	s.notifyPrincipalRevoked(ctx, PrincipalRevocationEvent{
+		AccountID:              accountID,
+		Subject:                PrincipalSubject{Format: "iss_sub", Iss: principalIss, Sub: principalSub},
+		Reason:                 reason,
+		RevokedAt:              time.Now().UTC(),
+		CredentialsRevoked:     len(revoked),
+		RefreshFamiliesRevoked: familiesRevoked,
+	})
+
+	return int64(len(revoked)), nil
+}
+
+// RevokeAllActiveForPrincipalSubject revokes every chain acting for
+// principalSub in accountID, under EVERY issuer that subject currently holds
+// live credentials under. It enumerates the issuers and calls
+// RevokeAllActiveForPrincipal once per issuer, so the exact-match guarantee
+// holds on each call.
+//
+// Why enumerate: one person can have chains under more than one issuer — their
+// IdP's for federated sessions, ZeroID's own for locally resolved ones (see
+// resolvePrincipal). Revoking a single issuer leaves the rest alive.
+//
+// CAVEAT, and it is the reason this is a separate method rather than the
+// default: if two issuers' subjects collide inside one account, this revokes
+// both people's chains. That is acceptable for offboarding, which is explicit,
+// account-scoped and admin-initiated, and far less harmful than leaving a
+// departed person's chains alive. It is NOT acceptable for an automatic path.
+// Automatic callers name the issuer.
+//
+// Returns the total revoked and the issuers it touched, so the caller can log
+// and report what it actually covered.
+func (s *CredentialService) RevokeAllActiveForPrincipalSubject(
+	ctx context.Context, accountID, principalSub, reason string,
+) (int64, []string, error) {
+	issuers, err := s.repo.ListPrincipalIssuersForSubject(ctx, accountID, principalSub)
+	if err != nil {
+		return 0, nil, err
+	}
+
+	var total int64
+
+	for _, iss := range issuers {
+		n, rerr := s.RevokeAllActiveForPrincipal(ctx, accountID, iss, principalSub, reason)
+		total += n
+
+		if rerr != nil {
+			// Partial: report what was revoked so far alongside the error. The
+			// whole operation is idempotent, so the caller retries.
+			return total, issuers, fmt.Errorf("revoking chains for principal under issuer %q: %w", iss, rerr)
+		}
+	}
+
+	return total, issuers, nil
 }
 
 // dispatchRevocations maps the repository's affected-row projection into

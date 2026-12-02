@@ -187,31 +187,6 @@ func TestPersonGroups_IDJAG(t *testing.T) {
 	assert.NotContains(t, decodeIssuedTokenClaims(t, resp.AccessToken), "groups")
 }
 
-// TestPersonGroups_LegacyProfile: under the legacy profile an exchanged
-// token's sub is the actor, so the person's groups stay on the person root.
-func TestPersonGroups_LegacyProfile(t *testing.T) {
-	p := newP1B(t)
-	mapGroups(t, p.f, p.tn, p.rowID, "groups")
-	resp := doRequest(t, http.MethodPut, adminPath("/tenant-settings"), map[string]any{"token_profile": "legacy"}, p.tn.headers)
-	require.Equal(t, http.StatusOK, resp.StatusCode)
-	_ = resp.Body.Close()
-
-	person := p.redeem(t, p.idJAG(t, map[string]any{"groups": []string{"eng"}}), nil)
-	require.Equal(t, http.StatusOK, person.StatusCode, "body=%s", person.RawBody)
-	assert.Equal(t, []any{"eng"}, decodeIssuedTokenClaims(t, person.AccessToken)["groups"], "a legacy person root's sub is the person")
-
-	ex := postFederation(t, p.f.http.URL, map[string]any{
-		"grant_type":    "urn:ietf:params:oauth:grant-type:token-exchange",
-		"subject_token": person.AccessToken,
-		"actor_token":   actorAssertion(t, p.agent.key, p.agent.wimse),
-		"scope":         "tools:read",
-	})
-	require.Equal(t, http.StatusOK, ex.StatusCode, "body=%s", ex.RawBody)
-	child := decodeIssuedTokenClaims(t, ex.AccessToken)
-	assert.Equal(t, p.agent.wimse, child["sub"])
-	assert.NotContains(t, child, "groups", "the person's groups do not describe a legacy sub")
-}
-
 // TestPersonGroups_StaticIssuer: a static external_issuers entry maps groups
 // the same way.
 func TestPersonGroups_StaticIssuer(t *testing.T) {
@@ -422,30 +397,4 @@ func TestPersonGroups_CIBAContinuation(t *testing.T) {
 		assert.Equal(t, p.agent.wimse, claims["sub"])
 		assert.NotContains(t, claims, "groups", "the sub is not a person")
 	})
-}
-
-// TestPersonGroups_CIBAContinuationLegacy: under the legacy profile a
-// delegated chain's sub is its actor, so a continuation of it never carries
-// the person's groups, even if the request row names some. A legacy person
-// root's sub is the person, so it keeps them.
-func TestPersonGroups_CIBAContinuationLegacy(t *testing.T) {
-	p := newP1C(t)
-	mapGroups(t, p.f, p.tn, p.rowID, "groups")
-	resp := doRequest(t, http.MethodPut, adminPath("/tenant-settings"), map[string]any{"token_profile": "legacy"}, p.tn.headers)
-	require.Equal(t, http.StatusOK, resp.StatusCode)
-	_ = resp.Body.Close()
-	person := p.exchange(t, p.idToken(t, mockidp.ProfileEntraIDToken, map[string]any{"groups": []string{"eng"}}), map[string]any{"scope": "tools:read"})
-	require.Equal(t, http.StatusOK, person.StatusCode, "body=%s", person.RawBody)
-	c := newCIBARunner(t, p.f, p.tn)
-
-	root := c.run(t, person.AccessToken, nil)
-	assert.Equal(t, "user_hf_alice", root["sub"])
-	assert.Equal(t, []any{"eng"}, root["groups"], "a legacy person root's sub is the person")
-
-	sub := p.tn.agent(t)
-	child := delegate(t, p.f, person.AccessToken, sub)
-	require.Equal(t, sub.wimse, child["claims"].(map[string]any)["sub"], "legacy puts the actor in sub")
-	claims := c.run(t, child["token"].(string), func(id string) { setRequestingGroups(t, id, []string{"eng"}) })
-	assert.Equal(t, sub.wimse, claims["sub"])
-	assert.NotContains(t, claims, "groups", "the sub is the agent, not the person")
 }

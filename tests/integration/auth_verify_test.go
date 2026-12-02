@@ -152,9 +152,8 @@ func authVerifyHeaders(t *testing.T, token string) http.Header {
 }
 
 // TestAuthVerify_Headers_APIKeyGrant verifies that all identity headers are set
-// for an api_key token. Under the default rfc8693 profile the key's creator is
-// not an actor, so the token has no act and X-Zeroid-Act-Sub is absent; a
-// tenant on legacy still gets act.sub = the creator in X-Zeroid-Act-Sub.
+// for an api_key token. The key's creator is not an actor, so the token has no
+// act and X-Zeroid-Act-Sub is absent.
 func TestAuthVerify_Headers_APIKeyGrant(t *testing.T) {
 	token := issueAPIKeyToken(t, uid("hdr-apikey-agent"))
 	h := authVerifyHeaders(t, token)
@@ -169,13 +168,6 @@ func TestAuthVerify_Headers_APIKeyGrant(t *testing.T) {
 	assert.Equal(t, "workload", h.Get("X-Zeroid-Principal-Type"), "the agent is a workload principal")
 	assert.Equal(t, h.Get("X-Forwarded-User"), h.Get("X-Zeroid-Subject"), "the subject is the agent")
 	assert.Equal(t, h.Get("X-Forwarded-User"), h.Get("X-Zeroid-Actor"), "with no act the agent is its own actor")
-
-	t.Run("legacy tenant", func(t *testing.T) {
-		tn := newTenant(t, "legacy")
-		token, _ := tn.apiKeyRoot(t, nil)
-		h := authVerifyHeaders(t, token)
-		assert.Equal(t, "test-user", h.Get("X-Zeroid-Act-Sub"), "legacy act.sub is the key's creator")
-	})
 }
 
 // TestAuthVerify_Headers_ClientCredentials verifies that all identity headers

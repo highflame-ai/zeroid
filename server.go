@@ -367,9 +367,15 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	credentialPolicySvc := service.NewCredentialPolicyService(credentialPolicyRepo)
 	tenantSettingsSvc := service.NewTenantSettingsService(tenantSettingsRepo)
 	credentialSvc := service.NewCredentialService(credentialRepo, jwksSvc, credentialPolicySvc, attestationRepo, cfg.Token.Issuer, cfg.Token.DefaultTTL, cfg.Token.MaxTTL, cfg.Token.AuditRetentionDays)
-	// The token profile decides the claim shape of every token, so the
-	// issuance chokepoint reads it (human-rooted delegation, phase 1).
-	credentialSvc.SetTenantSettingsService(tenantSettingsSvc)
+	// Per-principal revocation must kill refresh families as well as access
+	// tokens. Without this, revoking everything acting for a person leaves the
+	// refresh families alive, the client refreshes, and the offboarding reports
+	// success while the chains keep running.
+	credentialSvc.SetPrincipalRefreshRevoker(refreshTokenRepo)
+	// Setting the token profile revokes the long-lived user-subject tokens the
+	// rfc8693 shape does not keep (D14), so the settings service needs the
+	// credential service. Issuance no longer reads the profile: with the legacy
+	// profile retired there is only one claim shape.
 	tenantSettingsSvc.SetCredentialService(credentialSvc)
 	// The stricter scope rules' mode. Validate() already rejected an unknown
 	// value; empty is off.
@@ -497,6 +503,9 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 		issuerStore = service.IssuerStoreConfig
 	}
 	var externalIssuerRegistry *service.ExternalIssuerRegistry
+
+	var ssfReceiver *service.SSFReceiver
+
 	if issuerStore == service.IssuerStoreDB {
 		jwksOpts := slices.Clone(options.externalIssuerJWKSOpts)
 		if options.externalIssuerHTTPClient != nil {
@@ -511,6 +520,13 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 			RatePerMinute:           cfg.Federation.FirstContact.RatePerMinute,
 			MaxDiscoveredPerAccount: cfg.Federation.FirstContact.MaxDiscoveredPerAccount,
 		}))
+		// The SSF receiver turns an IdP's session-revoked signal into
+		// per-principal revocation. Database mode only, and not by choice: it
+		// resolves an issuer row to its JWKS through EntryForRow, which
+		// refuses a static registry. A config-mode deployment therefore
+		// registers no receiver and exposes no /ssf/events route.
+		ssfReceiver = service.NewSSFReceiver(externalIssuerRegistry, externalIssuerRepo, credentialSvc, cfg.Token.Issuer)
+
 		log.Info().Bool("allow_private_endpoints", cfg.Federation.AllowPrivateEndpoints).
 			Msg("Trusted issuers are per-account rows (federation.issuer_store=db)")
 	} else if len(cfg.ExternalIssuers) > 0 {
@@ -631,6 +647,7 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	// Validate() already rejected a malformed value; empty keeps the default.
 	apiHandler.SetRegistrationEndpoint(cfg.Token.RegistrationEndpoint)
 	apiHandler.SetTenantSettingsService(tenantSettingsSvc)
+	apiHandler.SetSSFReceiver(ssfReceiver)
 	apiHandler.SetExternalIssuerService(service.NewExternalIssuerService(externalIssuerRepo, identityRepo.GetByIDInAccounts, oauthClientSvc,
 		service.ExternalIssuerServiceConfig{
 			Store:                 issuerStore,
@@ -1569,6 +1586,32 @@ func (s *Server) SetBackchannelNotifier(fn BackchannelNotifier) {
 // Can be called any time after NewServer; safe to call concurrently. Passing
 // nil clears the notifier. When unset (the default), revocation behaviour is
 // unchanged — no new required config.
+// SetPrincipalRevocationNotifier installs the per-person revocation notifier.
+// See PrincipalRevocationNotifier for the contract. Passing nil clears it, and
+// with none installed, revocation behaviour is unchanged.
+func (s *Server) SetPrincipalRevocationNotifier(fn PrincipalRevocationNotifier) {
+	if s.credentialSvc == nil {
+		return
+	}
+
+	if fn == nil {
+		s.credentialSvc.SetPrincipalRevocationNotifier(nil)
+
+		return
+	}
+
+	s.credentialSvc.SetPrincipalRevocationNotifier(func(ctx context.Context, e service.PrincipalRevocationEvent) error {
+		return fn(ctx, PrincipalRevocationEvent{
+			AccountID:              e.AccountID,
+			Subject:                e.Subject,
+			Reason:                 e.Reason,
+			RevokedAt:              e.RevokedAt,
+			CredentialsRevoked:     e.CredentialsRevoked,
+			RefreshFamiliesRevoked: e.RefreshFamiliesRevoked,
+		})
+	})
+}
+
 func (s *Server) SetRevocationNotifier(fn RevocationNotifier) {
 	if s.revocationDispatcher == nil {
 		return
@@ -2584,6 +2627,9 @@ func oauthFormCompatMiddleware(next http.Handler) http.Handler {
 // arrives here still form-encoded and must be exempted explicitly.
 var nonJSONContentTypeExemptPaths = map[string]struct{}{
 	"/oauth2/authorize": {},
+	// RFC 8935 delivers a Security Event Token as a compact JWS with the
+	// media type application/secevent+jwt. It is never JSON.
+	"/ssf/events": {},
 }
 
 // requestValidationMiddleware limits request body size to 10 MiB and enforces
