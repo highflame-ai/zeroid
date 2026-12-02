@@ -311,19 +311,6 @@ func TestPreferWait(t *testing.T) {
 	}
 }
 
-func TestInteractionHost(t *testing.T) {
-	path, _ := writeKey(t)
-	cfg := Config{Issuer: issuer, SigningKeyPath: path, SubjectSecret: secret}
-	cfg.InteractionURL = "https://localhost/consent" // resolves to loopback
-	if _, err := New(cfg, nil, Deps{}); err == nil || !strings.Contains(err.Error(), "loopback, private or link-local") {
-		t.Errorf("a host that resolves to loopback: %v", err)
-	}
-	cfg.InteractionURL = "https://consent.invalid/aauth" // never resolves: let through
-	if _, err := New(cfg, nil, Deps{}); err != nil {
-		t.Errorf("an unresolvable host: %v", err)
-	}
-}
-
 func TestMetadataDisplay(t *testing.T) {
 	path, _ := writeKey(t)
 	s, err := New(Config{Issuer: issuer, SigningKeyPath: path, SubjectSecret: secret,

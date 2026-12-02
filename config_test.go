@@ -1397,17 +1397,16 @@ func TestValidateAAuthPersonServer(t *testing.T) {
 		edit func(*Config)
 		want string
 	}{
-		"no key":                {func(c *Config) { c.AAuth.PersonServer.SigningKeyPath = "" }, "aauth.person_server.signing_key_path is required"},
-		"issuer w/ port":        {func(c *Config) { c.AAuth.PersonServer.Issuer = "https://ps.example.com:8443" }, "set aauth.person_server.issuer"},
-		"retired kids":          {func(c *Config) { c.AAuth.PersonServer.RetiredSigningKeyIDs = []string{"k"} }, "aauth.person_server.retired_signing_key_ids has more entries"},
-		"empty retired":         {func(c *Config) { c.AAuth.PersonServer.RetiredSigningKeyPaths = []string{""} }, "aauth.person_server.retired_signing_key_paths has an empty entry"},
-		"short secret":          {func(c *Config) { c.AAuth.PersonServer.SubjectSecret = "short" }, "aauth.person_server.subject_secret must be at least 32 bytes"},
-		"long consent":          {func(c *Config) { c.AAuth.PersonServer.ConsentTTLSeconds = 91 * 24 * 3600 }, "aauth.person_server.consent_ttl_seconds must be"},
-		"negative limit":        {func(c *Config) { c.AAuth.PersonServer.RequestsPerMinute = -1 }, "aauth.person_server.requests_per_minute"},
-		"http logo":             {func(c *Config) { c.AAuth.PersonServer.LogoURI = "http://acme.example/logo.svg" }, "aauth.person_server.logo_uri must be an https URL"},
-		"http interaction":      {func(c *Config) { c.AAuth.PersonServer.InteractionURL = "http://consent.example.com" }, "aauth.person_server.interaction_url must be an https URL"},
-		"private interaction":   {func(c *Config) { c.AAuth.PersonServer.InteractionURL = "https://10.0.0.5/consent" }, "must not name a loopback, private"},
-		"localhost interaction": {func(c *Config) { c.AAuth.PersonServer.InteractionURL = "https://localhost/consent" }, "must not name a loopback, private"},
+		"no key":               {func(c *Config) { c.AAuth.PersonServer.SigningKeyPath = "" }, "aauth.person_server.signing_key_path is required"},
+		"issuer w/ port":       {func(c *Config) { c.AAuth.PersonServer.Issuer = "https://ps.example.com:8443" }, "set aauth.person_server.issuer"},
+		"retired kids":         {func(c *Config) { c.AAuth.PersonServer.RetiredSigningKeyIDs = []string{"k"} }, "aauth.person_server.retired_signing_key_ids has more entries"},
+		"empty retired":        {func(c *Config) { c.AAuth.PersonServer.RetiredSigningKeyPaths = []string{""} }, "aauth.person_server.retired_signing_key_paths has an empty entry"},
+		"short secret":         {func(c *Config) { c.AAuth.PersonServer.SubjectSecret = "short" }, "aauth.person_server.subject_secret must be at least 32 bytes"},
+		"long consent":         {func(c *Config) { c.AAuth.PersonServer.ConsentTTLSeconds = 91 * 24 * 3600 }, "aauth.person_server.consent_ttl_seconds must be"},
+		"negative limit":       {func(c *Config) { c.AAuth.PersonServer.RequestsPerMinute = -1 }, "aauth.person_server.requests_per_minute"},
+		"http logo":            {func(c *Config) { c.AAuth.PersonServer.LogoURI = "http://acme.example/logo.svg" }, "aauth.person_server.logo_uri must be an https URL"},
+		"http interaction":     {func(c *Config) { c.AAuth.PersonServer.InteractionURL = "http://consent.example.com" }, "aauth.person_server.interaction_url must be an https URL"},
+		"interaction userinfo": {func(c *Config) { c.AAuth.PersonServer.InteractionURL = "https://u:p@consent.example.com" }, "aauth.person_server.interaction_url must be an https URL"},
 		"no usable issuer": {func(c *Config) {
 			c.AAuth.AgentProvider = AAuthAgentProviderConfig{}
 			c.Token.Issuer = "https://auth.example.com/zeroid"
@@ -1426,6 +1425,10 @@ func TestValidateAAuthPersonServer(t *testing.T) {
 	cfg.AAuth.PersonServer.InteractionURL = "https://consent.example.com/aauth"
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("a public interaction URL: %v", err)
+	}
+	cfg.AAuth.PersonServer.InteractionURL = "https://10.0.0.5/consent"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("a consent page on an internal network: %v", err)
 	}
 
 	cfg = base(t)

@@ -1886,9 +1886,10 @@ func validateDisplayURIs(section string, uris ...string) error {
 	return nil
 }
 
-// validateInteractionURL accepts an empty URL or an https URL a person's
-// browser can reach: never a loopback, private or link-local address
-// (protocol draft -12, interaction URLs).
+// validateInteractionURL accepts an empty URL or an https URL without
+// userinfo or fragment. It is the deployer's own consent page, which may sit
+// on an internal network; draft -12's refusal of private interaction URLs
+// is for the ones a resource supplies (auth tokens).
 func validateInteractionURL(v string) error {
 	if v == "" {
 		return nil
@@ -1896,10 +1897,6 @@ func validateInteractionURL(v string) error {
 	u, err := url.Parse(v)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
 		return fmt.Errorf("must be an https URL without userinfo or fragment, got %q", v)
-	}
-	host := u.Hostname()
-	if ip := net.ParseIP(host); host == "localhost" || ip != nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified()) {
-		return fmt.Errorf("must not name a loopback, private or link-local host, got %q", v)
 	}
 	return nil
 }
