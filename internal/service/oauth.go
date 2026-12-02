@@ -1035,6 +1035,17 @@ func (s *OAuthService) clientCredentials(ctx context.Context, req TokenRequest) 
 	if identity.IsExpired() {
 		return nil, oauthBadRequest(oautherror.InvalidGrant, "identity_expired")
 	}
+	// An approval channel's token comes only from a client registered as its
+	// channel, by a caller marked with WithTrustedApprovalChannelWrite. The
+	// embedder recognises a channel by its identity, and this is the grant it
+	// accepts a channel token from, so the client is what proves the channel:
+	// a client registered before the identity became a channel, or an
+	// unlinked client whose client_id matches the channel's external_id, must
+	// not mint for it.
+	if IsApprovalChannel(identity) && !client.ChannelTrusted {
+		return nil, oauthBadRequest(oautherror.UnauthorizedClient,
+			"an approval channel's token comes only from a client registered as its channel")
+	}
 	trace.setIdentity(identity)
 	// A token in the service tenant is one of the deployment's services
 	// calling as itself, which a receiver recognises by client_id and this

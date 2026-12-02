@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/uptrace/bun"
 
@@ -303,4 +304,48 @@ func TestApprovalChannelCredentialMarkerMigration(t *testing.T) {
 	_, err = tx.ExecContext(ctx, string(up))
 	require.NoError(t, err)
 	require.Equal(t, 3, countColumns(tx), "up must add every column")
+}
+
+// requireUnauthorizedClient checks a token response is 400 unauthorized_client.
+func requireUnauthorizedClient(t *testing.T, resp *http.Response) {
+	t.Helper()
+	body := decode(t, resp)
+	require.Equal(t, http.StatusBadRequest, resp.StatusCode, "%v", body)
+	assert.Equal(t, "unauthorized_client", body["error"], "%v", body)
+}
+
+func clientSecretFrom(t *testing.T, resp *http.Response) string {
+	t.Helper()
+	body := decode(t, resp)
+	require.Equal(t, http.StatusCreated, resp.StatusCode, "%v", body)
+	secret, _ := body["client_secret"].(string)
+	require.NotEmpty(t, secret)
+	return secret
+}
+
+// An approval channel's token comes only from a client registered as its
+// channel (a trusted write). The embedder recognises a channel by its
+// identity alone, so without this an untrusted client could mint a token it
+// accepts as the channel.
+func TestApprovalChannelTokenNeedsItsTrustedClient(t *testing.T) {
+	t.Run("another tenant's unlinked client named like the channel is refused", func(t *testing.T) {
+		ch := registerChannel(t)
+		// The client registration checks only the caller's own tenant, so a
+		// caller in another tenant can register this client_id. The token
+		// request then names the channel's tenant.
+		other := map[string]string{"X-Account-ID": "acct-other-tenant", "X-Project-ID": "proj-other-tenant"}
+		secret := clientSecretFrom(t, registerClient(t, ch.ExternalID, "", other))
+		requireUnauthorizedClient(t, clientCredentialsScope(t, ch.ExternalID, secret, channelScope))
+	})
+
+	t.Run("an untrusted client in the channel's tenant is refused at registration", func(t *testing.T) {
+		ch := registerChannel(t)
+		requireForbidden(t, registerClient(t, ch.ExternalID, "", adminHeaders()), "untrusted client for a channel")
+	})
+
+	t.Run("the channel's trusted client mints", func(t *testing.T) {
+		ch := registerChannel(t)
+		secret := clientSecretFrom(t, registerClient(t, ch.ExternalID, "", channelWriteHeaders()))
+		requireScopeMinted(t, clientCredentialsScope(t, ch.ExternalID, secret, channelScope), channelScope)
+	})
 }
