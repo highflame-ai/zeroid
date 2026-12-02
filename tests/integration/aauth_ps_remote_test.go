@@ -30,10 +30,13 @@ type remotePS struct {
 	ps       *httptest.Server
 	tn       tiTenant // the Person Server's tenant, which trusts the Agent Provider
 	rowID    string
+	policyID string
 	apFetchs *atomic.Int64 // requests to the Agent Provider's metadata and keys
 }
 
-func newRemotePS(t *testing.T) *remotePS {
+// newRemotePS builds the two instances; rowFields override the trusting
+// row's first-contact settings (adopt with no owner by default).
+func newRemotePS(t *testing.T, rowFields ...map[string]any) *remotePS {
 	t.Helper()
 	ap := newAAuthFed(t, "aauth_agent")
 	// Its agents name the remote Person Server.
@@ -81,10 +84,17 @@ func newRemotePS(t *testing.T) *remotePS {
 	policy := r.call(t, http.MethodPost, "/credential-policies", map[string]any{
 		"name": uid("remote-agents"), "allowed_grant_types": []string{"aauth_person"}, "max_ttl_seconds": 3600,
 	}, http.StatusCreated)
-	row := r.call(t, http.MethodPost, "/external-issuers", map[string]any{
+	rowBody := map[string]any{
 		"kind": "aauth_agent_provider", "issuer": federationIssuer, "display_name": "Remote AP", "enabled": true,
 		"first_contact": "adopt", "first_contact_project_id": r.tn.project, "first_contact_credential_policy_id": policy["id"],
-	}, http.StatusCreated)
+	}
+	for _, f := range rowFields {
+		for k, v := range f {
+			rowBody[k] = v
+		}
+	}
+	r.policyID = policy["id"].(string)
+	row := r.call(t, http.MethodPost, "/external-issuers", rowBody, http.StatusCreated)
 	r.rowID = row["id"].(string)
 	// A row holds its issuer for one account; delete it, so the next
 	// test's tenant can trust the same Agent Provider.
@@ -274,6 +284,14 @@ func TestAAuthPersonServerRemoteAgentProvider(t *testing.T) {
 		assert.Equal(t, before, r.apFetchs.Load(), "an untrusted issuer costs no fetch")
 	})
 
+	t.Run("refused: a second tenant while this one adopts the provider's agents", func(t *testing.T) {
+		other := newTITenant(t)
+		status, out := callJSON(t, r.ps.URL, http.MethodPost, "/external-issuers", map[string]any{
+			"kind": "aauth_agent_provider", "issuer": federationIssuer, "enabled": true,
+		}, other.headers)
+		assert.Equal(t, http.StatusConflict, status, "%v", out)
+	})
+
 	t.Run("refused: a calling identity may not write the row", func(t *testing.T) {
 		caller := map[string]string{testCallerIdentityIDHeader: "some-identity"}
 		for k, v := range r.tn.headers {
@@ -317,4 +335,82 @@ func TestAAuthPersonServerMigration(t *testing.T) {
 	_, err = tx.ExecContext(ctx, string(up))
 	require.NoError(t, err)
 	assert.Equal(t, 2, tableCount())
+}
+
+// TestAAuthPersonServerSharedAgentProvider: two tenants trust one remote
+// Agent Provider, both with first contact off; each agent belongs to the
+// tenant whose binding names it.
+func TestAAuthPersonServerSharedAgentProvider(t *testing.T) {
+	off := map[string]any{"first_contact": "off", "first_contact_project_id": "", "first_contact_credential_policy_id": ""}
+	r := newRemotePS(t, off) // tenant one
+	two := newTITenant(t)
+	callTwo := func(t *testing.T, method, path string, body any, want int) map[string]any {
+		t.Helper()
+		status, out := callJSON(t, r.ps.URL, method, path, body, two.headers)
+		require.Equal(t, want, status, "%s %s: %v", method, path, out)
+		return out
+	}
+	rowTwo := callTwo(t, http.MethodPost, "/external-issuers", map[string]any{
+		"kind": "aauth_agent_provider", "issuer": federationIssuer, "enabled": true,
+	}, http.StatusCreated)["id"].(string)
+	t.Cleanup(func() { _, _ = callJSON(t, r.ps.URL, http.MethodDelete, "/external-issuers/"+rowTwo, nil, two.headers) })
+
+	k, token := r.ap.enroll(t)
+	sub := decodeJWTPayload(t, token)["sub"].(string)
+	// Tenant one binds the agent to one of its identities.
+	identity := r.call(t, http.MethodPost, "/identities", map[string]any{
+		"external_id": uid("remote-agent"), "identity_type": "agent", "trust_level": "unverified",
+		"owner_user_id": "tenant-one-person", "credential_policy_id": r.policyID,
+	}, http.StatusCreated)
+	r.call(t, http.MethodPost, "/external-issuers/"+r.rowID+"/bindings",
+		map[string]any{"subject_key": sub, "identity_id": identity["id"]}, http.StatusCreated)
+
+	t.Run("refused: the other tenant binding the same agent", func(t *testing.T) {
+		other := callTwo(t, http.MethodPost, "/identities", map[string]any{
+			"external_id": uid("remote-agent"), "identity_type": "agent", "trust_level": "unverified", "owner_user_id": "tenant-two-person",
+		}, http.StatusCreated)
+		out := callTwo(t, http.MethodPost, "/external-issuers/"+rowTwo+"/bindings",
+			map[string]any{"subject_key": sub, "identity_id": other["id"]}, http.StatusConflict)
+		assert.Equal(t, "binding_held_elsewhere", out["code"])
+	})
+
+	t.Run("refused: first contact on while another tenant holds the provider", func(t *testing.T) {
+		callTwo(t, http.MethodPatch, "/external-issuers/"+rowTwo, map[string]any{"first_contact": "discover", "first_contact_project_id": two.project}, http.StatusConflict)
+	})
+
+	t.Run("the agent belongs to the tenant that bound it", func(t *testing.T) {
+		res := r.person(t, k, token, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`)
+		id := pendingID(t, res)
+		view := r.call(t, http.MethodGet, "/aauth/person-server/pending/"+id, nil, http.StatusOK)
+		assert.Equal(t, identity["id"], view["agent_identity_id"])
+		assert.Equal(t, "tenant-one-person", view["person_user_id"])
+		callTwo(t, http.MethodGet, "/aauth/person-server/pending/"+id, nil, http.StatusNotFound)
+	})
+
+	t.Run("another tenant's disabled binding changes nothing", func(t *testing.T) {
+		other := callTwo(t, http.MethodPost, "/identities", map[string]any{
+			"external_id": uid("remote-agent"), "identity_type": "agent", "trust_level": "unverified", "owner_user_id": "tenant-two-person",
+		}, http.StatusCreated)
+		callTwo(t, http.MethodPost, "/external-issuers/"+rowTwo+"/bindings",
+			map[string]any{"subject_key": sub, "identity_id": other["id"], "enabled": false}, http.StatusCreated)
+		id := pendingID(t, r.person(t, k, token, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`))
+		assert.Equal(t, identity["id"], r.call(t, http.MethodGet, "/aauth/person-server/pending/"+id, nil, http.StatusOK)["agent_identity_id"])
+	})
+
+	t.Run("revocation still reaches the Person Server", func(t *testing.T) {
+		k2, token2 := r.ap.enroll(t)
+		r.ap.revokeAgentToken(t, token2)
+		n, err := r.ap.f.srv.RunAAuthPersonServerRevocationsOnce(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, 1, n)
+		res := r.person(t, k2, token2, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`)
+		assert.Contains(t, res.headers.Get("Signature-Error"), "revoked_jwt", "body=%v", res.body)
+	})
+
+	t.Run("disabling the tenant's row refuses its agents; they don't fall through", func(t *testing.T) {
+		r.call(t, http.MethodPatch, "/external-issuers/"+r.rowID, map[string]any{"enabled": false}, http.StatusOK)
+		res := r.person(t, k, token, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`)
+		assert.Equal(t, http.StatusForbidden, res.status, "body=%v", res.body)
+		assert.Equal(t, "access_denied", res.body["error"])
+	})
 }

@@ -2,7 +2,9 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -257,6 +259,9 @@ func (s *ExternalIssuerService) Create(ctx context.Context, accountID, actor str
 		return nil, nil, err
 	}
 	row.ConstraintsKey = row.UniquenessKey(pin)
+	if row.Kind == domain.IssuerKindAAuthAgentProvider {
+		row.ConstraintsKey = agentProviderConstraintsKey(accountID)
+	}
 
 	// A conflict is answered before anything is fetched; the transaction
 	// below re-checks under the lock.
@@ -361,6 +366,9 @@ func uniquenessConflict(existing []*domain.ExternalIssuer, row *domain.ExternalI
 	if !row.Holds() {
 		return false
 	}
+	if row.Kind == domain.IssuerKindAAuthAgentProvider {
+		return agentProviderConflict(existing, row)
+	}
 	for _, e := range existing {
 		if e.ID == row.ID || !e.Holds() {
 			continue
@@ -378,6 +386,60 @@ func uniquenessConflict(existing []*domain.ExternalIssuer, row *domain.ExternalI
 		}
 	}
 	return false
+}
+
+// agentProviderConflict is the one-source rule for an AAuth Agent Provider.
+// Several accounts may trust one, a row each, while none of their rows has
+// first contact on: an agent's tenant is then the one whose binding names
+// its agent identifier, and an enabled binding names it in one account at
+// most (agentProviderBindingConflict). A row with first contact on registers
+// or adopts the provider's unknown agents into its own account, so it holds
+// the issuer alone, as a customer-unique issuer is held. Rows of other kinds
+// in other accounts conflict as for any customer-unique issuer.
+func agentProviderConflict(existing []*domain.ExternalIssuer, row *domain.ExternalIssuer) bool {
+	for _, e := range existing {
+		if e.ID == row.ID || !e.Holds() {
+			continue
+		}
+		switch {
+		case e.Kind != domain.IssuerKindAAuthAgentProvider:
+			if e.AccountID != row.AccountID {
+				return true
+			}
+		case e.AccountID == row.AccountID, row.FirstContact.On(), e.FirstContact.On():
+			return true
+		}
+	}
+	return false
+}
+
+// agentProviderConstraintsKey is an AAuth Agent Provider row's
+// constraints_key: its account, so the unique index on (issuer, kind,
+// constraints_key) allows one row per account and several accounts per
+// provider. Who may hold it is agentProviderConflict's to decide.
+func agentProviderConstraintsKey(accountID string) string {
+	sum := sha256.Sum256([]byte("aauth_agent_provider\x00" + accountID))
+	return hex.EncodeToString(sum[:])
+}
+
+// agentProviderBindingConflict refuses an enabled binding of an AAuth Agent
+// Provider's agent identifier when another account's row on the same
+// provider already has one: an agent belongs to one tenant. Run in the
+// binding's transaction, under the issuer's lock.
+func (s *ExternalIssuerService) agentProviderBindingConflict(ctx context.Context, row *domain.ExternalIssuer, subjectKey string) error {
+	canonical := domain.CanonicalIssuer(row.Issuer)
+	if err := s.repo.LockIssuer(ctx, canonical); err != nil {
+		return err
+	}
+	held, err := s.repo.AgentProviderBindingHeldElsewhere(ctx, canonical, subjectKey, row.AccountID)
+	if err != nil {
+		return err
+	}
+	if held {
+		return issuerErr(http.StatusConflict, "binding_held_elsewhere",
+			"another account's binding already maps this agent: an agent belongs to one tenant")
+	}
+	return nil
 }
 
 // List returns accountID's issuers. In config mode it returns the static
@@ -490,6 +552,9 @@ func (s *ExternalIssuerService) Update(ctx context.Context, accountID, id, actor
 				return validationToAPIError(err)
 			}
 			r.ConstraintsKey = r.UniquenessKey(pin)
+			if r.Kind == domain.IssuerKindAAuthAgentProvider {
+				r.ConstraintsKey = agentProviderConstraintsKey(r.AccountID)
+			}
 			existing, err := s.repo.ListByCanonicalIssuer(ctx, domain.CanonicalIssuer(r.Issuer))
 			if err != nil {
 				return err
@@ -503,6 +568,17 @@ func (s *ExternalIssuerService) Update(ctx context.Context, accountID, id, actor
 			}
 			if err := r.ValidateFirstContact(); err != nil {
 				return validationToAPIError(err)
+			}
+			// Turning first contact on decides who holds a shared Agent
+			// Provider: checked however small the patch.
+			if r.Kind == domain.IssuerKindAAuthAgentProvider {
+				existing, err := s.repo.ListByCanonicalIssuer(ctx, domain.CanonicalIssuer(r.Issuer))
+				if err != nil {
+					return err
+				}
+				if uniquenessConflict(existing, r, "") {
+					return errIssuerAlreadyTrusted
+				}
 			}
 		}
 		if err := s.checkFirstContactPolicy(ctx, r, &before, true); err != nil {
@@ -914,7 +990,8 @@ func (s *ExternalIssuerService) CreateBinding(ctx context.Context, accountID, is
 	if !validUUID(in.IdentityID) {
 		return nil, nil, issuerErr(http.StatusUnprocessableEntity, "identity_not_found", "identity_id names no identity in this account")
 	}
-	if _, err := s.repo.Get(ctx, issuerID, accountID); err != nil {
+	row, err := s.repo.Get(ctx, issuerID, accountID)
+	if err != nil {
 		return nil, nil, notFoundOr(err, errIssuerNotFound)
 	}
 	identity, err := s.identityLookup(ctx, in.IdentityID, []string{accountID})
@@ -942,6 +1019,11 @@ func (s *ExternalIssuerService) CreateBinding(ctx context.Context, accountID, is
 		// a deleted issuer.
 		if _, err := s.repo.GetForShare(ctx, issuerID, accountID); err != nil {
 			return notFoundOr(err, errIssuerNotFound)
+		}
+		if b.Enabled && row.Kind == domain.IssuerKindAAuthAgentProvider {
+			if err := s.agentProviderBindingConflict(ctx, row, b.SubjectKey); err != nil {
+				return err
+			}
 		}
 		if err := s.repo.InsertBinding(ctx, b); err != nil {
 			return bindingWriteError(err)
@@ -1110,10 +1192,19 @@ func (s *ExternalIssuerService) SetBindingEnabled(ctx context.Context, accountID
 				fmt.Sprintf("the identity is %s; a binding is enabled only for an active (adopted) identity", identity.Status))
 		}
 	}
+	row, err := s.repo.Get(ctx, issuerID, accountID)
+	if err != nil {
+		return nil, notFoundOr(err, errIssuerNotFound)
+	}
 	b.Enabled = enabled
 	b.ExplicitlyDisabled = !enabled
 	b.UpdatedBy = actor
 	err = s.inTx(ctx, actor, func(ctx context.Context) error {
+		if enabled && row.Kind == domain.IssuerKindAAuthAgentProvider {
+			if err := s.agentProviderBindingConflict(ctx, row, b.SubjectKey); err != nil {
+				return err
+			}
+		}
 		if err := s.repo.UpdateBinding(ctx, b, enabled && unlessExplicitlyDisabled); err != nil {
 			if errors.Is(err, postgres.ErrBindingExplicitlyDisabled) {
 				return issuerErr(http.StatusConflict, "binding_explicitly_disabled",

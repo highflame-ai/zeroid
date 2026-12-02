@@ -37,10 +37,10 @@ const maxRevokeBody = 8 << 10
 func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	caller := signerID(r)
-	var entry *service.ExternalIssuerEntry
+	var entries []*service.ExternalIssuerEntry
 	var err error
 	if caller != "" && s.issuers != nil {
-		entry, err = s.issuers.ResolveAgentProvider(ctx, caller)
+		entries, err = s.issuers.ResolveAgentProviders(ctx, caller)
 	}
 	// A failure to read the rows is ours, and retried: a 403 here would be
 	// taken as final and the revocation lost.
@@ -48,12 +48,12 @@ func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
 		serverError(w, "reading the Agent Provider's issuer row", err)
 		return
 	}
-	if entry == nil {
+	if len(entries) == 0 {
 		aauth.WriteError(w, http.StatusForbidden, "unsupported_iss", "this Person Server takes revocations only from Agent Providers it trusts")
 		return
 	}
 	var fetchErr error
-	keyFor := ed25519Key(ctx, entry, &fetchErr)
+	keyFor := ed25519Key(ctx, entries, &fetchErr)
 	body, _, ok := aauth.VerifySigned(w, r, maxRevokeBody, s.authority, s.now(), "jwks_uri", func(params map[string]any) (aauth.JWK, error) {
 		if id, _ := params["id"].(string); id != caller {
 			return aauth.JWK{}, aauth.SigErr(aauth.ErrCodeInvalidKey, "the signer is not the caller")
@@ -162,15 +162,23 @@ func (s *Server) linkRemoteIssued(ctx context.Context, agentProvider, agentJTI, 
 	return !revoked, err
 }
 
-// ed25519Key adapts an issuer entry's key lookup for aauth.VerifyAgentToken,
-// keeping a failure to fetch the key set in fetchErr, so the caller can
-// answer it as unavailable rather than as a bad key.
-func ed25519Key(ctx context.Context, entry *service.ExternalIssuerEntry, fetchErr *error) func(string) (ed25519.PublicKey, bool) {
+// ed25519Key adapts the issuer entries' key lookup for
+// aauth.VerifyAgentToken: the rows of the accounts that trust one Agent
+// Provider, each with the key set its discovery found, tried in turn. A
+// failure to fetch a key set is kept in fetchErr when no row has the key,
+// so the caller can answer it as unavailable rather than as a bad key.
+func ed25519Key(ctx context.Context, entries []*service.ExternalIssuerEntry, fetchErr *error) func(string) (ed25519.PublicKey, bool) {
 	return func(kid string) (ed25519.PublicKey, bool) {
-		pub, found, err := entry.Ed25519Key(ctx, kid)
-		if err != nil {
-			*fetchErr = err
+		for _, entry := range entries {
+			pub, found, err := entry.Ed25519Key(ctx, kid)
+			if found {
+				*fetchErr = nil
+				return pub, true
+			}
+			if err != nil {
+				*fetchErr = err
+			}
 		}
-		return pub, found
+		return nil, false
 	}
 }

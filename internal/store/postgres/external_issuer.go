@@ -396,3 +396,14 @@ func (r *ExternalIssuerRepository) BindingsFor(ctx context.Context, issuerID, su
 	}
 	return out, nil
 }
+
+// AgentProviderBindingHeldElsewhere reports whether an enabled binding of
+// subjectKey exists under an AAuth Agent Provider row for the (canonical)
+// issuer in an account other than accountID.
+func (r *ExternalIssuerRepository) AgentProviderBindingHeldElsewhere(ctx context.Context, canonicalIssuer, subjectKey, accountID string) (bool, error) {
+	return dbOrTx(ctx, r.db).NewSelect().TableExpr("external_issuer_bindings AS b").
+		Join("JOIN external_issuers AS i ON i.id = b.issuer_id").
+		Where("i.kind = ? AND rtrim(i.issuer, '/') = ? AND i.deleted_at IS NULL", domain.IssuerKindAAuthAgentProvider, canonicalIssuer).
+		Where("b.enabled AND b.subject_key = ? AND b.account_id <> ?", subjectKey, accountID).
+		Exists(ctx)
+}

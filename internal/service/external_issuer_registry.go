@@ -158,15 +158,34 @@ func (r *ExternalIssuerRegistry) ResolveWorkload(ctx context.Context, iss string
 	return r.resolveKind(ctx, iss, claims, domain.IssuerKindWorkload, errIssuerNotWorkload)
 }
 
-// ResolveAgentProvider returns the enabled AAuth Agent Provider row for
-// iss, the unverified iss of an agent token: decided before any key is
-// fetched, so an untrusted issuer costs no outbound request. Database mode
-// only.
-func (r *ExternalIssuerRegistry) ResolveAgentProvider(ctx context.Context, iss string) (*ExternalIssuerEntry, error) {
+// ResolveAgentProviders returns the enabled AAuth Agent Provider rows for
+// iss, the unverified iss of an agent token, one per account that trusts
+// it: decided before any key is fetched, so an untrusted issuer costs no
+// outbound request. Which of them an agent belongs to is its binding's to
+// say (OAuthService.ResolveAAuthAgent). Database mode only.
+func (r *ExternalIssuerRegistry) ResolveAgentProviders(ctx context.Context, iss string) ([]*ExternalIssuerEntry, error) {
 	if r == nil || r.rows == nil {
 		return nil, fmt.Errorf("%w: %s", ErrUnknownExternalIssuer, iss)
 	}
-	return r.resolveKind(ctx, iss, nil, domain.IssuerKindAAuthAgentProvider, errIssuerNotAgentProvider)
+	rows, err := r.rows.ListByIssuer(ctx, iss)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errIssuerLookupFailed, err)
+	}
+	var out []*ExternalIssuerEntry
+	for _, row := range rows {
+		if row.Kind != domain.IssuerKindAAuthAgentProvider || !row.Enabled {
+			continue
+		}
+		entry, err := r.EntryForRow(row)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, entry)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("%w: %s", errIssuerNotAgentProvider, iss)
+	}
+	return out, nil
 }
 
 // IsIssuerLookupFailure reports whether a ResolveAgentProvider error is a
