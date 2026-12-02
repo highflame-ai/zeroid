@@ -740,6 +740,10 @@ func (s *IdentityService) reconcileDiscovered(ctx context.Context, identity *dom
 			Msg("discovery reconcile skipped an approval-channel identity")
 		return identity, false, nil
 	}
+	// The write below goes through only if the row is still not an approval
+	// channel (the sub_type read here): a concurrent trusted write that made
+	// it one wins, and the ingest retries and then skips it.
+	priorSubType := identity.SubType
 	applyDiscoveredOwnerAttribution(identity, req)
 	// Adopt a source_id only when the row doesn't already have one (e.g. it was
 	// ingested manually first, then a connector picked it up). Never overwrite a
@@ -796,8 +800,8 @@ func (s *IdentityService) reconcileDiscovered(ctx context.Context, identity *dom
 		identity.WIMSEURI = newURI
 	}
 	identity.UpdatedAt = time.Now()
-	if err := s.repo.Update(ctx, identity, postgres.IdentityUpdate{PriorStatus: identity.Status}); err != nil {
-		return nil, false, treeStoreError(err)
+	if err := s.repo.Update(ctx, identity, postgres.IdentityUpdate{PriorStatus: identity.Status, PriorSubType: priorSubType}); err != nil {
+		return nil, false, treeStoreError(discoveredRowConflict(err))
 	}
 	return identity, false, nil
 }
@@ -1023,7 +1027,9 @@ func (s *IdentityService) SetPublicKey(ctx context.Context, id, accountID, proje
 	}
 	identity.PublicKeyPEM = publicKeyPEM
 	identity.PublicKeyChannelTrusted = TrustedApprovalChannelWrite(ctx)
-	if err := s.repo.Update(ctx, identity, postgres.IdentityUpdate{PriorStatus: identity.Status}); err != nil {
+	// Written only if the row is still what the trust check above read: a
+	// concurrent trusted write that made it an approval channel wins.
+	if err := s.repo.Update(ctx, identity, postgres.IdentityUpdate{PriorStatus: identity.Status, PriorSubType: identity.SubType}); err != nil {
 		return nil, treeStoreError(err)
 	}
 	return identity, nil
@@ -1254,6 +1260,12 @@ func (s *IdentityService) UpdateIdentity(ctx context.Context, id, accountID, pro
 		if !identity.Status.CanTransitionTo(*req.Status) {
 			return nil, fmt.Errorf("invalid status transition: %s → %s", identity.Status, *req.Status)
 		}
+		// Reverting an adoption is dismiss's: it checks an approval channel's
+		// trusted write and merges the agent's other discovered row, which a
+		// bare status write would collide with.
+		if *req.Status == domain.IdentityStatusDiscovered {
+			return nil, fmt.Errorf("%w: status discovered is set only by reverting the adoption; use dismiss", ErrInvalidIdentityField)
+		}
 		// Adopting (discovered → pending) or directly activating
 		// (discovered → active) makes a human accountable for the identity —
 		// the platform NHI ownership invariant, relaxed only while discovered,
@@ -1378,7 +1390,8 @@ func (s *IdentityService) UpdateIdentity(ctx context.Context, id, accountID, pro
 		}
 	}
 
-	upd := postgres.IdentityUpdate{PriorStatus: priorStatus}
+	// Written only if the sub_type is still the one the checks above read.
+	upd := postgres.IdentityUpdate{PriorStatus: priorStatus, PriorSubType: stored.SubType}
 	if identity.Status != priorStatus {
 		if identity.Status == domain.IdentityStatusActive {
 			// Not while the identities below it are still being retired, and,
@@ -1403,7 +1416,7 @@ func (s *IdentityService) UpdateIdentity(ctx context.Context, id, accountID, pro
 	}
 	identity.UpdatedAt = time.Now()
 	if err := s.repo.Update(ctx, identity, upd); err != nil {
-		return nil, treeStoreError(err)
+		return nil, treeStoreError(discoveredRowConflict(err))
 	}
 
 	// Fresh transition into deactivated or expired: sweep linked API keys,

@@ -82,6 +82,10 @@ func mapErr(err error) error {
 	if herr := treeWriteError(err); herr != nil {
 		return herr
 	}
+	// A refusal with a stable code (409 external_id_taken, say) keeps it.
+	if herr := moveProblemFrom(err); herr != nil {
+		return herr
+	}
 	// Typed sentinels first. Service-layer callers wrap with these so
 	// callers see a 400 instead of a 500 on caller-fixable states.
 	if errors.Is(err, domain.ErrIdentityExpired) || errors.Is(err, domain.ErrIdentityNotUsable) {

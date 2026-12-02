@@ -468,7 +468,7 @@ func (s *IdentityService) revertAdoption(ctx context.Context, before *domain.Ide
 				return approvalChannelConflict("another discovered identity of the same agent is an approval channel and cannot be merged")
 			}
 			if err := s.repo.MergeDiscoveredInto(ctx, &next, other, "unadopted", nil); err != nil {
-				return err
+				return mergeStoreError(err)
 			}
 		}
 		next.Status = domain.IdentityStatusDiscovered
@@ -499,6 +499,30 @@ func (s *IdentityService) revertAdoption(ctx context.Context, before *domain.Ide
 		return nil, err
 	}
 	return reverted, nil
+}
+
+// mergeStoreError maps the store's refusal to merge or supersede an
+// approval channel to 409 identity_is_approval_channel.
+func mergeStoreError(err error) error {
+	if errors.Is(err, postgres.ErrApprovalChannelMerge) {
+		return approvalChannelConflict("an approval channel is never merged away, merged into or superseded")
+	}
+	return err
+}
+
+// discoveredRowIndex is migration 080's index: one discovered row per
+// (account_id, origin, external_id).
+const discoveredRowIndex = "identities_discovered_account_origin_external_uq"
+
+// discoveredRowConflict maps a write refused by discoveredRowIndex (another
+// discovered row of the same agent exists in the account) to 409
+// external_id_taken, and returns any other error unchanged.
+func discoveredRowConflict(err error) error {
+	var pgErr interface{ Field(byte) string }
+	if errors.As(err, &pgErr) && pgErr.Field('C') == "23505" && pgErr.Field('n') == discoveredRowIndex {
+		return moveConflict(MoveCodeExternalIDTaken, "another discovered identity of the same agent exists in the account")
+	}
+	return err
 }
 
 // refuseUntrustedChannelRevert refuses reverting the adoption of an
@@ -657,7 +681,7 @@ func (s *IdentityService) relocateGroup(ctx context.Context, accountID, dest, ex
 		requestedBy := map[string]any{"requested_by": relocateRequester(ctx)}
 		for _, sup := range plan.supersede {
 			if err := s.repo.SupersedeDiscovered(ctx, sup.row, sup.adopted, sup.reason, requestedBy); err != nil {
-				return err
+				return mergeStoreError(err)
 			}
 		}
 		if plan.winner == nil {
@@ -677,7 +701,7 @@ func (s *IdentityService) relocateGroup(ctx context.Context, accountID, dest, ex
 		}
 		for _, loser := range plan.losers {
 			if err := s.repo.MergeDiscoveredInto(ctx, &next, loser, "relocated", requestedBy); err != nil {
-				return err
+				return mergeStoreError(err)
 			}
 		}
 		if !moving {
@@ -706,6 +730,10 @@ func (s *IdentityService) relocateGroup(ctx context.Context, accountID, dest, ex
 			switch me.Code {
 			case MoveCodeExternalIDTaken, MoveCodeIdentityChanged:
 				reason = me.Code
+			case MoveCodeIdentityIsApprovalChannel:
+				// The store's second line refused a merge the plan should
+				// have skipped: list the group, never retry it.
+				return &RelocateResult{Skipped: append(slices.Clone(planned), RelocateSkip{ID: winnerID, Reason: me.Code})}, false, nil
 			case MoveCodePolicyNotFound:
 				// The destination's default was deleted after it was
 				// ensured: the next call ensures it again.
@@ -832,12 +860,17 @@ func (s *IdentityService) planRelocation(ctx context.Context, rows []*domain.Ide
 		if row == winner {
 			continue
 		}
-		ok, _, err := s.relocatable(ctx, row)
+		ok, reason, err := s.relocatable(ctx, row)
 		if err != nil {
 			return nil, err
 		}
 		if !ok {
-			return skipAll(MoveCodeExternalIDTaken), nil
+			// An approval channel in dest says so; any other row that
+			// cannot be merged keeps dest's external_id taken.
+			if reason != MoveCodeIdentityIsApprovalChannel {
+				reason = MoveCodeExternalIDTaken
+			}
+			return skipAll(reason), nil
 		}
 	}
 	plan.winner = winner
@@ -846,6 +879,17 @@ func (s *IdentityService) planRelocation(ctx context.Context, rows []*domain.Ide
 			plan.losers = append(plan.losers, row)
 		}
 	}
+	// Merged in the merge rule's order, so a winner without a source_id
+	// takes its most recently refreshed loser's, as migration 080 does.
+	slices.SortFunc(plan.losers, func(a, b *domain.Identity) int {
+		if discoveredBeats(a, b) {
+			return -1
+		}
+		if discoveredBeats(b, a) {
+			return 1
+		}
+		return 0
+	})
 	return plan, nil
 }
 

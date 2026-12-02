@@ -1189,22 +1189,40 @@ func TestMigration080_AbortsOnAnApprovalChannelWinner(t *testing.T) {
 }
 
 // TestMigration080_WinnerTakesALosersSourceID: as MergeDiscoveredInto does,
-// a winner without a source_id takes its most recently refreshed loser's,
-// and a winner with one keeps it.
+// a winner without a source_id (NULL or ”) takes its most recently
+// refreshed loser's that has one, skipping a newer loser with ”, and a
+// winner with one keeps it. The ids are fixed so the id order disagrees with
+// the refresh order: the newer loser has the higher id.
 func TestMigration080_WinnerTakesALosersSourceID(t *testing.T) {
 	account := uid("m080-src")
 	now := time.Now().UTC().Truncate(time.Millisecond)
-	var bare, kept *domain.Identity
+	var bare, blank, kept *domain.Identity
 	setSource := func(t *testing.T, ctx context.Context, tx bun.Tx, id, source string) {
 		_, err := tx.ExecContext(ctx, "UPDATE identities SET source_id = ? WHERE id = ?", source, id)
 		require.NoError(t, err)
 	}
+	seedAs := func(t *testing.T, ctx context.Context, tx bun.Tx, id, project, ext string, updated time.Time) *domain.Identity {
+		row := seedIdentity(t, ctx, tx, account, project, ext, domain.IdentityStatusDiscovered, updated, now)
+		_, err := tx.ExecContext(ctx, "UPDATE identities SET id = ? WHERE id = ?", id, row.ID)
+		require.NoError(t, err)
+		row.ID = id
+		return row
+	}
 	err := replay080(t, func(ctx context.Context, tx bun.Tx) {
-		bare = seedIdentity(t, ctx, tx, account, "p1", "bare", domain.IdentityStatusDiscovered, now, now)
-		older := seedIdentity(t, ctx, tx, account, "p2", "bare", domain.IdentityStatusDiscovered, now.Add(-2*time.Minute), now)
-		newer := seedIdentity(t, ctx, tx, account, "p3", "bare", domain.IdentityStatusDiscovered, now.Add(-time.Minute), now)
+		// A winner with a NULL source_id.
+		bare = seedAs(t, ctx, tx, "f0000000-0000-4000-8000-000000000001", "p1", "bare", now)
+		older := seedAs(t, ctx, tx, "00000000-0000-4000-8000-000000000001", "p2", "bare", now.Add(-2*time.Minute))
+		newer := seedAs(t, ctx, tx, "00000000-0000-4000-8000-000000000002", "p3", "bare", now.Add(-time.Minute))
 		setSource(t, ctx, tx, older.ID, "src-older")
 		setSource(t, ctx, tx, newer.ID, "src-newer")
+
+		// A winner with '' and a newest loser with '', which is skipped.
+		blank = seedAs(t, ctx, tx, "f0000000-0000-4000-8000-000000000002", "p1", "blank", now)
+		empty := seedAs(t, ctx, tx, "00000000-0000-4000-8000-000000000013", "p2", "blank", now.Add(-time.Minute))
+		listed := seedAs(t, ctx, tx, "00000000-0000-4000-8000-000000000012", "p3", "blank", now.Add(-2*time.Minute))
+		setSource(t, ctx, tx, blank.ID, "")
+		setSource(t, ctx, tx, empty.ID, "")
+		setSource(t, ctx, tx, listed.ID, "src-listed")
 
 		kept = seedIdentity(t, ctx, tx, account, "p1", "kept", domain.IdentityStatusDiscovered, now, now)
 		loser := seedIdentity(t, ctx, tx, account, "p2", "kept", domain.IdentityStatusDiscovered, now.Add(-time.Minute), now)
@@ -1217,7 +1235,13 @@ func TestMigration080_WinnerTakesALosersSourceID(t *testing.T) {
 			return s
 		}
 		assert.Equal(t, "src-newer", source(bare.ID), "a winner without a source_id takes the most recently refreshed loser's")
+		assert.Equal(t, "src-listed", source(blank.ID), "a loser with '' has none to give")
 		assert.Equal(t, "src-winner", source(kept.ID), "a winner keeps its own source_id")
+
+		n, err := tx.NewSelect().Table("identity_audit_logs").
+			Where("action = 'UPDATE' AND identity_id = ? AND caller_user_id = 'system:migration_080'", bare.ID).Count(ctx)
+		require.NoError(t, err)
+		assert.EqualValues(t, 1, n, "the carry-over is audited as the migration's")
 	})
 	require.NoError(t, err)
 }
@@ -1701,6 +1725,88 @@ func withoutDiscoveredIndex(t *testing.T, account string) {
 			ON identities (account_id, origin, external_id) WHERE status = 'discovered'`)
 		require.NoError(t, err)
 	})
+}
+
+// TestDiscoveryInbox_RelocateMergesInTheMergeRuleOrder: a winner without a
+// source_id takes its most recently refreshed loser's, as migration 080
+// does, whatever order the rows are read in (by id: the older loser has the
+// lower id here).
+func TestDiscoveryInbox_RelocateMergesInTheMergeRuleOrder(t *testing.T) {
+	ctx := context.Background()
+	tn := newInboxTenant(t)
+	withoutDiscoveredIndex(t, tn.account)
+	ext := uid("agent")
+	winner := tn.ingest(t, tn.inbox, ext, nil)["identity"].(map[string]any)["id"].(string)
+	older := cloneInto(t, winner, tn.a, domain.IdentityStatusDiscovered)
+	newer := cloneInto(t, winner, tn.b, domain.IdentityStatusDiscovered)
+	set := func(id, newID, source string, age time.Duration) {
+		_, err := testDB.ExecContext(ctx, "UPDATE identities SET id = ?, source_id = ?, updated_at = now() - ?::interval WHERE id = ?",
+			newID, source, fmt.Sprintf("%d seconds", int(age.Seconds())), id)
+		require.NoError(t, err)
+	}
+	set(older.ID, "00000000-0000-4000-8000-000000000001", "src-older", 2*time.Hour)
+	set(newer.ID, "00000000-0000-4000-8000-000000000002", "src-newer", time.Hour)
+	_, err := testDB.ExecContext(ctx, "UPDATE identities SET source_id = NULL, updated_at = now() WHERE id = ?", winner)
+	require.NoError(t, err)
+
+	status, res := tn.call(t, tn.inbox, "/identities/discovered/relocate", nil)
+	require.Equal(t, http.StatusOK, status, "%v", res)
+	assert.EqualValues(t, 2, res["merged"])
+	row := onlyRow(t, tn.account, ext)
+	assert.Equal(t, winner, row.ID)
+	assert.Equal(t, "src-newer", row.SourceID, "the most recently refreshed loser's source_id")
+}
+
+// TestDiscoveryInbox_RelocateNamesAnApprovalChannelInTheDestination: a
+// discovered approval channel already in the destination that would lose the
+// merge keeps the group out, listed as identity_is_approval_channel.
+func TestDiscoveryInbox_RelocateNamesAnApprovalChannelInTheDestination(t *testing.T) {
+	ctx := context.Background()
+	tn := newInboxTenant(t)
+	withoutDiscoveredIndex(t, tn.account)
+	ext := uid("agent")
+	channel := tn.ingest(t, tn.inbox, ext, nil)["identity"].(map[string]any)["id"].(string)
+	outside := cloneInto(t, channel, tn.a, domain.IdentityStatusDiscovered)
+	// The outside row is the more recently refreshed: it would win.
+	_, err := testDB.ExecContext(ctx, "UPDATE identities SET updated_at = now() - interval '1 hour' WHERE id = ?", channel)
+	require.NoError(t, err)
+	tn.makeApprovalChannel(t, tn.inbox, channel)
+
+	status, res := tn.call(t, tn.inbox, "/identities/discovered/relocate", nil)
+	require.Equal(t, http.StatusOK, status, "%v", res)
+	assert.Equal(t, []any{map[string]any{"id": outside.ID, "reason": "identity_is_approval_channel"}}, res["skipped"])
+	assert.Len(t, agentRows(t, tn.account, ext), 2, "nothing is merged")
+}
+
+// TestIdentityService_UpdateCannotRevertAnAdoption: status discovered is
+// set only by dismiss, which checks an approval channel's trusted write and
+// merges the agent's other discovered row; a bare status update is refused
+// whatever path it comes by.
+func TestIdentityService_UpdateCannotRevertAnAdoption(t *testing.T) {
+	ctx := context.Background()
+	svc := service.NewIdentityService(postgres.NewIdentityRepository(testDB),
+		service.NewCredentialPolicyService(postgres.NewCredentialPolicyRepository(testDB)), nil, nil, nil, testWIMSE)
+	tn := newInboxTenant(t)
+	ext := uid("agent")
+	id := tn.ingest(t, tn.a, ext, nil)["identity"].(map[string]any)["id"].(string)
+	resp := post(t, adminPath("/identities/"+id+"/adopt"), map[string]any{"owner_user_id": "u"}, tn.headers(tn.a))
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	_ = resp.Body.Close()
+
+	discovered := domain.IdentityStatusDiscovered
+	for name, ctx := range map[string]context.Context{
+		"untrusted": ctx,
+		"trusted":   service.WithTrustedApprovalChannelWrite(ctx),
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := svc.UpdateIdentity(ctx, id, tn.account, tn.a, service.UpdateIdentityRequest{Status: &discovered})
+			require.ErrorIs(t, err, service.ErrInvalidIdentityField)
+			assert.Contains(t, err.Error(), "dismiss")
+			row := onlyRow(t, tn.account, ext)
+			assert.Equal(t, domain.IdentityStatusPending, row.Status)
+			assert.Equal(t, "u", row.OwnerUserID)
+		})
+	}
 }
 
 // TestIdentityRepository_MergeRefusesApprovalChannels pins the store's second

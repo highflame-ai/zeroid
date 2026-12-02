@@ -269,7 +269,7 @@ func TestIdentityTree_UpdateCannotRestoreStatus(t *testing.T) {
 
 	setInDB(t, "identities", id.ID, "status = 'deactivated'")
 	stale.Name = "renamed"
-	err = repo.Update(ctx, stale, postgres.IdentityUpdate{PriorStatus: stale.Status})
+	err = repo.Update(ctx, stale, postgres.IdentityUpdate{PriorStatus: stale.Status, PriorSubType: stale.SubType})
 	require.ErrorIs(t, err, postgres.ErrIdentityChanged)
 	assert.Equal(t, "deactivated", getTreeIdentity(t, tn, id.ID).Status)
 }

@@ -47,8 +47,10 @@
 -- LOCK TABLE identities IN SHARE ROW EXCLUSIVE MODE: reads go on, every
 -- write to identities waits until the file commits, so no pod on the old
 -- code can insert a duplicate between the merge and the index build. The
--- mode conflicts with itself, so two runners serialize. The losers' rows are
--- then locked FOR UPDATE before their credentials are checked: an insert
+-- mode conflicts with itself, so two runners serialize. The losers' rows,
+-- and their winners' (whose bindings and source_id the merge writes), are
+-- then locked FOR UPDATE in one pass in id order before the losers'
+-- credentials are checked: an insert
 -- into service_keys, oauth_clients, issued_credentials or refresh_tokens
 -- that names a loser takes a key-share lock on it, so it either committed
 -- before the check (and aborts the migration) or waits and then fails its
@@ -91,8 +93,8 @@
 --              EXISTS (SELECT 1 FROM external_issuer_bindings b
 --                      WHERE b.identity_id = r.id AND b.enabled AND b.deleted_at IS NULL) AS enabled_binding,
 --              r.parent_identity_id IS NOT NULL AS has_parent,
---              r.sub_type IS NOT DISTINCT FROM 'approval_channel'
---                  OR r.winner_sub_type IS NOT DISTINCT FROM 'approval_channel' AS approval_channel,
+--              r.sub_type IS NOT DISTINCT FROM 'approval_channel' AS loser_is_approval_channel,
+--              r.winner_sub_type IS NOT DISTINCT FROM 'approval_channel' AS winner_is_approval_channel,
 --              EXISTS (SELECT 1 FROM identities c
 --                      WHERE c.account_id = r.account_id AND c.project_id = r.project_id
 --                        AND c.parent_identity_id = r.id) AS has_children
@@ -102,7 +104,7 @@
 --   SELECT * FROM losers
 --   WHERE active_service_key OR unrevoked_issued_credential OR active_refresh_token
 --      OR oauth_client OR enabled_binding OR has_parent OR has_children
---      OR approval_channel
+--      OR loser_is_approval_channel OR winner_is_approval_channel
 --   ORDER BY account_id, loser_id;
 -- PREFLIGHT END
 --
@@ -154,8 +156,11 @@ DO $$
 DECLARE
     bad RECORD;
 BEGIN
-    -- Hold the losers against a concurrent credential insert (LOCK POSTURE).
-    PERFORM 1 FROM identities i JOIN identity_discovered_merge m ON m.loser_id = i.id
+    -- Hold the losers and their winners against a concurrent credential
+    -- insert or write (LOCK POSTURE), in one pass in id order.
+    PERFORM 1 FROM identities i
+    WHERE i.id IN (SELECT loser_id FROM identity_discovered_merge
+                   UNION SELECT winner_id FROM identity_discovered_merge)
     ORDER BY i.id FOR UPDATE OF i;
 
     SELECT m.loser_id, m.account_id, m.project_id, m.winner_id INTO bad

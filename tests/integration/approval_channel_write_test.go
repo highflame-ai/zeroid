@@ -1,12 +1,15 @@
 package integration_test
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/highflame-ai/zeroid/internal/store/postgres"
 )
 
 // Setting sub_type approval_channel requires a request marked with
@@ -247,4 +250,55 @@ func TestCIBAApproveNeedsNoTrustedWrite(t *testing.T) {
 			"name": uid("k"), "identity_id": id, "credential_policy_id": createCIBAApprovePolicy(t),
 		}, h), "api key policy")
 	})
+}
+
+// TestApprovalChannelMarkSurvivesAStaleWrite: an untrusted update that read
+// the identity before a trusted write marked it an approval channel (or
+// un-marked it) is refused rather than writing the old sub_type back. The
+// stale write is the repository write an untrusted PATCH, a discovery
+// reconcile or a public-key update makes after its unlocked read.
+func TestApprovalChannelMarkSurvivesAStaleWrite(t *testing.T) {
+	ctx := context.Background()
+	repo := postgres.NewIdentityRepository(testDB)
+	acct, proj := testAccountID, testProjectID
+	ext := uid("chan-race")
+	resp := post(t, adminPath("/identities"), map[string]any{
+		"external_id": ext, "name": ext, "identity_type": "service", "owner_user_id": "test-user",
+	}, adminHeaders())
+	require.Equal(t, http.StatusCreated, resp.StatusCode)
+	id, _ := decode(t, resp)["id"].(string)
+	require.NotEmpty(t, id)
+	subType := func() string {
+		got := get(t, adminPath("/identities/"+id), adminHeaders())
+		require.Equal(t, http.StatusOK, got.StatusCode)
+		s, _ := decode(t, got)["sub_type"].(string)
+		return s
+	}
+
+	// The untrusted description update reads the row, then the trusted
+	// write marks it.
+	stale, err := repo.GetByID(ctx, id, acct, proj)
+	require.NoError(t, err)
+	_, err = testDB.ExecContext(ctx, "UPDATE identities SET sub_type = 'approval_channel' WHERE id = ?", id)
+	require.NoError(t, err)
+	stale.Description = "stale"
+	err = repo.Update(ctx, stale, postgres.IdentityUpdate{PriorStatus: stale.Status, PriorSubType: stale.SubType})
+	require.ErrorIs(t, err, postgres.ErrIdentityChanged)
+	require.Equal(t, "approval_channel", subType(), "the stale write does not un-mark the channel")
+
+	// And the reverse: read while marked, then a trusted write un-marks it.
+	stale, err = repo.GetByID(ctx, id, acct, proj)
+	require.NoError(t, err)
+	_, err = testDB.ExecContext(ctx, "UPDATE identities SET sub_type = '' WHERE id = ?", id)
+	require.NoError(t, err)
+	stale.Description = "stale"
+	err = repo.Update(ctx, stale, postgres.IdentityUpdate{PriorStatus: stale.Status, PriorSubType: stale.SubType})
+	require.ErrorIs(t, err, postgres.ErrIdentityChanged)
+	require.Empty(t, subType(), "the stale write does not re-mark it")
+
+	// A write that read the current sub_type goes through.
+	fresh, err := repo.GetByID(ctx, id, acct, proj)
+	require.NoError(t, err)
+	fresh.Description = "fresh"
+	require.NoError(t, repo.Update(ctx, fresh, postgres.IdentityUpdate{PriorStatus: fresh.Status, PriorSubType: fresh.SubType}))
 }

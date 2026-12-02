@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/highflame-ai/zeroid/domain"
+	"github.com/highflame-ai/zeroid/internal/store/postgres"
 )
 
 func TestDiscoveredWinner(t *testing.T) {
@@ -139,4 +141,33 @@ func TestLocateDiscovered_Validation(t *testing.T) {
 			assert.Equal(t, 400, me.Status)
 		})
 	}
+}
+
+// fakePgError stands in for a pgdriver error: Field('C') is the SQLSTATE,
+// Field('n') the constraint.
+type fakePgError map[byte]string
+
+func (e fakePgError) Error() string       { return "pg error " + e['C'] }
+func (e fakePgError) Field(k byte) string { return e[k] }
+
+func TestDiscoveredRowConflict(t *testing.T) {
+	got := discoveredRowConflict(fmt.Errorf("update: %w", fakePgError{'C': "23505", 'n': discoveredRowIndex}))
+	var me *IdentityMoveError
+	require.ErrorAs(t, got, &me)
+	assert.Equal(t, 409, me.Status)
+	assert.Equal(t, MoveCodeExternalIDTaken, me.Code)
+
+	other := fakePgError{'C': "23505", 'n': "identities_account_project_external_uq"}
+	assert.Equal(t, error(other), discoveredRowConflict(other), "another unique index is left alone")
+	plain := errors.New("boom")
+	assert.Equal(t, plain, discoveredRowConflict(plain))
+}
+
+func TestMergeStoreError(t *testing.T) {
+	var me *IdentityMoveError
+	require.ErrorAs(t, mergeStoreError(fmt.Errorf("merge: %w", postgres.ErrApprovalChannelMerge)), &me)
+	assert.Equal(t, 409, me.Status)
+	assert.Equal(t, MoveCodeIdentityIsApprovalChannel, me.Code)
+	plain := errors.New("boom")
+	assert.Equal(t, plain, mergeStoreError(plain))
 }

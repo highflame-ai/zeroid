@@ -551,8 +551,9 @@ also runs as one transaction. It takes
 `LOCK TABLE identities IN SHARE ROW EXCLUSIVE MODE` first: reads go on, and
 every write to `identities` waits until it commits, so a pod on the previous
 release cannot insert a duplicate between the merge and the index build. It
-then locks the duplicates it deletes `FOR UPDATE`, so a concurrent insert of a
-service key, OAuth client, token or refresh token naming one either commits
+then locks the duplicates it deletes and the rows they merge into `FOR UPDATE`, in one
+pass in id order, so a concurrent insert of a
+service key, OAuth client, token or refresh token naming a duplicate either commits
 before the credential check (and aborts the migration, which names the row)
 or waits and then fails its foreign key. The merge touches only duplicated
 discovered rows (a few dozen groups in practice) and the unique index is
@@ -562,8 +563,8 @@ aborts the migration instead of holding writes up. A timeout or an abort
 leaves `(80, dirty)`: `migrate force 79` and run it again. It refuses to
 start, before merging anything, on an INVALID index of the same name (a
 failed hand-built `CONCURRENTLY`). Run it with discovery syncs paused: a transaction that holds
-a duplicate's row lock and then writes `identities` deadlocks with it, and
-PostgreSQL aborts one of the two.
+a row lock on a duplicate or on the row it merges into, and then writes `identities`,
+deadlocks with it, and PostgreSQL aborts one of the two.
 
 During the rollout, a pod on the previous release that ingests an agent
 already discovered in another project of the account gets a unique violation
@@ -578,7 +579,7 @@ read-only preflight query in the header of
 database. Each row it returns is a duplicate the migration would abort on,
 with one boolean column per reason (active service key, unrevoked issued
 credential, active refresh token, OAuth client, enabled binding, parent,
-children, approval channel). Fix or retire those rows until it returns none, then deploy.
+children, loser is an approval channel, winner is an approval channel). Fix or retire those rows until it returns none, then deploy.
 
 On a large `identities` table, build the index by hand first and let 080 find
 it:
