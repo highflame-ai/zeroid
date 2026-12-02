@@ -15,7 +15,7 @@ import (
 // These tests used to read it from a token, as the api_key grant's act.sub.
 // That channel is gone: the legacy token profile is retired, and in the shape
 // ZeroID now mints a key's creator is not an actor and gets no `act` at all
-// (D6, highflame-firehog#669). They read service_keys.created_by instead,
+// (D6). They read service_keys.created_by instead,
 // which is where rotationAttribution's decision is stored and what the token's
 // act.sub was only ever a copy of — so the regression they pin is covered more
 // directly than before, and the tenant's settings no longer matter to them.

@@ -1,6 +1,5 @@
 -- 073_revoke_by_principal.up.sql
--- Human-rooted delegation, phase 2 (highflame-architecture#359; zeroid work is
--- tracked in highflame-authn#226). This is the second half of migration 048,
+-- Human-rooted delegation, phase 2. This is the second half of migration 048,
 -- which stored every credential's principal as an RFC 9493 issuer-plus-subject
 -- pair and said: "No index on the principal columns yet: nothing in this
 -- release queries them... The index lands with the per-user revocation query

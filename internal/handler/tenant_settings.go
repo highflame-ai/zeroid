@@ -17,7 +17,7 @@ import (
 
 // UpdateTenantSettingsInput is the request body for changing a tenant's
 // settings. The tenant itself always comes from the authenticated context,
-// never from the body (INV-IDN-002).
+// never from the body.
 type UpdateTenantSettingsInput struct {
 	Body struct {
 		TokenProfile string `json:"token_profile" required:"true" enum:"rfc8693" doc:"Claim shape the tenant's new tokens are issued in. rfc8693 is the only value: sub is the principal for the whole chain, act nests the actors, and principal_type says whether sub is a person or a workload. The legacy profile is retired and no longer accepted; tokens already issued in it keep verifying until they expire."`

@@ -15,9 +15,9 @@
 -- Flipping a tenant's profile is not a column write. TenantSettingsService.
 -- SetTokenProfile also calls RevokeLongLivedUserAccessTokens, which walks the
 -- parent_jti chain and dispatches a revocation notification per revoked JTI to
--- Shield. A SQL UPDATE can do neither. A silent flip here would therefore
+-- the resource servers. A SQL UPDATE can do neither. A silent flip here would therefore
 -- leave a tenant's 90-day person-subject tokens alive, now read against the
--- new shape, with Shield never told they should have died — the exact hole
+-- new shape, with the resource servers never told they should have died — the exact hole
 -- D14 closed. So the operator switches each tenant through the API, which
 -- revokes and notifies, and only then applies this migration.
 --

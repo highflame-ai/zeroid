@@ -51,7 +51,7 @@ type CredentialService struct {
 	// wires every revocation path. Nil-safe: when no dispatcher is attached, or
 	// no notifier is set on it, revocation behaviour is unchanged.
 	revocationDispatcher *RevocationDispatcher
-	// personGrant is the deployer's person-grant ceiling (ADR 0041 D15),
+	// personGrant is the deployer's person-grant ceiling,
 	// consulted for every person root. Nil-safe: unset, nothing changes.
 	personGrant personGrantState
 	// tree reads registration-tree ancestors and credential lineages for
@@ -279,8 +279,8 @@ type IssueRequest struct {
 	// key for a product, so their owner is only whoever created the first key.
 	OwnerUserIDOverride string
 	// ActingUserID is the human an api-key credential was created by. It is
-	// identity metadata, not an actor: it never reaches a token's `act` (D6,
-	// highflame-firehog#669), and since the legacy profile was retired no
+	// identity metadata, not an actor: it never reaches a token's `act` (D6),
+	// and since the legacy profile was retired no
 	// claim is written from it at all. The accountable human reaches the
 	// token as owner_user_id and introspection instead. Kept because the
 	// api_key grant still carries the key's creator through issuance.
@@ -319,7 +319,7 @@ type IssueRequest struct {
 	MaxTTL int
 
 	// FederatedClientAuth marks a token whose client authenticated with a
-	// federated client assertion (ADR 0042 D8); see ClientAuthClaim.
+	// federated client assertion; see ClientAuthClaim.
 	FederatedClientAuth bool
 	// AgentTokenSigner, set only by the AAuth Agent Provider (internal/aauth),
 	// signs the issued token instead of the OAuth access token below: an
@@ -563,7 +563,7 @@ func (s *CredentialService) recordUnboundedScope(ctx context.Context, req IssueR
 	case req.ScopeCeilingUnbounded && principal.Type == domain.PrincipalWorkload:
 		root = "workload"
 	case req.RequestBoundedRoot && principal.Type == domain.PrincipalUser:
-		// An enforced person-grant ceiling bounds the root (ADR 0041 D15).
+		// An enforced person-grant ceiling bounds the root.
 		bounded := req.Identity.ScopeCeilingRestricts() || (req.personGrant != nil && req.personGrant.enforced)
 		if identityPolicy != nil {
 			bounded = bounded || len(identityPolicy.AllowedScopes) > 0 || len(identityPolicy.UserGrantScopes) > 0
@@ -861,7 +861,7 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 	principal := s.resolvePrincipal(req)
 
 	// A person's own token is bounded by the deployer's ceiling for that
-	// person (ADR 0041 D15) before any other check sees its scopes.
+	// person before any other check sees its scopes.
 	if err := s.decidePersonGrant(ctx, &req); err != nil {
 		return nil, nil, err
 	}
@@ -1297,7 +1297,7 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 	// sets it, to the key's creator, and the creator is not acting: §4.1
 	// reserves `act` for the party currently acting, and reading it as
 	// "the human" is what let one person's brokered credentials be used
-	// for every agent whose key they created (highflame-firehog#669). An
+	// for every agent whose key they created. An
 	// api-key token is a workload-subject token with no actor; the creator
 	// stays identity metadata, carried in owner_user_id and returned by
 	// introspection.
