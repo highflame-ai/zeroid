@@ -51,7 +51,7 @@ type API struct {
 	// is registered only when it is non-nil, so a deployment that trusts no
 	// external person issuers exposes no receiver at all.
 	ssfReceiver *service.SSFReceiver
-	// externalIssuerSvc backs /external-issuers (ADR 0042 D4). Set with
+	// externalIssuerSvc backs /external-issuers. Set with
 	// SetExternalIssuerService; the routes are registered only when non-nil.
 	externalIssuerSvc *service.ExternalIssuerService
 	db                *bun.DB

@@ -18,7 +18,7 @@ import (
 	"github.com/highflame-ai/zeroid/internal/oautherror"
 )
 
-// Workload assertions (ADR 0042 D8, path P2) are the tokens a workload's
+// Workload assertions are the tokens a workload's
 // platform signs for it in place of a secret: an AWS STS web identity token,
 // a Kubernetes service account token, a SPIFFE JWT-SVID. These checks are
 // shared by the federated client_credentials grant and the AAuth agent
@@ -217,7 +217,7 @@ func (s *OAuthService) ReleaseWorkloadAssertion(ctx context.Context, wa *Workloa
 }
 
 // ResolveWorkloadAgent returns the active identity an enabled binding maps
-// the assertion's subject to, under its issuer row (ADR 0042 D6, D7). grant
+// the assertion's subject to, under its issuer row. grant
 // labels the unmatched-agent and adoption metrics. The assertion must have
 // been spent: an unbound subject is handled as the row's first_contact says,
 // exactly as at the federated client_credentials grant, so a platform token

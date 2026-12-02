@@ -1,5 +1,5 @@
 -- 079_revoke_by_principal_account_scoped_cascade.up.sql
--- Human-rooted delegation (highflame-architecture#359). Holds the account
+-- Human-rooted delegation. Holds the account
 -- boundary in the per-principal cascade's recursive step, not only in its seed.
 --
 -- WHAT WAS WRONG. Migration 073 seeds the walk inside one account:

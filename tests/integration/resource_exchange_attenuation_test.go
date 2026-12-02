@@ -1,4 +1,4 @@
-// Coverage for RFC 8707 attenuation across token exchange (highflame-authn#227).
+// Coverage for RFC 8707 attenuation across token exchange.
 //
 // THE ESCAPE THIS CLOSES. Exchange used to bind whatever the request named,
 // with no reference to the parent at all: resourceSupportedGrants classified
