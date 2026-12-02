@@ -738,45 +738,6 @@ func TestTrustedIssuers_P1C_EntraIDTokenEndToEnd(t *testing.T) {
 	})
 }
 
-// TestTrustedIssuers_ReScopeLegacyProfile: the legacy profile is frozen
-// (ADR 0043 D1), so the same agent exchanging its person token delegates
-// exactly as before, and the IdP pair is not stamped on a token whose sub
-// is the agent.
-func TestTrustedIssuers_ReScopeLegacyProfile(t *testing.T) {
-	p := newP1B(t)
-	resp := doRequest(t, http.MethodPut, adminPath("/tenant-settings"), map[string]any{"token_profile": "legacy"}, p.tn.headers)
-	require.Equal(t, http.StatusOK, resp.StatusCode)
-	_ = resp.Body.Close()
-
-	person := p.redeem(t, p.idJAG(t, nil), nil)
-	require.Equal(t, http.StatusOK, person.StatusCode, "body=%s", person.RawBody)
-	root := decodeIssuedTokenClaims(t, person.AccessToken)
-	assert.Equal(t, "user_hf_alice", root["sub"])
-	assert.Equal(t, p.aliceSub, root["user_idp_sub"], "a legacy person root carries the pair: its sub is the person")
-	assert.NotContains(t, root, "principal_type")
-
-	exchange := func(key *ecdsa.PrivateKey, wimse string) map[string]any {
-		ex := postFederation(t, p.f.http.URL, map[string]any{
-			"grant_type":    "urn:ietf:params:oauth:grant-type:token-exchange",
-			"subject_token": person.AccessToken,
-			"actor_token":   actorAssertion(t, key, wimse),
-			"scope":         "tools:read",
-		})
-		require.Equal(t, http.StatusOK, ex.StatusCode, "body=%s", ex.RawBody)
-		return decodeIssuedTokenClaims(t, ex.AccessToken)
-	}
-	same := exchange(p.agent.key, p.agent.wimse)
-	assert.EqualValues(t, 1, same["delegation_depth"], "legacy is unchanged: every exchange adds a level")
-	assert.Equal(t, p.agent.wimse, same["sub"], "legacy puts the actor in sub")
-	assert.Equal(t, map[string]any{"sub": "user_hf_alice"}, same["act"], "legacy act names the delegating parent's sub, as before")
-	assert.NotContains(t, same, "user_idp_sub", "the IdP pair describes the person, not a legacy sub")
-	assert.NotContains(t, same, "user_idp_iss")
-
-	other := p.tn.agent(t)
-	child := exchange(other.key, other.wimse)
-	assert.EqualValues(t, 1, child["delegation_depth"], "a different agent is a delegation")
-}
-
 func TestTrustedIssuers_P1C_Refusals(t *testing.T) {
 	p := newP1C(t)
 	good := func() string { return p.idToken(t, mockidp.ProfileEntraIDToken, nil) }

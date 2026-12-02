@@ -267,6 +267,53 @@ func TestFirstContactPolicy_DeleteGuard(t *testing.T) {
 	})
 }
 
+// Under token.scope_rules=enforce, "Adopt automatically" with the project's
+// scopeless default policy lets the first call through: the adopted agent is
+// issued a token with no scopes. A scope its policy does not list is still
+// refused with invalid_scope.
+func TestFirstContactPolicy_WorkloadUnderEnforce(t *testing.T) {
+	w := newFCWorkload(t, zeroid.FirstContactConfig{}, nil)
+	w.tn = w.tn.withProject(uid("fc-enforce"))
+	w.set(t, adoptSettings(w.tn))
+	require.NoError(t, w.f.srv.SetScopeRulesMode(zeroid.ScopeRulesModeEnforce))
+	t.Cleanup(func() { require.NoError(t, w.f.srv.SetScopeRulesMode(zeroid.ScopeRulesModeOff)) })
+
+	mint := func(t *testing.T, sub, scope string) tokenResponse {
+		t.Helper()
+		body := map[string]any{
+			"grant_type":            "client_credentials",
+			"client_assertion":      w.assertion(t, sub, nil),
+			"client_assertion_type": clientAssertionType,
+		}
+		if scope != "" {
+			body["scope"] = scope
+		}
+		return postFederation(t, w.f.http.URL, body)
+	}
+
+	t.Run("the first call, naming no scope, is issued a token with no scopes", func(t *testing.T) {
+		sub := newSA()
+		resp := mint(t, sub, "")
+		require.Equal(t, http.StatusOK, resp.StatusCode, "body=%s", resp.RawBody)
+		claims := decodeJWTPayload(t, resp.AccessToken)
+		assert.NotContains(t, claims, "scopes")
+		assert.NotContains(t, claims, "scope")
+		assert.Equal(t, w.tn.mapped, claims["project_id"])
+
+		bindings := bindingsFor(t, w.f, w.tn.tiTenant, w.rowID, sub)
+		require.Len(t, bindings, 1, "registered and adopted on the first call")
+		id := w.tn.identity(t, bindings[0]["identity_id"].(string))
+		assert.Equal(t, "active", id["status"])
+
+		again := mint(t, sub, "")
+		require.Equal(t, http.StatusOK, again.StatusCode, "a later call works too: %s", again.RawBody)
+	})
+
+	t.Run("a scope its policy does not list is refused", func(t *testing.T) {
+		requireRefused(t, mint(t, newSA(), "tools:read"), "invalid_scope")
+	})
+}
+
 func TestFirstContactPolicy_Workload(t *testing.T) {
 	// The mapped project has no default policy yet: the one ZeroID creates
 	// sets no scopes, so it lets a workload agent mint nothing.

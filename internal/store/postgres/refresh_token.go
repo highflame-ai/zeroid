@@ -243,3 +243,45 @@ func (r *RefreshTokenRepository) RevokeFamily(ctx context.Context, familyID stri
 
 	return revoked, nil
 }
+
+// RevokeAllActiveForPrincipal revokes every active refresh token whose family
+// belongs to (principalIss, principalSub) within accountID. Migration 048 added
+// refresh_tokens.principal_iss precisely so that a family is revoked by
+// (issuer, user) and "two IdPs' alice never collide"; migration 073 indexes it.
+//
+// COLUMN MAPPING, because it is not obvious: a refresh family's subject is
+// stored in user_id, not in a principal_sub column. principalSub is therefore
+// matched against user_id. Passing a principal subject to a user_id parameter
+// elsewhere, or the reverse, is a cross-tenant hazard; the signature names the
+// principal so the call site reads correctly.
+//
+// Families written before migration 048 carry NULL principal_iss and are
+// unreachable here by construction, like the credentials cascade.
+//
+// Two passes, for the RestoreClaimed race documented on RevokeFamily: the same
+// interleaving applies to any snapshot-based bulk revoke, so the reasoning
+// there carries over unchanged.
+func (r *RefreshTokenRepository) RevokeAllActiveForPrincipal(
+	ctx context.Context, accountID, principalIss, principalSub string,
+) ([]*domain.RefreshToken, error) {
+	var revoked []*domain.RefreshToken
+	for range 2 {
+		var pass []*domain.RefreshToken
+		err := r.db.NewUpdate().
+			Model(&pass).
+			Set("state = ?", domain.RefreshTokenStateRevoked).
+			Set("revoked_at = ?", time.Now()).
+			Where("account_id = ?", accountID).
+			Where("principal_iss = ?", principalIss).
+			Where("user_id = ?", principalSub).
+			Where("state = ?", domain.RefreshTokenStateActive).
+			Returning("?TableColumns"). // model columns only, as in RevokeFamily
+			Scan(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("failed to revoke refresh tokens for principal: %w", err)
+		}
+		revoked = append(revoked, pass...)
+	}
+
+	return revoked, nil
+}

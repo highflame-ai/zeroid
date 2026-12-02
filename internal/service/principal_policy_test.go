@@ -71,7 +71,7 @@ func TestValidateRequiredPrincipalType(t *testing.T) {
 	assert.NoError(t, validateRequiredPrincipalType(""))
 	assert.NoError(t, validateRequiredPrincipalType("user"))
 	assert.True(t, errors.Is(validateRequiredPrincipalType("owner"), ErrInvalidPolicyField),
-		"owner needs the personal-agent profile and is refused until it ships")
+		"owner was reserved for the cancelled personal-agent profile and is not a principal requirement")
 	assert.True(t, errors.Is(validateRequiredPrincipalType("human"), ErrInvalidPolicyField))
 }
 

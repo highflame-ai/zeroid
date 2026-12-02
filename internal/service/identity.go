@@ -1692,6 +1692,19 @@ type OffboardResult struct {
 	// stragglers — descendants of identities that failed to deactivate, or
 	// credentials issued mid-loop. Do NOT alert on this being zero.
 	CredentialsRevoked int64
+	// ChainsRevokedActingFor counts credentials revoked because their
+	// PRINCIPAL was this person — chains acting FOR them, as opposed to agents
+	// they own. Unlike CredentialsRevoked, a non-zero value here is the normal,
+	// healthy case whenever the person had live sessions: nothing else in the
+	// offboarding path reaches these rows. This is the field to report as
+	// "sessions revoked" in an offboarding summary.
+	ChainsRevokedActingFor int64
+	// PrincipalIssuers lists the issuers the per-principal cascade covered, in
+	// the order it revoked them. One person can hold chains under several
+	// issuers (their IdP's for federated sessions, ZeroID's own for locally
+	// resolved ones), so this records what was actually reached. Empty means
+	// the person held no live chains, not that the cascade was skipped.
+	PrincipalIssuers []string
 }
 
 // OffboardOwner is the human-offboarding composition (INV-IDN-010 / ADR 0028
@@ -1786,6 +1799,38 @@ func (s *IdentityService) OffboardOwner(ctx context.Context, ownerUserID, accoun
 			result.IdentitiesDeactivated, err)
 	}
 	result.CredentialsRevoked = revoked
+
+	// The owner cascade above covers agents this person OWNS. It does not
+	// cover chains that were ACTING FOR this person: those are rooted in the
+	// person's own session and have no owning identity, so nothing above
+	// reaches them. Before this, offboarding Alice left every chain acting as
+	// Alice running until its natural TTL. That is the bug this second cascade
+	// closes, and it is the one that matters when somebody leaves.
+	//
+	// ownerUserID is used as the principal SUBJECT here. That is correct when
+	// the deployer's user ids and its token subjects are the same identifier
+	// space, which is the normal case: the six person-minting grants set
+	// `sub` from the deployer's own user id. A deployment whose subjects are
+	// external ids that differ from its owner ids will not match here, and must
+	// revoke those chains through CredentialService.RevokeAllActiveForPrincipal
+	// with the issuer named.
+	//
+	// MIND THE ARGUMENT ORDER. RevokeAllActiveForOwner above takes
+	// (owner, account); this one takes (account, subject). The two read the
+	// same at the call site and both parameters are plain strings, so copying
+	// the line above compiles and then matches nothing: every offboarding
+	// reports chains_revoked_acting_for = 0 and leaves the person's own
+	// sessions running. That is exactly what happened, and what
+	// TestOffboardByOwner_RevokesChainsActingForThePerson now catches.
+	actingFor, issuers, err := s.credentialSvc.RevokeAllActiveForPrincipalSubject(ctx, accountID, ownerUserID, reason)
+	result.ChainsRevokedActingFor = actingFor
+	result.PrincipalIssuers = issuers
+
+	if err != nil {
+		return result, fmt.Errorf(
+			"offboard: per-principal cascade failed after deactivating %d identities and revoking %d owned credentials: %w",
+			result.IdentitiesDeactivated, result.CredentialsRevoked, err)
+	}
 
 	if len(result.FailedIdentityIDs) > 0 {
 		return result, fmt.Errorf("offboard incomplete: %d of %d identities failed to deactivate — retry (idempotent)",

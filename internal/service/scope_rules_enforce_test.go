@@ -290,6 +290,39 @@ func TestScopeRulesEnforce_RefusedDelegation(t *testing.T) {
 	assert.False(t, notScope.issuesRefusedDelegation(oauthBadRequest(oautherror.InvalidGrant, "bad")))
 }
 
+// issuesNoScopeLimit issues only a federated client assertion that named no
+// scope, with none, and only in enforce mode. No other refused request gets a
+// rule A change.
+func TestScopeRulesEnforce_NoScopeLimit(t *testing.T) {
+	refusal := oauthBadRequest(oautherror.InvalidScope, "the agent has no scope limit")
+
+	_, tr := enforceTrace(t, "client_credentials")
+	tr.ask(nil, true)
+	assert.True(t, tr.issuesNoScopeLimit(refusal))
+	today := scopeOutcome{refused: true, code: oautherror.InvalidScope}
+	changes := tr.changes(today)
+	require.Len(t, changes, 1)
+	assert.Equal(t, scopeRuleOmittedRequest, changes[0].rule)
+	assert.Equal(t, scopeOutcome{}, tr.enforcedOutcome(today, changes), "issued with no scopes")
+
+	_, named := enforceTrace(t, "client_credentials")
+	named.ask([]string{"a"}, true)
+	assert.False(t, named.issuesNoScopeLimit(refusal), "a named scope stays refused")
+
+	_, other := enforceTrace(t, "client_credentials")
+	other.ask(nil, true)
+	assert.Empty(t, other.changes(today), "a refusal not marked as no scope limit gets no rule A change")
+	assert.Equal(t, refusedInvalidScope, other.enforcedOutcome(today, other.changes(today)))
+
+	shadow := &scopeTrace{grant: "client_credentials"}
+	shadow.ask(nil, true)
+	assert.False(t, shadow.issuesNoScopeLimit(refusal), "shadow mode keeps the refusal")
+	assert.Len(t, shadow.changes(today), 1, "and records the change rule A would make")
+
+	var off *scopeTrace
+	assert.False(t, off.issuesNoScopeLimit(refusal), "off mode has no trace and keeps the refusal")
+}
+
 // In enforce, each change is recorded with mode=enforce and the outcome the
 // request was given, judged against today's outcome as it stood before
 // enforcement changed it, so the judgement is the one shadow records.

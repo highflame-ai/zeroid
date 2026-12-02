@@ -94,7 +94,8 @@ type CredentialPolicy struct {
 	// rooted in a person: "" (any, the default) or "user". Checked for every
 	// grant the identity uses, so an agent that requires a user subject can
 	// neither mint its own workload token nor accept one in an exchange — the
-	// authority-laundering path (P3). "owner" arrives with personal agents.
+	// authority-laundering path (P3). Those two are the whole set: the
+	// personal-agent "owner" requirement was cancelled before it shipped.
 	RequiredPrincipalType string `bun:"required_principal_type,type:varchar(20),nullzero" json:"required_principal_type,omitempty"`
 	// UserGrantScopes caps what this identity may hold for a person — tokens
 	// whose principal is a user, held as client or current actor — while
