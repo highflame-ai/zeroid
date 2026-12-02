@@ -130,7 +130,7 @@ func verifyNamingJWT(raw string, now time.Time) (*delegation, error) {
 	exp, iat := time.Unix(*claims.Exp, 0), time.Unix(*claims.Iat, 0)
 	switch {
 	case !now.Before(exp):
-		return nil, errAgentTokenExpired
+		return nil, aauth.ErrAgentTokenExpired
 	case exp.Sub(now) > maxNamingJWTLifetime+aauth.DefaultSignatureWindow:
 		return nil, fmt.Errorf("exp is more than %v ahead", maxNamingJWTLifetime)
 	case iat.Sub(now) > aauth.DefaultSignatureWindow:
@@ -150,13 +150,13 @@ func verifyNamingJWT(raw string, now time.Time) (*delegation, error) {
 func (p *Provider) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	now := p.now()
 	var d *delegation
-	_, _, ok := p.verifySigned(w, r, maxBootstrapBody, "jkt-jwt", func(params map[string]any) (aauth.JWK, error) {
-		raw, err := jwtParam(params, "jkt-jwt")
+	_, _, ok := aauth.VerifySigned(w, r, maxBootstrapBody, p.authority, p.now(), "jkt-jwt", func(params map[string]any) (aauth.JWK, error) {
+		raw, err := aauth.JWTParam(params, "jkt-jwt")
 		if err != nil {
 			return aauth.JWK{}, err
 		}
 		got, err := verifyNamingJWT(raw, now)
-		if errors.Is(err, errAgentTokenExpired) {
+		if errors.Is(err, aauth.ErrAgentTokenExpired) {
 			return aauth.JWK{}, aauth.SigErr(aauth.ErrCodeExpiredJWT, "the naming JWT has expired")
 		}
 		if err != nil {

@@ -15,9 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -26,7 +24,6 @@ import (
 
 	"github.com/highflame-ai/zeroid/domain"
 	"github.com/highflame-ai/zeroid/internal/aauth"
-	"github.com/highflame-ai/zeroid/internal/middleware"
 	"github.com/highflame-ai/zeroid/internal/service"
 	"github.com/highflame-ai/zeroid/pkg/dpop"
 )
@@ -191,10 +188,11 @@ func New(cfg Config, deps Deps) (*Provider, error) {
 	if cfg.SigningKeyPath == "" {
 		return nil, errors.New("aauth: signing_key_path is required")
 	}
-	key, err := loadSigningKey(cfg.SigningKeyPath, cfg.SigningKeyID)
+	k, err := aauth.LoadSigningKey(cfg.SigningKeyPath, cfg.SigningKeyID)
 	if err != nil {
 		return nil, fmt.Errorf("aauth: %w", err)
 	}
+	key := &signingKey{k}
 	if len(cfg.RetiredSigningKeyIDs) > len(cfg.RetiredSigningKeyPaths) {
 		return nil, errors.New("aauth: more retired_signing_key_ids than retired_signing_key_paths")
 	}
@@ -203,7 +201,7 @@ func New(cfg Config, deps Deps) (*Provider, error) {
 		if i < len(cfg.RetiredSigningKeyIDs) {
 			kid = cfg.RetiredSigningKeyIDs[i]
 		}
-		if err := key.addRetired(path, kid); err != nil {
+		if err := key.AddRetired(path, kid); err != nil {
 			return nil, fmt.Errorf("aauth: %w", err)
 		}
 	}
@@ -247,7 +245,7 @@ func (p *Provider) Mount(r chi.Router) {
 }
 
 func (p *Provider) handleMetadata(w http.ResponseWriter, _ *http.Request) {
-	writeCacheableJSON(w, struct {
+	aauth.WriteCacheableJSON(w, struct {
 		Issuer  string   `json:"issuer"`
 		JWKSURI string   `json:"jwks_uri"`
 		Algs    []string `json:"accept_signature_algs"`
@@ -256,40 +254,7 @@ func (p *Provider) handleMetadata(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (p *Provider) handleJWKS(w http.ResponseWriter, _ *http.Request) {
-	writeCacheableJSON(w, p.key.jwks())
-}
-
-func writeCacheableJSON(w http.ResponseWriter, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "public, max-age=300")
-	_ = json.NewEncoder(w).Encode(v)
-}
-
-// requestAuthority is @authority as this server was reached, from the URL
-// RequestURLMiddleware recorded (which honours the configured forwarded-header
-// trust), lower case and without a default port.
-//
-// :443 is dropped whatever scheme was recorded: the Agent Provider is https
-// by definition, and a TLS-terminating proxy whose forwarded scheme isn't
-// trusted still forwards Host with it.
-func requestAuthority(r *http.Request) string {
-	host := r.Host
-	if eff := middleware.EffectiveRequestURL(r.Context()); eff != "" {
-		if u, err := url.Parse(eff); err == nil && u.Host != "" {
-			host = u.Host
-		}
-	}
-	return normalizeAuthority(host)
-}
-
-// normalizeAuthority is @authority as the profile compares it: lower case,
-// without the https default port.
-func normalizeAuthority(host string) string {
-	host = strings.ToLower(host)
-	if h, port, ok := strings.Cut(host, ":"); ok && port == "443" {
-		return h
-	}
-	return host
+	aauth.WriteCacheableJSON(w, p.key.JWKS())
 }
 
 // bootstrapRequest is the /ap/token body. attestation is the workload's
@@ -301,7 +266,7 @@ type bootstrapRequest struct {
 // handleToken is POST /ap/token: an hwk-signed request carrying a platform
 // token in "attestation" returns an agent token bound to the hwk key.
 func (p *Provider) handleToken(w http.ResponseWriter, r *http.Request) {
-	body, key, ok := p.verifySigned(w, r, maxBootstrapBody, "hwk", aauth.ResolveHWK)
+	body, key, ok := aauth.VerifySigned(w, r, maxBootstrapBody, p.authority, p.now(), "hwk", aauth.ResolveHWK)
 	if !ok {
 		return
 	}

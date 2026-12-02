@@ -53,14 +53,14 @@ type subagentRequest struct {
 // revokes it. A sub-agent cannot have sub-agents.
 func (p *Provider) handleSubagent(w http.ResponseWriter, r *http.Request) {
 	now := p.now()
-	var parent *agentClaims
-	body, _, ok := p.verifySigned(w, r, maxSubagentBody, "jwt", func(params map[string]any) (aauth.JWK, error) {
-		raw, err := jwtParam(params, "jwt")
+	var parent *aauth.AgentClaims
+	body, _, ok := aauth.VerifySigned(w, r, maxSubagentBody, p.authority, p.now(), "jwt", func(params map[string]any) (aauth.JWK, error) {
+		raw, err := aauth.JWTParam(params, "jwt")
 		if err != nil {
 			return aauth.JWK{}, err
 		}
 		claims, err := p.key.verify(raw, p.cfg.Issuer, now)
-		if errors.Is(err, errAgentTokenExpired) {
+		if errors.Is(err, aauth.ErrAgentTokenExpired) {
 			return aauth.JWK{}, aauth.SigErr(aauth.ErrCodeExpiredJWT, "the parent's agent token has expired")
 		}
 		if err != nil {
@@ -78,7 +78,7 @@ func (p *Provider) handleSubagent(w http.ResponseWriter, r *http.Request) {
 }
 
 // subagent issues a sub-agent token to the verified parent.
-func (p *Provider) subagent(ctx context.Context, parent *agentClaims, body []byte, now time.Time) (string, int, error) {
+func (p *Provider) subagent(ctx context.Context, parent *aauth.AgentClaims, body []byte, now time.Time) (string, int, error) {
 	// The protocol's single level: an Agent Provider MUST NOT issue a
 	// sub-agent token whose parent is itself a sub-agent. parent_agent is the
 	// authoritative marker, not the row's lineage (a refreshed agent token
