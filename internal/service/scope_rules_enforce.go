@@ -27,8 +27,9 @@ import (
 //     anything is minted (issuesRefusedDelegation): rule C issues it with
 //     none.
 //   - A federated client assertion, which is refused when the agent has no
-//     scope ceiling at all (issuesNoScopeLimit): rule A issues one that names
-//     no scope with none.
+//     scope ceiling at all, and client_credentials for a client registered
+//     with no scopes, which is refused whatever it names (issuesNoScopeLimit):
+//     rule A issues one that names no scope with none.
 //   - The token and authorization endpoints, for every scope refusal
 //     (answer): rule D answers invalid_scope, naming the first offending
 //     scope and the ceiling that must list it.
@@ -36,7 +37,8 @@ import (
 // done then records each change, as in shadow mode, with mode=enforce and the
 // outcome the request was given. Every other request refused today stays
 // refused: enforcement never turns a refusal into a token, except the
-// delegation rule C issues and the federated client assertion rule A issues.
+// delegation rule C issues, and the federated client assertion and the
+// scopeless client's client_credentials request rule A issues.
 
 // scopeEnforcement is what a trace keeps in enforce mode.
 type scopeEnforcement struct {
@@ -220,8 +222,9 @@ func (t *scopeTrace) applied(changes []scopeRuleChange) []scopeRuleChange {
 // No change leaves the outcome as it is. A request today's rules refuse stays
 // refused, answered invalid_scope (rule D), unless rule C issues it (a
 // delegation that names no scope is issued none) or rule A does (a federated
-// client assertion of an agent with no scope ceiling that names no scope is
-// issued none). A request today's rules
+// client assertion of an agent with no scope ceiling, or client_credentials
+// for a client registered with no scopes, that names no scope is issued
+// none). A request today's rules
 // issue loses the default it was given when it named no scope (rule A,
 // keeping openid and reserved scopes), and is then refused whole when a scope
 // it is still to be issued is one no ceiling lists (rule B) or when it would
@@ -232,8 +235,8 @@ func (t *scopeTrace) enforcedOutcome(today scopeOutcome, changes []scopeRuleChan
 	}
 	if today.refused {
 		for _, c := range changes {
-			// changes gives a refused request a rule A change only for the
-			// federated client assertion of an agent with no scope ceiling.
+			// changes gives a refused request a rule A change only where a
+			// grant marked it as having no scope limit (issuesNoScopeLimit).
 			if (c.rule == scopeRuleAllOrNothing || c.rule == scopeRuleOmittedRequest) && !c.would.refused {
 				return c.would
 			}
@@ -302,11 +305,13 @@ func (t *scopeTrace) issuesRefusedDelegation(err error) bool {
 	return t.issuesRefused(err)
 }
 
-// issuesNoScopeLimit marks a federated client assertion that today's rules
-// refuse with err because the agent has no scope ceiling at all, and reports
-// whether the stricter rules, in enforce mode, issue it instead: rule A
-// issues one that names no scope with none. One that names a scope stays
-// refused. In shadow mode the refusal stands and done records the change.
+// issuesNoScopeLimit marks a request that today's rules refuse with err
+// because the ceiling that must bound it is empty (a federated client
+// assertion of an agent with no scope ceiling at all, or client_credentials
+// for a client registered with no scopes), and reports whether the stricter
+// rules, in enforce mode, issue it instead: rule A issues one that names no
+// scope with none. One that names a scope stays refused. In shadow mode the
+// refusal stands and done records the change.
 func (t *scopeTrace) issuesNoScopeLimit(err error) bool {
 	if t == nil {
 		return false

@@ -212,8 +212,7 @@ const defaultTrustLevel = domain.TrustLevelUnverified
 func (s *IdentityService) RegisterIdentity(ctx context.Context, req RegisterIdentityRequest) (*domain.Identity, error) {
 	// A child takes its owner, and any ceiling the request leaves empty, from
 	// its parent. Resolved first, so what is inherited passes the same checks
-	// below as a value the request named: an inherited ciba:approve still
-	// needs a trusted approval-channel write.
+	// below as a value the request named.
 	var parent *treeBound
 	rowNamed := len(req.AllowedScopes) > 0
 	policyNamed := req.CredentialPolicyID != ""
@@ -271,10 +270,7 @@ func (s *IdentityService) RegisterIdentity(ctx context.Context, req RegisterIden
 	}
 
 	// Approval-channel grants need a trusted caller (approval_channel_write.go).
-	if err := requireTrustedApprovalChannelWrite(ctx, req.SubType, req.AllowedScopes); err != nil {
-		return nil, err
-	}
-	if err := requireTrustedPolicyAttachment(ctx, s.policySvc, req.CredentialPolicyID, req.AccountID, req.ProjectID); err != nil {
+	if err := requireTrustedApprovalChannelWrite(ctx, req.SubType); err != nil {
 		return nil, err
 	}
 	if req.Origin == "" {
@@ -524,7 +520,7 @@ type DiscoveredIdentityRequest struct {
 // Returns the resulting identity and whether it was newly created.
 func (s *IdentityService) UpsertDiscoveredIdentity(ctx context.Context, req DiscoveredIdentityRequest) (*domain.Identity, bool, error) {
 	// Approval-channel grants need a trusted caller (approval_channel_write.go).
-	if err := requireTrustedApprovalChannelWrite(ctx, req.SubType, nil); err != nil {
+	if err := requireTrustedApprovalChannelWrite(ctx, req.SubType); err != nil {
 		return nil, false, err
 	}
 	if !req.Origin.IsExternal() {
@@ -688,11 +684,7 @@ func (s *IdentityService) reconcileDiscovered(ctx context.Context, identity *dom
 	// Discovery never modifies an approval channel: its configuration
 	// (metadata included) is managed only through trusted writes. The row is
 	// returned unchanged.
-	channel, err := s.IsApprovalChannel(ctx, identity)
-	if err != nil {
-		return nil, false, err
-	}
-	if channel {
+	if IsApprovalChannel(identity) {
 		log.Info().
 			Str("identity_id", identity.ID).
 			Str("external_id", identity.ExternalID).
@@ -1090,13 +1082,8 @@ type UpdateIdentityRequest struct {
 // UpdateIdentity updates mutable fields of an existing identity.
 func (s *IdentityService) UpdateIdentity(ctx context.Context, id, accountID, projectID string, req UpdateIdentityRequest) (*domain.Identity, error) {
 	// Approval-channel grants need a trusted caller (approval_channel_write.go).
-	if err := requireTrustedApprovalChannelWrite(ctx, req.SubType, req.AllowedScopes); err != nil {
+	if err := requireTrustedApprovalChannelWrite(ctx, req.SubType); err != nil {
 		return nil, err
-	}
-	if req.CredentialPolicyID != nil {
-		if err := requireTrustedPolicyAttachment(ctx, s.policySvc, *req.CredentialPolicyID, accountID, projectID); err != nil {
-			return nil, err
-		}
 	}
 	// Input-only check, so it runs before the row is read. Empty means "leave
 	// the key unchanged" — this path cannot clear an enrolled key.
@@ -1253,9 +1240,6 @@ func (s *IdentityService) UpdateIdentity(ctx context.Context, id, accountID, pro
 		if parent != nil && supplied == "" {
 			// A child's default is its parent's policy, not the tenant
 			// default, which may place no ceiling at all.
-			if err := requireTrustedPolicyAttachment(ctx, s.policySvc, parent.policy.ID, identity.AccountID, identity.ProjectID); err != nil {
-				return nil, err
-			}
 			supplied = parent.policy.ID
 		}
 		policyID, err := s.resolveIdentityPolicyID(ctx, identity.AccountID, identity.ProjectID, supplied)

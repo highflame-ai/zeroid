@@ -57,9 +57,13 @@ func IsValidBackchannelDeliveryMode(mode string) bool {
 // Clients submit this at /oauth2/token along with auth_req_id to poll for a token.
 const GrantTypeCIBA GrantType = "urn:openid:params:grant-type:ciba"
 
-// ScopeCIBAApprove is the scope carried by approval-channel credentials that
-// resolve CIBA requests on behalf of a user. It is never issued to an agent
-// identity (enforced at the CredentialService.IssueCredential chokepoint).
+// ScopeCIBAApprove is the scope string "ciba:approve".
+//
+// Deprecated: ZeroID no longer treats this scope specially. It is an ordinary
+// scope string, issued, refused and stored like any other, and listing it no
+// longer makes an identity an approval channel: only sub_type
+// approval_channel does. The constant is kept so existing importers still
+// build.
 const ScopeCIBAApprove = "ciba:approve"
 
 // MaxRequesterOwnerChars caps the requester_owner bc-authorize extension

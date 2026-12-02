@@ -148,9 +148,6 @@ func (a *API) issueCredentialOp(ctx context.Context, input *IssueCredentialInput
 		GrantType:             grantType,
 		Audience:              input.Body.Audience,
 		ResolveIdentityPolicy: true,
-		// An admin issuance by a trusted approval-channel caller may carry
-		// ciba:approve.
-		ChannelTrustedCredential: service.TrustedApprovalChannelWrite(ctx),
 	})
 	if err != nil {
 		if errors.Is(err, service.ErrScopesNotAllowed) || errors.Is(err, service.ErrGrantTypeNotIssuable) {

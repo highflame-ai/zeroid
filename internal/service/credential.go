@@ -300,11 +300,6 @@ type IssueRequest struct {
 	// rfc8693Act), since the chain may have been minted under the retired
 	// legacy profile and such an act names a delegator, not the current actor.
 	ActClaim map[string]any
-	// ChannelTrustedCredential reports that the credential presented for this
-	// issuance (API key, OAuth client or public key) was written by a caller
-	// marked with WithTrustedApprovalChannelWrite. ciba:approve is issued only
-	// when it is set; grants that present no such credential leave it false.
-	ChannelTrustedCredential bool
 	// APIKeyID is the API key the api_key grant resolved, emitted as the
 	// reserved api_key_id claim. Empty on every other grant.
 	APIKeyID string
@@ -685,58 +680,6 @@ func checkAAuthIssuance(req IssueRequest) error {
 // ErrScopesNotAllowed is returned when one or more requested scopes are not in the identity's AllowedScopes list.
 var ErrScopesNotAllowed = fmt.Errorf("one or more requested scopes are not permitted for this identity")
 
-// scopeRefusedForIdentityType returns the first scope in scopes that may never
-// be issued to an identity of type t, or "" when all are permitted.
-//
-// ciba:approve lets its holder resolve CIBA requests on behalf of a user, so
-// it is reserved for approval-channel services and never issued to agent or
-// MCP server identities.
-func scopeRefusedForIdentityType(t domain.IdentityType, scopes []string) string {
-	if t != domain.IdentityTypeAgent && t != domain.IdentityTypeMCPServer {
-		return ""
-	}
-	for _, sc := range scopes {
-		if sc == domain.ScopeCIBAApprove {
-			return sc
-		}
-	}
-	return ""
-}
-
-// cibaApproveListed reports whether ciba:approve is listed explicitly for this
-// issuance: in the identity's own allowed_scopes, or in the allowed_scopes of
-// the identity policy (the one passed in, else the identity's own or tenant
-// default) or of the per-credential policy. Lookup failures count as not
-// listed.
-func (s *CredentialService) cibaApproveListed(ctx context.Context, req IssueRequest) bool {
-	if req.Identity == nil {
-		return false
-	}
-	if slices.Contains(req.Identity.AllowedScopes, domain.ScopeCIBAApprove) {
-		return true
-	}
-	if s.policySvc == nil {
-		return false
-	}
-	identityPolicyID := req.IdentityPolicyID
-	if identityPolicyID == "" {
-		resolved, err := s.resolveIdentityPolicyID(ctx, req.Identity)
-		if err == nil {
-			identityPolicyID = resolved
-		}
-	}
-	for _, id := range []string{identityPolicyID, req.CredentialPolicyID} {
-		if id == "" {
-			continue
-		}
-		policy, err := s.policySvc.GetPolicy(ctx, id, req.Identity.AccountID, req.Identity.ProjectID)
-		if err == nil && policy != nil && slices.Contains(policy.AllowedScopes, domain.ScopeCIBAApprove) {
-			return true
-		}
-	}
-	return false
-}
-
 // issueTTL is IssueCredential's token lifetime in seconds: the request's or the
 // default, capped by the service maximum, the identity's and credential's
 // remaining lifetimes, and req.MaxTTL. requested reports whether the caller
@@ -864,25 +807,6 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 	// person (ADR 0041 D15) before any other check sees its scopes.
 	if err := s.decidePersonGrant(ctx, &req); err != nil {
 		return nil, nil, err
-	}
-
-	// Some scopes are never issued to certain identity types, whatever their
-	// scope ceilings say (see scopeRefusedForIdentityType).
-	if refused := scopeRefusedForIdentityType(req.Identity.IdentityType, req.Scopes); refused != "" {
-		return nil, nil, fmt.Errorf("%w: %q is not issued to %s identities", ErrScopesNotAllowed, refused, req.Identity.IdentityType)
-	}
-
-	// ciba:approve is issued only to identities that list it explicitly, on
-	// the identity row or on a credential policy that governs this issuance.
-	// An empty ceiling means "no restriction" for every other scope; it never
-	// yields this one.
-	if slices.Contains(req.Scopes, domain.ScopeCIBAApprove) && !s.cibaApproveListed(ctx, req) {
-		return nil, nil, fmt.Errorf("%w: %q is issued only to identities that list it explicitly", ErrScopesNotAllowed, domain.ScopeCIBAApprove)
-	}
-	// ... and only from a credential written in the trusted approval-channel
-	// context, so a credential obtained any other way never carries it.
-	if slices.Contains(req.Scopes, domain.ScopeCIBAApprove) && !req.ChannelTrustedCredential {
-		return nil, nil, fmt.Errorf("%w: %q is issued only from a credential created by a trusted approval-channel write", ErrScopesNotAllowed, domain.ScopeCIBAApprove)
 	}
 
 	// Reserved scopes are issued only through the api_key grant's checks; an
@@ -1875,12 +1799,6 @@ func (s *CredentialService) RotateCredential(ctx context.Context, credID, accoun
 		return nil, nil, fmt.Errorf("%w: %s tokens are re-issued by their AAuth endpoint", ErrCredentialNotRotatable, old.GrantType)
 	}
 
-	// A credential carrying ciba:approve is rotated only by a trusted
-	// approval-channel caller, checked before anything is revoked.
-	if slices.Contains(old.Scopes, domain.ScopeCIBAApprove) && !TrustedApprovalChannelWrite(ctx) {
-		return nil, nil, ErrApprovalChannelWriteNotTrusted
-	}
-
 	// Revoke the old credential (cascades to descendants and fires the
 	// RevocationNotifier per affected JTI, same as any other revoke path).
 	revoked, err := s.repo.Revoke(ctx, credID, accountID, projectID, "rotated")
@@ -1896,9 +1814,6 @@ func (s *CredentialService) RotateCredential(ctx context.Context, credID, accoun
 		TTL:                   old.TTLSeconds,
 		GrantType:             old.GrantType,
 		ResolveIdentityPolicy: true,
-		// An admin rotation by a trusted approval-channel caller may carry
-		// ciba:approve forward.
-		ChannelTrustedCredential: TrustedApprovalChannelWrite(ctx),
 	})
 }
 

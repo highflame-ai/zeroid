@@ -721,7 +721,7 @@ curl -s -X POST https://auth.highflame.ai/oauth2/token \
 
 **Who may start a request, and for what.** The client authenticates at `/oauth2/bc-authorize` (CIBA Core §7.1): a confidential client with its `client_secret`. A public client has nothing to authenticate with, so its requests are accepted only from a caller your `TrustedServiceValidator` accepts — typically the service of yours that fronts it — and are otherwise refused with `invalid_client` (`backchannel.allow_unauthenticated_public_clients` restores the old behaviour while callers migrate; it defaults to off). The requested `scope` must be within the client's registered `scopes`; anything else is refused with `invalid_scope` before a prompt is sent, and checked again when the token is issued. `openid` is always allowed. A public client registered with no scopes may request only `openid`; a confidential client registered with none has no client-level ceiling, as on the other grants. Redemption carries no scope: the token holds what the user was asked to approve, never more.
 
-**Requests made with a `requesting_token`.** A bc-authorize request may carry the access token of the request it is for (`requesting_token`, accepted from an authenticated client or a caller your `TrustedServiceValidator` accepts). The approved token then keeps that token's `sub`, `act`, identity claims and DPoP binding (`cnf.jkt`) and never outlives it. It also keeps that token's scopes: `scope=openid` (the CIBA protocol scope) or no scope means "no narrowing", other named scopes narrow the result to those, and a named scope the requesting token does not hold is refused with `invalid_scope`, because a step-up never adds a scope to its chain. The requesting identity's `allowed_scopes` and credential policy still bound the result; for a chain acting for a person the policy's `user_grant_scopes` applies in place of its `allowed_scopes`. A requesting token issued to no identity is bounded instead by the polling client's bound identity, as a root grant is, and `ciba:approve` is never issued by an approval. Each of these refusals leaves the approval redeemable. Redeeming such a request requires the same token on every poll, as the `requesting_token` form parameter (`-d 'requesting_token=<token>'`); when that token is DPoP-bound, the poll must also carry a `DPoP` proof for its key. A poll without them gets `access_denied` and leaves the approval redeemable. Requests made without `requesting_token` are polled as shown above.
+**Requests made with a `requesting_token`.** A bc-authorize request may carry the access token of the request it is for (`requesting_token`, accepted from an authenticated client or a caller your `TrustedServiceValidator` accepts). The approved token then keeps that token's `sub`, `act`, identity claims and DPoP binding (`cnf.jkt`) and never outlives it. It also keeps that token's scopes: `scope=openid` (the CIBA protocol scope) or no scope means "no narrowing", other named scopes narrow the result to those, and a named scope the requesting token does not hold is refused with `invalid_scope`, because a step-up never adds a scope to its chain. The requesting identity's `allowed_scopes` and credential policy still bound the result; for a chain acting for a person the policy's `user_grant_scopes` applies in place of its `allowed_scopes`. A requesting token issued to no identity is bounded instead by the polling client's bound identity, as a root grant is. Each of these refusals leaves the approval redeemable. Redeeming such a request requires the same token on every poll, as the `requesting_token` form parameter (`-d 'requesting_token=<token>'`); when that token is DPoP-bound, the poll must also carry a `DPoP` proof for its key. A poll without them gets `access_denied` and leaves the approval redeemable. Requests made without `requesting_token` are polled as shown above.
 
 **Ping mode** delivers a callback to the client's registered `client_notification_endpoint` the moment the user resolves — agents that don't want to poll can wait for the ping and then call `/oauth2/token` once. **Push mode** delivers the full access token to the callback directly. Both modes require `backchannel_token_delivery_mode` set on the client at registration; the callback endpoint is SSRF-guarded.
 
@@ -938,29 +938,23 @@ location /oauth2/ { proxy_pass http://zeroid; }                          # publi
 Deployments that never use CIBA should still add that rule: the endpoints are registered
 regardless, and the default credential policy permits the CIBA grant.
 
-**Approval channels and `ciba:approve`.** The `ciba:approve` scope (held by a service that
-resolves CIBA requests for the users it names, such as a chat or email bridge) is issued
-only to identities that list it explicitly — in the identity's `allowed_scopes` or on a
-credential policy that governs the issuance — and never to `agent` or `mcp_server`
-identities. An empty scope ceiling never yields it. Register such a service with
-`identity_type: service` and `sub_type: approval_channel` so a gateway can recognise it
-from the token's `sub_type` claim. Admin writes that set `sub_type: approval_channel` or
-put `ciba:approve` on an identity, a credential policy or an API key (directly or by
-attaching a policy that lists it) are refused with 403 unless your `AdminAuth` layer marks
-the request with `zeroid.WithTrustedApprovalChannelWrite(ctx)`; set it for your most
+**Approval channels.** An approval channel is a service that resolves CIBA requests for
+the users it names, such as a chat or email bridge. Register it with
+`identity_type: service` and `sub_type: approval_channel`; the sub-type is what makes it
+one, and a gateway recognises it from the token's `sub_type` claim. No scope makes an
+identity an approval channel, and no scope is special to ZeroID: `ciba:approve` is an
+ordinary scope string, issued from a ceiling that lists it like any other. Admin writes
+that set `sub_type: approval_channel` are refused with 403 unless your `AdminAuth` layer
+marks the request with `zeroid.WithTrustedApprovalChannelWrite(ctx)`; set it for your most
 trusted caller class only. The check runs on the decoded request values, so it does not
 depend on how the body was spelled. The same mark is required to issue any credential for an
-approval channel (an identity with `sub_type: approval_channel` or whose scope ceiling lists
-`ciba:approve`): API keys, including keys that inherit the identity's ceiling, key rotation,
-`public_key_pem` writes, and OAuth clients bound to the identity or whose `client_id` is its
-`external_id`, admin `/credentials/issue` and `/credentials/{id}/rotate` (refused before
-anything is revoked), plus rotating the secret of, deleting, or revoking a client or API key
-registered under the mark. Discovery ingest and the discovery source sweeps (prune,
-release, purge) leave approval channels unchanged.
-`ciba:approve` is then minted only from an API key, OAuth client or public key that was
-written under the mark, so credentials obtained before an identity became an approval
-channel do not carry it. Clients declared in configuration are registered under the mark
-only when `Server.EnsureClient` is called with a marked context.
+approval channel: API keys, key rotation, `public_key_pem` writes, and OAuth clients bound to
+the identity or whose `client_id` is its `external_id`, admin `/credentials/issue` and
+`/credentials/{id}/rotate` (refused before anything is revoked), plus rotating the secret of,
+deleting, or revoking a client or API key registered under the mark. Discovery ingest and
+the discovery source sweeps (prune, release, purge) leave approval channels unchanged.
+Clients declared in configuration are registered under the mark only when
+`Server.EnsureClient` is called with a marked context.
 
 | Method | Path | Description |
 |--------|------|-------------|

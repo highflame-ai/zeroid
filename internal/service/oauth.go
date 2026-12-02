@@ -960,9 +960,13 @@ func (s *OAuthService) clientCredentials(ctx context.Context, req TokenRequest) 
 	// §3.3 default) which is correct for the chained api_key/jwt_bearer/
 	// token_exchange paths (they have a separate identity/policy ceiling), but
 	// for client_credentials it would let a scope-less client echo arbitrary
-	// requested scopes. Deny outright instead of calling the shared helper.
+	// requested scopes. Deny outright instead of calling the shared helper,
+	// except where token.scope_rules=enforce bounds the request instead
+	// (refuseScopelessClient).
 	if len(client.Scopes) == 0 {
-		return nil, oauthBadRequest(oautherror.InvalidScope, "client is registered with no scopes and cannot be granted any")
+		if err := refuseScopelessClient(trace); err != nil {
+			return nil, err
+		}
 	}
 
 	// Resolve the identity this token is for.
@@ -1071,7 +1075,10 @@ func (s *OAuthService) clientCredentials(ctx context.Context, req TokenRequest) 
 	// policy and row ceilings. client.Scopes is non-empty, so grantScopes
 	// always sees a restricting ceiling and never returns an empty grant,
 	// except for an identity whose own ceiling lists no scope, which gets
-	// none (grantIdentityScopes).
+	// none (grantIdentityScopes). In enforce mode a client with no scopes
+	// reaches here too, for a request that names no scope
+	// (refuseScopelessClient): it is narrowed as any omitted request is, and
+	// IssueCredential then takes that default away (rule A).
 	policyScopes, rowScopes := identityScopeCeilings(policy, identity)
 	trace.strictCeiling(clientCeilingName(client), client.Scopes)
 	trace.ceiling(policyCeilingName(ownerIdentity, false), policyScopes)
@@ -1092,8 +1099,7 @@ func (s *OAuthService) clientCredentials(ctx context.Context, req TokenRequest) 
 		// one) reads this claim, not the identity's WIMSE sub.
 		ClientID: client.ClientID,
 
-		ChannelTrustedCredential: client.ChannelTrusted,
-		CredentialExpiresAt:      serviceTokenExpiry,
+		CredentialExpiresAt: serviceTokenExpiry,
 	}
 	bindResourceOnIssue(&issue, req.Resource)
 
@@ -1105,6 +1111,25 @@ func (s *OAuthService) clientCredentials(ctx context.Context, req TokenRequest) 
 	}
 
 	return accessToken, nil
+}
+
+// refuseScopelessClient returns the refusal of a client_credentials request
+// from a client registered with no scopes, or nil when the request goes on.
+// Today's rules refuse it whatever it names: the client's registered scopes
+// are its whole ceiling on this grant, and an empty one would otherwise place
+// no restriction. With token.scope_rules=enforce, rules A and B bound it
+// instead, as they bound a federated client assertion of an agent with no
+// scope limit (issuesNoScopeLimit): a request that names no scope goes on,
+// through every check the grant makes, and is issued a token with no scopes;
+// one that names a scope stays refused, since the client lists none. In
+// shadow mode the refusal stands and the change is recorded; in off mode
+// there is no trace and the refusal stands.
+func refuseScopelessClient(trace *scopeTrace) error {
+	refusal := oauthBadRequest(oautherror.InvalidScope, "client is registered with no scopes and cannot be granted any")
+	if trace.issuesNoScopeLimit(refusal) {
+		return nil
+	}
+	return refusal
 }
 
 // jwtBearer implements RFC 7523: the agent presents a self-signed JWT assertion.
@@ -1233,8 +1258,6 @@ func (s *OAuthService) jwtBearer(ctx context.Context, req TokenRequest) (*domain
 		Scopes:                scopes,
 		GrantType:             domain.GrantTypeJWTBearer,
 		DPoPKeyThumbprint:     req.DPoPKeyThumbprint,
-
-		ChannelTrustedCredential: identity.PublicKeyChannelTrusted,
 	})
 	if err != nil {
 		return nil, err
@@ -2388,8 +2411,7 @@ func (s *OAuthService) apiKeyGrant(ctx context.Context, req TokenRequest) (*doma
 		DPoPKeyThumbprint:     req.DPoPKeyThumbprint,
 		ScopeCeilingUnbounded: len(sk.Scopes) == 0 && len(keyPolicyScopes) == 0 && len(identityPolicyScopes) == 0 && !identity.ScopeCeilingRestricts(),
 
-		ChannelTrustedCredential: sk.ChannelTrusted,
-		APIKeyID:                 sk.ID,
+		APIKeyID: sk.ID,
 	}
 	if err := s.authorizeReservedScopes(ctx, &issue, sk, identity); err != nil {
 		return nil, err

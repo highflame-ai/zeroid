@@ -261,9 +261,6 @@ func (s *BackchannelService) requestingChainIssue(ctx context.Context, row *doma
 		return true, oauthBadRequest(oautherror.InvalidGrant, "identity_expired")
 	}
 	trace.setIdentity(ident)
-	if refused := scopeRefusedForIdentityType(ident.IdentityType, req.Scopes); refused != "" {
-		return true, oauthBadRequest(oautherror.InvalidScope, fmt.Sprintf("scope %q is not issued to this identity", refused))
-	}
 	trace.identityCeiling(ceilingRequesterScopes, ident)
 	if err := requireScopesWithinIdentity(req.Scopes, ident, "the requesting identity's allowed_scopes"); err != nil {
 		return true, err
@@ -383,9 +380,6 @@ func requestingChainActors(ident *domain.Identity, act map[string]any, principal
 func (s *BackchannelService) boundAnchorGates(ctx context.Context, req *IssueRequest) error {
 	if req.Identity == nil || req.Identity.ID == "" {
 		return nil
-	}
-	if refused := scopeRefusedForIdentityType(req.Identity.IdentityType, req.Scopes); refused != "" {
-		return oauthBadRequest(oautherror.InvalidScope, fmt.Sprintf("scope %q is not issued to the bound identity", refused))
 	}
 	trace := scopeTraceFrom(ctx)
 	trace.identityCeiling(ceilingBoundScopes, req.Identity)

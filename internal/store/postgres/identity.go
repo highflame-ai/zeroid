@@ -645,6 +645,11 @@ func (r *IdentityRepository) DeactivateIfActive(ctx context.Context, id, account
 	return true, identity, nil
 }
 
+// notApprovalChannel is the predicate the discovery sweeps (prune, release,
+// purge) add so they never touch an approval channel: an identity whose
+// sub_type is approval_channel. No scope makes an identity one.
+const notApprovalChannel = `identities.sub_type IS DISTINCT FROM 'approval_channel'`
+
 // DeactivateStaleDiscovered flips to 'deactivated' every still-`discovered`
 // identity from the given (origin, source_id) whose updated_at predates
 // notSeenSince — the rows a connector sync no longer reported. It is a bulk
@@ -652,15 +657,6 @@ func (r *IdentityRepository) DeactivateIfActive(ctx context.Context, id, account
 // caller_name on the context stamps modified_by so the audit trigger records who
 // pruned. Scoped by source_id so one connector's sweep never touches another's
 // agents of the same origin. Returns the number of rows deactivated.
-// notApprovalChannel is the predicate the discovery sweeps (prune, release,
-// purge) add so they never touch an approval channel: sub_type
-// approval_channel, or ciba:approve listed on the identity or its credential
-// policy.
-const notApprovalChannel = `identities.sub_type IS DISTINCT FROM 'approval_channel'
-	AND NOT COALESCE('ciba:approve' = ANY(identities.allowed_scopes), false)
-	AND NOT EXISTS (SELECT 1 FROM credential_policies cp
-		WHERE cp.id = identities.credential_policy_id AND 'ciba:approve' = ANY(cp.allowed_scopes))`
-
 func (r *IdentityRepository) DeactivateStaleDiscovered(ctx context.Context, accountID, projectID, origin, sourceID string, notSeenSince time.Time) (int, error) {
 	db := dbOrTx(ctx, r.db)
 	q := db.NewUpdate().

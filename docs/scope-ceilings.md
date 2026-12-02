@@ -251,7 +251,7 @@ with the request.
 
 | Rule | Recorded as | In `enforce` | Today (`off` and `shadow`) |
 |---|---|---|---|
-| A, omitted request | `omitted_request` | A request that names no scope is issued only the scopes stored on the API key it exchanges (`api_key`) or an audience profile's scopes (the trusted external-principal exchange), and otherwise none. A request refused today stays refused, except a federated client assertion refused because the agent has no scope limit: rules A and B already keep it from any scope nothing lists, so it is issued an identity-only token. | An omitted request gets the client's registered scopes on `authorization_code` (for a client identified by a metadata document, the scopes the document publishes) and the first restricting ceiling on the self-mint grants. |
+| A, omitted request | `omitted_request` | A request that names no scope is issued only the scopes stored on the API key it exchanges (`api_key`) or an audience profile's scopes (the trusted external-principal exchange), and otherwise none. A request refused today stays refused, except two refused whatever they name because an empty ceiling would otherwise grant any scope: a federated client assertion of an agent with no scope limit, and `client_credentials` for a client registered with no scopes. Rules A and B already keep them from any scope nothing lists, so one that names no scope is issued an identity-only token, and one that names a scope stays refused. | An omitted request gets the client's registered scopes on `authorization_code` (for a client identified by a metadata document, the scopes the document publishes) and the first restricting ceiling on the self-mint grants. |
 | B, listing | `listing` | A scope is issued only when at least one ceiling the deployer controls lists it: the API key's scopes or the key's own credential policy, the identity's `allowed_scopes`, the governing credential policy's ceiling (`allowed_scopes`, or `user_grant_scopes` for a chain bounded by a person's grant), or the registered scopes of a client created through the admin API. A client's own metadata (a metadata document's `scope`, or a dynamically registered client's `scope`) is a request, never a listing. An empty ceiling neither lists nor excludes, except a child identity's empty `allowed_scopes`, which lists nothing and excludes everything; issuance applies that itself, so the rule never counts it as a change. | An empty ceiling places no restriction, so a scope nothing lists is granted. |
 | C, all or nothing | `all_or_nothing` | A request is issued every scope it names, or refused whole with `invalid_scope`. A delegation (RFC 8693) that names no scope is issued none. | A named scope is dropped silently where a layer narrows (delegation, the self-mint grants, an enforced person ceiling). A delegation that names no scope is refused. |
 | D, one code | `one_code` | Every scope refusal at the token endpoint answers `invalid_scope`. | A scope refusal answers `invalid_scope`, `insufficient_scope` (outside the identity's `allowed_scopes`), `policy_violation` (outside a credential policy), `invalid_grant` (a person ceiling at the token endpoint) or `access_denied` (a CIBA policy refusal, or a person ceiling sent to a push client). |
@@ -304,8 +304,11 @@ follows:
   audience profile's scopes, and still succeeds; with nothing left, its token
   has no `scopes` claim. A refresh repeats its family's scopes.
 - A request today's rules refuse stays refused. Enforcement never turns a
-  refusal into a token without a `scopes` claim. The one exception is rule
-  C's: a delegation that names no scope is issued with no `scopes` claim.
+  refusal into a token without a `scopes` claim, with three exceptions, each
+  for a request that names no scope: rule C's delegation, and rule A's
+  federated client assertion of an agent with no scope limit and
+  `client_credentials` for a client registered with no scopes. Each is
+  issued with no `scopes` claim.
 - Otherwise the request is refused whole when a scope it would be issued is
   one no deployer-controlled ceiling lists (rule B), or when a scope it named
   would be dropped (rule C). In a delegation the subject token's scopes are one
@@ -329,8 +332,8 @@ follows:
   or bound identity's), the API key's scopes, the subject token's scopes, a
   requesting token's scopes, the person's scope ceiling and the authenticated
   principal's scopes. A scope refusal no recorded ceiling explains (a scope
-  never issued to an identity type, for one) keeps its own description, under
-  `invalid_scope`.
+  named by a client registered with no scopes, for one) keeps its own
+  description, under `invalid_scope`.
 - `insufficient_scope` stays where a resource server refuses a token for the
   scope it lacks (RFC 6750 §3.1). Refusals that are not about scopes (grant
   type, trust level, lifetime, an unusable identity or a stopped identity
