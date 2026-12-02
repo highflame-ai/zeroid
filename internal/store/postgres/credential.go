@@ -2,6 +2,8 @@ package postgres
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 
@@ -23,13 +25,40 @@ func NewCredentialRepository(db *bun.DB) *CredentialRepository {
 // Create inserts a new issued credential. Participates in a caller-provided
 // transaction via postgres.WithTx(ctx, tx); falls through to a single
 // auto-commit insert otherwise.
+//
+// A child (parent_jti set) is inserted under a FOR SHARE lock on its
+// parent's row, and refused with domain.ErrParentRevoked if the parent is
+// revoked. A revocation of the parent then either commits first (the child
+// is refused) or waits on the lock until the child commits, and its cascade
+// sweeps the child up (revoke_credential_cascade, migration 080). A parent
+// with no row is not locked, as before.
 func (r *CredentialRepository) Create(ctx context.Context, cred *domain.IssuedCredential) error {
-	db := dbOrTx(ctx, r.db)
-	_, err := db.NewInsert().Model(cred).Exec(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to create credential: %w", err)
+	insert := func(ctx context.Context, db bun.IDB) error {
+		if cred.ParentJTI != "" {
+			var revoked bool
+			err := db.NewSelect().Table("issued_credentials").Column("is_revoked").
+				Where("jti = ?", cred.ParentJTI).For("SHARE").Scan(ctx, &revoked)
+			switch {
+			case errors.Is(err, sql.ErrNoRows):
+			case err != nil:
+				return fmt.Errorf("failed to lock the parent credential: %w", err)
+			case revoked:
+				return domain.ErrParentRevoked
+			}
+		}
+		if _, err := db.NewInsert().Model(cred).Exec(ctx); err != nil {
+			return fmt.Errorf("failed to create credential: %w", err)
+		}
+		return nil
 	}
-	return nil
+	if tx, ok := txFromContext(ctx); ok {
+		return insert(ctx, tx)
+	}
+	if cred.ParentJTI == "" {
+		return insert(ctx, r.db)
+	}
+	// The lock lasts only as long as its transaction: one for the insert.
+	return r.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error { return insert(ctx, tx) })
 }
 
 // GetByID retrieves a credential by its UUID.

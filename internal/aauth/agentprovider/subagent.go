@@ -198,6 +198,9 @@ func (p *Provider) subagent(ctx context.Context, parent *aauth.AgentClaims, body
 		}),
 	})
 	if err != nil {
+		if errors.Is(err, domain.ErrParentRevoked) {
+			return "", 0, aauth.SigErr(aauth.ErrCodeRevokedJWT, "the parent's agent token was revoked during issuance")
+		}
 		if service.IsIssuanceRefusal(err) {
 			return "", 0, &refusal{code: "denied", description: err.Error(), cause: err}
 		}

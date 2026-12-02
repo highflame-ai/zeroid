@@ -248,7 +248,7 @@ func (s *Server) issue(w http.ResponseWriter, r *http.Request, a *agent, resourc
 	}
 	sub := directedSubject([]byte(s.cfg.SubjectSecret), a.identity.AccountID+":"+person, resource)
 	agentExp := a.claims.ExpiresAt
-	issued, row, err := s.creds.IssueCredential(ctx, service.IssueRequest{
+	issued, _, err := s.creds.IssueCredential(ctx, service.IssueRequest{
 		Identity:            a.identity,
 		IdentityPolicyID:    policyID(policy),
 		TTL:                 ttl,
@@ -265,25 +265,18 @@ func (s *Server) issue(w http.ResponseWriter, r *http.Request, a *agent, resourc
 			})
 		},
 	})
-	if err != nil {
-		if service.IsIssuanceRefusal(err) {
-			aauth.WriteError(w, http.StatusForbidden, "denied", err.Error())
-			return
-		}
-		serverError(w, "issuing a person token", err)
+	// A revocation of the agent token racing this issuance either refuses
+	// it here or revokes the new token with the agent token
+	// (CredentialRepository.Create).
+	switch {
+	case errors.Is(err, domain.ErrParentRevoked):
+		aauth.WriteSigError(w, aauth.SigErr(aauth.ErrCodeRevokedJWT, "the agent token was revoked"))
 		return
-	}
-	// The agent token may have been revoked while this one was issued; a
-	// child inserted after the cascade ran would outlive it.
-	if again, err := s.creds.CredentialByJTI(ctx, a.claims.JTI); err != nil || again.IsRevoked {
-		if rErr := s.creds.RevokeCredential(ctx, row.ID, row.AccountID, row.ProjectID, "aauth: agent token revoked during issuance"); rErr != nil {
-			log.Error().Err(rErr).Str("jti", row.JTI).Msg("aauth: person server: could not revoke a person token never handed out")
-		}
-		if err != nil {
-			serverError(w, "re-reading the agent token", err)
-		} else {
-			aauth.WriteSigError(w, aauth.SigErr(aauth.ErrCodeRevokedJWT, "the agent token was revoked"))
-		}
+	case service.IsIssuanceRefusal(err):
+		aauth.WriteError(w, http.StatusForbidden, "denied", err.Error())
+		return
+	case err != nil:
+		serverError(w, "issuing a person token", err)
 		return
 	}
 	aauth.WriteJSON(w, http.StatusOK, map[string]any{"person_token": issued.AccessToken, "expires_in": issued.ExpiresIn})
