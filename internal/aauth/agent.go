@@ -125,17 +125,25 @@ func VerifyAgentToken(raw, issuer string, keyFor func(kid string) (ed25519.Publi
 // UnverifiedIssuer is the iss of a compact JWT, read without verifying it:
 // only to choose which keys verify it. "" when it has none.
 func UnverifiedIssuer(raw string) string {
+	iss, _ := UnverifiedIssuerSubject(raw)
+	return iss
+}
+
+// UnverifiedIssuerSubject is the iss and sub of a compact JWT, read without
+// verifying it: only to choose which keys verify it.
+func UnverifiedIssuerSubject(raw string) (iss, sub string) {
 	parts := strings.Split(raw, ".")
 	if len(parts) != 3 {
-		return ""
+		return "", ""
 	}
 	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return ""
+		return "", ""
 	}
 	var c struct {
 		Iss string `json:"iss"`
+		Sub string `json:"sub"`
 	}
 	_ = json.Unmarshal(payload, &c)
-	return c.Iss
+	return c.Iss, c.Sub
 }
