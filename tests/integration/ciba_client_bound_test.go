@@ -16,7 +16,7 @@ func cibaRequestCount(t *testing.T, clientID string) int {
 	t.Helper()
 	n, err := testDB.NewSelect().Table("backchannel_auth_requests").Where("client_id = ?", clientID).Count(context.Background())
 	require.NoError(t, err)
-	return n
+	return int(n)
 }
 
 // TestCIBAPublicClientInitiator: a public client's bc-authorize request is

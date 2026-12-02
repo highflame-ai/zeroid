@@ -17,7 +17,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  GO_VER: "1.27.0"
+  GO_VER: "1.27.4"
   PYTHON_VER: "3.12"
   NODE_VER: "22"
   DOCKER_BUILD_RECORD_UPLOAD: false
@@ -32,18 +32,18 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
       - name: Setup Golang Version
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
           go-version: ${{ env.GO_VER }}
           cache: false
 
       - name: Cache Go modules and build cache
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/go/pkg/mod
@@ -67,18 +67,18 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
       - name: Setup Golang Version
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
           go-version: ${{ env.GO_VER }}
           cache: false
 
       - name: Cache Go modules and build cache
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/go/pkg/mod
@@ -93,8 +93,8 @@ jobs:
           # The linter binary must be built with a Go >= the modules' go
           # directive ("the Go language version used to build golangci-lint
           # is lower than the targeted Go version"). Modules target 1.27.0;
-          # v2.13.2 is the current release built against it.
-          version: v2.13.2
+          # v2.15.0 is built with go1.27.2.
+          version: v2.15.0
           args: --timeout=5m
 
   highflame-docker-check:
@@ -103,7 +103,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -137,18 +137,18 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
       - name: Setup Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
           go-version: ${{ env.GO_VER }}
           cache: false
 
       - name: Cache Go modules and build cache
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/go/pkg/mod
@@ -158,12 +158,12 @@ jobs:
             go-${{ runner.os }}-${{ env.GO_VER }}-
 
       - name: Setup Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ env.PYTHON_VER }}
 
       - name: Setup Node
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version: ${{ env.NODE_VER }}
 
@@ -216,12 +216,12 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
       - name: Setup Node
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version: ${{ env.NODE_VER }}
 
@@ -240,12 +240,12 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
       - name: Setup Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ env.PYTHON_VER }}
 
@@ -302,12 +302,12 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           persist-credentials: true
 
       - name: Manual Trivy Setup
-        uses: aquasecurity/setup-trivy@v0.2.6
+        uses: aquasecurity/setup-trivy@v0.3.1
         with:
           cache: true
           version: ${{ env.TRIVY_VER }}
@@ -315,7 +315,7 @@ jobs:
       - name: Trivy Scan - Text Security Report
         id: trivy_scan_txt
         if: ${{ env.GH_SEC_REPORT == 'false' }}
-        uses: aquasecurity/trivy-action@v0.35.0
+        uses: aquasecurity/trivy-action@v0.36.0
         continue-on-error: true
         with:
           ignore-unfixed: true
@@ -329,7 +329,7 @@ jobs:
 
       - name: Upload Report - Text Security Report
         if: ${{ env.GH_SEC_REPORT == 'false' && steps.trivy_scan_txt.outcome  == 'failure' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: "${{ env.TRIVY_REPORT_FILE }}"
           path: "${{ env.TRIVY_REPORT_FILE }}.txt"
@@ -339,7 +339,7 @@ jobs:
       - name: Trivy Scan - GitHub Security Report
         id: trivy_scan_sec
         if: ${{ env.GH_SEC_REPORT == 'true' }}
-        uses: aquasecurity/trivy-action@v0.35.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           ignore-unfixed: true
           skip-setup-trivy: true
@@ -353,7 +353,7 @@ jobs:
 
       - name: Upload Report - GitHub Security Report
         if: ${{ env.GH_SEC_REPORT == 'true' && steps.trivy_scan_sec.outcome  == 'failure' }}
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: "${{ env.TRIVY_REPORT_FILE }}.sarif"
 

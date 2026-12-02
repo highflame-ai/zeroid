@@ -320,7 +320,7 @@ func activeTreeCount(t *testing.T, tn treeTenant) int {
 		Where("account_id = ?", tn.account).Where("project_id = ?", tn.project).
 		Where("status = 'active'").Count(context.Background())
 	require.NoError(t, err)
-	return n
+	return int(n)
 }
 
 func cascadePending(t *testing.T, id string) bool {

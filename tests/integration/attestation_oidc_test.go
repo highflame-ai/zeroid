@@ -415,7 +415,7 @@ func TestAttestationConcurrentVerifyMintsExactlyOneCredential(t *testing.T) {
 		Where("identity_id = ?", reg.AgentID).
 		Count(context.Background())
 	require.NoError(t, err)
-	assert.Equal(t, 1, count,
+	assert.Equal(t, int64(1), count,
 		"exactly one credential must be persisted for the attested identity — the row lock must serialize concurrent verifies")
 }
 

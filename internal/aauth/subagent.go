@@ -228,5 +228,5 @@ func (p *Provider) liveSubagents(ctx context.Context, parentJTI string, now time
 	if err != nil {
 		return 0, fmt.Errorf("counting live sub-agents: %w", err)
 	}
-	return n, nil
+	return int(n), nil
 }

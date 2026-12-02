@@ -626,7 +626,7 @@ func TestTrustedIssuers_UniquenessRace(t *testing.T) {
 		assert.ElementsMatch(t, []int{http.StatusCreated, http.StatusConflict}, statuses, "round %d", round)
 		n, err := testDB.NewSelect().Table("external_issuers").Where("issuer = ?", f.idp.EntraIssuer(tid)).Count(context.Background())
 		require.NoError(t, err)
-		assert.Equal(t, 1, n)
+		assert.Equal(t, int64(1), n)
 	}
 }
 
@@ -1431,7 +1431,7 @@ func TestTrustedIssuers_AccountCapUnderConcurrency(t *testing.T) {
 	assert.Equal(t, 2, created, "statuses %v", statuses)
 	n, err := testDB.NewSelect().Table("external_issuers").Where("account_id = ?", tn.account).Count(context.Background())
 	require.NoError(t, err)
-	assert.Equal(t, 20, n)
+	assert.Equal(t, int64(20), n)
 }
 
 // TestTrustedIssuers_KeysComeFromDiscovery is the forge attack: an admin
