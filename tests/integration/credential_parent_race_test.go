@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/highflame-ai/zeroid/domain"
+	"github.com/highflame-ai/zeroid/internal/service"
 	"github.com/highflame-ai/zeroid/internal/store/postgres"
 )
 
@@ -86,5 +87,79 @@ func TestCredentialChildRacingItsParentsRevocation(t *testing.T) {
 		require.ErrorIs(t, <-created, domain.ErrParentRevoked)
 		_, err = repo.GetByJTI(ctx, child.JTI)
 		assert.Error(t, err, "no child row")
+	})
+}
+
+// TestRevocationSweepsInFlightIssuance: a revocation walks its set in one
+// snapshot, so a credential whose insert commits after the walk is missed,
+// even with no lock between them: a bulk revocation (identity, owner,
+// person), or a child under an expired token in a revoked chain. The sweep
+// after service.RevocationSweepDelay revokes what was issued before the
+// revocation, and leaves what was issued after it.
+func TestRevocationSweepsInFlightIssuance(t *testing.T) {
+	ctx := context.Background()
+	old := service.RevocationSweepDelay
+	service.RevocationSweepDelay = 200 * time.Millisecond
+	t.Cleanup(func() { service.RevocationSweepDelay = old })
+	svc := service.NewCredentialService(postgres.NewCredentialRepository(testDB), nil, nil, nil, federationIssuer, 900, 3600, 30)
+	revokedSoon := func(t *testing.T, repo *postgres.CredentialRepository, jti string) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			got, err := repo.GetByJTI(ctx, jti)
+			return err == nil && got.IsRevoked
+		}, 5*time.Second, 50*time.Millisecond, "the sweep revoked %s", jti)
+	}
+
+	t.Run("an identity's credential committed after its revocation ran", func(t *testing.T) {
+		repo, parent, cred := raceParent(t)
+		cred.ParentJTI = ""
+		tx, err := testDB.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		require.NoError(t, repo.Create(postgres.WithTx(ctx, tx), cred))
+		_, err = svc.RevokeAllActiveForIdentity(ctx, *parent.IdentityID, "race")
+		require.NoError(t, err)
+		require.NoError(t, tx.Commit())
+		got, err := repo.GetByJTI(ctx, cred.JTI)
+		require.NoError(t, err)
+		require.False(t, got.IsRevoked, "the walk missed it")
+		revokedSoon(t, repo, cred.JTI)
+	})
+
+	t.Run("a child under an expired token in a revoked chain", func(t *testing.T) {
+		repo, root, mid := raceParent(t)
+		mid.ExpiresAt = time.Now().Add(-time.Minute) // expired, never revoked: the walk does not lock it
+		require.NoError(t, repo.Create(ctx, mid))
+		child := *mid
+		child.ID, child.JTI, child.ParentJTI, child.ExpiresAt = uuid.NewString(), uuid.NewString(), mid.JTI, root.ExpiresAt
+		tx, err := testDB.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		require.NoError(t, repo.Create(postgres.WithTx(ctx, tx), &child))
+		require.NoError(t, svc.RevokeCredential(ctx, root.ID, root.AccountID, root.ProjectID, "race"))
+		require.NoError(t, tx.Commit())
+		revokedSoon(t, repo, child.JTI)
+	})
+
+	t.Run("an owner's revocation sweeps what was in flight, not what came after", func(t *testing.T) {
+		repo, parent, inFlight := raceParent(t)
+		inFlight.ParentJTI = ""
+		owner := "owner-" + uid("o")
+		_, err := testDB.NewRaw(`UPDATE identities SET owner_user_id = ? WHERE id = ?`, owner, *parent.IdentityID).Exec(ctx)
+		require.NoError(t, err)
+		tx, err := testDB.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		require.NoError(t, repo.Create(postgres.WithTx(ctx, tx), inFlight))
+		_, err = svc.RevokeAllActiveForOwner(ctx, owner, parent.AccountID, "race")
+		require.NoError(t, err)
+		require.NoError(t, tx.Commit())
+
+		later := *inFlight
+		later.ID, later.JTI, later.IssuedAt = uuid.NewString(), uuid.NewString(), time.Now().Add(10*time.Second)
+		require.NoError(t, repo.Create(ctx, &later))
+
+		revokedSoon(t, repo, inFlight.JTI)
+		time.Sleep(300 * time.Millisecond)
+		got, err := repo.GetByJTI(ctx, later.JTI)
+		require.NoError(t, err)
+		assert.False(t, got.IsRevoked, "issued after the revocation: left alone")
 	})
 }

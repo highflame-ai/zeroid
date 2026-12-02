@@ -1467,6 +1467,11 @@ func (s *CredentialService) RevokeCredential(ctx context.Context, id, accountID,
 		return ErrCredentialNotFound
 	}
 	s.dispatchRevocations(ctx, revoked, reason)
+	// Nothing can be issued under a revoked token afterwards (its row is
+	// locked at a child's insert), so whatever this finds was in flight.
+	s.sweepLater(reason, func(context.Context) ([]postgres.CredentialRef, error) {
+		return []postgres.CredentialRef{{ID: id, AccountID: accountID, ProjectID: projectID}}, nil
+	})
 	return nil
 }
 
@@ -1514,11 +1519,15 @@ func (s *CredentialService) RevokeAllActiveForIdentity(ctx context.Context, iden
 	if reason == "" {
 		reason = "identity_deactivated"
 	}
+	t := time.Now().Add(revocationSweepSlack)
 	revoked, err := s.repo.RevokeAllActiveForIdentity(ctx, identityID, reason)
 	if err != nil {
 		return 0, err
 	}
 	s.dispatchRevocations(ctx, revoked, reason)
+	s.sweepLater(reason, func(ctx context.Context) ([]postgres.CredentialRef, error) {
+		return s.repo.LiveForIdentityIssuedBefore(ctx, identityID, t)
+	})
 	return int64(len(revoked)), nil
 }
 
@@ -1590,11 +1599,15 @@ func (s *CredentialService) RevokeAllActiveForOwner(ctx context.Context, ownerUs
 	if reason == "" {
 		reason = "owner_deactivated"
 	}
+	t := time.Now().Add(revocationSweepSlack)
 	revoked, err := s.repo.RevokeAllActiveForOwner(ctx, ownerUserID, accountID, reason)
 	if err != nil {
 		return 0, err
 	}
 	s.dispatchRevocations(ctx, revoked, reason)
+	s.sweepLater(reason, func(ctx context.Context) ([]postgres.CredentialRef, error) {
+		return s.repo.LiveForOwnerIssuedBefore(ctx, ownerUserID, accountID, t)
+	})
 	return int64(len(revoked)), nil
 }
 
@@ -1689,12 +1702,16 @@ func (s *CredentialService) RevokeAllActiveForPrincipal(
 		reason = "principal_revoked"
 	}
 
+	t := time.Now().Add(revocationSweepSlack)
 	revoked, err := s.repo.RevokeAllActiveForPrincipal(ctx, accountID, principalIss, principalSub, reason)
 	if err != nil {
 		return 0, err
 	}
 
 	s.dispatchRevocations(ctx, revoked, reason)
+	s.sweepLater(reason, func(ctx context.Context) ([]postgres.CredentialRef, error) {
+		return s.repo.LiveForPrincipalIssuedBefore(ctx, accountID, principalIss, principalSub, t)
+	})
 
 	// Refresh families after the access tokens, not before: if this fails, the
 	// access tokens are already dead and the caller retries an idempotent call.
@@ -1794,6 +1811,50 @@ func (s *CredentialService) RevokeAllActiveForPrincipalSubject(
 // detached-goroutine lifecycle (mirroring the backchannel notifier). No-op when
 // no dispatcher is attached or no notifier is installed — the no-listener path
 // stays exactly as cheap as before this hook existed.
+// RevocationSweepDelay is how long after a revocation ZeroID looks again
+// for credentials an issuance in flight when it ran inserted after its
+// walk: longer than any request runs (server write timeout 15 s by
+// default). Tests shorten it.
+//
+// ponytail: an in-process timer; a restart within the delay loses the
+// sweep. A stored sweep the cleanup worker runs, if that window matters.
+var RevocationSweepDelay = 30 * time.Second
+
+// revocationSweepSlack widens "issued before the revocation" for clock
+// differences between replicas: a credential issued that soon after it is
+// revoked too, which errs on the safe side.
+const revocationSweepSlack = 2 * time.Second
+
+// sweepLater revokes, after RevocationSweepDelay, the live credentials find
+// returns (each with its subtree), with the revocation's reason, and
+// notifies as any revocation does. A revocation walks its set in one
+// snapshot, so a credential whose insert was in flight when it ran is
+// missed; by then the insert has committed and this finds it.
+func (s *CredentialService) sweepLater(reason string, find func(context.Context) ([]postgres.CredentialRef, error)) {
+	time.AfterFunc(RevocationSweepDelay, func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		refs, err := find(ctx)
+		if err != nil {
+			log.Warn().Err(err).Str("reason", reason).Msg("revocation sweep: could not look for credentials issued during the revocation")
+			return
+		}
+		n := 0
+		for _, ref := range refs {
+			revoked, err := s.repo.Revoke(ctx, ref.ID, ref.AccountID, ref.ProjectID, reason)
+			if err != nil {
+				log.Warn().Err(err).Str("credential_id", ref.ID).Msg("revocation sweep: could not revoke a credential issued during the revocation")
+				continue
+			}
+			s.dispatchRevocations(ctx, revoked, reason)
+			n += len(revoked)
+		}
+		if n > 0 {
+			log.Info().Int("count", n).Str("reason", reason).Msg("revocation sweep: revoked credentials issued while the revocation ran")
+		}
+	})
+}
+
 func (s *CredentialService) dispatchRevocations(ctx context.Context, revoked []postgres.RevokedCredential, reason string) {
 	// hasNotifier short-circuit keeps the default no-listener path allocation-free:
 	// skip building the events slice + mapping loop when nobody is subscribed.

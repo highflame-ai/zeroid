@@ -88,10 +88,10 @@ ALTER TABLE external_issuers ADD CONSTRAINT external_issuers_first_contact_check
 -- (migration 031), and the index-walk pin of migration 060 is reapplied,
 -- since CREATE OR REPLACE drops it.
 --
--- Not covered: a child of an expired, unrevoked token in the subtree (an
--- Agent Provider refresh under its first token) is not locked by the walk;
--- and the identity, owner and principal cascades keep their single-snapshot
--- walk. A child issued during one of those can still be missed.
+-- What neither pass catches (a child of an expired, unrevoked token in the
+-- subtree, which the walk does not lock; a credential issued during an
+-- identity, owner or principal cascade, which take no lock at all) the
+-- service sweeps up after a delay (CredentialService.sweepLater).
 CREATE OR REPLACE FUNCTION revoke_credential_cascade(
     p_id         UUID,
     p_account_id TEXT,
