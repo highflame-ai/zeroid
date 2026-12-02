@@ -12,16 +12,16 @@ import (
 const DefaultRequestsPerMinute = 60
 
 // Limiter is a fixed-window request limit per key, counted only once the key
-// is known to ZeroID: for the Agent Provider a workload subject at /ap/token,
-// a parent agent at /ap/subagent, an enrolled durable key at /ap/refresh; for
-// the Person Server an agent, and a pending request's polls.
+// is known to ZeroID: a workload subject at /ap/token, a parent agent at
+// /ap/subagent, an enrolled durable key at /ap/refresh.
 // Keys are identities that have already authenticated, so a caller cannot
 // spread itself over fresh keys (anyone can make an hwk key, so a limit on
 // that would bound nothing), and an unauthenticated flood is left to the
 // ingress.
 //
-// ponytail: in-process, so N replicas allow N times the limit; a shared
-// store if that matters.
+// ponytail: in-process, so N replicas allow N times the limit; the Person
+// Server's Postgres-backed limiter (personserver.sharedLimiter) is the
+// upgrade if that matters here.
 type Limiter struct {
 	perMinute int
 	now       func() time.Time

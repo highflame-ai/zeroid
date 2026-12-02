@@ -44,13 +44,14 @@ type AgentClaims struct {
 }
 
 // VerifyAgentToken parses an agent token issued by issuer and signed with
-// the key keyFor returns for its kid (protocol draft, "Agent Token", and the
+// the key keyFor returns for its kid (nil for a kid it doesn't know; an
+// error, answered as ErrUnavailable, when it can't tell) (protocol draft, "Agent Token", and the
 // common JWT rules), as aauth-go verifies one: typ, a single Ed25519
 // signature, iss, dwk, iat and exp no more than MaxAgentTokenLifetime apart,
 // an unexpired exp (no skew allowance), jti, a sub that is an agent
 // identifier on the issuer's host (a provider names only its own agents),
 // and cnf.jwk. ps and parent_agent are read when present.
-func VerifyAgentToken(raw, issuer string, keyFor func(kid string) (ed25519.PublicKey, bool), now time.Time) (*AgentClaims, error) {
+func VerifyAgentToken(raw, issuer string, keyFor func(kid string) (ed25519.PublicKey, error), now time.Time) (*AgentClaims, error) {
 	msg, err := jws.Parse([]byte(raw))
 	if err != nil || len(msg.Signatures()) != 1 {
 		return nil, errors.New("not a single-signature JWS")
@@ -60,8 +61,11 @@ func VerifyAgentToken(raw, issuer string, keyFor func(kid string) (ed25519.Publi
 		return nil, fmt.Errorf("typ is %q, not %s", typ, AgentTokenType)
 	}
 	kid, _ := hdr.KeyID()
-	pub, ok := keyFor(kid)
-	if !ok {
+	pub, err := keyFor(kid)
+	if err != nil {
+		return nil, fmt.Errorf("%w: the Agent Provider's keys: %w", ErrUnavailable, err)
+	}
+	if pub == nil {
 		return nil, errors.New("not signed by a key the Agent Provider publishes")
 	}
 	tok, err := jwt.Parse([]byte(raw), jwt.WithKey(jwa.EdDSAEd25519(), pub), jwt.WithValidate(false))
@@ -120,13 +124,6 @@ func VerifyAgentToken(raw, issuer string, keyFor func(kid string) (ed25519.Publi
 		}
 	}
 	return out, nil
-}
-
-// UnverifiedIssuer is the iss of a compact JWT, read without verifying it:
-// only to choose which keys verify it. "" when it has none.
-func UnverifiedIssuer(raw string) string {
-	iss, _ := UnverifiedIssuerSubject(raw)
-	return iss
 }
 
 // UnverifiedIssuerSubject is the iss and sub of a compact JWT, read without

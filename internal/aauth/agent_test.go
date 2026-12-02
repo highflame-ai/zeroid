@@ -22,7 +22,12 @@ func TestVerifyAgentToken(t *testing.T) {
 			"ps": "https://ps.example",
 		}
 	}
-	keyFor := func(kid string) (ed25519.PublicKey, bool) { return pub, kid == "k1" }
+	keyFor := func(kid string) (ed25519.PublicKey, error) {
+		if kid != "k1" {
+			return nil, nil
+		}
+		return pub, nil
+	}
 	sign := func(t *testing.T, typ string, edit func(map[string]any)) string {
 		t.Helper()
 		c := good()
@@ -74,7 +79,7 @@ func TestVerifyAgentToken(t *testing.T) {
 	if _, err := VerifyAgentToken(sign(t, AgentTokenType, nil), iss, keyFor, now.Add(2*time.Hour)); !errors.Is(err, ErrAgentTokenExpired) {
 		t.Errorf("expired: %v", err)
 	}
-	if _, err := VerifyAgentToken(sign(t, AgentTokenType, nil), iss, func(string) (ed25519.PublicKey, bool) { return nil, false }, now); err == nil {
+	if _, err := VerifyAgentToken(sign(t, AgentTokenType, nil), iss, func(string) (ed25519.PublicKey, error) { return nil, nil }, now); err == nil {
 		t.Error("an unknown kid")
 	}
 }

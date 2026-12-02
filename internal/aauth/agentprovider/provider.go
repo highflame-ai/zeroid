@@ -131,15 +131,12 @@ type Config struct {
 	RequestsPerMinute int
 	// Display are the optional display members of the metadata document,
 	// validated by the caller. Empty values are left out.
-	Display DisplayMetadata
+	Display aauth.DisplayMetadata
 	// PersonServer is the co-hosted Person Server's issuer, when it is on:
 	// the ps of agents whose identity and policy name none. Revoking such an
 	// agent's token needs no request to it: it reads the credential row.
 	PersonServer string
 }
-
-// DisplayMetadata are the optional display members of the metadata document.
-type DisplayMetadata = aauth.DisplayMetadata
 
 // Deps are the ZeroID services the Agent Provider builds on.
 type Deps struct {
@@ -278,7 +275,7 @@ func (p *Provider) handleMetadata(w http.ResponseWriter, _ *http.Request) {
 		Issuer  string   `json:"issuer"`
 		JWKSURI string   `json:"jwks_uri"`
 		Algs    []string `json:"accept_signature_algs"`
-		DisplayMetadata
+		aauth.DisplayMetadata
 	}{p.cfg.Issuer, p.cfg.Issuer + PathJWKS, aauth.SupportedAlgs, p.cfg.Display})
 }
 

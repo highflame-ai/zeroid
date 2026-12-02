@@ -11,10 +11,10 @@ package personserver
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"net/http"
-	"slices"
 	"sync"
 	"time"
 
@@ -339,7 +339,7 @@ func (s *Server) verifyAgentToken(ctx context.Context, raw string, now time.Time
 	if s.issuers == nil || s.oauth == nil || iss == "" {
 		return nil, nil, errors.New("not from an Agent Provider this Person Server trusts")
 	}
-	entries, err := s.issuers.ResolveAgentProviders(ctx, iss)
+	rows, err := s.issuers.AgentProviderRows(ctx, iss)
 	if service.IsIssuerLookupFailure(err) {
 		return nil, nil, fmt.Errorf("%w: reading the Agent Provider's issuer row: %w", aauth.ErrUnavailable, err)
 	}
@@ -349,10 +349,6 @@ func (s *Server) verifyAgentToken(ctx context.Context, raw string, now time.Time
 	// The account first, from the unverified agent identifier, then the
 	// token verified with that account's row alone: the keys that vouch for
 	// the agent and the account it belongs to are one row's.
-	rows := make([]*domain.ExternalIssuer, len(entries))
-	for i, e := range entries {
-		rows[i] = e.Row
-	}
 	row, err := s.oauth.SelectAAuthAgentRow(ctx, rows, sub)
 	if errors.Is(err, service.ErrAAuthAgentUnbound) {
 		return nil, nil, err
@@ -360,12 +356,13 @@ func (s *Server) verifyAgentToken(ctx context.Context, raw string, now time.Time
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: %w", aauth.ErrUnavailable, err)
 	}
-	entry := entries[slices.Index(rows, row)]
-	var fetchErr error
-	c, err := aauth.VerifyAgentToken(raw, iss, ed25519Key(ctx, []*service.ExternalIssuerEntry{entry}, &fetchErr), now)
-	if fetchErr != nil {
-		return nil, nil, fmt.Errorf("%w: fetching the Agent Provider's keys: %w", aauth.ErrUnavailable, fetchErr)
+	entry, err := s.issuers.EntryForRow(row)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: %w", aauth.ErrUnavailable, err)
 	}
+	c, err := aauth.VerifyAgentToken(raw, iss, func(kid string) (ed25519.PublicKey, error) {
+		return entry.Ed25519Key(ctx, kid)
+	}, now)
 	if err != nil {
 		return nil, nil, err
 	}

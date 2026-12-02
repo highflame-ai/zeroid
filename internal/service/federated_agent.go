@@ -19,6 +19,7 @@ import (
 // *postgres.ExternalIssuerRepository.
 type issuerBindingSource interface {
 	BindingsFor(ctx context.Context, issuerID, subjectKey string) ([]*domain.IssuerBinding, error)
+	EnabledBindingIssuers(ctx context.Context, issuerIDs []string, subjectKey string) ([]string, error)
 }
 
 // SetIssuerBindings installs the binding store the federated person grants

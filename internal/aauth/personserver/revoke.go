@@ -12,6 +12,7 @@ import (
 	"github.com/dunglas/httpsfv"
 	"github.com/rs/zerolog/log"
 
+	"github.com/highflame-ai/zeroid/domain"
 	"github.com/highflame-ai/zeroid/internal/aauth"
 	"github.com/highflame-ai/zeroid/internal/service"
 )
@@ -37,10 +38,10 @@ const maxRevokeBody = 8 << 10
 func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	caller := signerID(r)
-	var entries []*service.ExternalIssuerEntry
+	var rows []*domain.ExternalIssuer
 	var err error
 	if caller != "" && s.issuers != nil {
-		entries, err = s.issuers.ResolveAgentProviders(ctx, caller)
+		rows, err = s.issuers.AgentProviderRows(ctx, caller)
 	}
 	// A failure to read the rows is ours, and retried: a 403 here would be
 	// taken as final and the revocation lost.
@@ -48,12 +49,10 @@ func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
 		serverError(w, "reading the Agent Provider's issuer row", err)
 		return
 	}
-	if len(entries) == 0 {
+	if len(rows) == 0 {
 		aauth.WriteError(w, http.StatusForbidden, "unsupported_iss", "this Person Server takes revocations only from Agent Providers it trusts")
 		return
 	}
-	var fetchErr error
-	keyFor := ed25519Key(ctx, entries, &fetchErr)
 	body, _, ok := aauth.VerifySigned(w, r, maxRevokeBody, s.authority, s.now(), "jwks_uri", func(params map[string]any) (aauth.JWK, error) {
 		if id, _ := params["id"].(string); id != caller {
 			return aauth.JWK{}, aauth.SigErr(aauth.ErrCodeInvalidKey, "the signer is not the caller")
@@ -62,11 +61,11 @@ func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
 			return aauth.JWK{}, aauth.SigErr(aauth.ErrCodeInvalidKey, "an Agent Provider signs as %s", aauth.AgentMetadataDWK)
 		}
 		kid, _ := params["kid"].(string)
-		pub, ok := keyFor(kid)
-		if fetchErr != nil {
-			return aauth.JWK{}, fmt.Errorf("%w: fetching the Agent Provider's keys: %w", aauth.ErrUnavailable, fetchErr)
+		pub, err := s.agentProviderKey(ctx, rows, kid)
+		if err != nil {
+			return aauth.JWK{}, fmt.Errorf("%w: fetching the Agent Provider's keys: %w", aauth.ErrUnavailable, err)
 		}
-		if !ok {
+		if pub == nil {
 			return aauth.JWK{}, aauth.SigErr(aauth.ErrCodeInvalidKey, "not a key the Agent Provider publishes")
 		}
 		return aauth.Ed25519JWK(pub), nil
@@ -162,23 +161,25 @@ func (s *Server) linkRemoteIssued(ctx context.Context, agentProvider, agentJTI, 
 	return !revoked, err
 }
 
-// ed25519Key adapts the issuer entries' key lookup for
-// aauth.VerifyAgentToken: the rows of the accounts that trust one Agent
-// Provider, each with the key set its discovery found, tried in turn. A
-// failure to fetch a key set is kept in fetchErr when no row has the key,
-// so the caller can answer it as unavailable rather than as a bad key.
-func ed25519Key(ctx context.Context, entries []*service.ExternalIssuerEntry, fetchErr *error) func(string) (ed25519.PublicKey, bool) {
-	return func(kid string) (ed25519.PublicKey, bool) {
-		for _, entry := range entries {
-			pub, found, err := entry.Ed25519Key(ctx, kid)
-			if found {
-				*fetchErr = nil
-				return pub, true
-			}
-			if err != nil {
-				*fetchErr = err
-			}
+// agentProviderKey returns the key with kid that one of an Agent
+// Provider's rows publishes, each account's key set tried in turn and
+// built only when reached. A failure to fetch a key set is returned only
+// when no row has the key, so the caller answers it as unavailable rather
+// than as a bad key.
+func (s *Server) agentProviderKey(ctx context.Context, rows []*domain.ExternalIssuer, kid string) (ed25519.PublicKey, error) {
+	var fetchErr error
+	for _, row := range rows {
+		entry, err := s.issuers.EntryForRow(row)
+		var pub ed25519.PublicKey
+		if err == nil {
+			pub, err = entry.Ed25519Key(ctx, kid)
 		}
-		return nil, false
+		if pub != nil {
+			return pub, nil
+		}
+		if err != nil {
+			fetchErr = err
+		}
 	}
+	return nil, fetchErr
 }

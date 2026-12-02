@@ -434,9 +434,7 @@ func firstContactRegistration(a firstContactArrival, fresh *domain.ExternalIssue
 	}
 	if fresh.FirstContact == domain.FirstContactAdopt {
 		req.adopted = true
-		// An AAuth Agent Provider's agent may be adopted ownerless: its
-		// first approver at the Person Server becomes its owner.
-		req.ownerFromApproval = fresh.Kind == domain.IssuerKindAAuthAgentProvider && fresh.FirstContactOwnerUserID == ""
+		req.ownerFromApproval = fresh.AdoptsWithoutOwner()
 		req.TrustLevel = domain.TrustLevelVerifiedThirdParty
 		req.CredentialPolicyID = fresh.FirstContactCredentialPolicyID
 	}
@@ -458,9 +456,7 @@ func firstContactRegistration(a firstContactArrival, fresh *domain.ExternalIssue
 func (r *FirstContactRegistrar) adoptLocked(ctx context.Context, a firstContactArrival, fresh *domain.ExternalIssuer,
 	existing []*domain.IssuerBinding,
 ) (firstContactResult, error) {
-	// An AAuth Agent Provider row may adopt with no owner: the agent's first
-	// approver at the Person Server becomes its owner.
-	if fresh.FirstContactOwnerUserID == "" && fresh.Kind != domain.IssuerKindAAuthAgentProvider {
+	if fresh.FirstContactOwnerUserID == "" && !fresh.AdoptsWithoutOwner() {
 		return firstContactResult{outcome: firstContactRowChanged}, nil
 	}
 	candidate, outcome := standingAdoptionBinding(existing)
@@ -560,7 +556,7 @@ func standingAdoptionUpdate(identity *domain.Identity, fresh *domain.ExternalIss
 		// An AAuth Agent Provider row that names no owner adopts the agent
 		// as it is: one an inventory sync gave an owner keeps it, and one
 		// with none is bound to its first approver at the Person Server.
-		ownerFromApproval: fresh.Kind == domain.IssuerKindAAuthAgentProvider && fresh.FirstContactOwnerUserID == "",
+		ownerFromApproval: fresh.AdoptsWithoutOwner(),
 		Status:            &active,
 		OwnerUserID:       fresh.FirstContactOwnerUserID,
 		TrustLevel:        domain.TrustLevelVerifiedThirdParty,
