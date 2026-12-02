@@ -80,6 +80,12 @@ func newRemotePS(t *testing.T) *remotePS {
 		"first_contact": "adopt", "first_contact_project_id": r.tn.project, "first_contact_credential_policy_id": policy["id"],
 	}, http.StatusCreated)
 	r.rowID = row["id"].(string)
+	// A row holds its issuer for one account; delete it, so the next
+	// test's tenant can trust the same Agent Provider.
+	t.Cleanup(func() {
+		status, out := callJSON(t, r.ps.URL, http.MethodDelete, "/external-issuers/"+r.rowID, nil, r.tn.headers)
+		assert.Contains(t, []int{http.StatusOK, http.StatusNoContent}, status, "delete the row: %v", out)
+	})
 	return r
 }
 
