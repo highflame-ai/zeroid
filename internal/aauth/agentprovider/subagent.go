@@ -1,4 +1,4 @@
-package aauth
+package agentprovider
 
 import (
 	"context"
@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/highflame-ai/zeroid/domain"
+	"github.com/highflame-ai/zeroid/internal/aauth"
 	"github.com/highflame-ai/zeroid/internal/service"
 )
 
@@ -38,8 +39,8 @@ var discriminatorPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 // optionally the discriminator its identifier ends in. aauth-go's
 // agentprovider client sends these members.
 type subagentRequest struct {
-	JWK           *JWK   `json:"jwk"`
-	Discriminator string `json:"discriminator,omitempty"`
+	JWK           *aauth.JWK `json:"jwk"`
+	Discriminator string     `json:"discriminator,omitempty"`
 }
 
 // handleSubagent is POST /ap/subagent (protocol draft, "Sub-Agents";
@@ -53,17 +54,17 @@ type subagentRequest struct {
 func (p *Provider) handleSubagent(w http.ResponseWriter, r *http.Request) {
 	now := p.now()
 	var parent *agentClaims
-	body, _, ok := p.verifySigned(w, r, maxSubagentBody, "jwt", func(params map[string]any) (JWK, error) {
+	body, _, ok := p.verifySigned(w, r, maxSubagentBody, "jwt", func(params map[string]any) (aauth.JWK, error) {
 		raw, err := jwtParam(params, "jwt")
 		if err != nil {
-			return JWK{}, err
+			return aauth.JWK{}, err
 		}
 		claims, err := p.key.verify(raw, p.cfg.Issuer, now)
 		if errors.Is(err, errAgentTokenExpired) {
-			return JWK{}, sigErr(ErrCodeExpiredJWT, "the parent's agent token has expired")
+			return aauth.JWK{}, aauth.SigErr(aauth.ErrCodeExpiredJWT, "the parent's agent token has expired")
 		}
 		if err != nil {
-			return JWK{}, sigErr(ErrCodeInvalidJWT, "not an agent token from this Agent Provider: %v", err)
+			return aauth.JWK{}, aauth.SigErr(aauth.ErrCodeInvalidJWT, "not an agent token from this Agent Provider: %v", err)
 		}
 		parent = claims
 		return claims.Cnf, nil
@@ -96,13 +97,13 @@ func (p *Provider) subagent(ctx context.Context, parent *agentClaims, body []byt
 	row, err := p.creds.CredentialByJTI(ctx, parent.JTI)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
-		return "", 0, sigErr(ErrCodeRevokedJWT, "the parent's agent token is revoked or unknown")
+		return "", 0, aauth.SigErr(aauth.ErrCodeRevokedJWT, "the parent's agent token is revoked or unknown")
 	case err != nil:
 		return "", 0, fmt.Errorf("reading the parent's agent token: %w", err)
 	case row.IsRevoked:
-		return "", 0, sigErr(ErrCodeRevokedJWT, "the parent's agent token is revoked")
+		return "", 0, aauth.SigErr(aauth.ErrCodeRevokedJWT, "the parent's agent token is revoked")
 	case row.GrantType != domain.GrantTypeAAuthAgent || row.IdentityID == nil:
-		return "", 0, sigErr(ErrCodeInvalidJWT, "the parent's token is not an agent token")
+		return "", 0, aauth.SigErr(aauth.ErrCodeInvalidJWT, "the parent's token is not an agent token")
 	}
 
 	var req subagentRequest
@@ -137,7 +138,7 @@ func (p *Provider) subagent(ctx context.Context, parent *agentClaims, body []byt
 	}
 	local, domainPart, ok := strings.Cut(strings.TrimPrefix(parent.Subject, "aauth:"), "@")
 	if !ok || domainPart != p.authority || strings.Contains(local, "+") {
-		return "", 0, sigErr(ErrCodeInvalidJWT, "the parent's agent identifier is not this Agent Provider's")
+		return "", 0, aauth.SigErr(aauth.ErrCodeInvalidJWT, "the parent's agent identifier is not this Agent Provider's")
 	}
 	sub := p.agentID(local + "+" + disc)
 
@@ -196,7 +197,7 @@ func (p *Provider) subagent(ctx context.Context, parent *agentClaims, body []byt
 	})
 	if err != nil {
 		if errors.Is(err, domain.ErrParentRevoked) {
-			return "", 0, sigErr(ErrCodeRevokedJWT, "the parent's agent token was revoked during issuance")
+			return "", 0, aauth.SigErr(aauth.ErrCodeRevokedJWT, "the parent's agent token was revoked during issuance")
 		}
 		if service.IsIssuanceRefusal(err) {
 			return "", 0, &refusal{code: "denied", description: err.Error(), cause: err}
@@ -211,7 +212,7 @@ func (p *Provider) subagent(ctx context.Context, parent *agentClaims, body []byt
 				return fmt.Errorf("re-checking the parent's agent token: %w", err)
 			}
 			if again.IsRevoked {
-				return sigErr(ErrCodeRevokedJWT, "the parent's agent token was revoked during issuance")
+				return aauth.SigErr(aauth.ErrCodeRevokedJWT, "the parent's agent token was revoked during issuance")
 			}
 			return nil
 		}); err != nil {

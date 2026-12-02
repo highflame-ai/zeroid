@@ -1,4 +1,4 @@
-package aauth
+package agentprovider
 
 import (
 	"bytes"
@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/highflame-ai/zeroid/internal/aauth"
 )
 
 // TestSignAsServerVerifies signs a revocation as the Agent Provider and
@@ -20,7 +22,7 @@ func TestSignAsServerVerifies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	jwk := Ed25519JWK(pub).withID("ap-key-1", "sig")
+	jwk := aauth.Ed25519JWK(pub).WithID("ap-key-1", "sig")
 	k := &signingKey{priv: priv, jwk: jwk}
 
 	body := []byte(`{"jti":"abc","exp":1900000000}`)
@@ -30,19 +32,19 @@ func TestSignAsServerVerifies(t *testing.T) {
 	if err := k.signAsServer(req, body, "https://ap.example", now); err != nil {
 		t.Fatal(err)
 	}
-	if got := req.Header.Get(HeaderSignatureKey); got != `sig=jwks_uri;id="https://ap.example";dwk="aauth-agent.json";kid="ap-key-1"` {
+	if got := req.Header.Get(aauth.HeaderSignatureKey); got != `sig=jwks_uri;id="https://ap.example";dwk="aauth-agent.json";kid="ap-key-1"` {
 		t.Fatalf("Signature-Key = %s", got)
 	}
-	if !strings.Contains(req.Header.Get(HeaderSignatureInput), `"content-digest" "content-type");created=`) {
-		t.Fatalf("Signature-Input does not cover the body: %s", req.Header.Get(HeaderSignatureInput))
+	if !strings.Contains(req.Header.Get(aauth.HeaderSignatureInput), `"content-digest" "content-type");created=`) {
+		t.Fatalf("Signature-Input does not cover the body: %s", req.Header.Get(aauth.HeaderSignatureInput))
 	}
 
 	// As received by ps.example.
 	req.Host = "ps.example"
 	var gotParams map[string]any
-	v, err := VerifyRequest(req, body, VerifyOptions{
+	v, err := aauth.VerifyRequest(req, body, aauth.VerifyOptions{
 		Now: now, Authority: "ps.example", RequireBodyCoverage: true, Schemes: []string{"jwks_uri"},
-		ResolveKey: func(_ string, params map[string]any) (JWK, error) { gotParams = params; return jwk, nil },
+		ResolveKey: func(_ string, params map[string]any) (aauth.JWK, error) { gotParams = params; return jwk, nil },
 	})
 	if err != nil {
 		t.Fatalf("verify: %v", err)
@@ -52,9 +54,9 @@ func TestSignAsServerVerifies(t *testing.T) {
 	}
 
 	// A body changed after signing does not verify.
-	if _, err := VerifyRequest(req, []byte(`{"jti":"xyz","exp":1900000000}`), VerifyOptions{
+	if _, err := aauth.VerifyRequest(req, []byte(`{"jti":"xyz","exp":1900000000}`), aauth.VerifyOptions{
 		Now: now, Authority: "ps.example", RequireBodyCoverage: true, Schemes: []string{"jwks_uri"},
-		ResolveKey: func(string, map[string]any) (JWK, error) { return jwk, nil },
+		ResolveKey: func(string, map[string]any) (aauth.JWK, error) { return jwk, nil },
 	}); err == nil {
 		t.Fatal("a changed body verified")
 	}
@@ -65,9 +67,9 @@ func TestSignAsServerVerifies(t *testing.T) {
 		t.Fatal(err)
 	}
 	poll.Host = "ps.example"
-	if _, err := VerifyRequest(poll, nil, VerifyOptions{
+	if _, err := aauth.VerifyRequest(poll, nil, aauth.VerifyOptions{
 		Now: now, Authority: "ps.example", Schemes: []string{"jwks_uri"},
-		ResolveKey: func(string, map[string]any) (JWK, error) { return jwk, nil },
+		ResolveKey: func(string, map[string]any) (aauth.JWK, error) { return jwk, nil },
 	}); err != nil {
 		t.Fatalf("verify poll: %v", err)
 	}
@@ -83,7 +85,7 @@ func TestJWKStrictBase64(t *testing.T) {
 	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 	i := strings.IndexByte(alphabet, last)
 	x = x[:len(x)-1] + string(alphabet[i^1]) // flip a spare bit
-	var k JWK
+	var k aauth.JWK
 	if err := json.Unmarshal([]byte(`{"kty":"OKP","crv":"Ed25519","alg":"Ed25519","x":"`+x+`"}`), &k); err != nil {
 		t.Fatal(err)
 	}

@@ -1,4 +1,4 @@
-package aauth
+package agentprovider
 
 import (
 	"crypto/ed25519"
@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/dunglas/httpsfv"
+
+	"github.com/highflame-ai/zeroid/internal/aauth"
 )
 
 // signAsServer signs an outbound request the Agent Provider makes in its own
@@ -24,14 +26,14 @@ func (k *signingKey) signAsServer(req *http.Request, body []byte, issuer string,
 	params.Add("id", issuer)
 	params.Add("dwk", AgentProviderMetadataDWK)
 	params.Add("kid", k.jwk.Kid())
-	sk.Add(signatureLabel, httpsfv.Item{Value: httpsfv.Token("jwks_uri"), Params: params})
+	sk.Add(aauth.SignatureLabel, httpsfv.Item{Value: httpsfv.Token("jwks_uri"), Params: params})
 	skv, err := httpsfv.Marshal(sk)
 	if err != nil {
 		return fmt.Errorf("serializing Signature-Key: %w", err)
 	}
-	req.Header.Set(HeaderSignatureKey, skv)
+	req.Header.Set(aauth.HeaderSignatureKey, skv)
 
-	covered := append([]string(nil), baseComponents...)
+	covered := aauth.BaseComponents()
 	if len(body) > 0 {
 		if req.Header.Get("Content-Type") == "" {
 			return fmt.Errorf("a signed request with a body needs a Content-Type")
@@ -47,9 +49,9 @@ func (k *signingKey) signAsServer(req *http.Request, body []byte, issuer string,
 	sigParams := httpsfv.NewParams()
 	sigParams.Add("created", now.Unix())
 	inputs := httpsfv.NewDictionary()
-	inputs.Add(signatureLabel, httpsfv.InnerList{Items: items, Params: sigParams})
+	inputs.Add(aauth.SignatureLabel, httpsfv.InnerList{Items: items, Params: sigParams})
 
-	base, err := signatureBase(req, covered, signatureLabel, inputs, outboundAuthority(req))
+	base, err := aauth.SignatureBase(req, covered, aauth.SignatureLabel, inputs, outboundAuthority(req))
 	if err != nil {
 		return err
 	}
@@ -58,13 +60,13 @@ func (k *signingKey) signAsServer(req *http.Request, body []byte, issuer string,
 		return fmt.Errorf("serializing Signature-Input: %w", err)
 	}
 	sigs := httpsfv.NewDictionary()
-	sigs.Add(signatureLabel, httpsfv.NewItem(ed25519.Sign(k.priv, base)))
+	sigs.Add(aauth.SignatureLabel, httpsfv.NewItem(ed25519.Sign(k.priv, base)))
 	sv, err := httpsfv.Marshal(sigs)
 	if err != nil {
 		return fmt.Errorf("serializing Signature: %w", err)
 	}
-	req.Header.Set(HeaderSignatureInput, iv)
-	req.Header.Set(HeaderSignature, sv)
+	req.Header.Set(aauth.HeaderSignatureInput, iv)
+	req.Header.Set(aauth.HeaderSignature, sv)
 	return nil
 }
 

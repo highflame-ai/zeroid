@@ -1,4 +1,4 @@
-package aauth
+package agentprovider
 
 import (
 	"crypto/ed25519"
@@ -14,6 +14,8 @@ import (
 	"github.com/lestrrat-go/jwx/v4/jwa"
 	"github.com/lestrrat-go/jwx/v4/jws"
 	"github.com/lestrrat-go/jwx/v4/jwt"
+
+	"github.com/highflame-ai/zeroid/internal/aauth"
 )
 
 // AgentTokenType is the agent token's JWT typ (protocol draft, "Agent Token").
@@ -32,8 +34,8 @@ const AgentProviderMetadataDWK = "aauth-agent.json"
 // outstanding agent token at once.
 type signingKey struct {
 	priv    ed25519.PrivateKey
-	jwk     JWK   // public, with kid, use and alg
-	retired []JWK // public, with kid, use and alg
+	jwk     aauth.JWK   // public, with kid, use and alg
+	retired []aauth.JWK // public, with kid, use and alg
 }
 
 // loadSigningKey reads a PKCS#8 PEM Ed25519 private key. kid defaults to the
@@ -106,15 +108,15 @@ func readEd25519PEM(path, what string, allowPublic bool) (ed25519.PrivateKey, ed
 	return nil, nil, fmt.Errorf("%s is %T, not Ed25519", what, parsed)
 }
 
-func publishedJWK(pub ed25519.PublicKey, kid string) (JWK, error) {
-	jwk := Ed25519JWK(pub)
+func publishedJWK(pub ed25519.PublicKey, kid string) (aauth.JWK, error) {
+	jwk := aauth.Ed25519JWK(pub)
 	if kid == "" {
 		var err error
 		if kid, err = jwk.Thumbprint(); err != nil {
-			return JWK{}, err
+			return aauth.JWK{}, err
 		}
 	}
-	return jwk.withID(kid, "sig"), nil
+	return jwk.WithID(kid, "sig"), nil
 }
 
 // jwks is the document served at /ap/jwks.json: the current key, then the
@@ -125,7 +127,7 @@ func (k *signingKey) jwks() map[string]any {
 }
 
 // published is the current key, then the retired ones.
-func (k *signingKey) published() []JWK { return append([]JWK{k.jwk}, k.retired...) }
+func (k *signingKey) published() []aauth.JWK { return append([]aauth.JWK{k.jwk}, k.retired...) }
 
 // publicKeyFor returns the published key a token's kid names.
 func (k *signingKey) publicKeyFor(kid string) (ed25519.PublicKey, bool) {
@@ -149,7 +151,7 @@ type agentClaims struct {
 	Subject   string
 	JTI       string
 	ExpiresAt time.Time
-	Cnf       JWK
+	Cnf       aauth.JWK
 	// PS is the agent's person server (the ps claim), if it has one.
 	PS string
 	// ParentAgent, set only on a sub-agent token, is its parent's agent
@@ -166,7 +168,7 @@ type tokenExtras struct {
 // sign returns the signed agent token: typ aa-agent+jwt, alg Ed25519, the
 // common claims (iss, dwk, jti, iat, exp, cnf), sub, the agent identifier,
 // and the optional ps and parent_agent.
-func (k *signingKey) sign(issuer, sub string, cnf JWK, jti string, iat, exp time.Time, extra tokenExtras) (string, error) {
+func (k *signingKey) sign(issuer, sub string, cnf aauth.JWK, jti string, iat, exp time.Time, extra tokenExtras) (string, error) {
 	tok := jwt.New()
 	claims := map[string]any{
 		jwt.IssuerKey:     issuer,
@@ -246,8 +248,8 @@ func (k *signingKey) verify(raw, issuer string, now time.Time) (*agentClaims, er
 	if err != nil {
 		return nil, errors.New("cnf.jwk unreadable")
 	}
-	var key JWK
-	if err := json.Unmarshal(b, &key); err != nil || key.absent() {
+	var key aauth.JWK
+	if err := json.Unmarshal(b, &key); err != nil || key.Absent() {
 		return nil, errors.New("no cnf.jwk")
 	}
 	out := &agentClaims{Subject: sub, JTI: jti, ExpiresAt: exp, Cnf: key}

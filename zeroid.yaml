@@ -365,8 +365,8 @@ cimd:
 #     rate_per_minute: 10           # Env: ZEROID_FEDERATION_FIRST_CONTACT_RATE_PER_MINUTE — per issuer row, registrations and standing adoptions
 #     max_discovered_per_account: 500  # Env: ZEROID_FEDERATION_FIRST_CONTACT_MAX_DISCOVERED_PER_ACCOUNT — unadopted ones
 
-# AAuth roles. aauth.agent_provider is the Agent Provider (internal/aauth;
-# examples/aauth). Off by default. On,
+# AAuth roles. aauth.agent_provider is the Agent Provider
+# (internal/aauth/agentprovider; examples/aauth). Off by default. On,
 # it issues nothing until a credential policy lists aauth_agent (and, for
 # their features, aauth_subagent, aauth_refresh, aauth_bridge). Needs an
 # AAuth server identifier as its issuer, an Ed25519 key and

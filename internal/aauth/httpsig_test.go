@@ -148,7 +148,7 @@ func signHWK(t *testing.T, req *http.Request, body []byte, priv ed25519.PrivateK
 	if err != nil {
 		t.Fatal(err)
 	}
-	base, err := signatureBase(req, []string{"@method", "@authority", "@path", "signature-key", "content-digest", "content-type"}, "sig", inputs, "")
+	base, err := SignatureBase(req, []string{"@method", "@authority", "@path", "signature-key", "content-digest", "content-type"}, "sig", inputs, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -274,7 +274,7 @@ func TestThumbprintIgnoresAlgAndKid(t *testing.T) {
 	_, priv, _ := ed25519.GenerateKey(rand.Reader)
 	k := Ed25519JWK(priv.Public().(ed25519.PublicKey))
 	a, _ := k.Thumbprint()
-	k = k.withID("kid-1", "sig")
+	k = k.WithID("kid-1", "sig")
 	k.alg = ""
 	b, _ := k.Thumbprint()
 	if a != b || a == "" {

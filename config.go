@@ -92,9 +92,10 @@ type Config struct {
 	// fetched. See docs/external-issuers.md.
 	Federation FederationConfig `koanf:"federation"`
 
-	// AAuth turns on the AAuth Agent Provider (internal/aauth): POST
-	// /ap/token, /ap/subagent and /ap/refresh, /ap/jwks.json and
-	// /.well-known/aauth-agent.json. Off by default.
+	// AAuth turns on the AAuth Agent Provider
+	// (internal/aauth/agentprovider): POST /ap/token, /ap/subagent and
+	// /ap/refresh, /ap/jwks.json and /.well-known/aauth-agent.json. Off by
+	// default.
 	AAuth AAuthConfig `koanf:"aauth"`
 }
 
@@ -1644,7 +1645,7 @@ var envMapping = map[string]string{
 	// rows). The private-endpoint relaxation is for local development only.
 	"ZEROID_FEDERATION_ISSUER_STORE": "federation.issuer_store",
 
-	// AAuth Agent Provider (internal/aauth). Off by default.
+	// AAuth Agent Provider (internal/aauth/agentprovider). Off by default.
 	"ZEROID_AAUTH_AGENT_PROVIDER_ENABLED":                   "aauth.agent_provider.enabled",
 	"ZEROID_AAUTH_AGENT_PROVIDER_SIGNING_KEY_PATH":          "aauth.agent_provider.signing_key_path",
 	"ZEROID_AAUTH_AGENT_PROVIDER_SIGNING_KEY_ID":            "aauth.agent_provider.signing_key_id",

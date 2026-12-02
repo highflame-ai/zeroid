@@ -1,9 +1,9 @@
 package integration_test
 
-// AAuth Agent Provider (internal/aauth): a workload presents its platform
-// token (here a Kubernetes service account token from the mock IdP) in an
-// hwk-signed POST /ap/token and gets an AAuth agent token bound to its own
-// key, issued through IssueCredential like every other token.
+// AAuth Agent Provider (internal/aauth/agentprovider): a workload presents
+// its platform token (here a Kubernetes service account token from the mock
+// IdP) in an hwk-signed POST /ap/token and gets an AAuth agent token bound to
+// its own key, issued through IssueCredential like every other token.
 //
 // The request signer below is written independently of internal/aauth, from
 // RFC 9421 and the AAuth profile, so these tests check ZeroID against the

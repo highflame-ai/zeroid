@@ -1,4 +1,4 @@
-package aauth
+package agentprovider
 
 import (
 	"crypto/ed25519"
@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/highflame-ai/zeroid/internal/aauth"
 )
 
 func writeKey(t *testing.T, dir, name string, public bool) (string, ed25519.PrivateKey) {
@@ -49,7 +51,7 @@ func TestSigningKeyRotation(t *testing.T) {
 	strangerPath, _ := writeKey(t, dir, "stranger.pem", false)
 
 	_, agentPriv, _ := ed25519.GenerateKey(rand.Reader)
-	cnf := Ed25519JWK(agentPriv.Public().(ed25519.PublicKey))
+	cnf := aauth.Ed25519JWK(agentPriv.Public().(ed25519.PublicKey))
 	now := time.Now()
 	mint := func(k *signingKey) string {
 		t.Helper()
@@ -83,8 +85,8 @@ func TestSigningKeyRotation(t *testing.T) {
 	if _, err := before.verify(newToken, issuer, now); err == nil {
 		t.Fatal("the old key set accepted a token from a key it does not publish")
 	}
-	keys := after.jwks()["keys"].([]JWK)
-	if len(keys) != 2 || keys[0].Kid() != after.jwk.Kid() || keys[1].Kid() != before.jwk.Kid() || keys[1].Alg() != AlgEd25519 {
+	keys := after.jwks()["keys"].([]aauth.JWK)
+	if len(keys) != 2 || keys[0].Kid() != after.jwk.Kid() || keys[1].Kid() != before.jwk.Kid() || keys[1].Alg() != aauth.AlgEd25519 {
 		t.Fatalf("published keys: %+v", keys)
 	}
 

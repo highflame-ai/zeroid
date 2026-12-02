@@ -1,4 +1,4 @@
-package aauth
+package agentprovider
 
 import (
 	"context"
@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/highflame-ai/zeroid/domain"
+	"github.com/highflame-ai/zeroid/internal/aauth"
 	"github.com/highflame-ai/zeroid/internal/service"
 )
 
@@ -16,7 +17,7 @@ func TestParentDead(t *testing.T) {
 		dead bool
 	}{
 		"a refusal":              {&refusal{code: "denied"}, true},
-		"a signature error":      {sigErr(ErrCodeRevokedJWT, "revoked"), true},
+		"a signature error":      {aauth.SigErr(aauth.ErrCodeRevokedJWT, "revoked"), true},
 		"a 4xx OAuth error":      {service.NewOAuthError("invalid_grant", "revoked", http.StatusBadRequest), true},
 		"a 5xx OAuth error":      {service.NewOAuthError("server_error", "down", http.StatusInternalServerError), false},
 		"a plain read failure":   {errors.New("connection reset"), false},

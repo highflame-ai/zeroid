@@ -187,8 +187,9 @@ func (w *CleanupWorker) RunOnce(ctx context.Context) {
 		log.Info().Int64("count", n).Msg("Cleanup: deleted expired id_jag jti records")
 	}
 
-	// AAuth bootstrap redemptions (internal/aauth) bind a workload assertion to
-	// the agent key that redeemed it, only until the assertion expires.
+	// AAuth bootstrap redemptions (internal/aauth/agentprovider) bind a
+	// workload assertion to the agent key that redeemed it, only until the
+	// assertion expires.
 	aauthRes, err := w.db.NewDelete().
 		TableExpr("aauth_bootstrap_redemptions").
 		Where("expires_at < ?", now).

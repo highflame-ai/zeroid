@@ -1,4 +1,4 @@
-package aauth
+package agentprovider
 
 import (
 	"context"
@@ -9,6 +9,7 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/highflame-ai/zeroid/domain"
+	"github.com/highflame-ai/zeroid/internal/aauth"
 	"github.com/highflame-ai/zeroid/internal/service"
 )
 
@@ -47,7 +48,7 @@ func parentDead(err error) bool {
 	if errors.As(err, &oe) {
 		return oe.HTTPStatus < http.StatusInternalServerError
 	}
-	var se *SigError
+	var se *aauth.SigError
 	var ref *refusal
 	return errors.As(err, &se) || errors.As(err, &ref)
 }

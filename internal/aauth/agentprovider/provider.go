@@ -1,4 +1,13 @@
-package aauth
+// Package agentprovider is ZeroID's AAuth Agent Provider: it turns a workload's
+// platform identity token into an AAuth agent token (aa-agent+jwt) bound to
+// the agent's own key, and lets that agent token be exchanged for a
+// DPoP-bound OAuth access token at the token endpoint (bridge.go).
+//
+// It reuses ZeroID rather than running beside it: the workload checks are
+// the federated grant's (service.VerifyWorkloadAssertion), and agent tokens
+// are issued through IssueCredential, so they are ordinary issued_credentials
+// rows that policy, listing, revocation and audit already cover.
+package agentprovider
 
 import (
 	"context"
@@ -16,6 +25,7 @@ import (
 	"github.com/uptrace/bun"
 
 	"github.com/highflame-ai/zeroid/domain"
+	"github.com/highflame-ai/zeroid/internal/aauth"
 	"github.com/highflame-ai/zeroid/internal/middleware"
 	"github.com/highflame-ai/zeroid/internal/service"
 	"github.com/highflame-ai/zeroid/pkg/dpop"
@@ -241,7 +251,7 @@ func (p *Provider) handleMetadata(w http.ResponseWriter, _ *http.Request) {
 		JWKSURI string   `json:"jwks_uri"`
 		Algs    []string `json:"accept_signature_algs"`
 		DisplayMetadata
-	}{p.cfg.Issuer, p.cfg.Issuer + PathJWKS, SupportedAlgs, p.cfg.Display})
+	}{p.cfg.Issuer, p.cfg.Issuer + PathJWKS, aauth.SupportedAlgs, p.cfg.Display})
 }
 
 func (p *Provider) handleJWKS(w http.ResponseWriter, _ *http.Request) {
@@ -290,13 +300,13 @@ type bootstrapRequest struct {
 // handleToken is POST /ap/token: an hwk-signed request carrying a platform
 // token in "attestation" returns an agent token bound to the hwk key.
 func (p *Provider) handleToken(w http.ResponseWriter, r *http.Request) {
-	body, key, ok := p.verifySigned(w, r, maxBootstrapBody, "hwk", ResolveHWK)
+	body, key, ok := p.verifySigned(w, r, maxBootstrapBody, "hwk", aauth.ResolveHWK)
 	if !ok {
 		return
 	}
 	var req bootstrapRequest
 	if err := json.Unmarshal(body, &req); err != nil || req.Attestation == "" {
-		writeError(w, http.StatusBadRequest, "invalid_request", `the body must be {"attestation": "<platform token>"}`)
+		aauth.WriteError(w, http.StatusBadRequest, "invalid_request", `the body must be {"attestation": "<platform token>"}`)
 		return
 	}
 	token, ttl, err := p.bootstrap(r.Context(), req.Attestation, key)
@@ -326,7 +336,7 @@ func (e *refusal) write(w http.ResponseWriter) {
 	if e.retryAfter > 0 {
 		w.Header().Set("Retry-After", strconv.Itoa(e.retryAfter))
 	}
-	writeError(w, status, e.code, e.description)
+	aauth.WriteError(w, status, e.code, e.description)
 }
 func (e *refusal) Unwrap() error { return e.cause }
 
@@ -352,7 +362,7 @@ func refusalOrFailure(err error) error {
 // bootstrap verifies the attestation, binds it to key, and mints the agent
 // token through IssueCredential. It returns the token and its lifetime in
 // seconds.
-func (p *Provider) bootstrap(ctx context.Context, attestation string, key JWK) (string, int, error) {
+func (p *Provider) bootstrap(ctx context.Context, attestation string, key aauth.JWK) (string, int, error) {
 	jkt, err := key.Thumbprint()
 	if err != nil {
 		return "", 0, &refusal{code: "invalid_request", description: "the signing key has no thumbprint", cause: err}

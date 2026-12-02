@@ -1,4 +1,4 @@
-package aauth
+package agentprovider
 
 // The person server client: discovery of its revocation_endpoint, and the
 // signed revocation request (protocol draft, "Token Revocation").
