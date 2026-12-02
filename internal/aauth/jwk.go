@@ -1,13 +1,7 @@
-// Package aauth is ZeroID's AAuth Agent Provider: it turns a workload's
-// platform identity token into an AAuth agent token (aa-agent+jwt) bound to
-// the agent's own key, and lets that agent token be exchanged for a
-// DPoP-bound OAuth access token at the token endpoint (bridge.go).
-//
-// Everything AAuth lives here. It reuses ZeroID rather than running beside
-// it: the workload checks are the federated grant's (service.VerifyWorkload-
-// Assertion), and agent tokens are issued through IssueCredential, so they
-// are ordinary issued_credentials rows that policy, listing, revocation and
-// audit already cover.
+// Package aauth is the AAuth core shared by ZeroID's AAuth roles: HTTP
+// message signatures under the AAuth profile, JWKs and the algorithm table,
+// and the protocol's problem+json error responses. The roles live in
+// subpackages (agentprovider) and reach no further into each other than this.
 //
 // Spec baseline: the AAuth protocol and bootstrap editor's drafts linked from
 // aauth.dev, and draft-hardt-httpbis-signature-key-09.
@@ -70,8 +64,8 @@ type JWK struct {
 	alg, kid, use string
 }
 
-// absent reports a JWK with nothing in it (no cnf.jwk, for one).
-func (k JWK) absent() bool { return k.key == nil && k.err == nil }
+// Absent reports a JWK with nothing in it (no cnf.jwk, for one).
+func (k JWK) Absent() bool { return k.key == nil && k.err == nil }
 
 // Alg is the key's alg member.
 func (k JWK) Alg() string { return k.alg }
@@ -206,8 +200,8 @@ func (k JWK) Thumbprint() (string, error) {
 // cnf.jwk: the key and its alg.
 func (k JWK) PublicJWK() JWK { return JWK{key: k.key, err: k.err, alg: k.alg} }
 
-// withID is k published under kid for use.
-func (k JWK) withID(kid, use string) JWK { k.kid, k.use = kid, use; return k }
+// WithID is k published under kid for use.
+func (k JWK) WithID(kid, use string) JWK { k.kid, k.use = kid, use; return k }
 
 // Ed25519JWK returns the JWK of an Ed25519 public key.
 func Ed25519JWK(pub ed25519.PublicKey) JWK {

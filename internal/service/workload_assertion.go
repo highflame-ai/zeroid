@@ -22,9 +22,9 @@ import (
 // platform signs for it in place of a secret: an AWS STS web identity token,
 // a Kubernetes service account token, a SPIFFE JWT-SVID. These checks are
 // shared by the federated client_credentials grant and the AAuth agent
-// provider (internal/aauth), so a platform token means the same thing at both
-// endpoints and is spent in one replay namespace: it cannot be redeemed once
-// at each.
+// provider (internal/aauth/agentprovider), so a platform token means the same
+// thing at both endpoints and is spent in one replay namespace: it cannot be
+// redeemed once at each.
 
 // WorkloadAssertion is a workload assertion that has passed every check but
 // has not been spent.

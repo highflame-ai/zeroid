@@ -52,9 +52,9 @@ const (
 	GrantTypeAssertedTenant GrantType = "asserted_tenant"
 	// GrantTypeAAuthAgent is the stored form of an AAuth agent token
 	// (aa-agent+jwt) minted at the Agent Provider endpoint, POST /ap/token
-	// (internal/aauth). It is issued only there, never by an admin issue or a
-	// rotation. A tenant opts in by listing it in a credential policy's
-	// allowed_grant_types; the default policy does not.
+	// (internal/aauth/agentprovider). It is issued only there, never by an
+	// admin issue or a rotation. A tenant opts in by listing it in a
+	// credential policy's allowed_grant_types; the default policy does not.
 	GrantTypeAAuthAgent GrantType = "aauth_agent"
 	// GrantTypeAAuthBridge is the stored form of an OAuth access token
 	// exchanged for an AAuth agent token at the token endpoint

@@ -1,4 +1,4 @@
-package aauth
+package agentprovider
 
 import (
 	"bytes"
@@ -10,6 +10,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 
+	"github.com/highflame-ai/zeroid/internal/aauth"
 	"github.com/highflame-ai/zeroid/internal/telemetry"
 )
 
@@ -39,7 +40,7 @@ func classify(status int, header http.Header, body []byte) (outcome, code string
 		return "issued", ""
 	case http.StatusUnauthorized:
 		// Signature-Error: error=<code>[, ...]
-		v := header.Get(HeaderSignatureError)
+		v := header.Get(aauth.HeaderSignatureError)
 		if _, after, ok := strings.Cut(v, "error="); ok {
 			code, _, _ = strings.Cut(after, ",")
 		}

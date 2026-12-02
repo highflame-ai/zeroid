@@ -1,4 +1,5 @@
-// Interop and demo for ZeroID's AAuth Agent Provider (internal/aauth).
+// Interop and demo for ZeroID's AAuth Agent Provider
+// (internal/aauth/agentprovider).
 //
 // A separate module on purpose: it depends on aauth-go, the reference
 // implementation, which ZeroID's own module never imports. Run it with

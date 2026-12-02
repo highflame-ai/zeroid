@@ -320,12 +320,13 @@ type IssueRequest struct {
 	// FederatedClientAuth marks a token whose client authenticated with a
 	// federated client assertion; see ClientAuthClaim.
 	FederatedClientAuth bool
-	// AgentTokenSigner, set only by the AAuth Agent Provider (internal/aauth),
-	// signs the issued token instead of the OAuth access token below: an
-	// aa-agent+jwt carrying jti, iat and exp as issued here. Everything else
-	// is the same as for any grant: identity checks, policy enforcement, the
-	// issued_credentials row and revocation. Required with, and only with,
-	// GrantTypeAAuthAgent and GrantTypeAAuthSubagent.
+	// AgentTokenSigner, set only by the AAuth Agent Provider
+	// (internal/aauth/agentprovider), signs the issued token instead of the
+	// OAuth access token below: an aa-agent+jwt carrying jti, iat and exp
+	// as issued here. Everything else is the same as for any grant:
+	// identity checks, policy enforcement, the issued_credentials row and
+	// revocation. Required with, and only with, GrantTypeAAuthAgent and
+	// GrantTypeAAuthSubagent.
 	AgentTokenSigner func(jti string, issuedAt, expiresAt time.Time) (string, error)
 	// CustomClaims allows callers to add arbitrary key-value pairs to the JWT.
 	// This is the extensibility hook for deployment-specific claims.
