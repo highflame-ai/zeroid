@@ -1,6 +1,7 @@
 package personserver
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/highflame-ai/zeroid/domain"
 	"github.com/highflame-ai/zeroid/internal/aauth"
 )
 
@@ -69,6 +71,12 @@ func (f fakeAP) VerifyAgentToken(raw string, now time.Time) (*aauth.AgentClaims,
 }
 
 func (f fakeAP) PublishedKeys() []aauth.JWK { return f.keys }
+
+// LiveAgent is never reached: these tests cover the refusals made before
+// storage is read.
+func (f fakeAP) LiveAgent(context.Context, string) (*domain.IssuedCredential, *domain.Identity, error) {
+	return nil, nil, errors.New("not in unit tests")
+}
 
 // signed builds a request to path signed with priv under sigKey for
 // authority, created at created (RFC 9421, the AAuth profile), written

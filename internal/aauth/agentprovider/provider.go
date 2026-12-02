@@ -11,6 +11,7 @@ package agentprovider
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -237,6 +238,43 @@ func (p *Provider) Mount(r chi.Router) {
 // the co-hosted Person Server.
 func (p *Provider) VerifyAgentToken(raw string, now time.Time) (*aauth.AgentClaims, error) {
 	return p.key.verify(raw, p.cfg.Issuer, now)
+}
+
+// agentRow returns an agent token's credential row: the row, not only the
+// signature, so a revoked or unknown token is refused (revoked_jwt), and a
+// row of another kind of token is not an agent token (invalid_jwt). A
+// storage failure is returned as is: fail closed.
+func (p *Provider) agentRow(ctx context.Context, jti string) (*domain.IssuedCredential, error) {
+	row, err := p.creds.CredentialByJTI(ctx, jti)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return nil, aauth.SigErr(aauth.ErrCodeRevokedJWT, "the agent token is revoked or unknown")
+	case err != nil:
+		return nil, fmt.Errorf("reading the agent token: %w", err)
+	case row.IsRevoked:
+		return nil, aauth.SigErr(aauth.ErrCodeRevokedJWT, "the agent token is revoked")
+	case row.GrantType != domain.GrantTypeAAuthAgent || row.IdentityID == nil:
+		return nil, aauth.SigErr(aauth.ErrCodeInvalidJWT, "not an agent token")
+	}
+	return row, nil
+}
+
+// LiveAgent returns a verified agent token's credential row and identity,
+// for the co-hosted Person Server: refused as agentRow refuses, and with
+// revoked_jwt when the identity is gone or not active.
+func (p *Provider) LiveAgent(ctx context.Context, jti string) (*domain.IssuedCredential, *domain.Identity, error) {
+	row, err := p.agentRow(ctx, jti)
+	if err != nil {
+		return nil, nil, err
+	}
+	identity, err := p.identities.GetIdentity(ctx, *row.IdentityID, row.AccountID, row.ProjectID)
+	switch {
+	case errors.Is(err, sql.ErrNoRows) || err == nil && identity.Status != domain.IdentityStatusActive:
+		return nil, nil, aauth.SigErr(aauth.ErrCodeRevokedJWT, "the agent is no longer active")
+	case err != nil:
+		return nil, nil, fmt.Errorf("reading the agent's identity: %w", err)
+	}
+	return row, identity, nil
 }
 
 // PublishedKeys are the Agent Provider's signing keys, current then retired.

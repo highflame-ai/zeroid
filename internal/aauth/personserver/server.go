@@ -10,7 +10,6 @@ package personserver
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"net/http"
@@ -84,6 +83,11 @@ type AgentProvider interface {
 	VerifyAgentToken(raw string, now time.Time) (*aauth.AgentClaims, error)
 	// PublishedKeys are its signing keys, current and retired.
 	PublishedKeys() []aauth.JWK
+	// LiveAgent returns a verified agent token's credential row and its
+	// identity: a *aauth.SigError when the token is revoked, unknown or not
+	// an agent token, or its agent no longer active; any other error is a
+	// storage failure.
+	LiveAgent(ctx context.Context, jti string) (*domain.IssuedCredential, *domain.Identity, error)
 }
 
 // Prompt is what the consent notifier is told when a request waits on a
@@ -279,7 +283,7 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (*agent, [
 	// Not only the signature: a revoked or unknown agent token, or one whose
 	// agent is no longer active, is refused, failing closed on a storage
 	// error.
-	a, err := s.loadAgent(r.Context(), claims)
+	row, identity, err := s.ap.LiveAgent(r.Context(), claims.JTI)
 	if err != nil {
 		var se *aauth.SigError
 		if errors.As(err, &se) {
@@ -289,28 +293,7 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (*agent, [
 		}
 		return nil, nil, false
 	}
-	return a, body, true
-}
-
-func (s *Server) loadAgent(ctx context.Context, claims *aauth.AgentClaims) (*agent, error) {
-	row, err := s.creds.CredentialByJTI(ctx, claims.JTI)
-	if errors.Is(err, sql.ErrNoRows) || err == nil && (row.IsRevoked || row.IdentityID == nil) {
-		return nil, aauth.SigErr(aauth.ErrCodeRevokedJWT, "the agent token is revoked or unknown")
-	}
-	if err != nil {
-		return nil, err
-	}
-	if row.GrantType != domain.GrantTypeAAuthAgent {
-		return nil, aauth.SigErr(aauth.ErrCodeInvalidJWT, "not an agent token")
-	}
-	identity, err := s.ids.GetIdentity(ctx, *row.IdentityID, row.AccountID, row.ProjectID)
-	if errors.Is(err, sql.ErrNoRows) || err == nil && identity.Status != domain.IdentityStatusActive {
-		return nil, aauth.SigErr(aauth.ErrCodeRevokedJWT, "the agent is no longer active")
-	}
-	if err != nil {
-		return nil, err
-	}
-	return &agent{claims: claims, row: row, identity: identity}, nil
+	return &agent{claims: claims, row: row, identity: identity}, body, true
 }
 
 // serverError answers a server-side failure with 500, logging its cause.

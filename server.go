@@ -779,6 +779,7 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 			return nil, err
 		}
 		ps.Mount(r)
+		apiHandler.SetPersonServer(ps)
 		personSrv = ps
 		log.Info().Str("issuer", cfg.AAuthPersonServerIssuer()).Msg("AAuth Person Server enabled")
 	}
@@ -835,9 +836,6 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 		// the public OAuth paths from the served spec).
 		humaAdmin := handler.NewHumaAPIAdmin(r)
 		apiHandler.RegisterAdmin(humaAdmin, r)
-		if personSrv != nil {
-			personSrv.RegisterAdmin(humaAdmin)
-		}
 
 		// Agent-auth sub-group for proof generation (requires agent JWT). Reuses
 		// the agentAuthCfg defined above for the public self-service group.

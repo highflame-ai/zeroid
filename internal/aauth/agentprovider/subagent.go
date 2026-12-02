@@ -94,16 +94,9 @@ func (p *Provider) subagent(ctx context.Context, parent *aauth.AgentClaims, body
 	}
 	// The row, not only the signature: a revoked or unknown parent is
 	// refused, fail closed on a storage error.
-	row, err := p.creds.CredentialByJTI(ctx, parent.JTI)
-	switch {
-	case errors.Is(err, sql.ErrNoRows):
-		return "", 0, aauth.SigErr(aauth.ErrCodeRevokedJWT, "the parent's agent token is revoked or unknown")
-	case err != nil:
-		return "", 0, fmt.Errorf("reading the parent's agent token: %w", err)
-	case row.IsRevoked:
-		return "", 0, aauth.SigErr(aauth.ErrCodeRevokedJWT, "the parent's agent token is revoked")
-	case row.GrantType != domain.GrantTypeAAuthAgent || row.IdentityID == nil:
-		return "", 0, aauth.SigErr(aauth.ErrCodeInvalidJWT, "the parent's token is not an agent token")
+	row, err := p.agentRow(ctx, parent.JTI)
+	if err != nil {
+		return "", 0, err
 	}
 
 	var req subagentRequest

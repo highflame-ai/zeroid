@@ -12,8 +12,9 @@ import (
 	"github.com/highflame-ai/zeroid/internal/aauth"
 )
 
-// pending is a request waiting on a person, as stored.
-type pending struct {
+// Pending is a request waiting on a person, as stored. Justification is
+// the agent's own words, unverified.
+type Pending struct {
 	ID            string    `bun:"id" json:"id"`
 	AccountID     string    `bun:"account_id" json:"-"`
 	ProjectID     string    `bun:"project_id" json:"-"`
@@ -39,8 +40,8 @@ const (
 
 // ownPending loads pending request id, only for the agent that made it:
 // ownership is the agent, not its token, so a refreshed token still polls.
-func (s *Server) ownPending(ctx context.Context, w http.ResponseWriter, r *http.Request, a *agent) (*pending, bool) {
-	var p pending
+func (s *Server) ownPending(ctx context.Context, w http.ResponseWriter, r *http.Request, a *agent) (*Pending, bool) {
+	var p Pending
 	err := s.db.NewSelect().Table("aauth_ps_pending").Column("*").
 		Where("id = ? AND identity_id = ?", chi.URLParam(r, "id"), a.identity.ID).Scan(ctx, &p)
 	switch {

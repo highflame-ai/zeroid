@@ -16,16 +16,21 @@ import (
 	gojson "github.com/goccy/go-json"
 	"github.com/uptrace/bun"
 
+	"sync/atomic"
+
 	"github.com/highflame-ai/zeroid/domain"
+	"github.com/highflame-ai/zeroid/internal/aauth/personserver"
 	"github.com/highflame-ai/zeroid/internal/attestation"
 	"github.com/highflame-ai/zeroid/internal/service"
 	"github.com/highflame-ai/zeroid/internal/signing"
 	"github.com/highflame-ai/zeroid/pkg/dpop"
-	"sync/atomic"
 )
 
 // API holds all service dependencies and exposes Huma-compatible handler methods.
 type API struct {
+	// personServer backs the AAuth Person Server's decision API when it is
+	// on. Set with SetPersonServer.
+	personServer         *personserver.Server
 	identitySvc          *service.IdentityService
 	credSvc              *service.CredentialService
 	credentialPolicySvc  *service.CredentialPolicyService
@@ -478,6 +483,9 @@ func (a *API) RegisterAdmin(api huma.API, router chi.Router) {
 	a.registerObservedResourceRoutes(api)
 	if a.externalIssuerSvc != nil {
 		a.registerExternalIssuerRoutes(api)
+	}
+	if a.personServer != nil {
+		a.registerAAuthPersonServerRoutes(api)
 	}
 }
 
