@@ -231,6 +231,24 @@ func (s *OAuthService) ResolveWorkloadAgent(ctx context.Context, wa *WorkloadAss
 	return s.bindFederatedAgent(ctx, row, wa.Subject, nil, grant, firstContact)
 }
 
+// AAuthAgentGrant labels the AAuth Person Server's resolution of a remote
+// agent in first-contact records and the unmatched-agent metrics.
+const AAuthAgentGrant = "aauth_agent"
+
+// ResolveAAuthAgent returns the active identity an enabled binding maps a
+// remote AAuth agent to, under its trusted Agent Provider's issuer row: the
+// subject key is the verified agent token's agent identifier (sub). An
+// unbound agent is handled as the row's first_contact says, as a workload
+// is; under adopt with no owner its identity is registered ownerless, and
+// the first person who approves it at the Person Server becomes its owner.
+func (s *OAuthService) ResolveAAuthAgent(ctx context.Context, row *domain.ExternalIssuer, agentID string) (*domain.Identity, error) {
+	if row == nil || row.Kind != domain.IssuerKindAAuthAgentProvider {
+		return nil, oauthServerError("not an AAuth Agent Provider row", nil)
+	}
+	firstContact := s.firstContactFor(row, agentID, AAuthAgentGrant, map[string]any{"sub": agentID}, nil)
+	return s.bindFederatedAgent(ctx, row, agentID, nil, AAuthAgentGrant, firstContact)
+}
+
 // WorkloadGrant is what a workload's identity may be issued on its own
 // authority: its governing policy, the requested scopes narrowed to its
 // ceilings, and the lifetime.

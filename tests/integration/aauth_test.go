@@ -131,12 +131,7 @@ var aauthDialOverrides sync.Map
 func newAAuthServer(t *testing.T, mutate func(*zeroid.Config)) (*zeroid.Server, *httptest.Server) {
 	t.Helper()
 	require.NoError(t, initFederationKeyMaterial())
-	_, apKey, err := ed25519.GenerateKey(rand.Reader)
-	require.NoError(t, err)
-	der, err := x509.MarshalPKCS8PrivateKey(apKey)
-	require.NoError(t, err)
-	keyPath := filepath.Join(t.TempDir(), "aauth.pem")
-	require.NoError(t, os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600))
+	keyPath, _ := writeAAuthKey(t)
 
 	cfg := zeroid.Config{
 		Server:   zeroid.ServerConfig{Port: "0", Env: "test", ShutdownTimeoutSeconds: 5},
@@ -183,6 +178,18 @@ func newAAuthServer(t *testing.T, mutate func(*zeroid.Config)) (*zeroid.Server, 
 	t.Cleanup(httpSrv.Close)
 	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
 	return srv, httpSrv
+}
+
+// writeAAuthKey writes a fresh PKCS#8 PEM Ed25519 key.
+func writeAAuthKey(t *testing.T) (string, ed25519.PrivateKey) {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	der, err := x509.MarshalPKCS8PrivateKey(priv)
+	require.NoError(t, err)
+	path := filepath.Join(t.TempDir(), "aauth.pem")
+	require.NoError(t, os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600))
+	return path, priv
 }
 
 // agentKey is an agent's Ed25519 signing key and its public JWK.

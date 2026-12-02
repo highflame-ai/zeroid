@@ -2,9 +2,11 @@
 // platform token, keeps one Ed25519 key for its pod, enrolls at ZeroID's
 // AAuth Agent Provider with aauth-go's client, then calls two resources with
 // one HTTP client that does not know which protocol each speaks: an AAuth
-// resource accepts the signed agent token, and an OAuth-only MCP resource
+// resource accepts the signed agent token, an OAuth-only MCP resource
 // answers with a challenge the client meets by bridging at ZeroID (see
-// demo.AutoTransport). It narrates each step.
+// demo.AutoTransport), and an API that needs the agent's person gets a person
+// token from ZeroID's Person Server once the person approves. It narrates
+// each step; a stand-in for your product does the approving.
 //
 // PLATFORM chooses where the platform token comes from: mockidp (local, the
 // default), k8s (a projected token file) or aws (STS web identity token). Only
@@ -12,6 +14,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -71,9 +74,25 @@ func main() {
 	fmt.Printf("    agent %v\n    iss   %v\n    cnf   bound to this pod's key\n    exp   in %ds\n",
 		ac["sub"], ac["iss"], int64(ac["exp"].(float64))-time.Now().Unix())
 
-	// One client for every resource: it tries AAuth, and bridges to OAuth
+	// One client for every resource: it tries AAuth, asks ZeroID's Person
+	// Server when a resource needs the agent's person, and bridges to OAuth
 	// when a resource's challenge asks for it.
-	signer := aauth.NewTransport(agent, nil)
+	ps := &aauth.PSClient{BaseURL: issuer, HTTPClient: client, Agent: agent, OnRequirement: func(r aauth.Requirement) {
+		if r.Requirement != aauth.RequirementInteraction {
+			return
+		}
+		fmt.Printf("    202: ZeroID's Person Server asks the agent's person\n      open %s and enter %s\n", r.URL, r.Code)
+		go func() {
+			// Your product: it signs the person in and posts their decision.
+			if err := approveAsProduct(r.Code); err != nil {
+				log.Print(err)
+			}
+		}()
+	}}
+	_, err = ps.Discover(ctx)
+	must(err)
+	signer := aauth.NewTransport(agent, ps)
+	signer.Capabilities = []string{aauth.CapabilityInteraction}
 	signer.Base = client.Transport
 	auto := &demo.AutoTransport{AAuth: signer, Base: client.Transport, Issuer: issuer, Key: key, AgentToken: agent.MintToken,
 		OnBridge: func(resource, access string) {
@@ -102,7 +121,58 @@ func main() {
 	if resp.StatusCode != 200 {
 		log.Fatalf("MCP call: status %d", resp.StatusCode)
 	}
-	fmt.Println("\nDone: no secret was stored, shipped or exchanged.")
+
+	step(6, "Call an API that needs the agent's person (the same client)")
+	resp, err = hc.Get(resource + "/me")
+	must(err)
+	var person map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&person)
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 {
+		log.Fatalf("person call: status %d %v", resp.StatusCode, person)
+	}
+	fmt.Printf("    %d via AAuth with a person token from %v\n      person %v (this resource's own identifier for alice)\n",
+		resp.StatusCode, person["person_server"], person["person"])
+	fmt.Println("\nDone: no secret was stored, shipped or exchanged, and alice approved what the agent did for her.")
+}
+
+// approveAsProduct stands in for your product's consent page: alice brings
+// the code, signs in (here: she is alice), and approves. The product finds
+// the request by its code and posts her decision to ZeroID's admin API.
+func approveAsProduct(code string) error {
+	admin := demo.Env("ZEROID_ADMIN_URL", "http://zeroid:8899")
+	headers := map[string]string{"X-Account-ID": demo.Env("ACCOUNT_ID", "acme"), "X-Project-ID": demo.Env("PROJECT_ID", "prod")}
+	pending, err := adminPost(admin+"/aauth/person-server/pending/lookup", headers, map[string]any{"code": code})
+	if err != nil {
+		return err
+	}
+	fmt.Println("    alice signs in to the product, sees the agent and the resource, and approves")
+	_, err = adminPost(admin+"/aauth/person-server/pending/"+fmt.Sprint(pending["id"])+"/decision", headers,
+		map[string]any{"user_id": "alice", "approve": true})
+	return err
+}
+
+func adminPost(url string, headers map[string]string, body any) (map[string]any, error) {
+	b, _ := json.Marshal(body)
+	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(b))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	out := map[string]any{}
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	if resp.StatusCode != http.StatusOK {
+		return out, fmt.Errorf("%s: status %d %v", url, resp.StatusCode, out)
+	}
+	return out, nil
 }
 
 func step(n int, title string) { fmt.Printf("\n[%d] %s\n", n, title) }

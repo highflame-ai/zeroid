@@ -55,24 +55,26 @@ func TestSigningKeyRotation(t *testing.T) {
 	now := time.Now()
 	mint := func(k *signingKey) string {
 		t.Helper()
-		tok, err := k.sign(issuer, "aauth:a@ap.example", cnf, "jti-"+k.jwk.Kid(), now, now.Add(10*time.Minute), tokenExtras{})
+		tok, err := k.sign(issuer, "aauth:a@ap.example", cnf, "jti-"+k.JWK.Kid(), now, now.Add(10*time.Minute), tokenExtras{})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return tok
 	}
 
-	before, err := loadSigningKey(oldPath, "")
-	if err != nil {
-		t.Fatal(err)
+	load := func(path string) *signingKey {
+		t.Helper()
+		k, err := aauth.LoadSigningKey(path, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &signingKey{k}
 	}
+	before := load(oldPath)
 	oldToken := mint(before)
 
-	after, err := loadSigningKey(newPath, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := after.addRetired(oldPath, ""); err != nil {
+	after := load(newPath)
+	if err := after.AddRetired(oldPath, ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := after.verify(oldToken, issuer, now); err != nil {
@@ -85,28 +87,24 @@ func TestSigningKeyRotation(t *testing.T) {
 	if _, err := before.verify(newToken, issuer, now); err == nil {
 		t.Fatal("the old key set accepted a token from a key it does not publish")
 	}
-	keys := after.jwks()["keys"].([]aauth.JWK)
-	if len(keys) != 2 || keys[0].Kid() != after.jwk.Kid() || keys[1].Kid() != before.jwk.Kid() || keys[1].Alg() != aauth.AlgEd25519 {
+	keys := after.JWKS()["keys"].([]aauth.JWK)
+	if len(keys) != 2 || keys[0].Kid() != after.JWK.Kid() || keys[1].Kid() != before.JWK.Kid() || keys[1].Alg() != aauth.AlgEd25519 {
 		t.Fatalf("published keys: %+v", keys)
 	}
 
-	stranger, err := loadSigningKey(strangerPath, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := after.verify(mint(stranger), issuer, now); err == nil {
+	if _, err := after.verify(mint(load(strangerPath)), issuer, now); err == nil {
 		t.Fatal("a token from an unpublished key verified")
 	}
 
 	// A retired key may be given as its public half, under the kid it signed with.
 	pubPath, _ := writeKey(t, dir, "retired-public.pem", true)
-	if err := after.addRetired(pubPath, "key-2025"); err != nil {
+	if err := after.AddRetired(pubPath, "key-2025"); err != nil {
 		t.Fatalf("PKIX public key: %v", err)
 	}
-	if err := after.addRetired(oldPath, ""); err == nil {
+	if err := after.AddRetired(oldPath, ""); err == nil {
 		t.Fatal("the same retired key was published twice")
 	}
-	if err := after.addRetired(newPath, "other-kid"); err == nil {
+	if err := after.AddRetired(newPath, "other-kid"); err == nil {
 		t.Fatal("the current key was published again as retired")
 	}
 }

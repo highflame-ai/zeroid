@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"sync"
@@ -10,6 +11,8 @@ import (
 	"github.com/highflame-ai/zeroid/domain"
 	"github.com/highflame-ai/zeroid/internal/attestation"
 	"github.com/highflame-ai/zeroid/pkg/jwks"
+	"github.com/lestrrat-go/jwx/v4/jwa"
+	"github.com/lestrrat-go/jwx/v4/jwk"
 )
 
 // ExternalIssuerEntry pairs a trusted external IdP with its live JWKS client.
@@ -52,12 +55,13 @@ type ExternalIssuerRegistry struct {
 // errors: ErrUnknownExternalIssuer keeps each path's code, the rest are
 // invalid_grant.
 var (
-	errIssuerNotPerson    = errors.New("issuer is not trusted for person grants")
-	errIssuerNotWorkload  = errors.New("issuer is not trusted for workload client assertions")
-	errIssuerDisabled     = errors.New("issuer is disabled")
-	errIssuerConstraints  = errors.New("token does not satisfy the issuer's claim constraints")
-	errIssuerAmbiguous    = errors.New("token matches more than one trusted issuer row")
-	errIssuerLookupFailed = errors.New("issuer lookup failed")
+	errIssuerNotPerson        = errors.New("issuer is not trusted for person grants")
+	errIssuerNotWorkload      = errors.New("issuer is not trusted for workload client assertions")
+	errIssuerNotAgentProvider = errors.New("issuer is not trusted as an AAuth Agent Provider")
+	errIssuerDisabled         = errors.New("issuer is disabled")
+	errIssuerConstraints      = errors.New("token does not satisfy the issuer's claim constraints")
+	errIssuerAmbiguous        = errors.New("token matches more than one trusted issuer row")
+	errIssuerLookupFailed     = errors.New("issuer lookup failed")
 )
 
 // NewExternalIssuerRegistry builds a static registry from validated config.
@@ -152,6 +156,32 @@ func (r *ExternalIssuerRegistry) ResolveWorkload(ctx context.Context, iss string
 		return nil, fmt.Errorf("%w: %s", ErrUnknownExternalIssuer, iss)
 	}
 	return r.resolveKind(ctx, iss, claims, domain.IssuerKindWorkload, errIssuerNotWorkload)
+}
+
+// ResolveAgentProvider returns the enabled AAuth Agent Provider row for
+// iss, the unverified iss of an agent token: decided before any key is
+// fetched, so an untrusted issuer costs no outbound request. Database mode
+// only.
+func (r *ExternalIssuerRegistry) ResolveAgentProvider(ctx context.Context, iss string) (*ExternalIssuerEntry, error) {
+	if r == nil || r.rows == nil {
+		return nil, fmt.Errorf("%w: %s", ErrUnknownExternalIssuer, iss)
+	}
+	return r.resolveKind(ctx, iss, nil, domain.IssuerKindAAuthAgentProvider, errIssuerNotAgentProvider)
+}
+
+// Ed25519Key returns the entry's published Ed25519 key with kid, fetching
+// the key set once more when kid is unknown (rate-limited by the client).
+func (e *ExternalIssuerEntry) Ed25519Key(ctx context.Context, kid string) (ed25519.PublicKey, bool) {
+	if kid == "" || e.JWKS.EnsureLoaded(ctx) != nil {
+		return nil, false
+	}
+	e.JWKS.RefreshIfMissing(ctx, kid)
+	key, ok := e.JWKS.KeySet().LookupKeyID(kid)
+	if !ok || key.KeyType() != jwa.OKP() {
+		return nil, false
+	}
+	pub, err := jwk.Export[ed25519.PublicKey](key)
+	return pub, err == nil
 }
 
 func (r *ExternalIssuerRegistry) resolveKind(ctx context.Context, iss string, claims map[string]any,

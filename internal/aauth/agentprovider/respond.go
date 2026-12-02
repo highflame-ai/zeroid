@@ -2,57 +2,13 @@ package agentprovider
 
 import (
 	"errors"
-	"io"
 	"net/http"
+	"time"
 
 	"github.com/rs/zerolog/log"
 
 	"github.com/highflame-ai/zeroid/internal/aauth"
 )
-
-// verifySigned verifies an /ap/* request: a body of at most maxBody bytes,
-// addressed to this Agent Provider's authority, signed (RFC 9421, the AAuth
-// profile) under scheme by the key resolve returns. On failure it writes the
-// answer (400, or 401 with Signature-Error) and returns ok false.
-func (p *Provider) verifySigned(w http.ResponseWriter, r *http.Request, maxBody int, scheme string,
-	resolve func(params map[string]any) (aauth.JWK, error),
-) (body []byte, key aauth.JWK, ok bool) {
-	body, err := io.ReadAll(io.LimitReader(r.Body, int64(maxBody)+1))
-	if err != nil || len(body) > maxBody {
-		aauth.WriteError(w, http.StatusBadRequest, "invalid_request", "the request body is unreadable or too large")
-		return nil, aauth.JWK{}, false
-	}
-	authority := requestAuthority(r)
-	if authority != p.authority {
-		aauth.WriteSigError(w, aauth.SigErr(aauth.ErrCodeInvalidSignature, "this Agent Provider is %s", p.authority))
-		return nil, aauth.JWK{}, false
-	}
-	verified, err := aauth.VerifyRequest(r, body, aauth.VerifyOptions{
-		Now:                 p.now(),
-		Authority:           authority,
-		RequireBodyCoverage: true,
-		Schemes:             []string{scheme},
-		ResolveKey:          func(_ string, params map[string]any) (aauth.JWK, error) { return resolve(params) },
-	})
-	if err != nil {
-		var se *aauth.SigError
-		if !errors.As(err, &se) {
-			se = aauth.SigErr(aauth.ErrCodeInvalidSignature, "%v", err)
-		}
-		aauth.WriteSigError(w, se)
-		return nil, aauth.JWK{}, false
-	}
-	return body, verified.Key, true
-}
-
-// jwtParam is the jwt parameter of a jwt or jkt-jwt Signature-Key member.
-func jwtParam(params map[string]any, scheme string) (string, error) {
-	raw, _ := params["jwt"].(string)
-	if raw == "" {
-		return "", aauth.SigErr(aauth.ErrCodeInvalidJWT, "the %s scheme needs a jwt parameter", scheme)
-	}
-	return raw, nil
-}
 
 // failure is an endpoint's answer to a server-side failure.
 type failure struct {
@@ -78,4 +34,11 @@ func respondIssued(w http.ResponseWriter, token string, ttl int, err error, f fa
 		log.Error().Err(err).Msg("aauth: " + f.what + " failed")
 		aauth.WriteError(w, f.status, f.code, f.message)
 	}
+}
+
+// rateLimited is the refusal past the limit: 429 rate_limited with
+// Retry-After (protocol draft, error codes).
+func rateLimited(wait time.Duration) *refusal {
+	return &refusal{code: "rate_limited", status: 429, retryAfter: aauth.RetrySeconds(wait),
+		description: aauth.RateLimitedDetail}
 }

@@ -130,7 +130,7 @@ func verifyNamingJWT(raw string, now time.Time) (*delegation, error) {
 	exp, iat := time.Unix(*claims.Exp, 0), time.Unix(*claims.Iat, 0)
 	switch {
 	case !now.Before(exp):
-		return nil, errAgentTokenExpired
+		return nil, aauth.ErrAgentTokenExpired
 	case exp.Sub(now) > maxNamingJWTLifetime+aauth.DefaultSignatureWindow:
 		return nil, fmt.Errorf("exp is more than %v ahead", maxNamingJWTLifetime)
 	case iat.Sub(now) > aauth.DefaultSignatureWindow:
@@ -150,13 +150,13 @@ func verifyNamingJWT(raw string, now time.Time) (*delegation, error) {
 func (p *Provider) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	now := p.now()
 	var d *delegation
-	_, _, ok := p.verifySigned(w, r, maxBootstrapBody, "jkt-jwt", func(params map[string]any) (aauth.JWK, error) {
-		raw, err := jwtParam(params, "jkt-jwt")
+	_, _, ok := aauth.VerifySigned(w, r, maxBootstrapBody, p.authority, p.now(), "jkt-jwt", func(params map[string]any) (aauth.JWK, error) {
+		raw, err := aauth.JWTParam(params, "jkt-jwt")
 		if err != nil {
 			return aauth.JWK{}, err
 		}
 		got, err := verifyNamingJWT(raw, now)
-		if errors.Is(err, errAgentTokenExpired) {
+		if errors.Is(err, aauth.ErrAgentTokenExpired) {
 			return aauth.JWK{}, aauth.SigErr(aauth.ErrCodeExpiredJWT, "the naming JWT has expired")
 		}
 		if err != nil {
@@ -211,7 +211,7 @@ func (p *Provider) refresh(ctx context.Context, d *delegation, now time.Time) (s
 	// Limited once the key is known to be enrolled: a self-signed naming JWT
 	// from a fresh key costs one primary-key read and is refused, and never
 	// occupies a limiter slot.
-	if ok, wait := p.limits.allow("refresh:" + e.DurableJKT); !ok {
+	if ok, wait := p.limits.Allow("refresh:" + e.DurableJKT); !ok {
 		return "", 0, rateLimited(wait)
 	}
 	root, err := p.rootLive(ctx, e.RootJTI)
@@ -241,6 +241,8 @@ func (p *Provider) refresh(ctx context.Context, d *delegation, now time.Time) (s
 	if identity.ID != e.IdentityID {
 		return "", 0, notEnrolled("the binding now maps the subject to another identity")
 	}
+	// One policy read for this resolve and the issuance's enforcement.
+	ctx = service.WithPolicyMemo(ctx)
 	policy, err := p.oauth.ResolveWorkloadPolicy(ctx, identity)
 	if err != nil {
 		return "", 0, err
@@ -274,8 +276,8 @@ func (p *Provider) refresh(ctx context.Context, d *delegation, now time.Time) (s
 		return "", 0, err
 	}
 	sub := p.agentID(identity.ID)
-	ps := personServer(identity, policy)
-	ictx, icancel := detached(ctx, 10*time.Second)
+	ps := p.personServer(identity, policy)
+	ictx, icancel := aauth.Detached(ctx, 10*time.Second)
 	defer icancel()
 	issued, issuedRow, err := p.creds.IssueCredential(ictx, service.IssueRequest{
 		Identity:          identity,
@@ -285,7 +287,7 @@ func (p *Provider) refresh(ctx context.Context, d *delegation, now time.Time) (s
 		ParentJTI:         e.RootJTI,      // revoking the first token while it lives revokes every refresh
 		MissionID:         root.MissionID, // every refresh stays in the enrollment's delegation tree
 		DPoPKeyThumbprint: ephemeralJKT,
-		AgentTokenSigner: p.signTracked(ictx, ps, func(jti string, iat, exp time.Time) (string, error) {
+		AAuthTokenSigner: p.signTracked(ictx, ps, func(jti string, iat, exp time.Time) (string, error) {
 			return p.key.sign(p.cfg.Issuer, sub, d.ephemeral, jti, iat, exp, tokenExtras{PS: ps})
 		}),
 	})

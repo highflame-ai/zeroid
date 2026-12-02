@@ -365,8 +365,8 @@ cimd:
 #     rate_per_minute: 10           # Env: ZEROID_FEDERATION_FIRST_CONTACT_RATE_PER_MINUTE — per issuer row, registrations and standing adoptions
 #     max_discovered_per_account: 500  # Env: ZEROID_FEDERATION_FIRST_CONTACT_MAX_DISCOVERED_PER_ACCOUNT — unadopted ones
 
-# AAuth roles. aauth.agent_provider is the Agent Provider
-# (internal/aauth/agentprovider; examples/aauth). Off by default. On,
+# AAuth roles, each off by default. aauth.agent_provider is the Agent Provider
+# (internal/aauth/agentprovider; examples/aauth). On,
 # it issues nothing until a credential policy lists aauth_agent (and, for
 # their features, aauth_subagent, aauth_refresh, aauth_bridge). Needs an
 # AAuth server identifier as its issuer, an Ed25519 key and
@@ -384,3 +384,14 @@ cimd:
 #     max_live_subagents: 16              # Env: ZEROID_AAUTH_AGENT_PROVIDER_MAX_LIVE_SUBAGENTS — per parent agent token
 #     requests_per_minute: 60             # Env: ZEROID_AAUTH_AGENT_PROVIDER_REQUESTS_PER_MINUTE — per workload subject, parent agent or enrolled key, per instance
 #     name: ""                            # Env: ZEROID_AAUTH_AGENT_PROVIDER_NAME — shown to a person approving the agent; also description, logo_uri, logo_dark_uri, documentation_uri, tos_uri, policy_uri
+#   person_server:                        # docs/aauth/person-server.md. Off by default; issues person tokens, not yet auth tokens.
+#     enabled: false                      # Env: ZEROID_AAUTH_PERSON_SERVER_ENABLED
+#     issuer: ""                          # Env: ZEROID_AAUTH_PERSON_SERVER_ISSUER — https, host only; empty = the Agent Provider's issuer (one host, told apart by metadata document)
+#     signing_key_path: ""                # Env: ZEROID_AAUTH_PERSON_SERVER_SIGNING_KEY_PATH — PKCS#8 PEM Ed25519, its own: never the Agent Provider's key
+#     signing_key_id: ""                  # Env: ZEROID_AAUTH_PERSON_SERVER_SIGNING_KEY_ID — empty = the key's thumbprint
+#     retired_signing_key_paths: []       # Env: ZEROID_AAUTH_PERSON_SERVER_RETIRED_SIGNING_KEY_PATHS (comma-separated) — published, never signing
+#     retired_signing_key_ids: []         # Env: ZEROID_AAUTH_PERSON_SERVER_RETIRED_SIGNING_KEY_IDS — their kids, in order
+#     subject_secret: ""                  # Env: ZEROID_AAUTH_PERSON_SERVER_SUBJECT_SECRET — required, 32+ bytes; keys each person's per-resource sub. Set once and keep
+#     consent_ttl_seconds: 604800         # Env: ZEROID_AAUTH_PERSON_SERVER_CONSENT_TTL_SECONDS — how long an approval is remembered; a policy's aauth_consent_ttl_seconds wins
+#     interaction_url: ""                 # Env: ZEROID_AAUTH_PERSON_SERVER_INTERACTION_URL — your consent page (https, public host); empty = prompts only through the consent notifier
+#     requests_per_minute: 60             # Env: ZEROID_AAUTH_PERSON_SERVER_REQUESTS_PER_MINUTE — per agent; polls get twice this, per pending request

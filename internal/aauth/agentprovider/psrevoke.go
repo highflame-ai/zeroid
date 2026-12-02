@@ -39,7 +39,9 @@ const (
 )
 
 // signTracked wraps an agent token signer so that a token with a ps claim is
-// recorded for revocation at its person server before it is signed. A
+// recorded for revocation at its person server before it is signed. The
+// co-hosted Person Server is left out: it reads the token's credential row on
+// every request, so a revocation reaches it with no request. A
 // record that fails fails the issuance, so no token is ever issued
 // untracked. A record whose issuance then fails is inert: the worker only
 // reads records joined to an issued credential, and the cleanup worker drops
@@ -48,7 +50,7 @@ func (p *Provider) signTracked(ctx context.Context, ps string,
 	sign func(jti string, iat, exp time.Time) (string, error),
 ) func(jti string, iat, exp time.Time) (string, error) {
 	return func(jti string, iat, exp time.Time) (string, error) {
-		if ps != "" {
+		if ps != "" && ps != p.cfg.PersonServer {
 			if _, err := p.db.NewRaw(`INSERT INTO aauth_ps_revocations (jti, person_server, expires_at)
 				VALUES (?, ?, ?) ON CONFLICT (jti) DO NOTHING`, jti, ps, exp).Exec(ctx); err != nil {
 				return "", fmt.Errorf("recording the agent token for its person server: %w", err)

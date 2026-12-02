@@ -1,0 +1,277 @@
+package integration_test
+
+// The Person Server trusting a remote AAuth Agent Provider, as two ZeroID
+// instances: one runs only the Agent Provider, the other only the Person
+// Server, whose tenant trusts the first through an issuer row of kind
+// aauth_agent_provider. The Person Server finds the Agent Provider's keys
+// through its metadata, as for any remote one.
+
+import (
+	"context"
+	"database/sql"
+	"io/fs"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/highflame-ai/zeroid"
+)
+
+const remotePSHost = "people.zeroid.test"
+
+type remotePS struct {
+	ap       *aauthFed // the remote Agent Provider's instance and its agent
+	ps       *httptest.Server
+	tn       tiTenant // the Person Server's tenant, which trusts the Agent Provider
+	rowID    string
+	apFetchs *atomic.Int64 // requests to the Agent Provider's metadata and keys
+}
+
+func newRemotePS(t *testing.T) *remotePS {
+	t.Helper()
+	ap := newAAuthFed(t, "aauth_agent")
+	// Its agents name the remote Person Server.
+	status, body := ap.f.call(t, http.MethodPatch, "/credential-policies/"+ap.policy,
+		map[string]any{"aauth_person_server": "https://" + remotePSHost}, ap.tn.headers)
+	require.Equal(t, http.StatusOK, status, "%v", body)
+
+	// The Agent Provider, over TLS at its issuer's host, counting what the
+	// Person Server fetches from it.
+	fetches := &atomic.Int64{}
+	apTLS := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/.well-known/aauth-agent.json" || r.URL.Path == "/ap/jwks.json" {
+			fetches.Add(1)
+		}
+		ap.f.srv.Router().ServeHTTP(w, r)
+	}))
+	t.Cleanup(apTLS.Close)
+	aauthDialOverrides.Store(aauthHost+":443", apTLS.Listener.Addr().String())
+	t.Cleanup(func() { aauthDialOverrides.Delete(aauthHost + ":443") })
+
+	path, _ := writeAAuthKey(t)
+	srv, ps := newAAuthServer(t, func(c *zeroid.Config) {
+		c.AAuth.AgentProvider.Enabled = false
+		c.Token.Issuer, c.Token.AuthCodeIssuer = "https://"+remotePSHost, "https://"+remotePSHost
+		c.AAuth.PersonServer = zeroid.AAuthPersonServerConfig{Enabled: true, Issuer: "https://" + remotePSHost, SigningKeyPath: path,
+			SubjectSecret: strings.Repeat("r", 32), InteractionURL: "https://consent.zeroid.test/aauth"}
+	})
+	// A notifier is set, yet an agent with no person must not reach it.
+	srv.SetAAuthConsentNotifier(func(context.Context, zeroid.AAuthConsentPrompt) error { return nil })
+	srv.AdminAuth(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if id := req.Header.Get(testCallerIdentityIDHeader); id != "" {
+				req = req.WithContext(zeroid.WithCallerIdentity(req.Context(), zeroid.CallerIdentity{IdentityID: id}))
+			}
+			next.ServeHTTP(w, req)
+		})
+	})
+	// The Person Server over TLS at its host too, where the Agent
+	// Provider's revocation worker finds it.
+	psTLS := httptest.NewTLSServer(srv.Router())
+	t.Cleanup(psTLS.Close)
+	aauthDialOverrides.Store(remotePSHost+":443", psTLS.Listener.Addr().String())
+	t.Cleanup(func() { aauthDialOverrides.Delete(remotePSHost + ":443") })
+	r := &remotePS{ap: ap, ps: ps, tn: newTITenant(t), apFetchs: fetches}
+	policy := r.call(t, http.MethodPost, "/credential-policies", map[string]any{
+		"name": uid("remote-agents"), "allowed_grant_types": []string{"aauth_person"}, "max_ttl_seconds": 3600,
+	}, http.StatusCreated)
+	row := r.call(t, http.MethodPost, "/external-issuers", map[string]any{
+		"kind": "aauth_agent_provider", "issuer": federationIssuer, "display_name": "Remote AP", "enabled": true,
+		"first_contact": "adopt", "first_contact_project_id": r.tn.project, "first_contact_credential_policy_id": policy["id"],
+	}, http.StatusCreated)
+	r.rowID = row["id"].(string)
+	// A row holds its issuer for one account; delete it, so the next
+	// test's tenant can trust the same Agent Provider.
+	t.Cleanup(func() {
+		status, out := callJSON(t, r.ps.URL, http.MethodDelete, "/external-issuers/"+r.rowID, nil, r.tn.headers)
+		assert.Contains(t, []int{http.StatusOK, http.StatusNoContent}, status, "delete the row: %v", out)
+	})
+	return r
+}
+
+func (r *remotePS) call(t *testing.T, method, path string, body any, want int) map[string]any {
+	t.Helper()
+	status, out := callJSON(t, r.ps.URL, method, path, body, r.tn.headers)
+	require.Equal(t, want, status, "%s %s: %v", method, path, out)
+	return out
+}
+
+// person asks the Person Server for a person token at resource.
+func (r *remotePS) person(t *testing.T, k agentKey, token, resource string, extra ...string) apResponse {
+	t.Helper()
+	body := `{"resource":"` + resource + `"` + strings.Join(extra, "") + `}`
+	req := r.ap.signedAP(t, k, "/ps/person", `sig=jwt;jwt="`+token+`"`, body, remotePSHost, time.Now())
+	req.URL.Host = strings.TrimPrefix(r.ps.URL, "http://")
+	return r.ap.do(t, req)
+}
+
+func (r *remotePS) poll(t *testing.T, k agentKey, token, id string) apResponse {
+	t.Helper()
+	return r.ap.do(t, pendingReqTo(t, k, http.MethodGet, r.ps.URL, remotePSHost, "/ps/pending/"+id, token))
+}
+
+func TestAAuthPersonServerRemoteAgentProvider(t *testing.T) {
+	r := newRemotePS(t)
+	ctx := context.Background()
+	k, token := r.ap.enroll(t)
+	require.Equal(t, "https://"+remotePSHost, decodeJWTPayload(t, token)["ps"])
+
+	t.Run("an agent with no person yet can only send one to the consent page", func(t *testing.T) {
+		res := r.person(t, k, token, "https://"+uid("res")+".example")
+		assert.Equal(t, http.StatusForbidden, res.status, "body=%v", res.body)
+		assert.Equal(t, "user_unreachable", res.body["error"])
+	})
+
+	var owner = "remote-person-1"
+	t.Run("the first approver becomes the agent's person", func(t *testing.T) {
+		resource := "https://" + uid("res") + ".example"
+		res := r.person(t, k, token, resource, `,"capabilities":["interaction"]`)
+		id := pendingID(t, res)
+		code := strings.TrimSuffix(strings.SplitN(res.headers.Get("AAuth-Requirement"), `code="`, 2)[1], `"`)
+		view := r.call(t, http.MethodPost, "/aauth/person-server/pending/lookup", map[string]any{"code": code}, http.StatusOK)
+		assert.Equal(t, "", view["person_user_id"], "nobody yet")
+
+		r.call(t, http.MethodPost, "/aauth/person-server/pending/"+id+"/decision",
+			map[string]any{"user_id": owner, "approve": true}, http.StatusOK)
+
+		got := r.poll(t, k, token, id)
+		require.Equal(t, http.StatusOK, got.status, "body=%v", got.body)
+		claims := decodeJWTPayload(t, got.body["person_token"].(string))
+		assert.Equal(t, "https://"+remotePSHost, claims["iss"])
+		assert.Equal(t, []any{resource}, claims["aud"])
+		assert.Equal(t, k.x, claims["cnf"].(map[string]any)["jwk"].(map[string]any)["x"])
+
+		var gotOwner string
+		require.NoError(t, testDB.NewRaw(`SELECT i.owner_user_id FROM identities i JOIN external_issuer_bindings b ON b.identity_id = i.id
+			WHERE b.issuer_id = ? AND b.subject_key = ?`, r.rowID, decodeJWTPayload(t, token)["sub"]).Scan(ctx, &gotOwner))
+		assert.Equal(t, owner, gotOwner, "the agent's identity in the Person Server's tenant is bound to its approver")
+	})
+
+	t.Run("then only that person decides", func(t *testing.T) {
+		id := pendingID(t, r.person(t, k, token, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`))
+		r.call(t, http.MethodPost, "/aauth/person-server/pending/"+id+"/decision",
+			map[string]any{"user_id": "someone-else", "approve": true}, http.StatusForbidden)
+	})
+
+	t.Run("two approvers at once: only the first binds the agent", func(t *testing.T) {
+		k2, token2 := r.ap.otherAgent(t) // a new agent: first contact adopts it with no person
+		var ids []string
+		for range 2 {
+			ids = append(ids, pendingID(t, r.person(t, k2, token2, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`)))
+		}
+		r.call(t, http.MethodPost, "/aauth/person-server/pending/"+ids[0]+"/decision",
+			map[string]any{"user_id": "first-approver", "approve": true}, http.StatusOK)
+		r.call(t, http.MethodPost, "/aauth/person-server/pending/"+ids[1]+"/decision",
+			map[string]any{"user_id": "second-approver", "approve": true}, http.StatusForbidden)
+	})
+
+	t.Run("two requests opened before the first approval: the same approver decides both", func(t *testing.T) {
+		k3, token3 := r.ap.otherAgent(t)
+		var ids []string
+		for range 2 {
+			ids = append(ids, pendingID(t, r.person(t, k3, token3, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`)))
+		}
+		for _, id := range ids {
+			r.call(t, http.MethodPost, "/aauth/person-server/pending/"+id+"/decision",
+				map[string]any{"user_id": "same-approver", "approve": true}, http.StatusOK)
+			assert.Equal(t, http.StatusOK, r.poll(t, k3, token3, id).status)
+		}
+	})
+
+	t.Run("its Agent Provider revokes an agent token: refused, and its person tokens revoked", func(t *testing.T) {
+		k4, token4 := r.ap.enroll(t) // the agent bound above: no prompt once approved
+		resource := "https://" + uid("res") + ".example"
+		id := pendingID(t, r.person(t, k4, token4, resource, `,"capabilities":["interaction"]`))
+		r.call(t, http.MethodPost, "/aauth/person-server/pending/"+id+"/decision", map[string]any{"user_id": owner, "approve": true}, http.StatusOK)
+		got := r.poll(t, k4, token4, id)
+		require.Equal(t, http.StatusOK, got.status, "body=%v", got.body)
+		personJTI := decodeJWTPayload(t, got.body["person_token"].(string))["jti"].(string)
+
+		// Revoked at the Agent Provider, whose worker tells this Person
+		// Server, signing as itself.
+		r.ap.revokeAgentToken(t, token4)
+		n, err := r.ap.f.srv.RunAAuthPersonServerRevocationsOnce(ctx)
+		require.NoError(t, err)
+		require.Equal(t, 1, n, "the revocation reached the Person Server")
+
+		// A resource with no remembered approval: refused before anything
+		// is asked or issued.
+		res := r.person(t, k4, token4, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`)
+		assert.Equal(t, http.StatusUnauthorized, res.status, "body=%v", res.body)
+		assert.Contains(t, res.headers.Get("Signature-Error"), "revoked_jwt")
+		var revoked bool
+		require.NoError(t, testDB.NewRaw(`SELECT is_revoked FROM issued_credentials WHERE jti = ?`, personJTI).Scan(ctx, &revoked))
+		assert.True(t, revoked, "the person token issued under it is revoked")
+	})
+
+	t.Run("refused: a revocation from an Agent Provider it does not trust", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodPost, r.ps.URL+"/ps/revoke", strings.NewReader(`{"jti":"x","exp":9999999999}`))
+		require.NoError(t, err)
+		req.Host = remotePSHost
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Signature-Key", `sig=jwks_uri;id="https://stranger.example";dwk="aauth-agent.json";kid="k"`)
+		res := r.ap.do(t, req)
+		assert.Equal(t, http.StatusForbidden, res.status)
+		assert.Equal(t, "unsupported_iss", res.body["error"])
+	})
+
+	t.Run("a disabled row is refused at once, whatever keys are cached", func(t *testing.T) {
+		r.call(t, http.MethodPatch, "/external-issuers/"+r.rowID, map[string]any{"enabled": false}, http.StatusOK)
+		defer r.call(t, http.MethodPatch, "/external-issuers/"+r.rowID, map[string]any{"enabled": true}, http.StatusOK)
+		before := r.apFetchs.Load()
+		res := r.person(t, k, token, "https://"+uid("res")+".example")
+		assert.Equal(t, http.StatusUnauthorized, res.status, "body=%v", res.body)
+		assert.Contains(t, res.headers.Get("Signature-Error"), "invalid_jwt")
+		assert.Equal(t, before, r.apFetchs.Load(), "an untrusted issuer costs no fetch")
+	})
+
+	t.Run("refused: a calling identity may not write the row", func(t *testing.T) {
+		caller := map[string]string{testCallerIdentityIDHeader: "some-identity"}
+		for k, v := range r.tn.headers {
+			caller[k] = v
+		}
+		status, _ := callJSON(t, r.ps.URL, http.MethodPatch, "/external-issuers/"+r.rowID, map[string]any{"display_name": "x"}, caller)
+		assert.Equal(t, http.StatusForbidden, status)
+	})
+}
+
+// TestAAuthPersonServerMigration applies migration 082's down and up scripts
+// inside a transaction that is rolled back: down must undo every change,
+// with an Agent Provider row and its bindings present, and up redo them.
+func TestAAuthPersonServerMigration(t *testing.T) {
+	r := newRemotePS(t)
+	k, token := r.ap.enroll(t) // first contact binds the agent under the row
+	pendingID(t, r.person(t, k, token, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`))
+	ctx := context.Background()
+	const name = "082_aauth_person_server"
+	up, err := fs.ReadFile(zeroid.MigrationFiles(), name+".up.sql")
+	require.NoError(t, err)
+	down, err := fs.ReadFile(zeroid.MigrationFiles(), name+".down.sql")
+	require.NoError(t, err)
+	tx, err := testDB.BeginTx(ctx, &sql.TxOptions{})
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+
+	tableCount := func() int {
+		var n int
+		require.NoError(t, tx.QueryRowContext(ctx, `SELECT count(*) FROM information_schema.tables
+			WHERE table_name IN ('aauth_ps_pending', 'aauth_ps_consents')`).Scan(&n))
+		return n
+	}
+	require.Equal(t, 2, tableCount())
+	_, err = tx.ExecContext(ctx, string(down))
+	require.NoError(t, err)
+	assert.Equal(t, 0, tableCount())
+	var kinds int
+	require.NoError(t, tx.QueryRowContext(ctx, `SELECT count(*) FROM external_issuers WHERE kind = 'aauth_agent_provider'`).Scan(&kinds))
+	assert.Zero(t, kinds)
+	_, err = tx.ExecContext(ctx, string(up))
+	require.NoError(t, err)
+	assert.Equal(t, 2, tableCount())
+}

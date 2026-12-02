@@ -272,12 +272,12 @@ func (s *ExternalIssuerService) Create(ctx context.Context, accountID, actor str
 	// The keys come from the issuer's own discovery document, never from the
 	// caller: a caller-chosen key set would let an admin sign tokens for any
 	// person their IdP's issuer names.
-	doc, err := s.discover(ctx, row.Issuer)
+	doc, err := s.discover(ctx, row.Issuer, row.Kind)
 	if err != nil {
 		return nil, nil, err
 	}
 	row.JWKSURI = doc.JWKSURI
-	check, err := s.requireJWKS(ctx, row.JWKSURI)
+	check, err := s.requireJWKS(ctx, row.JWKSURI, row.Kind)
 	if err != nil {
 		return nil, check, err
 	}
@@ -672,12 +672,12 @@ func (s *ExternalIssuerService) Delete(ctx context.Context, accountID, id, actor
 // then the key set it names, through the SSRF-guarded client. A fetch
 // failure is a result (Reachable false, Error set), not an error; only an
 // invalid issuer URL is an error.
-func (s *ExternalIssuerService) Check(ctx context.Context, issuer string) (*JWKSCheck, error) {
+func (s *ExternalIssuerService) Check(ctx context.Context, issuer string, kind domain.IssuerKind) (*JWKSCheck, error) {
 	issuer = strings.TrimSpace(issuer)
 	if err := domain.ValidateIssuerURL(issuer, s.cfg.AllowPrivateEndpoints); err != nil {
 		return nil, validationToAPIError(err)
 	}
-	doc, err := s.discover(ctx, issuer)
+	doc, err := s.discover(ctx, issuer, kind)
 	if err != nil {
 		var apiErr *IssuerAPIError
 		if errors.As(err, &apiErr) {
@@ -685,7 +685,7 @@ func (s *ExternalIssuerService) Check(ctx context.Context, issuer string) (*JWKS
 		}
 		return nil, err
 	}
-	return s.probeJWKS(ctx, doc.JWKSURI), nil
+	return s.probeJWKS(ctx, doc.JWKSURI, kind), nil
 }
 
 // Refresh re-reads an issuer's discovery document and moves the row to the
@@ -695,12 +695,12 @@ func (s *ExternalIssuerService) Refresh(ctx context.Context, accountID, id, acto
 	if err != nil {
 		return nil, nil, err
 	}
-	doc, err := s.discover(ctx, row.Issuer)
+	doc, err := s.discover(ctx, row.Issuer, row.Kind)
 	if err != nil {
 		return nil, nil, err
 	}
 	jwksURI := doc.JWKSURI
-	check, err := s.requireJWKS(ctx, jwksURI)
+	check, err := s.requireJWKS(ctx, jwksURI, row.Kind)
 	if err != nil {
 		return nil, check, err
 	}
@@ -731,18 +731,24 @@ type openIDConfiguration struct {
 	TokenEndpoint         string `json:"token_endpoint"`
 }
 
-// discover fetches iss's OpenID discovery document through the SSRF-guarded
-// client, refusing redirects and bodies over maxDiscoveryBytes. The
-// document's issuer must equal iss exactly (OpenID Connect Discovery §4.3),
-// so a document served elsewhere cannot vouch for it, and its jwks_uri must
-// be usable. The other endpoints are returned unchecked; a caller that uses
-// one validates it.
-func (s *ExternalIssuerService) discover(ctx context.Context, iss string) (*openIDConfiguration, error) {
+// discover fetches iss's discovery document through the SSRF-guarded client,
+// refusing redirects and bodies over maxDiscoveryBytes: its OpenID
+// configuration, or for an AAuth Agent Provider its
+// /.well-known/aauth-agent.json (protocol draft, "Agent Provider
+// Metadata"). The document's issuer must equal iss exactly (OpenID Connect
+// Discovery §4.3; the AAuth draft says the same), so a document served
+// elsewhere cannot vouch for it, and its jwks_uri must be usable. The other
+// endpoints are returned unchecked; a caller that uses one validates it.
+func (s *ExternalIssuerService) discover(ctx context.Context, iss string, kind domain.IssuerKind) (*openIDConfiguration, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	unreachable := issuerErr(http.StatusUnprocessableEntity, "discovery_unreachable",
 		"the issuer's OpenID discovery document could not be fetched")
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(iss, "/")+"/.well-known/openid-configuration", nil)
+	document := "openid-configuration"
+	if kind == domain.IssuerKindAAuthAgentProvider {
+		document = "aauth-agent.json"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(iss, "/")+"/.well-known/"+document, nil)
 	if err != nil {
 		return nil, unreachable
 	}
@@ -788,8 +794,8 @@ func (s *ExternalIssuerService) discover(ctx context.Context, iss string) (*open
 }
 
 // requireJWKS probes and turns an unusable key set into a 422.
-func (s *ExternalIssuerService) requireJWKS(ctx context.Context, jwksURI string) (*JWKSCheck, error) {
-	check := s.probeJWKS(ctx, jwksURI)
+func (s *ExternalIssuerService) requireJWKS(ctx context.Context, jwksURI string, kind domain.IssuerKind) (*JWKSCheck, error) {
+	check := s.probeJWKS(ctx, jwksURI, kind)
 	if check.Error != "" {
 		msg := "the issuer's JWKS could not be fetched"
 		if check.Error == "jwks_empty" {
@@ -800,7 +806,7 @@ func (s *ExternalIssuerService) requireJWKS(ctx context.Context, jwksURI string)
 	return check, nil
 }
 
-func (s *ExternalIssuerService) probeJWKS(ctx context.Context, jwksURI string) *JWKSCheck {
+func (s *ExternalIssuerService) probeJWKS(ctx context.Context, jwksURI string, kind domain.IssuerKind) *JWKSCheck {
 	out := &JWKSCheck{JWKSURI: jwksURI, CheckedAt: time.Now().UTC(), KIDs: []string{}}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -836,7 +842,7 @@ func (s *ExternalIssuerService) probeJWKS(ctx context.Context, jwksURI string) *
 	}
 	for i := 0; i < set.Len(); i++ {
 		key, ok := set.Key(i)
-		if !ok || !signingKey(key) {
+		if !ok || !signingKey(key, kind) {
 			continue
 		}
 		out.KeyCount++
@@ -850,10 +856,14 @@ func (s *ExternalIssuerService) probeJWKS(ctx context.Context, jwksURI string) *
 	return out
 }
 
-// signingKey reports whether a JWK can verify an RS256, ES256 or PS256 token.
-func signingKey(key jwk.Key) bool {
+// signingKey reports whether a JWK can verify a token of a row of kind: an
+// Ed25519 (OKP) key for an AAuth Agent Provider, else an RSA or EC key.
+func signingKey(key jwk.Key, kind domain.IssuerKind) bool {
 	if use, ok := key.KeyUsage(); ok && use != "" && use != string(jwk.ForSignature) {
 		return false
+	}
+	if kind == domain.IssuerKindAAuthAgentProvider {
+		return key.KeyType() == jwa.OKP()
 	}
 	switch key.KeyType() {
 	case jwa.RSA(), jwa.EC():

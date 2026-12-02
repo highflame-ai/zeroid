@@ -31,6 +31,7 @@ import (
 	"github.com/highflame-ai/zeroid/pkg/dpop"
 
 	"github.com/highflame-ai/zeroid/internal/aauth/agentprovider"
+	"github.com/highflame-ai/zeroid/internal/aauth/personserver"
 	"github.com/highflame-ai/zeroid/internal/attestation"
 	"github.com/highflame-ai/zeroid/internal/database"
 	"github.com/highflame-ai/zeroid/internal/handler"
@@ -166,6 +167,7 @@ type Server struct {
 	// aauthProvider is the AAuth Agent Provider when aauth.agent_provider.enabled; Start
 	// runs its person-server revocation worker.
 	aauthProvider *agentprovider.Provider
+	personServer  *personserver.Server
 
 	// Extensibility
 	mu                 sync.RWMutex
@@ -736,6 +738,7 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 			MaxLiveSubagents:       cfg.AAuth.AgentProvider.MaxLiveSubagents,
 			RequestsPerMinute:      cfg.AAuth.AgentProvider.RequestsPerMinute,
 			EnrollmentTTL:          time.Duration(cfg.AAuth.AgentProvider.EnrollmentTTLSeconds) * time.Second,
+			PersonServer:           coHostedPersonServer(cfg),
 			Display: agentprovider.DisplayMetadata{
 				Name: cfg.AAuth.AgentProvider.Name, Description: cfg.AAuth.AgentProvider.Description, LogoURI: cfg.AAuth.AgentProvider.LogoURI, LogoDarkURI: cfg.AAuth.AgentProvider.LogoDarkURI,
 				DocumentationURI: cfg.AAuth.AgentProvider.DocumentationURI, TOSURI: cfg.AAuth.AgentProvider.TOSURI, PolicyURI: cfg.AAuth.AgentProvider.PolicyURI,
@@ -750,6 +753,37 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 		provider.Mount(r)
 		aauthProvider = provider
 		log.Info().Str("issuer", cfg.AAuthAgentProviderIssuer()).Msg("AAuth Agent Provider enabled")
+	}
+
+	// AAuth Person Server (internal/aauth/personserver), beside the Agent
+	// Provider on the public router. It trusts that Agent Provider and the
+	// remote ones a tenant trusts (issuer rows of kind aauth_agent_provider).
+	// Its decision API joins the admin routes below.
+	var personSrv *personserver.Server
+	if cfg.AAuth.PersonServer.Enabled {
+		var ap personserver.AgentProvider // a nil *Provider must stay a nil interface
+		if aauthProvider != nil {
+			ap = aauthProvider
+		}
+		ps, err := personserver.New(personserver.Config{
+			Issuer:                 cfg.AAuthPersonServerIssuer(),
+			SigningKeyPath:         cfg.AAuth.PersonServer.SigningKeyPath,
+			SigningKeyID:           cfg.AAuth.PersonServer.SigningKeyID,
+			RetiredSigningKeyPaths: cfg.AAuth.PersonServer.RetiredSigningKeyPaths,
+			RetiredSigningKeyIDs:   cfg.AAuth.PersonServer.RetiredSigningKeyIDs,
+			SubjectSecret:          cfg.AAuth.PersonServer.SubjectSecret,
+			ConsentTTL:             time.Duration(cfg.AAuth.PersonServer.ConsentTTLSeconds) * time.Second,
+			InteractionURL:         cfg.AAuth.PersonServer.InteractionURL,
+			RequestsPerMinute:      cfg.AAuth.PersonServer.RequestsPerMinute,
+		}, ap, personserver.Deps{Credentials: credentialSvc, Identities: identitySvc, DB: db,
+			Issuers: externalIssuerRegistry, OAuth: oauthSvc})
+		if err != nil {
+			return nil, err
+		}
+		ps.Mount(r)
+		apiHandler.SetPersonServer(ps)
+		personSrv = ps
+		log.Info().Str("issuer", cfg.AAuthPersonServerIssuer()).Msg("AAuth Person Server enabled")
 	}
 
 	// AgentAuthMiddleware config — verifies an agent's own ZeroID-issued ES256
@@ -832,6 +866,7 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 
 	srv := &Server{
 		aauthProvider:          aauthProvider,
+		personServer:           personSrv,
 		cfg:                    cfg,
 		db:                     db,
 		router:                 r,
@@ -1569,6 +1604,27 @@ func (s *Server) SetBackchannelNotifier(fn BackchannelNotifier) {
 			RequesterActor:       n.RequesterActor,
 		})
 	})
+}
+
+// SetAAuthConsentNotifier sets the notifier the AAuth Person Server calls
+// when a request waits on a person, to prompt them out of band. ZeroID ships
+// none. Without one (and without aauth.person_server.interaction_url), an
+// agent whose request needs its person is told user_unreachable. A no-op
+// when the Person Server is off. Safe to call at any time; nil clears it.
+func (s *Server) SetAAuthConsentNotifier(fn AAuthConsentNotifier) {
+	if s.personServer == nil {
+		return
+	}
+	s.personServer.SetNotifier(fn)
+}
+
+// coHostedPersonServer is the Person Server's issuer when it is on: the ps
+// of agents that name none.
+func coHostedPersonServer(cfg Config) string {
+	if !cfg.AAuth.PersonServer.Enabled {
+		return ""
+	}
+	return cfg.AAuthPersonServerIssuer()
 }
 
 // SetRevocationNotifier wires the RevocationNotifier called after every
