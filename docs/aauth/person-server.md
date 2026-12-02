@@ -44,7 +44,7 @@ Each tenant then opts in by listing `aauth_person` in a credential policy's `all
 | `consent_ttl_seconds` | `ZEROID_AAUTH_PERSON_SERVER_CONSENT_TTL_SECONDS` | How long an approval is remembered. Default 7 days, at most 90. A credential policy's `aauth_consent_ttl_seconds` wins for the agents it governs. |
 | `interaction_url` | `ZEROID_AAUTH_PERSON_SERVER_INTERACTION_URL` | Your consent page, where an agent may send its person with a code. https, and refused at startup when its host is, or resolves to, a loopback, private or link-local address (a host that doesn't resolve at startup is let through with a warning). Empty: prompts go only through the [consent notifier](#prompting-the-person). |
 | `name`, `description`, `logo_uri`, `logo_dark_uri`, `documentation_uri`, `tos_uri`, `policy_uri` | `ZEROID_AAUTH_PERSON_SERVER_NAME`, `..._DESCRIPTION`, `..._LOGO_URI`, and so on | Optional display members of `/.well-known/aauth-person.json`, what an agent shows its person about this Person Server. URLs must be https. |
-| `requests_per_minute` | `ZEROID_AAUTH_PERSON_SERVER_REQUESTS_PER_MINUTE` | Limits each agent's `/ps/person` requests, and each pending request's polls at twice this, per instance. Default 60. |
+| `requests_per_minute` | `ZEROID_AAUTH_PERSON_SERVER_REQUESTS_PER_MINUTE` | Limits each agent's `/ps/person` requests, and each pending request's polls at twice this, in each clock minute. Counted in Postgres, so every replica shares the budget. Default 60. |
 
 Startup fails when the Person Server is on and:
 
@@ -230,4 +230,3 @@ ZeroID's own Agent Provider sends exactly this to a remote Person Server; the co
 - **Standing adoption** of a `discovered` remote agent needs the row to name an owner, as for other kinds.
 - **No missions, sub-agent or upstream tokens** in a person token request.
 - **Revocation takes agent tokens only**, from remote Agent Providers; resource tokens come with auth tokens.
-- **Limits are per instance**: N replicas allow N times `requests_per_minute`.

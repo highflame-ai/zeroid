@@ -238,6 +238,11 @@ func (w *CleanupWorker) RunOnce(ctx context.Context) {
 		}
 	}
 
+	// The Person Server's rate-limit windows matter only while they last.
+	if _, err := w.db.NewDelete().TableExpr("aauth_ps_rate_limits").Where("window_start < ?", now.Add(-2*time.Minute)).Exec(ctx); err != nil {
+		log.Error().Err(err).Msg("Cleanup: failed to delete old aauth person-server rate-limit windows")
+	}
+
 	// Refresh tokens: under rotation every refresh inserts a successor row and
 	// revokes its predecessor, so the table grows linearly with token traffic
 	// if never swept. Delete rows whose expires_at is past now minus

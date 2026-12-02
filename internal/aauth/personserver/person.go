@@ -63,7 +63,7 @@ func (s *Server) handlePersonToken(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if ok, wait := s.limits.Allow("person:" + a.identity.ID); !ok {
+	if ok, wait := s.limits.Allow(r.Context(), "person:"+a.identity.ID); !ok {
 		aauth.WriteRateLimited(w, "rate_limited", wait)
 		return
 	}

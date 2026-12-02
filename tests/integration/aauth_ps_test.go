@@ -623,3 +623,30 @@ func TestAAuthPersonServerOwnIssuer(t *testing.T) {
 	right := a.psRequest(t, k, "/ps/token", token, psHost)
 	assert.Equal(t, http.StatusNotImplemented, right.status, "body=%v", right.body)
 }
+
+// TestAAuthPersonServerSharedRateLimit: two replicas of one deployment share
+// the Person Server's per-agent limit, counted in Postgres.
+func TestAAuthPersonServerSharedRateLimit(t *testing.T) {
+	apKey, _ := writeAAuthKey(t)
+	psKey, _ := writeAAuthKey(t)
+	mutate := func(c *zeroid.Config) {
+		c.AAuth.AgentProvider.SigningKeyPath = apKey
+		c.AAuth.PersonServer = zeroid.AAuthPersonServerConfig{Enabled: true, SigningKeyPath: psKey,
+			SubjectSecret: strings.Repeat("k", 32), RequestsPerMinute: 2}
+	}
+	a := newAAuthFedWith(t, mutate, "aauth_agent", "aauth_person")
+	_, replica := newAAuthServer(t, mutate)
+	k, token := a.enroll(t)
+	// The windows are clock minutes: start well inside one.
+	if left := time.Until(time.Now().Truncate(time.Minute).Add(time.Minute)); left < 10*time.Second {
+		time.Sleep(left + time.Second)
+	}
+	ask := func(server string) int {
+		req := a.signedAP(t, k, "/ps/person", `sig=jwt;jwt="`+token+`"`, `{"resource":"https://api.example"}`, aauthHost, time.Now())
+		req.URL.Host = strings.TrimPrefix(server, "http://")
+		return a.do(t, req).status
+	}
+	assert.NotEqual(t, http.StatusTooManyRequests, ask(a.f.http.URL))
+	assert.NotEqual(t, http.StatusTooManyRequests, ask(a.f.http.URL))
+	assert.Equal(t, http.StatusTooManyRequests, ask(replica.URL), "the other replica counts the same budget")
+}

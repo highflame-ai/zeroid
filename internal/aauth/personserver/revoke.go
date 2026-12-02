@@ -44,7 +44,7 @@ func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
 		aauth.WriteError(w, http.StatusForbidden, "unsupported_iss", "this Person Server takes revocations only from Agent Providers it trusts")
 		return
 	}
-	if ok, wait := s.limits.Allow("revoke:" + caller); !ok {
+	if ok, wait := s.limits.Allow(ctx, "revoke:"+caller); !ok {
 		aauth.WriteRateLimited(w, "rate_limited", wait)
 		return
 	}
