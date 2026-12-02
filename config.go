@@ -111,8 +111,10 @@ type AAuthConfig struct {
 
 // AAuthPersonServerConfig configures the AAuth Person Server. It publishes
 // /.well-known/aauth-person.json and /ps/jwks.json, and issues person tokens
-// at /ps/person once the agent's person has consented. It trusts only the
-// co-hosted Agent Provider's agents, and does not issue auth tokens yet.
+// at /ps/person once the agent's person has consented. It trusts the
+// co-hosted Agent Provider's agents and those of remote Agent Providers a
+// tenant trusts (issuer rows of kind aauth_agent_provider), and does not
+// issue auth tokens yet.
 type AAuthPersonServerConfig struct {
 	// Enabled turns the Person Server on (default off).
 	Enabled bool `koanf:"enabled"`

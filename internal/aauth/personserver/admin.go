@@ -87,7 +87,17 @@ func (s *Server) Decide(ctx context.Context, accountID, projectID, id, userID st
 				return err
 			}
 			if n, _ := res.RowsAffected(); n != 1 {
-				return ErrNotThePerson // bound to someone else meanwhile
+				// Bound meanwhile, by this request's own sibling (a second
+				// request opened before the first approval) or by someone
+				// else: only the bound person may go on.
+				var owner string
+				if err := tx.NewSelect().Table("identities").Column("owner_user_id").
+					Where("id = ? AND account_id = ?", p.IdentityID, p.AccountID).Scan(ctx, &owner); err != nil {
+					return err
+				}
+				if owner != userID {
+					return ErrNotThePerson
+				}
 			}
 			if _, err := tx.NewUpdate().Table("aauth_ps_pending").Set("person_user_id = ?", userID).
 				Where("id = ?", p.ID).Exec(ctx); err != nil {

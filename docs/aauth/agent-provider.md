@@ -197,6 +197,6 @@ Metrics: `zeroid.aauth.requests` counts every Agent Provider response by `endpoi
 
 ## Limits and what is not supported
 
-- ZeroID implements the Agent Provider role only. Person tokens, auth tokens, missions and the person server role are not yet implemented.
+- Auth tokens and missions are not yet implemented. ZeroID's Person Server issues person tokens; see its [reference](person-server.md) for its limits.
 - AAuth events and deferred (`202`) responses from the Agent Provider are not supported.
 - Platform tokens are bearer tokens. ZeroID limits what a leaked one can do (audience, single use per key, maximum age), but the issuer row's claim constraints decide which workloads count as the agent; for GitHub Actions in particular, see [GitHub Actions rows](../external-issuers.md).

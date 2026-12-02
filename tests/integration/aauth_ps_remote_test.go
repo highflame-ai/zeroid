@@ -165,6 +165,19 @@ func TestAAuthPersonServerRemoteAgentProvider(t *testing.T) {
 			map[string]any{"user_id": "second-approver", "approve": true}, http.StatusForbidden)
 	})
 
+	t.Run("two requests opened before the first approval: the same approver decides both", func(t *testing.T) {
+		k3, token3 := r.ap.otherAgent(t)
+		var ids []string
+		for range 2 {
+			ids = append(ids, pendingID(t, r.person(t, k3, token3, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`)))
+		}
+		for _, id := range ids {
+			r.call(t, http.MethodPost, "/aauth/person-server/pending/"+id+"/decision",
+				map[string]any{"user_id": "same-approver", "approve": true}, http.StatusOK)
+			assert.Equal(t, http.StatusOK, r.poll(t, k3, token3, id).status)
+		}
+	})
+
 	t.Run("a disabled row is refused at once, whatever keys are cached", func(t *testing.T) {
 		r.call(t, http.MethodPatch, "/external-issuers/"+r.rowID, map[string]any{"enabled": false}, http.StatusOK)
 		defer r.call(t, http.MethodPatch, "/external-issuers/"+r.rowID, map[string]any{"enabled": true}, http.StatusOK)

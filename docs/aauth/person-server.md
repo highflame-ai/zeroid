@@ -27,11 +27,11 @@ aauth:
   person_server:
     enabled: true
     signing_key_path: /keys/aauth-person.pem   # its own key, never the Agent Provider's
-    subject_secret: ${PERSON_SUBJECT_SECRET}    # 32+ random bytes, set once
+    # subject_secret: set ZEROID_AAUTH_PERSON_SERVER_SUBJECT_SECRET (32+ random bytes, set once)
     interaction_url: https://app.example.com/aauth/consent
 ```
 
-Each tenant then opts in by listing `aauth_person` in a credential policy's `allowed_grant_types`, beside `aauth_agent`. Person tokens are held to that policy like any token: its `max_ttl_seconds` caps them.
+Each tenant then opts in by listing `aauth_person` in a credential policy's `allowed_grant_types`, beside `aauth_agent`. Person tokens are held to that policy like any token: its `max_ttl_seconds` caps them. The policy is checked when the token is issued, after the person approves: without `aauth_person` the agent's poll gets `403` `denied`, and the approved request stays open, so a poll after the policy is fixed gets the token.
 
 | Setting | Env | Meaning |
 |---|---|---|
@@ -42,7 +42,7 @@ Each tenant then opts in by listing `aauth_person` in a credential policy's `all
 | `retired_signing_key_paths`, `retired_signing_key_ids` | `ZEROID_AAUTH_PERSON_SERVER_RETIRED_SIGNING_KEY_PATHS`, `..._IDS` | Earlier keys, still published but never used to sign. They work as the [Agent Provider's do](agent-provider.md#key-rotation). |
 | `subject_secret` | `ZEROID_AAUTH_PERSON_SERVER_SUBJECT_SECRET` | Keys the [directed `sub`](#person-tokens) of every token. At least 32 bytes; required. Changing it changes every person's `sub` at every resource. |
 | `consent_ttl_seconds` | `ZEROID_AAUTH_PERSON_SERVER_CONSENT_TTL_SECONDS` | How long an approval is remembered. Default 7 days, at most 90. A credential policy's `aauth_consent_ttl_seconds` wins for the agents it governs. |
-| `interaction_url` | `ZEROID_AAUTH_PERSON_SERVER_INTERACTION_URL` | Your consent page, where an agent may send its person with a code. https, and never a loopback, private or link-local host. Empty: prompts go only through the [consent notifier](#prompting-the-person). |
+| `interaction_url` | `ZEROID_AAUTH_PERSON_SERVER_INTERACTION_URL` | Your consent page, where an agent may send its person with a code. https, and refused at startup when its host is `localhost` or a loopback, private or link-local IP address (a host name is not resolved). Empty: prompts go only through the [consent notifier](#prompting-the-person). |
 | `requests_per_minute` | `ZEROID_AAUTH_PERSON_SERVER_REQUESTS_PER_MINUTE` | Limits each agent's `/ps/person` requests, and each pending request's polls at twice this, per instance. Default 60. |
 
 Startup fails when the Person Server is on and:
@@ -73,11 +73,11 @@ The paths are aauth-go's defaults. Agents find them through the metadata.
 
 ### How an agent request is authenticated
 
-Every request to `/ps/*` but the metadata and keys passes these checks in order. The first one that fails answers the request:
+Every request to `/ps/*` but the metadata and keys passes these checks. A body over 64 KB is refused first (`400` `invalid_request`), and the host the request was signed for is checked before anything else in the first row. The signature itself is verified after the scheme and the agent token, so a request with both a bad signature and a bad token gets `invalid_jwt`. Then the rows below, in order:
 
 | Check | Refused with |
 |---|---|
-| The request is signed under the AAuth profile of RFC 9421 for this Person Server's host. A body is covered (`content-digest`, `content-type`), and `created` is within 60 seconds. | `401`, `Signature-Error: invalid_signature`. `clock_skew` when `created` is ahead of the server's clock. |
+| The request is signed under the AAuth profile of RFC 9421 for this Person Server's host. A body is covered (`content-digest`, `content-type`), and `created` is within 60 seconds. | `401`, `Signature-Error: invalid_signature`; `invalid_input` (with `required_input`) when a required component isn't covered; `clock_skew` when `created` is more than 60 seconds ahead of the server's clock. |
 | The Signature-Key scheme is `jwt`. Agents may not use `hwk` or `jwks_uri` here. | `401` `unsupported_scheme`, with `Accept-Signature-Scheme: jwt` |
 | The `jwt` is an agent token from the co-hosted Agent Provider, or from a remote one an enabled `aauth_agent_provider` row trusts (chosen by its `iss` before any key is fetched), signed with a key that provider publishes, and bound to the key that signed the request. | `401` `invalid_jwt`, or `expired_jwt` |
 | The agent token's `ps` is this Person Server. | `403` `invalid_request` |
@@ -110,9 +110,10 @@ What happens next depends on what the agent's person has said about this agent a
 | Approved it, and the approval is remembered | `200 {"person_token": "...", "expires_in": N}` at once |
 | Denied it within the last 10 minutes | `403` `denied` at once |
 | Hasn't been asked, or the answer has lapsed | `202`, and the person is asked (below) |
+| Asked too often: over `requests_per_minute` for this agent | `429` `rate_limited`, with `Retry-After` |
 | Can't be asked: a local agent with no owner; or no consent notifier and the agent didn't declare the `interaction` capability (or no `interaction_url` is set); or a remote agent with no person yet that didn't declare `interaction` | `403` `user_unreachable` |
 
-A repeat request while one is waiting gets the same pending URL, and the person isn't asked again.
+A repeat request while one is waiting gets the same pending URL, and the person isn't asked again. With `interaction` it gets a fresh code, and the earlier one stops working.
 
 ### The 202 and polling
 
@@ -149,7 +150,7 @@ The agent polls the pending URL with a signed `GET` (no body). Only the agent th
 | `iss` | The Person Server's issuer |
 | `dwk` | `aauth-person.json` |
 | `aud` | The resource, alone |
-| `sub` | The person's directed identifier at this resource: an HMAC of the resource and the tenant-qualified user id under `subject_secret`. Each resource sees its own value, the same for every agent of that person and every key. |
+| `sub` | The person's directed identifier at this resource: an HMAC of the resource and the account-qualified user id under `subject_secret` (the same in every project of the account). Each resource sees its own value, the same for every agent of that person and every key. |
 | `jti`, `iat`, `exp` | At most an hour, never past the agent token's `exp` or the policy's `max_ttl_seconds` |
 | `cnf.jwk` | The agent's key, with `alg` |
 
@@ -173,12 +174,12 @@ These admin routes are tenant-scoped (`X-Account-ID`, `X-Project-ID`) and refuse
 | Method | Path | |
 |---|---|---|
 | GET | `/aauth/person-server/pending/{id}` | The request: `id`, `status`, `agent_identity_id`, `person_user_id`, `resource`, `justification`, `created_at`, `expires_at`. `404` outside the tenant. |
-| POST | `/aauth/person-server/pending/lookup` | The same, found by `{"code": "..."}`. Codes are matched case-insensitively, ignoring the dash; a code works until its request is decided. |
-| POST | `/aauth/person-server/pending/{id}/decision` | `{"user_id": "...", "approve": true}`. `403` unless `user_id` is the agent's person (the request stays pending); `409` once it isn't pending. |
+| POST | `/aauth/person-server/pending/lookup` | The same, found by `{"code": "..."}`. Codes are matched case-insensitively, ignoring the dash; a code works until its request is decided or cancelled, or the agent asks again, which issues a new code. |
+| POST | `/aauth/person-server/pending/{id}/decision` | `{"user_id": "...", "approve": true}`. `403` unless `user_id` is the agent's person (the request stays pending); `409` once it isn't pending, including once it is past `expires_at` (a request past it still shows `status: "pending"` until a new one replaces it, so check `expires_at` before showing it). |
 
 Show the person the agent and resource from ZeroID's record, apart from the agent's `justification`, which is the agent's own claim.
 
-An approval is remembered for that agent and person at that resource for `consent_ttl_seconds` (or the policy's `aauth_consent_ttl_seconds`), so the agent's next request gets a token at once. A denial refuses the agent's requests for that resource for 10 minutes. Both are keyed by the person too: an agent with a new owner starts afresh.
+An approval is remembered for that agent and person at that resource for `consent_ttl_seconds` (or the policy's `aauth_consent_ttl_seconds`), so the agent's next request gets a token at once. A denial refuses the agent's requests for that resource for 10 minutes (except for a remote agent with no person yet: nothing is remembered for it). Both are keyed by the person too: an agent with a new owner starts afresh.
 
 ---
 
@@ -196,12 +197,13 @@ POST /external-issuers
 - The row belongs to one account: a remote Agent Provider is trusted by one account at most, as a customer-unique issuer is.
 - Only the deployer writes these rows and their bindings: a calling identity is refused with `403`.
 - The agents' tokens must name this Person Server as their `ps`.
+- Remote Agent Providers need issuer rows in the database: `federation.issuer_store: db`.
 
 Each remote agent maps to an identity in the tenant through a binding on its agent identifier (`aauth:local@agents.vendor.example`), as a workload maps through its subject:
 
 - **`off`**: only agents the deployer binds are served.
 - **`discover`**: an unknown agent is registered `discovered` and refused until it is adopted.
-- **`adopt`**: an unknown agent is registered active in `first_contact_project_id`, governed by `first_contact_credential_policy_id`, with first contact's per-row rate and per-account caps. With `first_contact_owner_user_id` set, that user is every such agent's person. **Left empty, each agent's person is whoever first approves it**: until then nobody can be notified, so the agent must send its person to the consent page (`requirement=interaction`), and the first approval through the decision API binds the agent to the approver, once. Any other approver is refused afterwards, and a denial binds no one.
+- **`adopt`**: an unknown agent is registered active in `first_contact_project_id`, governed by `first_contact_credential_policy_id`, with first contact's per-row rate and per-account caps. With `first_contact_owner_user_id` set, that user is every such agent's person. **Left empty, each agent's person is whoever first approves it**: until then nobody can be notified, so the agent must send its person to the consent page (`requirement=interaction`), and the first approval through the decision API binds the agent to the approver, once. Any other approver is refused afterwards; requests opened before the binding are then decided by that person. A denial binds no one.
 
 Disabling or deleting the row refuses the provider's agents at the next request.
 

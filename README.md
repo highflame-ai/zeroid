@@ -990,9 +990,9 @@ only when `Server.EnsureClient` is called with a marked context.
 | PATCH | `/credential-policies/{id}` | Update credential policy |
 | DELETE | `/credential-policies/{id}` | Delete credential policy. 409 while a service key holds it, while an identity of any status has it as its own policy (`credential_policy_id`; a delete would otherwise move the identity onto the tenant default policy), or while a trusted issuer's first-contact mapping names it (`first_contact_credential_policy_id`, see [docs/external-issuers.md](docs/external-issuers.md#first-contact)) |
 | POST | `/credentials/{id}/revoke` | Revoke credential |
-| GET | `/aauth/person-server/pending/{id}` | A request waiting on an agent's person, for the product's consent page ([reference](docs/aauth/person-server.md#the-decision-api)) |
+| GET | `/aauth/person-server/pending/{id}` | A request waiting on an agent's person, for the product's consent page ([reference](docs/aauth/person-server.md#the-decision-api)). These three routes are refused to a calling identity |
 | POST | `/aauth/person-server/pending/lookup` | Find that request by the interaction code the person brought |
-| POST | `/aauth/person-server/pending/{id}/decision` | Approve or deny it, as the agent's person only. Refused to a calling identity |
+| POST | `/aauth/person-server/pending/{id}/decision` | Approve or deny it, as the agent's person only |
 | POST | `/attestation/submit` | Submit attestation proof |
 | POST | `/attestation/verify` | Verify proof + promote trust + issue credential |
 | GET | `/attestation/{id}` | Get attestation record |
