@@ -151,6 +151,15 @@ type AAuthPersonServerConfig struct {
 	// RequestsPerMinute bounds one agent's /ps/person requests, and one
 	// pending request's polls at twice that. Zero means 60.
 	RequestsPerMinute int `koanf:"requests_per_minute"`
+	// Optional display members of /.well-known/aauth-person.json: what an
+	// agent shows its person about this Person Server. URLs must be https.
+	Name             string `koanf:"name"`
+	Description      string `koanf:"description"` // Markdown
+	LogoURI          string `koanf:"logo_uri"`
+	LogoDarkURI      string `koanf:"logo_dark_uri"`
+	DocumentationURI string `koanf:"documentation_uri"`
+	TOSURI           string `koanf:"tos_uri"`
+	PolicyURI        string `koanf:"policy_uri"`
 }
 
 // AAuthAgentProviderConfig configures the AAuth Agent Provider. A workload presents its
@@ -1189,13 +1198,8 @@ func (c *Config) Validate() error {
 		if c.AAuth.AgentProvider.MaxLiveSubagents < 0 || c.AAuth.AgentProvider.MaxLiveSubagents > 1000 {
 			return fmt.Errorf("aauth.agent_provider.max_live_subagents must be 0 (the default, 16) to 1000, got %d", c.AAuth.AgentProvider.MaxLiveSubagents)
 		}
-		for name, v := range map[string]string{
-			"logo_uri": c.AAuth.AgentProvider.LogoURI, "logo_dark_uri": c.AAuth.AgentProvider.LogoDarkURI,
-			"documentation_uri": c.AAuth.AgentProvider.DocumentationURI, "tos_uri": c.AAuth.AgentProvider.TOSURI, "policy_uri": c.AAuth.AgentProvider.PolicyURI,
-		} {
-			if u, err := url.Parse(v); v != "" && (err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil) {
-				return fmt.Errorf("aauth.agent_provider.%s must be an https URL, got %q", name, v)
-			}
+		if err := validateDisplayURIs("aauth.agent_provider", ap.LogoURI, ap.LogoDarkURI, ap.DocumentationURI, ap.TOSURI, ap.PolicyURI); err != nil {
+			return err
 		}
 	}
 
@@ -1217,6 +1221,9 @@ func (c *Config) Validate() error {
 		}
 		if err := validateInteractionURL(ps.InteractionURL); err != nil {
 			return fmt.Errorf("aauth.person_server.interaction_url %w", err)
+		}
+		if err := validateDisplayURIs("aauth.person_server", ps.LogoURI, ps.LogoDarkURI, ps.DocumentationURI, ps.TOSURI, ps.PolicyURI); err != nil {
+			return err
 		}
 	}
 
@@ -1734,6 +1741,13 @@ var envMapping = map[string]string{
 	"ZEROID_AAUTH_PERSON_SERVER_CONSENT_TTL_SECONDS":       "aauth.person_server.consent_ttl_seconds",
 	"ZEROID_AAUTH_PERSON_SERVER_INTERACTION_URL":           "aauth.person_server.interaction_url",
 	"ZEROID_AAUTH_PERSON_SERVER_REQUESTS_PER_MINUTE":       "aauth.person_server.requests_per_minute",
+	"ZEROID_AAUTH_PERSON_SERVER_NAME":                      "aauth.person_server.name",
+	"ZEROID_AAUTH_PERSON_SERVER_DESCRIPTION":               "aauth.person_server.description",
+	"ZEROID_AAUTH_PERSON_SERVER_LOGO_URI":                  "aauth.person_server.logo_uri",
+	"ZEROID_AAUTH_PERSON_SERVER_LOGO_DARK_URI":             "aauth.person_server.logo_dark_uri",
+	"ZEROID_AAUTH_PERSON_SERVER_DOCUMENTATION_URI":         "aauth.person_server.documentation_uri",
+	"ZEROID_AAUTH_PERSON_SERVER_TOS_URI":                   "aauth.person_server.tos_uri",
+	"ZEROID_AAUTH_PERSON_SERVER_POLICY_URI":                "aauth.person_server.policy_uri",
 	"ZEROID_FEDERATION_ALLOW_PRIVATE_ENDPOINTS":            "federation.allow_private_endpoints",
 	// First-contact bounds.
 	"ZEROID_FEDERATION_FIRST_CONTACT_RATE_PER_MINUTE":            "federation.first_contact.rate_per_minute",
@@ -1855,6 +1869,19 @@ func validateAAuthKeys(section, path string, retiredPaths, retiredIDs []string) 
 		// Kids pair with paths by position, so a dropped entry would
 		// publish the keys after it under the wrong kids.
 		return fmt.Errorf("%s.retired_signing_key_paths has an empty entry", section)
+	}
+	return nil
+}
+
+// validateDisplayURIs requires each display URL a role sets to be https:
+// logo_uri, logo_dark_uri, documentation_uri, tos_uri, policy_uri, in that
+// order.
+func validateDisplayURIs(section string, uris ...string) error {
+	names := []string{"logo_uri", "logo_dark_uri", "documentation_uri", "tos_uri", "policy_uri"}
+	for i, v := range uris {
+		if u, err := url.Parse(v); v != "" && (err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil) {
+			return fmt.Errorf("%s.%s must be an https URL, got %q", section, names[i], v)
+		}
 	}
 	return nil
 }

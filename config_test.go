@@ -1404,6 +1404,7 @@ func TestValidateAAuthPersonServer(t *testing.T) {
 		"short secret":          {func(c *Config) { c.AAuth.PersonServer.SubjectSecret = "short" }, "aauth.person_server.subject_secret must be at least 32 bytes"},
 		"long consent":          {func(c *Config) { c.AAuth.PersonServer.ConsentTTLSeconds = 91 * 24 * 3600 }, "aauth.person_server.consent_ttl_seconds must be"},
 		"negative limit":        {func(c *Config) { c.AAuth.PersonServer.RequestsPerMinute = -1 }, "aauth.person_server.requests_per_minute"},
+		"http logo":             {func(c *Config) { c.AAuth.PersonServer.LogoURI = "http://acme.example/logo.svg" }, "aauth.person_server.logo_uri must be an https URL"},
 		"http interaction":      {func(c *Config) { c.AAuth.PersonServer.InteractionURL = "http://consent.example.com" }, "aauth.person_server.interaction_url must be an https URL"},
 		"private interaction":   {func(c *Config) { c.AAuth.PersonServer.InteractionURL = "https://10.0.0.5/consent" }, "must not name a loopback, private"},
 		"localhost interaction": {func(c *Config) { c.AAuth.PersonServer.InteractionURL = "https://localhost/consent" }, "must not name a loopback, private"},
@@ -1449,13 +1450,14 @@ func TestLoadAAuthPersonServerFromEnv(t *testing.T) {
 	t.Setenv("ZEROID_AAUTH_PERSON_SERVER_CONSENT_TTL_SECONDS", "3600")
 	t.Setenv("ZEROID_AAUTH_PERSON_SERVER_INTERACTION_URL", "https://consent.example.com")
 	t.Setenv("ZEROID_AAUTH_PERSON_SERVER_REQUESTS_PER_MINUTE", "30")
+	t.Setenv("ZEROID_AAUTH_PERSON_SERVER_NAME", "Acme approvals")
 	cfg, err := LoadConfig("")
 	if err != nil {
 		t.Fatal(err)
 	}
 	ps := cfg.AAuth.PersonServer
 	if !ps.Enabled || ps.Issuer != "https://people.example.com" || len(ps.RetiredSigningKeyPaths) != 2 ||
-		ps.SubjectSecret != "s3cret" || ps.ConsentTTLSeconds != 3600 || ps.InteractionURL != "https://consent.example.com" || ps.RequestsPerMinute != 30 {
+		ps.SubjectSecret != "s3cret" || ps.ConsentTTLSeconds != 3600 || ps.InteractionURL != "https://consent.example.com" || ps.RequestsPerMinute != 30 || ps.Name != "Acme approvals" {
 		t.Fatalf("aauth.person_server from env: %+v", ps)
 	}
 }

@@ -42,7 +42,8 @@ Each tenant then opts in by listing `aauth_person` in a credential policy's `all
 | `retired_signing_key_paths`, `retired_signing_key_ids` | `ZEROID_AAUTH_PERSON_SERVER_RETIRED_SIGNING_KEY_PATHS`, `..._IDS` | Earlier keys, still published but never used to sign. They work as the [Agent Provider's do](agent-provider.md#key-rotation). |
 | `subject_secret` | `ZEROID_AAUTH_PERSON_SERVER_SUBJECT_SECRET` | Keys the [directed `sub`](#person-tokens) of every token. At least 32 bytes; required. Changing it changes every person's `sub` at every resource. |
 | `consent_ttl_seconds` | `ZEROID_AAUTH_PERSON_SERVER_CONSENT_TTL_SECONDS` | How long an approval is remembered. Default 7 days, at most 90. A credential policy's `aauth_consent_ttl_seconds` wins for the agents it governs. |
-| `interaction_url` | `ZEROID_AAUTH_PERSON_SERVER_INTERACTION_URL` | Your consent page, where an agent may send its person with a code. https, and refused at startup when its host is `localhost` or a loopback, private or link-local IP address (a host name is not resolved). Empty: prompts go only through the [consent notifier](#prompting-the-person). |
+| `interaction_url` | `ZEROID_AAUTH_PERSON_SERVER_INTERACTION_URL` | Your consent page, where an agent may send its person with a code. https, and refused at startup when its host is, or resolves to, a loopback, private or link-local address (a host that doesn't resolve at startup is let through with a warning). Empty: prompts go only through the [consent notifier](#prompting-the-person). |
+| `name`, `description`, `logo_uri`, `logo_dark_uri`, `documentation_uri`, `tos_uri`, `policy_uri` | `ZEROID_AAUTH_PERSON_SERVER_NAME`, `..._DESCRIPTION`, `..._LOGO_URI`, and so on | Optional display members of `/.well-known/aauth-person.json`, what an agent shows its person about this Person Server. URLs must be https. |
 | `requests_per_minute` | `ZEROID_AAUTH_PERSON_SERVER_REQUESTS_PER_MINUTE` | Limits each agent's `/ps/person` requests, and each pending request's polls at twice this, per instance. Default 60. |
 
 Startup fails when the Person Server is on and:
@@ -65,7 +66,7 @@ The paths are aauth-go's defaults. Agents find them through the metadata.
 
 | Method | Path | |
 |---|---|---|
-| GET | `/.well-known/aauth-person.json` | Metadata: `issuer`, `jwks_uri`, `person_token_endpoint`, `auth_token_endpoint`, `revocation_endpoint`, `accept_signature_algs`. |
+| GET | `/.well-known/aauth-person.json` | Metadata: `issuer`, `jwks_uri`, `person_token_endpoint`, `auth_token_endpoint`, `revocation_endpoint`, `accept_signature_algs`, and the display members that are set. |
 | GET | `/ps/jwks.json` | The Person Server's signing keys: the current key, then retired ones, each with `alg`. |
 | POST | `/ps/person` | Person token request. |
 | GET, DELETE | `/ps/pending/{id}` | Poll, or cancel, a request waiting on the person. |
@@ -228,5 +229,5 @@ ZeroID's own Agent Provider sends exactly this to a remote Person Server; the co
 - **A remote Agent Provider is trusted by one account at most.**
 - **Standing adoption** of a `discovered` remote agent needs the row to name an owner, as for other kinds.
 - **No missions, sub-agent or upstream tokens** in a person token request.
-- **Revocation takes agent tokens only**, from remote Agent Providers; resource tokens come with auth tokens. No display metadata in `/.well-known/aauth-person.json` yet.
+- **Revocation takes agent tokens only**, from remote Agent Providers; resource tokens come with auth tokens.
 - **Limits are per instance**: N replicas allow N times `requests_per_minute`.

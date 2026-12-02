@@ -307,3 +307,37 @@ func TestPreferWait(t *testing.T) {
 		}
 	}
 }
+
+func TestInteractionHost(t *testing.T) {
+	path, _ := writeKey(t)
+	cfg := Config{Issuer: issuer, SigningKeyPath: path, SubjectSecret: secret}
+	cfg.InteractionURL = "https://localhost/consent" // resolves to loopback
+	if _, err := New(cfg, nil, Deps{}); err == nil || !strings.Contains(err.Error(), "loopback, private or link-local") {
+		t.Errorf("a host that resolves to loopback: %v", err)
+	}
+	cfg.InteractionURL = "https://consent.invalid/aauth" // never resolves: let through
+	if _, err := New(cfg, nil, Deps{}); err != nil {
+		t.Errorf("an unresolvable host: %v", err)
+	}
+}
+
+func TestMetadataDisplay(t *testing.T) {
+	path, _ := writeKey(t)
+	s, err := New(Config{Issuer: issuer, SigningKeyPath: path, SubjectSecret: secret,
+		Display: aauth.DisplayMetadata{Name: "Acme approvals", LogoURI: "https://acme.example/logo.svg"}}, nil, Deps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := chi.NewRouter()
+	s.Mount(r)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, PathMetadata, nil))
+	var md map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &md)
+	if md["name"] != "Acme approvals" || md["logo_uri"] != "https://acme.example/logo.svg" || md["revocation_endpoint"] != issuer+PathRevoke {
+		t.Errorf("metadata: %v", md)
+	}
+	if _, set := md["tos_uri"]; set {
+		t.Error("an empty display member is left out")
+	}
+}
