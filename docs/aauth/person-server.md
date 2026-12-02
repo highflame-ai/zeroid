@@ -198,7 +198,7 @@ POST /external-issuers
 ```
 
 - ZeroID reads `{issuer}/.well-known/aauth-agent.json`, whose `issuer` must match exactly, and its `jwks_uri`; it accepts Ed25519 keys only. Such a row takes no audiences, claim mapping, claim constraints or propagated claims.
-- The row belongs to one account: a remote Agent Provider is trusted by one account at most, as a customer-unique issuer is.
+- Several accounts may trust one Agent Provider, a row each, while none of their rows has first contact on. An agent then belongs to the account whose enabled binding names its agent identifier, and an agent is bound in one account at most: binding it in a second is refused (`409` `binding_held_elsewhere`). An agent no account has bound is refused (`403` `access_denied`). A row with first contact on registers or adopts the provider's unknown agents into its own account, so it holds the provider alone: another account's row, or turning first contact on while another account trusts it, is refused (`409` `issuer_already_trusted`).
 - Only the deployer writes these rows and their bindings: a calling identity is refused with `403`.
 - The agents' tokens must name this Person Server as their `ps`.
 - Remote Agent Providers need issuer rows in the database: `federation.issuer_store: db`.
@@ -226,6 +226,5 @@ ZeroID's own Agent Provider sends exactly this to a remote Person Server; the co
 ## Limits and what is not supported
 
 - **No auth tokens yet.** `POST /ps/token` answers `501`.
-- **A remote Agent Provider is trusted by one account at most.**
 - **No missions, sub-agent or upstream tokens** in a person token request.
 - **Revocation takes agent tokens only**, from remote Agent Providers; resource tokens come with auth tokens.

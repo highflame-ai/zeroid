@@ -65,6 +65,7 @@ A row (`external_issuers`, migration 056) belongs to one account and holds:
   Pinning only on the configured claim stops a first row on a near-universal claim (GitHub `event_name`, Entra `ver`) from blocking every other account, and array claims (`groups`) from making grants ambiguous.
 - Constraints on claims every token carries (`iss`, `aud`, `exp`, `iat`, `nbf`, `jti`) are refused: they pin nothing.
 - An issuer has at most one row per kind in its account, so an Entra tenant can be both the account's `person` issuer and its `workload` issuer.
+- An AAuth Agent Provider (`aauth_agent_provider`) may be trusted by several accounts, a row each, while none of their rows has `first_contact` on: its agents are then told apart by their bindings, each agent bound in one account at most (`binding_held_elsewhere`). A row with first contact on holds the provider alone, as a customer-unique issuer is held.
 - **Only enabled rows hold an issuer.** A disabled row matches no token, so these rules ignore it: any number of accounts may have a disabled row naming the same issuer or pinned values, and enabling a row is what claims them, refused (`issuer_already_trusted`) while another account's enabled row holds them.
 - The Microsoft personal-account tenant (`9188040d-6c67-4c5b-b112-36a304b66dad`) belongs to no customer and cannot be trusted by any account.
 

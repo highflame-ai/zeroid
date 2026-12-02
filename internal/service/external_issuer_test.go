@@ -65,6 +65,40 @@ func TestUniquenessConflict(t *testing.T) {
 	}
 }
 
+// TestAgentProviderConflict: several accounts may trust one AAuth Agent
+// Provider while none has first contact on; with first contact on a row
+// holds it alone; other kinds keep the customer-unique rule.
+func TestAgentProviderConflict(t *testing.T) {
+	ap := func(id, acct string, fc domain.FirstContactMode) *domain.ExternalIssuer {
+		return &domain.ExternalIssuer{ID: id, AccountID: acct, Kind: domain.IssuerKindAAuthAgentProvider, Enabled: true, FirstContact: fc}
+	}
+	off, adopt := domain.FirstContactOff, domain.FirstContactAdopt
+	workload := &domain.ExternalIssuer{ID: "w", AccountID: "a", Kind: domain.IssuerKindWorkload, Enabled: true}
+	cases := []struct {
+		name     string
+		existing []*domain.ExternalIssuer
+		cand     *domain.ExternalIssuer
+		want     bool
+	}{
+		{name: "a second account, both off", existing: []*domain.ExternalIssuer{ap("1", "a", off)}, cand: ap("", "b", off)},
+		{name: "a second account while the first adopts", existing: []*domain.ExternalIssuer{ap("1", "a", adopt)}, cand: ap("", "b", off), want: true},
+		{name: "first contact on while another account holds it", existing: []*domain.ExternalIssuer{ap("1", "a", off)}, cand: ap("2", "b", adopt), want: true},
+		{name: "first contact on, alone", existing: []*domain.ExternalIssuer{ap("1", "a", adopt)}, cand: ap("1", "a", adopt)},
+		{name: "a second row in one account", existing: []*domain.ExternalIssuer{ap("1", "a", off)}, cand: ap("", "a", off), want: true},
+		{name: "another account's workload row", existing: []*domain.ExternalIssuer{workload}, cand: ap("", "b", off), want: true},
+		{name: "a workload row against another account's provider", existing: []*domain.ExternalIssuer{ap("1", "b", off)},
+			cand: &domain.ExternalIssuer{AccountID: "a", Kind: domain.IssuerKindWorkload, Enabled: true}, want: true},
+		{name: "same account, another kind", existing: []*domain.ExternalIssuer{workload}, cand: ap("", "a", adopt)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := uniquenessConflict(tc.existing, tc.cand, ""); got != tc.want {
+				t.Fatalf("conflict = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func jwksServer(t *testing.T, status int, body string) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

@@ -263,7 +263,7 @@ type agent struct {
 // failure it writes the answer and returns false.
 func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (*agent, []byte, bool) {
 	ctx := r.Context()
-	var remote *service.ExternalIssuerEntry
+	var remote []*service.ExternalIssuerEntry
 	body, claims, ok := aauth.VerifyAgentRequest(w, r, maxRequestBody, s.authority, s.now(), func(raw string, now time.Time) (*aauth.AgentClaims, error) {
 		c, entry, err := s.verifyAgentToken(ctx, raw, now)
 		remote = entry
@@ -285,7 +285,8 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (*agent, [
 	if remote != nil {
 		// Its token has no row here: its Agent Provider revokes it at this
 		// Person Server's revocation endpoint.
-		switch revoked, err := s.remoteRevoked(ctx, remote.Row.Issuer, claims.JTI); {
+		provider := remote[0].Row.Issuer
+		switch revoked, err := s.remoteRevoked(ctx, provider, claims.JTI); {
 		case err != nil:
 			serverError(w, "reading revocations", err)
 			return nil, nil, false
@@ -295,7 +296,11 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (*agent, [
 		}
 		// The agent's identity, through its binding under the trusted row,
 		// or first contact.
-		identity, err := s.oauth.ResolveAAuthAgent(ctx, remote.Row, claims.Subject)
+		rows := make([]*domain.ExternalIssuer, len(remote))
+		for i, e := range remote {
+			rows[i] = e.Row
+		}
+		identity, err := s.oauth.ResolveAAuthAgent(ctx, rows, claims.Subject)
 		var oe *service.OAuthError
 		switch {
 		case errors.As(err, &oe) && oe.HTTPStatus < http.StatusInternalServerError:
@@ -305,7 +310,7 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (*agent, [
 			serverError(w, "resolving a remote agent", err)
 			return nil, nil, false
 		}
-		return &agent{claims: claims, identity: identity, remote: true, provider: remote.Row.Issuer}, body, true
+		return &agent{claims: claims, identity: identity, remote: true, provider: provider}, body, true
 	}
 	// Not only the signature: a revoked or unknown agent token, or one whose
 	// agent is no longer active, is refused, failing closed on a storage
@@ -328,7 +333,7 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (*agent, [
 // token's iss, with the keys that row's discovery found. Trust is decided
 // on the unverified iss first, so an untrusted issuer costs no fetch. The
 // entry is returned for a remote agent.
-func (s *Server) verifyAgentToken(ctx context.Context, raw string, now time.Time) (*aauth.AgentClaims, *service.ExternalIssuerEntry, error) {
+func (s *Server) verifyAgentToken(ctx context.Context, raw string, now time.Time) (*aauth.AgentClaims, []*service.ExternalIssuerEntry, error) {
 	iss := aauth.UnverifiedIssuer(raw)
 	if s.ap != nil && iss == s.ap.Issuer() {
 		c, err := s.ap.VerifyAgentToken(raw, now)
@@ -337,7 +342,7 @@ func (s *Server) verifyAgentToken(ctx context.Context, raw string, now time.Time
 	if s.issuers == nil || s.oauth == nil || iss == "" {
 		return nil, nil, errors.New("not from an Agent Provider this Person Server trusts")
 	}
-	entry, err := s.issuers.ResolveAgentProvider(ctx, iss)
+	entries, err := s.issuers.ResolveAgentProviders(ctx, iss)
 	if service.IsIssuerLookupFailure(err) {
 		return nil, nil, fmt.Errorf("%w: reading the Agent Provider's issuer row: %w", aauth.ErrUnavailable, err)
 	}
@@ -345,14 +350,14 @@ func (s *Server) verifyAgentToken(ctx context.Context, raw string, now time.Time
 		return nil, nil, fmt.Errorf("not from an Agent Provider this Person Server trusts: %w", err)
 	}
 	var fetchErr error
-	c, err := aauth.VerifyAgentToken(raw, iss, ed25519Key(ctx, entry, &fetchErr), now)
+	c, err := aauth.VerifyAgentToken(raw, iss, ed25519Key(ctx, entries, &fetchErr), now)
 	if fetchErr != nil {
 		return nil, nil, fmt.Errorf("%w: fetching the Agent Provider's keys: %w", aauth.ErrUnavailable, fetchErr)
 	}
 	if err != nil {
 		return nil, nil, err
 	}
-	return c, entry, nil
+	return c, entries, nil
 }
 
 // serverError answers a server-side failure with 500, logging its cause.
