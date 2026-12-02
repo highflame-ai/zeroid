@@ -140,6 +140,8 @@ The agent polls the pending URL with a signed `GET` (no body). Only the agent th
 | Answered already, or cancelled | `410` |
 | Polled more than twice `requests_per_minute` in a minute | `429` `slow_down`, with `Retry-After` |
 
+A poll may send `Prefer: wait=N` to be held until the person decides, for up to `N` seconds (at most 10, inside the server's write timeout) and never past the request's expiry; the answer carries `Preference-Applied: wait=N`. Without it a poll answers at once.
+
 `DELETE` on the pending URL cancels a waiting request (`204`); after that it is `410`.
 
 ### What a person token holds
@@ -216,6 +218,5 @@ A remote agent's person token has no parent credential here, since its agent tok
 - **A remote Agent Provider is trusted by one account at most.**
 - **Standing adoption** of a `discovered` remote agent needs the row to name an owner, as for other kinds.
 - **No missions, sub-agent or upstream tokens** in a person token request.
-- **No `Prefer: wait`**: a poll answers at once; agents poll every `Retry-After` (5) seconds.
 - **No revocation endpoint** (and so no `revocation_endpoint` or display metadata in `/.well-known/aauth-person.json`) yet.
 - **Limits are per instance**: N replicas allow N times `requests_per_minute`.

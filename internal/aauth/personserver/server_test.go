@@ -292,3 +292,18 @@ func TestWriteAccepted(t *testing.T) {
 		t.Errorf("without a code: %s", got)
 	}
 }
+
+func TestPreferWait(t *testing.T) {
+	for v, want := range map[string]time.Duration{
+		"": 0, "wait=5": 5 * time.Second, "respond-async, wait=3": 3 * time.Second, "wait=600": maxWait,
+		"WAIT=2": 2 * time.Second, "wait=0": 0, "wait=x": 0, "return=minimal": 0,
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/ps/pending/p", nil)
+		if v != "" {
+			r.Header.Set("Prefer", v)
+		}
+		if got := preferWait(r); got != want {
+			t.Errorf("Prefer %q: %s, want %s", v, got, want)
+		}
+	}
+}

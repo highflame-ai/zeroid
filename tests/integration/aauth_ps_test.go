@@ -326,6 +326,36 @@ func TestAAuthPersonServerCoHosted(t *testing.T) {
 		assert.ElementsMatch(t, []int{http.StatusOK, http.StatusGone, http.StatusGone, http.StatusGone}, got)
 	})
 
+	t.Run("Prefer: wait holds the poll until the person decides", func(t *testing.T) {
+		k, token := p.enroll(t)
+		id := pendingID(t, p.personToken(t, k, token, "https://"+uid("res")+".example"))
+		req := p.pendingReq(t, k, http.MethodGet, "/ps/pending/"+id, token)
+		req.Header.Set("Prefer", "wait=8")
+		type answer struct {
+			status  int
+			applied string
+			took    time.Duration
+		}
+		done := make(chan answer, 1)
+		start := time.Now()
+		go func() {
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				done <- answer{}
+				return
+			}
+			_ = resp.Body.Close()
+			done <- answer{resp.StatusCode, resp.Header.Get("Preference-Applied"), time.Since(start)}
+		}()
+		time.Sleep(700 * time.Millisecond)
+		status, _ := p.decide(t, id, psOwner, true, p.tn.headers)
+		require.Equal(t, http.StatusOK, status)
+		got := <-done
+		assert.Equal(t, http.StatusOK, got.status, "the held poll gets the token")
+		assert.Equal(t, "wait=8", got.applied)
+		assert.Less(t, got.took, 4*time.Second, "answered when the person decided, not at the end of the wait")
+	})
+
 	t.Run("a repeat request reuses the open one", func(t *testing.T) {
 		k, token := p.enroll(t)
 		resource := "https://" + uid("res") + ".example"

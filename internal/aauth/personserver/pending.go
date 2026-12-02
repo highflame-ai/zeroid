@@ -4,7 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -75,6 +78,10 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if wait := preferWait(r); wait > 0 && p.Status == statusPending {
+		w.Header().Set("Preference-Applied", fmt.Sprintf("wait=%d", int(wait/time.Second)))
+		p = s.awaitDecision(ctx, p, wait)
+	}
 	switch p.Status {
 	case statusPending, statusExpired:
 		if p.Status == statusExpired || !s.now().Before(p.ExpiresAt) {
@@ -106,6 +113,57 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeGone(w)
 	}
+}
+
+// maxWait bounds a poll's Prefer: wait, inside the server's write timeout
+// (15 s by default).
+const maxWait = 10 * time.Second
+
+// preferWait is the wait a poll asks for (RFC 7240 Prefer: wait=N, protocol
+// draft "Deferred Responses"), at most maxWait; 0 for none.
+func preferWait(r *http.Request) time.Duration {
+	for _, v := range r.Header.Values("Prefer") {
+		for _, part := range strings.FieldsFunc(v, func(c rune) bool { return c == ',' || c == ';' }) {
+			k, val, ok := strings.Cut(strings.TrimSpace(part), "=")
+			if !ok || !strings.EqualFold(strings.TrimSpace(k), "wait") {
+				continue
+			}
+			if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && n > 0 {
+				return min(time.Duration(n)*time.Second, maxWait)
+			}
+		}
+	}
+	return 0
+}
+
+// awaitDecision holds a poll on a pending request for up to wait (and no
+// later than its expiry), reading it again every half second, and returns
+// it as soon as it is no longer pending, or as it is at the end.
+//
+// ponytail: polls the row; a LISTEN/NOTIFY wake-up if many agents wait.
+func (s *Server) awaitDecision(ctx context.Context, p *Pending, wait time.Duration) *Pending {
+	deadline := s.now().Add(wait)
+	if p.ExpiresAt.Before(deadline) {
+		deadline = p.ExpiresAt
+	}
+	tick := time.NewTicker(500 * time.Millisecond)
+	defer tick.Stop()
+	for s.now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return p
+		case <-tick.C:
+		}
+		var again Pending
+		err := s.db.NewSelect().Table("aauth_ps_pending").Column("*").Where("id = ?", p.ID).Scan(ctx, &again)
+		if err != nil {
+			return p
+		}
+		if again.Status != statusPending {
+			return &again
+		}
+	}
+	return p
 }
 
 // claim moves pending request id from status from to status to, then
