@@ -19,6 +19,9 @@
 --   * one identity_audit_logs row per loser, action identity.merged, naming
 --     the winner. The loser's earlier audit rows are kept (identity_id is not
 --     a foreign key), and the delete itself is audited by the trigger.
+--   * a winner without a source_id takes the source_id of its most recently
+--     refreshed loser that has one, so source sweeps and locate by source
+--     still find the agent (the application's merges do the same).
 --   * the losers are deleted, as purge-source deletes discovered rows.
 --   * a loser holding any credential (an active service key, an unrevoked
 --     issued credential or refresh token, an OAuth client), which a
@@ -28,7 +31,10 @@
 --     a discovered row should never have either: deleting it would drop a
 --     binding that authenticates traffic, drop a registered child out of its
 --     parent's tree, or orphan the children (parent_identity_id has no
---     foreign key). The application's merges refuse the same rows. Recover
+--     foreign key). So does a loser that is an approval channel (sub_type
+--     approval_channel), or a winner that is one and has losers: nothing
+--     merges an approval channel away or merges into one. The application's
+--     merges refuse the same rows. Recover
 --     with `migrate force 79`, fix or retire the row, and run it again. Run
 --     the PREFLIGHT query below first, so an abort never surprises a deploy.
 --   * what else goes with a loser: revoked service keys, proof tokens and
@@ -68,8 +74,9 @@
 -- merge goes through. (The test suite runs the query between the markers.)
 -- PREFLIGHT BEGIN
 --   WITH ranked AS (
---       SELECT i.id, i.account_id, i.project_id, i.parent_identity_id,
+--       SELECT i.id, i.account_id, i.project_id, i.parent_identity_id, i.sub_type,
 --              first_value(i.id) OVER w AS winner_id,
+--              first_value(i.sub_type) OVER w AS winner_sub_type,
 --              row_number() OVER w AS rn
 --       FROM identities i
 --       WHERE i.status = 'discovered'
@@ -84,6 +91,8 @@
 --              EXISTS (SELECT 1 FROM external_issuer_bindings b
 --                      WHERE b.identity_id = r.id AND b.enabled AND b.deleted_at IS NULL) AS enabled_binding,
 --              r.parent_identity_id IS NOT NULL AS has_parent,
+--              r.sub_type IS NOT DISTINCT FROM 'approval_channel'
+--                  OR r.winner_sub_type IS NOT DISTINCT FROM 'approval_channel' AS approval_channel,
 --              EXISTS (SELECT 1 FROM identities c
 --                      WHERE c.account_id = r.account_id AND c.project_id = r.project_id
 --                        AND c.parent_identity_id = r.id) AS has_children
@@ -93,6 +102,7 @@
 --   SELECT * FROM losers
 --   WHERE active_service_key OR unrevoked_issued_credential OR active_refresh_token
 --      OR oauth_client OR enabled_binding OR has_parent OR has_children
+--      OR approval_channel
 --   ORDER BY account_id, loser_id;
 -- PREFLIGHT END
 --
@@ -176,6 +186,18 @@ BEGIN
         RAISE EXCEPTION 'migration 080: discovered identity % (account %, project %) has an enabled binding, a parent or children in the registration tree and cannot be merged into %; a discovered identity should have none of them, so fix it and run the migration again',
             bad.loser_id, bad.account_id, bad.project_id, bad.winner_id;
     END IF;
+
+    SELECT m.loser_id, m.account_id, m.project_id, m.winner_id INTO bad
+    FROM identity_discovered_merge m
+    JOIN identities l ON l.id = m.loser_id
+    JOIN identities w ON w.id = m.winner_id
+    WHERE l.sub_type = 'approval_channel' OR w.sub_type = 'approval_channel'
+    ORDER BY m.loser_id
+    LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'migration 080: discovered identity % (account %, project %) cannot be merged into %: one of them is an approval channel, and nothing merges an approval channel away or into one; retire the duplicate or change the sub_type with a trusted write, and run the migration again',
+            bad.loser_id, bad.account_id, bad.project_id, bad.winner_id;
+    END IF;
 END $$;
 
 -- Bindings: one live binding per (winner, issuer, subject) survives. A
@@ -212,6 +234,19 @@ SELECT m.account_id, m.project_id, 'system:migration_080', m.loser_id::text,
        current_timestamp
 FROM identity_discovered_merge m
 JOIN identities w ON w.id = m.winner_id;
+
+-- A winner without a source_id takes its most recently refreshed loser's
+-- (the merge rule's order), as MergeDiscoveredInto does.
+UPDATE identities w
+SET source_id = s.source_id
+FROM (
+    SELECT DISTINCT ON (m.winner_id) m.winner_id, l.source_id
+    FROM identity_discovered_merge m
+    JOIN identities l ON l.id = m.loser_id
+    WHERE NULLIF(l.source_id, '') IS NOT NULL
+    ORDER BY m.winner_id, l.updated_at DESC, l.created_at ASC, l.id ASC
+) s
+WHERE w.id = s.winner_id AND NULLIF(w.source_id, '') IS NULL;
 
 -- The DELETE trigger records each loser's row, attributed to the migration
 -- through zeroid.audit_actor.

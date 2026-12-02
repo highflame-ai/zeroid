@@ -35,6 +35,15 @@ const (
 // are not the same agent (another origin, account or external_id).
 var ErrMergeAcrossOrigins = errors.New("merge: the rows are not the same agent; rows of different origins are never merged")
 
+// ErrApprovalChannelMerge: MergeDiscoveredInto or SupersedeDiscovered was
+// asked to delete an approval channel (sub_type approval_channel) or merge
+// into one. The callers refuse it first; this is the second line.
+var ErrApprovalChannelMerge = errors.New("merge: an approval channel is never merged away, merged into or superseded")
+
+func isApprovalChannelRow(identity *domain.Identity) bool {
+	return identity.SubType == domain.SubTypeApprovalChannel
+}
+
 // RunInTx runs fn in a transaction attached to its context (WithTx). When
 // ctx already carries one, fn joins it.
 func (r *IdentityRepository) RunInTx(ctx context.Context, fn func(ctx context.Context) error) error {
@@ -243,14 +252,18 @@ func (r *IdentityRepository) InsertIdentityAudit(ctx context.Context, identity *
 // loser is deleted (the trigger audits the delete). A winner without a
 // source_id takes the loser's, in memory: the caller writes the winner's
 // row. Rows of different origins are different agents and are never merged
-// (ErrMergeAcrossOrigins). The caller has locked both rows and checked that loser holds
-// no credential and is no approval channel.
+// (ErrMergeAcrossOrigins), and an approval channel on either side is never
+// merged (ErrApprovalChannelMerge). The caller has locked both rows and
+// checked that loser holds no credential and neither is an approval channel.
 func (r *IdentityRepository) MergeDiscoveredInto(ctx context.Context, winner, loser *domain.Identity, reason string, auditExtra map[string]any) error {
 	if !hasTx(ctx) {
 		return errors.New("MergeDiscoveredInto requires a transaction")
 	}
 	if loser.Origin != winner.Origin || loser.AccountID != winner.AccountID || loser.ExternalID != winner.ExternalID {
 		return ErrMergeAcrossOrigins
+	}
+	if isApprovalChannelRow(winner) || isApprovalChannelRow(loser) {
+		return ErrApprovalChannelMerge
 	}
 	db := dbOrTx(ctx, r.db)
 	actor := middleware.GetCallerName(ctx)
@@ -308,10 +321,14 @@ func withAuditExtra(data, extra map[string]any) map[string]any {
 // already governed elsewhere in the account (adoptedIDs: adopted, or
 // dismissed), in the caller's transaction, with an identity.superseded audit
 // row naming them, reason and auditExtra. Its bindings, all disabled, go with
-// it (ON DELETE CASCADE).
+// it (ON DELETE CASCADE). An approval channel is never superseded
+// (ErrApprovalChannelMerge).
 func (r *IdentityRepository) SupersedeDiscovered(ctx context.Context, row *domain.Identity, adoptedIDs []string, reason string, auditExtra map[string]any) error {
 	if !hasTx(ctx) {
 		return errors.New("SupersedeDiscovered requires a transaction")
+	}
+	if isApprovalChannelRow(row) {
+		return ErrApprovalChannelMerge
 	}
 	if actor := middleware.GetCallerName(ctx); actor != "" {
 		if _, err := dbOrTx(ctx, r.db).ExecContext(ctx, "SELECT set_config('zeroid.audit_actor', ?, true)", actor); err != nil {

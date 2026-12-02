@@ -114,6 +114,32 @@ func TestApprovalChannelWritesRequireTrustedContext(t *testing.T) {
 		require.NotEqual(t, "approval_channel", decode(t, got)["sub_type"])
 	})
 
+	t.Run("identity update changes an approval channel's sub_type only from a trusted context", func(t *testing.T) {
+		ext := uid("chan-unmark")
+		resp := post(t, adminPath("/agents/register"), map[string]any{
+			"name": ext, "external_id": ext, "identity_type": "service",
+			"sub_type": "approval_channel", "created_by": "test-user",
+		}, channelWriteHeaders())
+		require.Equal(t, http.StatusCreated, resp.StatusCode)
+		ident, _ := decode(t, resp)["identity"].(map[string]any)
+		id, _ := ident["id"].(string)
+		require.NotEmpty(t, id)
+
+		requireForbidden(t, doRequest(t, http.MethodPatch, adminPath("/identities/"+id),
+			map[string]any{"identity_type": "agent", "sub_type": "tool_agent"}, adminHeaders()), "clearing the sub_type untrusted")
+		got := get(t, adminPath("/identities/"+id), adminHeaders())
+		require.Equal(t, http.StatusOK, got.StatusCode)
+		require.Equal(t, "approval_channel", decode(t, got)["sub_type"], "it is still an approval channel")
+
+		// An unrelated update needs no mark.
+		requireCreatedOrOK(t, doRequest(t, http.MethodPatch, adminPath("/identities/"+id),
+			map[string]any{"description": "renamed"}, adminHeaders()), "an ordinary update")
+
+		body := requireCreatedOrOK(t, doRequest(t, http.MethodPatch, adminPath("/identities/"+id),
+			map[string]any{"identity_type": "agent", "sub_type": "tool_agent"}, channelWriteHeaders()), "clearing the sub_type trusted")
+		require.Equal(t, "tool_agent", body["sub_type"])
+	})
+
 	t.Run("trusted context registers an approval channel", func(t *testing.T) {
 		ext := uid("chan-trusted")
 		resp := post(t, adminPath("/agents/register"), map[string]any{

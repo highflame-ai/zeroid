@@ -1169,6 +1169,59 @@ func TestMigration080_TieBreaksOnCreatedAtThenID(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// TestMigration080_AbortsOnAnApprovalChannelWinner: nothing is merged into
+// an approval channel either, and the preflight lists the loser.
+func TestMigration080_AbortsOnAnApprovalChannelWinner(t *testing.T) {
+	account := uid("m080-chan")
+	now := time.Now().UTC()
+	var loser *domain.Identity
+	err := replay080(t, func(ctx context.Context, tx bun.Tx) {
+		winner := seedIdentity(t, ctx, tx, account, "p1", "dup", domain.IdentityStatusDiscovered, now, now)
+		loser = seedIdentity(t, ctx, tx, account, "p2", "dup", domain.IdentityStatusDiscovered, now.Add(-time.Minute), now)
+		_, err := tx.ExecContext(ctx, "UPDATE identities SET sub_type = 'approval_channel', identity_type = 'service' WHERE id = ?", winner.ID)
+		require.NoError(t, err)
+	}, func(context.Context, bun.Tx) {
+		t.Fatal("the migration must abort")
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), loser.ID, "the abort names the row")
+	assert.Contains(t, err.Error(), "approval channel")
+}
+
+// TestMigration080_WinnerTakesALosersSourceID: as MergeDiscoveredInto does,
+// a winner without a source_id takes its most recently refreshed loser's,
+// and a winner with one keeps it.
+func TestMigration080_WinnerTakesALosersSourceID(t *testing.T) {
+	account := uid("m080-src")
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	var bare, kept *domain.Identity
+	setSource := func(t *testing.T, ctx context.Context, tx bun.Tx, id, source string) {
+		_, err := tx.ExecContext(ctx, "UPDATE identities SET source_id = ? WHERE id = ?", source, id)
+		require.NoError(t, err)
+	}
+	err := replay080(t, func(ctx context.Context, tx bun.Tx) {
+		bare = seedIdentity(t, ctx, tx, account, "p1", "bare", domain.IdentityStatusDiscovered, now, now)
+		older := seedIdentity(t, ctx, tx, account, "p2", "bare", domain.IdentityStatusDiscovered, now.Add(-2*time.Minute), now)
+		newer := seedIdentity(t, ctx, tx, account, "p3", "bare", domain.IdentityStatusDiscovered, now.Add(-time.Minute), now)
+		setSource(t, ctx, tx, older.ID, "src-older")
+		setSource(t, ctx, tx, newer.ID, "src-newer")
+
+		kept = seedIdentity(t, ctx, tx, account, "p1", "kept", domain.IdentityStatusDiscovered, now, now)
+		loser := seedIdentity(t, ctx, tx, account, "p2", "kept", domain.IdentityStatusDiscovered, now.Add(-time.Minute), now)
+		setSource(t, ctx, tx, kept.ID, "src-winner")
+		setSource(t, ctx, tx, loser.ID, "src-loser")
+	}, func(ctx context.Context, tx bun.Tx) {
+		source := func(id string) string {
+			var s string
+			require.NoError(t, tx.NewSelect().Table("identities").ColumnExpr("COALESCE(source_id, '')").Where("id = ?", id).Scan(ctx, &s))
+			return s
+		}
+		assert.Equal(t, "src-newer", source(bare.ID), "a winner without a source_id takes the most recently refreshed loser's")
+		assert.Equal(t, "src-winner", source(kept.ID), "a winner keeps its own source_id")
+	})
+	require.NoError(t, err)
+}
+
 // unmergeableLosers are the ways a would-be loser of migration 080's merge
 // makes it abort, each applied to the loser in the seeding transaction.
 func unmergeableLosers(t *testing.T) map[string]func(ctx context.Context, tx bun.Tx, account string, loser *domain.Identity) {
@@ -1201,6 +1254,10 @@ func unmergeableLosers(t *testing.T) map[string]func(ctx context.Context, tx bun
 		"a parent": func(ctx context.Context, tx bun.Tx, account string, loser *domain.Identity) {
 			parent := seedIdentity(t, ctx, tx, account, loser.ProjectID, uid("parent"), domain.IdentityStatusActive, time.Now(), time.Now())
 			_, err := tx.ExecContext(ctx, "UPDATE identities SET parent_identity_id = ? WHERE id = ?", parent.ID, loser.ID)
+			require.NoError(t, err)
+		},
+		"an approval channel": func(ctx context.Context, tx bun.Tx, _ string, loser *domain.Identity) {
+			_, err := tx.ExecContext(ctx, "UPDATE identities SET sub_type = 'approval_channel', identity_type = 'service' WHERE id = ?", loser.ID)
 			require.NoError(t, err)
 		},
 		"a child": func(ctx context.Context, tx bun.Tx, account string, loser *domain.Identity) {
@@ -1561,6 +1618,39 @@ func TestDiscoveryInbox_ApprovalChannels(t *testing.T) {
 		}
 	})
 
+	t.Run("dismiss reverts a pending approval channel only on a trusted write", func(t *testing.T) {
+		tn := newInboxTenant(t)
+		id, ext := adopted(t, tn)
+		tn.makeApprovalChannel(t, tn.a, id)
+		status, got := tn.call(t, tn.a, "/identities/"+id+"/dismiss", nil)
+		assert.Equal(t, http.StatusConflict, status, "%v", got)
+		assert.Equal(t, "identity_is_approval_channel", got["code"])
+		assert.Equal(t, domain.IdentityStatusPending, onlyRow(t, tn.account, ext).Status)
+
+		trusted := tn.headers(tn.a)
+		trusted[testApprovalChannelWriteHeader] = "1"
+		resp := post(t, adminPath("/identities/"+id+"/dismiss"), nil, trusted)
+		body := decode(t, resp)
+		require.Equal(t, http.StatusOK, resp.StatusCode, "%v", body)
+		assert.Equal(t, domain.IdentityStatusDiscovered, onlyRow(t, tn.account, ext).Status)
+	})
+
+	t.Run("dismiss never merges into an approval channel, trusted or not", func(t *testing.T) {
+		tn := newInboxTenant(t)
+		id, ext := adopted(t, tn)
+		cloneInto(t, id, tn.inbox, domain.IdentityStatusDiscovered)
+		tn.makeApprovalChannel(t, tn.a, id)
+		trusted := tn.headers(tn.a)
+		trusted[testApprovalChannelWriteHeader] = "1"
+		for _, headers := range []map[string]string{tn.headers(tn.a), trusted} {
+			resp := post(t, adminPath("/identities/"+id+"/dismiss"), nil, headers)
+			got := decode(t, resp)
+			assert.Equal(t, http.StatusConflict, resp.StatusCode, "%v", got)
+			assert.Equal(t, "identity_is_approval_channel", got["code"])
+			assert.Len(t, agentRows(t, tn.account, ext), 2, "nothing is merged into the channel")
+		}
+	})
+
 	t.Run("relocate skips an approval channel", func(t *testing.T) {
 		tn := newInboxTenant(t)
 		ext := uid("agent")
@@ -1571,6 +1661,86 @@ func TestDiscoveryInbox_ApprovalChannels(t *testing.T) {
 		assert.Equal(t, []any{map[string]any{"id": id, "reason": "identity_is_approval_channel"}}, res["skipped"])
 		assert.Equal(t, tn.a, onlyRow(t, tn.account, ext).ProjectID)
 	})
+}
+
+// TestDiscoveryInbox_RelocateNeverMergesIntoAnApprovalChannel: a group
+// whose winner, already in the destination, is an approval channel stays as
+// it is. Two discovered rows of one agent exist only without migration 080's
+// index (rows written before it), so the test drops it for its duration.
+func TestDiscoveryInbox_RelocateNeverMergesIntoAnApprovalChannel(t *testing.T) {
+	ctx := context.Background()
+	tn := newInboxTenant(t)
+	withoutDiscoveredIndex(t, tn.account)
+	ext := uid("agent")
+	channel := tn.ingest(t, tn.inbox, ext, nil)["identity"].(map[string]any)["id"].(string)
+	stale := cloneInto(t, channel, tn.a, domain.IdentityStatusDiscovered)
+	_, err := testDB.ExecContext(ctx, "UPDATE identities SET updated_at = updated_at - interval '1 hour' WHERE id = ?", stale.ID)
+	require.NoError(t, err)
+	tn.makeApprovalChannel(t, tn.inbox, channel)
+
+	status, res := tn.call(t, tn.inbox, "/identities/discovered/relocate", nil)
+	require.Equal(t, http.StatusOK, status, "%v", res)
+	assert.Equal(t, []any{map[string]any{"id": stale.ID, "reason": "identity_is_approval_channel"}}, res["skipped"])
+	assert.EqualValues(t, 0, res["merged"])
+	assert.Len(t, agentRows(t, tn.account, ext), 2, "nothing is merged into the channel")
+}
+
+// withoutDiscoveredIndex drops migration 080's unique index for the test, so
+// two discovered rows of one agent (rows written before it) can exist, and
+// in cleanup deletes account's rows and builds the index again. The test
+// must not run in parallel.
+func withoutDiscoveredIndex(t *testing.T, account string) {
+	t.Helper()
+	ctx := context.Background()
+	_, err := testDB.ExecContext(ctx, "DROP INDEX identities_discovered_account_origin_external_uq")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, err := testDB.ExecContext(ctx, "DELETE FROM identities WHERE account_id = ?", account)
+		require.NoError(t, err)
+		_, err = testDB.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS identities_discovered_account_origin_external_uq
+			ON identities (account_id, origin, external_id) WHERE status = 'discovered'`)
+		require.NoError(t, err)
+	})
+}
+
+// TestIdentityRepository_MergeRefusesApprovalChannels pins the store's second
+// line: MergeDiscoveredInto never deletes or merges into an approval channel,
+// and SupersedeDiscovered never deletes one. The channel is the in-memory
+// copy of a stored row: the store refuses before it writes anything.
+func TestIdentityRepository_MergeRefusesApprovalChannels(t *testing.T) {
+	ctx := context.Background()
+	repo := postgres.NewIdentityRepository(testDB)
+	tn := newInboxTenant(t)
+	ext := uid("agent")
+	id := tn.ingest(t, tn.a, ext, nil)["identity"].(map[string]any)["id"].(string)
+	load := func() *domain.Identity {
+		row := &domain.Identity{}
+		require.NoError(t, testDB.NewSelect().Model(row).Where("id = ?", id).Scan(ctx))
+		return row
+	}
+	plain := load()
+	channel := load()
+	channel.SubType = domain.SubTypeApprovalChannel
+	other := load()
+	other.ID = newUUID(t)
+
+	for name, merge := range map[string]func(ctx context.Context) error{
+		"merging a channel away": func(ctx context.Context) error {
+			return repo.MergeDiscoveredInto(ctx, other, channel, "test", nil)
+		},
+		"merging into a channel": func(ctx context.Context) error {
+			return repo.MergeDiscoveredInto(ctx, channel, other, "test", nil)
+		},
+		"superseding a channel": func(ctx context.Context) error {
+			return repo.SupersedeDiscovered(ctx, channel, []string{other.ID}, "test", nil)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := repo.RunInTx(ctx, merge)
+			require.ErrorIs(t, err, postgres.ErrApprovalChannelMerge)
+			assert.Equal(t, plain.ID, onlyRow(t, tn.account, ext).ID, "the row is still there")
+		})
+	}
 }
 
 func TestDiscoveryInbox_PolicyDeletedDuringMove(t *testing.T) {
@@ -1688,6 +1858,18 @@ func TestMigration080_PreflightListsTheAborts(t *testing.T) {
 			assert.Equal(t, []string{want}, found)
 		})
 	}
+
+	t.Run("a winner that is an approval channel", func(t *testing.T) {
+		want, found := run(t, func(ctx context.Context, tx bun.Tx, account string) string {
+			now := time.Now().UTC()
+			winner := seedIdentity(t, ctx, tx, account, "p1", "dup", domain.IdentityStatusDiscovered, now, now)
+			loser := seedIdentity(t, ctx, tx, account, "p2", "dup", domain.IdentityStatusDiscovered, now.Add(-time.Minute), now)
+			_, err := tx.ExecContext(ctx, "UPDATE identities SET sub_type = 'approval_channel', identity_type = 'service' WHERE id = ?", winner.ID)
+			require.NoError(t, err)
+			return loser.ID
+		})
+		assert.Equal(t, []string{want}, found)
+	})
 
 	t.Run("nothing to abort on lists nothing", func(t *testing.T) {
 		_, found := run(t, func(ctx context.Context, tx bun.Tx, account string) string {

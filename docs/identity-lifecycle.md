@@ -220,10 +220,11 @@ The partial unique index `identities_discovered_account_origin_external_uq ON id
 account to one discovered row per agent. Migration 080 first merges the duplicates that
 existed: per group, the row refreshed most recently wins (then the oldest, then the lowest
 id) and stays in its project; each loser's bindings move to the winner (or are deleted
-where the winner already has one for the same issuer and subject), an `identity.merged`
-audit row names the winner, and the loser is deleted. A loser holding any credential, or
-with an enabled binding, a parent or children in the registration tree, aborts the
-migration with its id. Its lock posture is in
+where the winner already has one for the same issuer and subject), a winner without a
+`source_id` takes its most recently refreshed loser's, an `identity.merged` audit row names
+the winner, and the loser is deleted. A loser holding any credential, with
+an enabled binding, a parent or children in the registration tree, or that is an approval
+channel (`sub_type` `approval_channel`), aborts the migration with its id. Its lock posture is in
 [identity-tree.md](identity-tree.md#migrations-that-lock-identities).
 
 Prune, release-source and purge-source (`POST /identities/discovered/{prune,release-source,
@@ -286,8 +287,10 @@ relatives, has an enabled binding or is an approval channel refuses the dismiss 
 `identity_is_approval_channel`; a merge never deletes an approval channel, trusted or
 not), and a request authenticated as an identity that would merge one is refused (403
 `caller_identity_not_allowed`). A pending identity that is itself an approval channel is
-moved only by a trusted write (409 `identity_is_approval_channel`). An approval channel is
-an identity whose `sub_type` is `approval_channel`; no credential policy makes one. A policy deleted while the dismiss was applied is 400
+reverted, in place or with a move, only by a trusted write, and nothing is ever merged into
+it, trusted or not (409 `identity_is_approval_channel`). An approval channel is an identity
+whose `sub_type` is `approval_channel`; no credential policy makes one, and its `sub_type`
+is set or changed only by a trusted write (403 otherwise). A policy deleted while the dismiss was applied is 400
 `credential_policy_not_found`.
 
 **`POST /identities/discovered/relocate`**, `X-Project-ID` = the destination, body
@@ -314,7 +317,9 @@ an identity whose `sub_type` is `approval_channel`; no credential policy makes o
 
 A row holding a credential (`identity_has_credentials`), with relatives
 (`identity_has_relatives`), with an enabled binding (`identity_has_enabled_binding`) or
-that is an approval channel (`identity_is_approval_channel`), and a group whose
+that is an approval channel (`identity_is_approval_channel`; a group whose winner is an
+approval channel already in the destination is skipped whole with that code, since nothing
+is merged into one), and a group whose
 `external_id` the destination holds on a row that is not `discovered`, or on a
 `discovered` row that would lose the merge and is itself one of those
 (`external_id_taken`), are left where they are and listed in `skipped: [{"id",

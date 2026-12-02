@@ -1166,6 +1166,13 @@ func (s *IdentityService) UpdateIdentity(ctx context.Context, id, accountID, pro
 	// stored keeps the row as read, for the checks that compare a write with
 	// what it replaces.
 	stored := *identity
+	// An approval channel stops being one only through a trusted write, as
+	// it becomes one: its sub_type is the only thing that makes it one, and
+	// every guard that protects it (the inbox moves and merges, the
+	// discovery sweeps, reconcile) reads it.
+	if IsApprovalChannel(&stored) && req.SubType != "" && req.SubType != stored.SubType && !TrustedApprovalChannelWrite(ctx) {
+		return nil, ErrApprovalChannelWriteNotTrusted
+	}
 	if req.Name != "" {
 		identity.Name = req.Name
 	}

@@ -578,7 +578,7 @@ read-only preflight query in the header of
 database. Each row it returns is a duplicate the migration would abort on,
 with one boolean column per reason (active service key, unrevoked issued
 credential, active refresh token, OAuth client, enabled binding, parent,
-children). Fix or retire those rows until it returns none, then deploy.
+children, approval channel). Fix or retire those rows until it returns none, then deploy.
 
 On a large `identities` table, build the index by hand first and let 080 find
 it:

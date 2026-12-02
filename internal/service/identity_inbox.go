@@ -386,6 +386,12 @@ func (s *IdentityService) revertAdoption(ctx context.Context, before *domain.Ide
 			return nil, err
 		}
 	}
+	// An approval channel is reverted only by a trusted write. Checked
+	// before the default policy is resolved, so a refused request creates
+	// nothing in dest, and again on the locked row.
+	if err := refuseUntrustedChannelRevert(ctx, before); err != nil {
+		return nil, err
+	}
 	// Every discovered identity carries its project's default policy from
 	// birth, so a reverted one does too. Resolved before the transaction.
 	defaultPolicy, err := s.resolveIdentityPolicyID(ctx, before.AccountID, dest, "")
@@ -406,6 +412,9 @@ func (s *IdentityService) revertAdoption(ctx context.Context, before *domain.Ide
 			return err
 		}
 		identity := locked.self
+		if err := refuseUntrustedChannelRevert(ctx, identity); err != nil {
+			return err
+		}
 		if moving {
 			if err := s.checkMovable(ctx, identity, locked.others, dest, true); err != nil {
 				return err
@@ -422,6 +431,11 @@ func (s *IdentityService) revertAdoption(ctx context.Context, before *domain.Ide
 		for _, other := range locked.others {
 			if !sameDiscoveredAgent(&next, other) {
 				continue
+			}
+			// Nothing is merged into an approval channel, trusted or not:
+			// its bindings and source_id change only through its own writes.
+			if IsApprovalChannel(&next) {
+				return approvalChannelConflict("the identity is an approval channel; another discovered identity of the same agent is never merged into it")
 			}
 			// A calling identity reverts only its own child, in its own
 			// project: it never deletes a row elsewhere in the account.
@@ -485,6 +499,15 @@ func (s *IdentityService) revertAdoption(ctx context.Context, before *domain.Ide
 		return nil, err
 	}
 	return reverted, nil
+}
+
+// refuseUntrustedChannelRevert refuses reverting the adoption of an
+// approval channel (sub_type approval_channel) without a trusted write.
+func refuseUntrustedChannelRevert(ctx context.Context, identity *domain.Identity) error {
+	if IsApprovalChannel(identity) && !TrustedApprovalChannelWrite(ctx) {
+		return approvalChannelConflict("the identity is an approval channel; only a trusted write reverts its adoption")
+	}
+	return nil
 }
 
 // ── Relocate (Amendment 2 (e)) ───────────────────────────────────────────────
@@ -801,6 +824,10 @@ func (s *IdentityService) planRelocation(ctx context.Context, rows []*domain.Ide
 		}
 	}
 	winner := discoveredWinner(candidates)
+	if IsApprovalChannel(winner) {
+		// Nothing is merged into an approval channel: the group stays.
+		return skipAll(MoveCodeIdentityIsApprovalChannel), nil
+	}
 	for _, row := range inDest {
 		if row == winner {
 			continue
