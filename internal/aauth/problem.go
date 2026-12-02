@@ -28,3 +28,16 @@ func WriteError(w http.ResponseWriter, status int, code, detail string) {
 	}
 	_ = json.NewEncoder(w).Encode(body)
 }
+
+// DisplayMetadata are the optional display members of an AAuth role's
+// metadata document (aauth-agent.json, aauth-person.json): what a person
+// is shown about the server. Empty values are left out.
+type DisplayMetadata struct {
+	Name             string `json:"name,omitempty"`
+	Description      string `json:"description,omitempty"`
+	LogoURI          string `json:"logo_uri,omitempty"`
+	LogoDarkURI      string `json:"logo_dark_uri,omitempty"`
+	DocumentationURI string `json:"documentation_uri,omitempty"`
+	TOSURI           string `json:"tos_uri,omitempty"`
+	PolicyURI        string `json:"policy_uri,omitempty"`
+}

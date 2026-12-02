@@ -30,6 +30,7 @@ import (
 	"github.com/highflame-ai/zeroid/domain"
 	"github.com/highflame-ai/zeroid/pkg/dpop"
 
+	"github.com/highflame-ai/zeroid/internal/aauth"
 	"github.com/highflame-ai/zeroid/internal/aauth/agentprovider"
 	"github.com/highflame-ai/zeroid/internal/aauth/personserver"
 	"github.com/highflame-ai/zeroid/internal/attestation"
@@ -775,6 +776,10 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 			ConsentTTL:             time.Duration(cfg.AAuth.PersonServer.ConsentTTLSeconds) * time.Second,
 			InteractionURL:         cfg.AAuth.PersonServer.InteractionURL,
 			RequestsPerMinute:      cfg.AAuth.PersonServer.RequestsPerMinute,
+			Display: aauth.DisplayMetadata{
+				Name: cfg.AAuth.PersonServer.Name, Description: cfg.AAuth.PersonServer.Description, LogoURI: cfg.AAuth.PersonServer.LogoURI, LogoDarkURI: cfg.AAuth.PersonServer.LogoDarkURI,
+				DocumentationURI: cfg.AAuth.PersonServer.DocumentationURI, TOSURI: cfg.AAuth.PersonServer.TOSURI, PolicyURI: cfg.AAuth.PersonServer.PolicyURI,
+			},
 		}, ap, personserver.Deps{Credentials: credentialSvc, Identities: identitySvc, DB: db,
 			Issuers: externalIssuerRegistry, OAuth: oauthSvc})
 		if err != nil {

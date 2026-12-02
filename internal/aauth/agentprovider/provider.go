@@ -138,17 +138,8 @@ type Config struct {
 	PersonServer string
 }
 
-// DisplayMetadata are the optional display members of the Agent Provider's
-// metadata document.
-type DisplayMetadata struct {
-	Name             string `json:"name,omitempty"`
-	Description      string `json:"description,omitempty"`
-	LogoURI          string `json:"logo_uri,omitempty"`
-	LogoDarkURI      string `json:"logo_dark_uri,omitempty"`
-	DocumentationURI string `json:"documentation_uri,omitempty"`
-	TOSURI           string `json:"tos_uri,omitempty"`
-	PolicyURI        string `json:"policy_uri,omitempty"`
-}
+// DisplayMetadata are the optional display members of the metadata document.
+type DisplayMetadata = aauth.DisplayMetadata
 
 // Deps are the ZeroID services the Agent Provider builds on.
 type Deps struct {

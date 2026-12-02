@@ -13,7 +13,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"sync"
 	"time"
 
@@ -65,6 +67,9 @@ type Config struct {
 	// pending request's polls at twice that. Zero means
 	// aauth.DefaultRequestsPerMinute.
 	RequestsPerMinute int
+	// Display are the optional display members of the metadata document,
+	// validated by the caller.
+	Display aauth.DisplayMetadata
 }
 
 // Deps are the ZeroID services the Person Server builds on.
@@ -156,6 +161,9 @@ func New(cfg Config, ap AgentProvider, deps Deps) (*Server, error) {
 	if cfg.ConsentTTL <= 0 {
 		cfg.ConsentTTL = DefaultConsentTTL
 	}
+	if err := checkInteractionHost(cfg.InteractionURL); err != nil {
+		return nil, err
+	}
 	s := &Server{cfg: cfg, authority: host, key: key, ap: ap,
 		creds: deps.Credentials, ids: deps.Identities, db: deps.DB, issuers: deps.Issuers, oauth: deps.OAuth, now: time.Now}
 	perMinute := cfg.RequestsPerMinute
@@ -166,6 +174,34 @@ func New(cfg Config, ap AgentProvider, deps Deps) (*Server, error) {
 	s.limits = aauth.NewLimiter(perMinute, clock)
 	s.polls = aauth.NewLimiter(2*perMinute, clock)
 	return s, nil
+}
+
+// checkInteractionHost refuses an interaction URL whose host resolves to a
+// loopback, private, link-local or unspecified address (protocol draft -12,
+// interaction URLs): the agent sends its person there. A host that doesn't
+// resolve now is let through with a warning, so a DNS hiccup doesn't stop
+// startup.
+func checkInteractionHost(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("aauth: person server: interaction_url: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, u.Hostname())
+	if err != nil {
+		log.Warn().Err(err).Str("interaction_url", raw).Msg("aauth: person server: interaction_url's host did not resolve; not checked")
+		return nil
+	}
+	for _, a := range addrs {
+		if ip := a.IP; ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() {
+			return fmt.Errorf("aauth: person server: interaction_url %q resolves to %s, a loopback, private or link-local address", raw, ip)
+		}
+	}
+	return nil
 }
 
 // SetNotifier sets the consent notifier; nil removes it. With none and no
@@ -226,7 +262,8 @@ func (s *Server) handleMetadata(w http.ResponseWriter, _ *http.Request) {
 		AuthTokenEndpoint   string   `json:"auth_token_endpoint"`
 		RevocationEndpoint  string   `json:"revocation_endpoint"`
 		Algs                []string `json:"accept_signature_algs"`
-	}{iss, iss + PathJWKS, iss + PathPersonToken, iss + PathAuthToken, iss + PathRevoke, aauth.SupportedAlgs})
+		aauth.DisplayMetadata
+	}{iss, iss + PathJWKS, iss + PathPersonToken, iss + PathAuthToken, iss + PathRevoke, aauth.SupportedAlgs, s.cfg.Display})
 }
 
 func (s *Server) handleJWKS(w http.ResponseWriter, _ *http.Request) {
