@@ -910,6 +910,8 @@ graph TD
 | GET | `/oauth2/token/verify` | Forward-auth endpoint for reverse proxies (nginx `auth_request`, Caddy `forward_auth`) |
 | POST | `/ap/token`, `/ap/subagent`, `/ap/refresh` | AAuth Agent Provider: enrollment, sub-agents, two-key refresh. Signed requests (RFC 9421); only when `aauth.agent_provider.enabled` ([reference](docs/aauth/agent-provider.md)) |
 | GET | `/ap/jwks.json`, `/.well-known/aauth-agent.json` | AAuth Agent Provider signing keys and metadata |
+| POST | `/ps/person`, `/ps/token` | AAuth Person Server token endpoints. They authenticate the agent and issue no tokens yet (`501`). Only when `aauth.person_server.enabled` ([reference](docs/aauth/person-server.md)) |
+| GET | `/ps/jwks.json`, `/.well-known/aauth-person.json` | AAuth Person Server signing keys and metadata |
 
 ### Admin (protect at network layer)
 

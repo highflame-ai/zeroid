@@ -193,6 +193,46 @@ func TestAAuthInteropSubagent(t *testing.T) {
 	assert.Contains(t, err.Error(), "status 403")
 }
 
+// TestAAuthInteropPersonServer: aauth-go's client discovers ZeroID's Person
+// Server, co-hosted with the Agent Provider under one issuer: the metadata
+// passes aauth-go's validation, each role's key resolves only under its own
+// metadata document, and an aauth-go agent's signed person token request is
+// authenticated (ZeroID answers 501 until it issues person tokens).
+func TestAAuthInteropPersonServer(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+
+	md, err := (&aauth.PSClient{BaseURL: issuer, HTTPClient: e.client}).Discover(ctx)
+	require.NoError(t, err, "aauth-go validates /.well-known/aauth-person.json")
+	assert.Equal(t, issuer, md.Issuer)
+	assert.Equal(t, issuer+"/ps/person", md.PersonTokenEndpoint)
+	assert.Equal(t, issuer+"/ps/token", md.AuthTokenEndpoint)
+
+	kid := func(path string) string {
+		resp, err := e.client.Get(issuer + path)
+		require.NoError(t, err)
+		return readJSON(t, resp)["keys"].([]any)[0].(map[string]any)["kid"].(string)
+	}
+	psKid, apKid := kid("/ps/jwks.json"), kid("/ap/jwks.json")
+	keys := aauth.NewJWKSResolver(e.client)
+	_, err = keys.ResolveKey(ctx, issuer, aauth.WellKnownPerson, psKid, nil)
+	require.NoError(t, err, "the Person Server's key, found through aauth-person.json")
+	_, err = keys.ResolveKey(ctx, issuer, aauth.WellKnownPerson, apKid, nil)
+	require.Error(t, err, "the Agent Provider's key is not the Person Server's")
+
+	key, err := demo.LoadOrCreateKey(filepath.Join(t.TempDir(), "pod", "agent.key"))
+	require.NoError(t, err)
+	ap := &agentprovider.Client{BaseURL: issuer, HTTPClient: e.client}
+	agent, err := ap.Enroll(ctx, key, map[string]string{"attestation": e.platformToken(t)})
+	require.NoError(t, err)
+	ps := &aauth.PSClient{BaseURL: issuer, HTTPClient: e.client, Agent: agent}
+	_, err = ps.Discover(ctx)
+	require.NoError(t, err)
+	_, err = ps.RequestPersonToken(ctx, aauth.PersonTokenRequest{Resource: resource})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "does not issue tokens yet", "authenticated, then refused: nothing is issued yet")
+}
+
 // TestAAuthInteropRefresh: aauth-go's client performs the two-key refresh
 // against ZeroID: the enrolled (durable) key names a fresh ephemeral key in a
 // jkt-jwt naming JWT, and the new agent token binds the ephemeral key.
@@ -316,7 +356,10 @@ func newEnv(t *testing.T) *env {
 		Logging:     zeroid.LoggingConfig{Level: "warn"},
 		WIMSEDomain: "zeroid.test",
 		Federation:  zeroid.FederationConfig{IssuerStore: "db", AllowPrivateEndpoints: true},
-		AAuth:       zeroid.AAuthConfig{AgentProvider: zeroid.AAuthAgentProviderConfig{Enabled: true, SigningKeyPath: writeEd25519Key(t, dir), Name: "ZeroID interop"}},
+		AAuth: zeroid.AAuthConfig{
+			AgentProvider: zeroid.AAuthAgentProviderConfig{Enabled: true, SigningKeyPath: writeEd25519Key(t, dir), Name: "ZeroID interop"},
+			PersonServer:  zeroid.AAuthPersonServerConfig{Enabled: true, SigningKeyPath: writeEd25519Key(t, t.TempDir())},
+		},
 	}
 	// One client that reaches every host by name over verified TLS: ZeroID,
 	// the resource and the person server under the test CA, and the mock

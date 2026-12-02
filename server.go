@@ -31,6 +31,7 @@ import (
 	"github.com/highflame-ai/zeroid/pkg/dpop"
 
 	"github.com/highflame-ai/zeroid/internal/aauth/agentprovider"
+	"github.com/highflame-ai/zeroid/internal/aauth/personserver"
 	"github.com/highflame-ai/zeroid/internal/attestation"
 	"github.com/highflame-ai/zeroid/internal/database"
 	"github.com/highflame-ai/zeroid/internal/handler"
@@ -750,6 +751,27 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 		provider.Mount(r)
 		aauthProvider = provider
 		log.Info().Str("issuer", cfg.AAuthAgentProviderIssuer()).Msg("AAuth Agent Provider enabled")
+	}
+
+	// AAuth Person Server (internal/aauth/personserver), beside the Agent
+	// Provider on the public router. It trusts only that Agent Provider.
+	if cfg.AAuth.PersonServer.Enabled {
+		var ap personserver.AgentProvider // a nil *Provider must stay a nil interface
+		if aauthProvider != nil {
+			ap = aauthProvider
+		}
+		ps, err := personserver.New(personserver.Config{
+			Issuer:                 cfg.AAuthPersonServerIssuer(),
+			SigningKeyPath:         cfg.AAuth.PersonServer.SigningKeyPath,
+			SigningKeyID:           cfg.AAuth.PersonServer.SigningKeyID,
+			RetiredSigningKeyPaths: cfg.AAuth.PersonServer.RetiredSigningKeyPaths,
+			RetiredSigningKeyIDs:   cfg.AAuth.PersonServer.RetiredSigningKeyIDs,
+		}, ap)
+		if err != nil {
+			return nil, err
+		}
+		ps.Mount(r)
+		log.Info().Str("issuer", cfg.AAuthPersonServerIssuer()).Msg("AAuth Person Server enabled")
 	}
 
 	// AgentAuthMiddleware config — verifies an agent's own ZeroID-issued ES256

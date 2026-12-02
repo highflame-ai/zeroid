@@ -11,6 +11,7 @@ package agentprovider
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -185,26 +186,11 @@ func New(cfg Config, deps Deps) (*Provider, error) {
 	if cfg.AgentTokenTTL > MaxAgentTokenTTL {
 		return nil, fmt.Errorf("aauth: the agent token lifetime %s is over the protocol's %s", cfg.AgentTokenTTL, MaxAgentTokenTTL)
 	}
-	if cfg.SigningKeyPath == "" {
-		return nil, errors.New("aauth: signing_key_path is required")
-	}
-	k, err := aauth.LoadSigningKey(cfg.SigningKeyPath, cfg.SigningKeyID)
+	k, err := aauth.LoadSigningKeys(cfg.SigningKeyPath, cfg.SigningKeyID, cfg.RetiredSigningKeyPaths, cfg.RetiredSigningKeyIDs)
 	if err != nil {
 		return nil, fmt.Errorf("aauth: %w", err)
 	}
 	key := &signingKey{k}
-	if len(cfg.RetiredSigningKeyIDs) > len(cfg.RetiredSigningKeyPaths) {
-		return nil, errors.New("aauth: more retired_signing_key_ids than retired_signing_key_paths")
-	}
-	for i, path := range cfg.RetiredSigningKeyPaths {
-		kid := ""
-		if i < len(cfg.RetiredSigningKeyIDs) {
-			kid = cfg.RetiredSigningKeyIDs[i]
-		}
-		if err := key.AddRetired(path, kid); err != nil {
-			return nil, fmt.Errorf("aauth: %w", err)
-		}
-	}
 	if deps.OAuth == nil || deps.Credentials == nil || deps.Identities == nil || deps.DB == nil || deps.RevocationClient == nil {
 		return nil, errors.New("aauth: missing dependencies")
 	}
@@ -243,6 +229,28 @@ func (p *Provider) Mount(r chi.Router) {
 	r.Get(PathJWKS, p.handleJWKS)
 	r.Get(PathAgentProviderMetadata, p.handleMetadata)
 }
+
+// VerifyAgentToken verifies an agent token this Agent Provider issued, for
+// the co-hosted Person Server.
+func (p *Provider) VerifyAgentToken(raw string, now time.Time) (*aauth.AgentClaims, error) {
+	return p.key.verify(raw, p.cfg.Issuer, now)
+}
+
+// AgentTokenRevoked reports whether an agent token this Agent Provider
+// issued is revoked or has no row, for the co-hosted Person Server.
+func (p *Provider) AgentTokenRevoked(ctx context.Context, jti string) (bool, error) {
+	row, err := p.creds.CredentialByJTI(ctx, jti)
+	if errors.Is(err, sql.ErrNoRows) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return row.IsRevoked, nil
+}
+
+// PublishedKeys are the Agent Provider's signing keys, current then retired.
+func (p *Provider) PublishedKeys() []aauth.JWK { return p.key.Published() }
 
 func (p *Provider) handleMetadata(w http.ResponseWriter, _ *http.Request) {
 	aauth.WriteCacheableJSON(w, struct {

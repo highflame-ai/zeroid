@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"os"
 )
@@ -17,6 +18,31 @@ type SigningKey struct {
 	Priv    ed25519.PrivateKey
 	JWK     JWK   // public, with kid, use and alg
 	retired []JWK // public, with kid, use and alg
+}
+
+// LoadSigningKeys loads a role's signing key and its retired keys, paired
+// with retiredIDs by position.
+func LoadSigningKeys(path, kid string, retiredPaths, retiredIDs []string) (*SigningKey, error) {
+	if path == "" {
+		return nil, errors.New("signing_key_path is required")
+	}
+	if len(retiredIDs) > len(retiredPaths) {
+		return nil, errors.New("more retired_signing_key_ids than retired_signing_key_paths")
+	}
+	k, err := LoadSigningKey(path, kid)
+	if err != nil {
+		return nil, err
+	}
+	for i, p := range retiredPaths {
+		kid := ""
+		if i < len(retiredIDs) {
+			kid = retiredIDs[i]
+		}
+		if err := k.AddRetired(p, kid); err != nil {
+			return nil, err
+		}
+	}
+	return k, nil
 }
 
 // LoadSigningKey reads a PKCS#8 PEM Ed25519 private key. kid defaults to the
