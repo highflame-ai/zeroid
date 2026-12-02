@@ -187,7 +187,7 @@ func TestRotateRejectsExpiredCredential(t *testing.T) {
 		Where("identity_id = ?", identityID).
 		Count(ctx)
 	require.NoError(t, err)
-	assert.Equal(t, 1, n, "failed rotation must not mint a replacement credential")
+	assert.Equal(t, int64(1), n, "failed rotation must not mint a replacement credential")
 }
 
 // TestIssuedCredentialStampedWithAuditRetention proves the write path: a

@@ -250,7 +250,13 @@ func (p *Provider) refresh(ctx context.Context, d *delegation, now time.Time) (s
 
 	// Single use, spent once the request is authorized (a key that is not
 	// enrolled cannot fill the store), before anything is issued.
-	if err := p.oauth.SpendSingleUse(ctx, "aauth-refresh\x00"+d.durableJKT+"\x00"+d.jti, d.exp); err != nil {
+	//
+	// No separators: the key goes to Postgres text, which cannot hold NUL, and
+	// bun >= 1.3 rejects NUL where 1.2 silently stripped it. The JKT is a
+	// fixed-length RFC 7638 thumbprint, so the join stays unambiguous, and this
+	// is byte-identical to what 1.2 stored, so no spent jti is forgotten across
+	// the upgrade.
+	if err := p.oauth.SpendSingleUse(ctx, "aauth-refresh"+d.durableJKT+d.jti, d.exp); err != nil {
 		if errors.Is(err, dpop.ErrReplay) {
 			return "", 0, sigErr(ErrCodeInvalidJWT, "the naming JWT has already been used")
 		}

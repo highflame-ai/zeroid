@@ -84,7 +84,7 @@ func (r *AuditLogRepository) Feed(ctx context.Context, afterTxID string, afterSe
 		Where("(ial.txid, ial.seq) > (?::xid8, ?)", afterTxID, afterSeq).
 		Where("ial.txid < pg_snapshot_xmin(pg_current_snapshot())").
 		OrderExpr("ial.txid, ial.seq").
-		Limit(limit).
+		Limit(int64(limit)).
 		Scan(ctx)
 
 	return entries, err

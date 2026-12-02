@@ -253,7 +253,7 @@ func TestIdentityTree_ReactivationHeldToChildLimit(t *testing.T) {
 	n, err := testDB.NewSelect().TableExpr("identities").Where("parent_identity_id = ?", wide.ID).
 		Where("status <> 'deactivated'").Count(context.Background())
 	require.NoError(t, err)
-	assert.Equal(t, 1000, n)
+	assert.Equal(t, int64(1000), n)
 }
 
 // TestIdentityTree_WorkerFinishesUnmarkedRetirement: a retirement written

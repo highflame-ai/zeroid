@@ -171,7 +171,7 @@ func (r *IdentityRepository) CountByOriginAndStatus(ctx context.Context, account
 	if err != nil {
 		return 0, fmt.Errorf("failed to count identities: %w", err)
 	}
-	return n, nil
+	return int(n), nil
 }
 
 // GetByOriginAndMetadata returns the oldest identity in a tenant with the
@@ -329,16 +329,16 @@ func (r *IdentityRepository) List(ctx context.Context, accountID, projectID stri
 	}
 
 	if limit > 0 {
-		q = q.Limit(limit)
+		q = q.Limit(int64(limit))
 	}
 	if offset > 0 {
-		q = q.Offset(offset)
+		q = q.Offset(int64(offset))
 	}
 
 	if err := q.Scan(ctx); err != nil {
 		return nil, 0, fmt.Errorf("failed to list identities: %w", err)
 	}
-	return identities, total, nil
+	return identities, int(total), nil
 }
 
 // ListByOwnerForOffboard returns every not-yet-deactivated identity owned by
@@ -542,7 +542,7 @@ func (r *IdentityRepository) GetFacets(ctx context.Context, accountID, projectID
 	if err != nil {
 		return nil, fmt.Errorf("failed to get ownerless count: %w", err)
 	}
-	facets.Ownerless = ownerless
+	facets.Ownerless = int(ownerless)
 
 	// discovered count — separate from the registered facets above.
 	discovered, err := db.NewSelect().TableExpr("identities").
@@ -553,7 +553,7 @@ func (r *IdentityRepository) GetFacets(ctx context.Context, accountID, projectID
 	if err != nil {
 		return nil, fmt.Errorf("failed to get discovered count: %w", err)
 	}
-	facets.Discovered = discovered
+	facets.Discovered = int(discovered)
 
 	return facets, nil
 }
