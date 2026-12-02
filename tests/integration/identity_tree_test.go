@@ -836,3 +836,16 @@ func TestIdentityTree_TrustLevelRaiseRefused(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, status, "raising past the parent again: %s", raw)
 	assert.Contains(t, treeDetail(t, raw), "trust_level")
 }
+
+// TestRegisterAgent_WithoutOwnerIs400 verifies that registering a native agent
+// with no owner (no created_by, and no calling identity to inherit one from)
+// is refused as the caller's error, 400, not as a server error.
+func TestRegisterAgent_WithoutOwnerIs400(t *testing.T) {
+	ext := uid("no-owner")
+	resp := post(t, adminPath("/agents/register"), map[string]any{
+		"name": ext, "external_id": ext,
+	}, adminHeaders())
+	body := decode(t, resp)
+	require.Equal(t, http.StatusBadRequest, resp.StatusCode, "%v", body)
+	assert.Contains(t, body["detail"], "owner_user_id is required")
+}

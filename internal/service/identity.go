@@ -290,8 +290,11 @@ func (s *IdentityService) RegisterIdentity(ctx context.Context, req RegisterIden
 	// Ownership is mandatory for native identities and relaxed for discovered
 	// (ownerless is the posture signal). It becomes mandatory again at adoption
 	// (discovered → pending/active), enforced in UpdateIdentity.
+	// A missing owner is the caller's to fix: wrapped as ErrInvalidIdentityField
+	// so the handlers answer 400, not 500. A child whose parent has no owner
+	// is refused earlier, as ErrParentIdentityRefused (403).
 	if (!discovered || req.adopted) && req.OwnerUserID == "" {
-		return nil, fmt.Errorf("owner_user_id is required")
+		return nil, fmt.Errorf("%w: owner_user_id is required", ErrInvalidIdentityField)
 	}
 
 	// A discovered identity is pre-authoritative; a native one is active on
