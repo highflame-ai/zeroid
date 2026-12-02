@@ -40,5 +40,5 @@ func respondIssued(w http.ResponseWriter, token string, ttl int, err error, f fa
 // Retry-After (protocol draft, error codes).
 func rateLimited(wait time.Duration) *refusal {
 	return &refusal{code: "rate_limited", status: 429, retryAfter: aauth.RetrySeconds(wait),
-		description: "too many requests for this agent; retry later"}
+		description: aauth.RateLimitedDetail}
 }

@@ -210,6 +210,15 @@ func TestAAuthPersonServerCoHosted(t *testing.T) {
 		assert.Contains(t, res.headers.Get("Signature-Error"), "revoked_jwt")
 	})
 
+	t.Run("an agent token with no credential row is refused", func(t *testing.T) {
+		k, token := p.enroll(t)
+		_, err := testDB.NewRaw(`DELETE FROM issued_credentials WHERE jti = ?`, decodeJWTPayload(t, token)["jti"]).Exec(context.Background())
+		require.NoError(t, err)
+		res := p.psRequest(t, k, "/ps/person", token, aauthHost)
+		assert.Equal(t, http.StatusUnauthorized, res.status, "body=%v", res.body)
+		assert.Contains(t, res.headers.Get("Signature-Error"), "revoked_jwt")
+	})
+
 	t.Run("consent, then a person token", func(t *testing.T) {
 		k, token := p.enroll(t)
 		resource := "https://" + uid("res") + ".example"

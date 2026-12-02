@@ -1,6 +1,7 @@
 package aauth
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -89,4 +90,37 @@ func JWTParam(params map[string]any, scheme string) (string, error) {
 		return "", SigErr(ErrCodeInvalidJWT, "the %s scheme needs a jwt parameter", scheme)
 	}
 	return raw, nil
+}
+
+// Detached is ctx without its cancellation, bounded by d: for work that must
+// finish once begun (an issuance and its bookkeeping) even if the client
+// goes away.
+func Detached(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), d)
+}
+
+// VerifyAgentRequest verifies a request an agent signs under the jwt scheme
+// with its agent token: VerifySigned, with the token verified by verify and
+// bound to the key that signed. An expired token is expired_jwt, any other
+// failure of verify invalid_jwt. On failure it writes the answer and
+// returns ok false.
+func VerifyAgentRequest(w http.ResponseWriter, r *http.Request, maxBody int, authority string, now time.Time,
+	verify func(raw string, now time.Time) (*AgentClaims, error),
+) (body []byte, agent *AgentClaims, ok bool) {
+	body, _, ok = VerifySigned(w, r, maxBody, authority, now, "jwt", func(params map[string]any) (JWK, error) {
+		raw, err := JWTParam(params, "jwt")
+		if err != nil {
+			return JWK{}, err
+		}
+		c, err := verify(raw, now)
+		if errors.Is(err, ErrAgentTokenExpired) {
+			return JWK{}, SigErr(ErrCodeExpiredJWT, "the agent token has expired")
+		}
+		if err != nil {
+			return JWK{}, SigErr(ErrCodeInvalidJWT, "not an agent token this server accepts: %v", err)
+		}
+		agent = c
+		return c.Cnf, nil
+	})
+	return body, agent, ok
 }

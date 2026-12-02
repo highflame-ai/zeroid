@@ -64,7 +64,7 @@ func (s *Server) handlePersonToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if ok, wait := s.limits.Allow("person:" + a.identity.ID); !ok {
-		rateLimited(w, "rate_limited", wait)
+		aauth.WriteRateLimited(w, "rate_limited", wait)
 		return
 	}
 	var req personRequest
@@ -176,7 +176,7 @@ func (s *Server) openPending(ctx context.Context, a *agent, person string, req p
 	if notify != nil {
 		// Off the request: a slow notifier must not hold the agent's answer.
 		go func() {
-			nctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			nctx, cancel := aauth.Detached(ctx, 30*time.Second)
 			defer cancel()
 			if err := notify(nctx, p); err != nil {
 				log.Warn().Err(err).Str("pending_id", id).Msg("aauth: person server: the consent notifier failed")
@@ -223,7 +223,7 @@ func writePending(w http.ResponseWriter, id string) {
 // The token is an issued_credentials row, the child of the agent token that
 // asked, so revoking that agent token revokes it.
 func (s *Server) issue(w http.ResponseWriter, r *http.Request, a *agent, resource, person string) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
+	ctx, cancel := aauth.Detached(r.Context(), 10*time.Second)
 	defer cancel()
 	// One policy read for this resolve and the issuance's enforcement.
 	ctx = service.WithPolicyMemo(ctx)
@@ -250,7 +250,7 @@ func (s *Server) issue(w http.ResponseWriter, r *http.Request, a *agent, resourc
 	agentExp := a.claims.ExpiresAt
 	issued, _, err := s.creds.IssueCredential(ctx, service.IssueRequest{
 		Identity:            a.identity,
-		IdentityPolicyID:    policyID(policy),
+		IdentityPolicyID:    policy.GetID(),
 		TTL:                 ttl,
 		GrantType:           domain.GrantTypeAAuthPerson,
 		Audience:            []string{resource},
@@ -280,13 +280,6 @@ func (s *Server) issue(w http.ResponseWriter, r *http.Request, a *agent, resourc
 		return
 	}
 	aauth.WriteJSON(w, http.StatusOK, map[string]any{"person_token": issued.AccessToken, "expires_in": issued.ExpiresIn})
-}
-
-func policyID(p *domain.CredentialPolicy) string {
-	if p == nil {
-		return ""
-	}
-	return p.ID
 }
 
 // directedSubject is a person's identifier at one resource (protocol draft,

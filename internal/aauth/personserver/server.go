@@ -247,26 +247,7 @@ type agent struct {
 // Server as its ps, not a sub-agent's, and neither revoked nor unknown. On
 // failure it writes the answer and returns false.
 func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (*agent, []byte, bool) {
-	now := s.now()
-	var claims *aauth.AgentClaims
-	body, _, ok := aauth.VerifySigned(w, r, maxRequestBody, s.authority, now, "jwt", func(params map[string]any) (aauth.JWK, error) {
-		raw, err := aauth.JWTParam(params, "jwt")
-		if err != nil {
-			return aauth.JWK{}, err
-		}
-		if s.ap == nil {
-			return aauth.JWK{}, aauth.SigErr(aauth.ErrCodeInvalidJWT, "this Person Server trusts no Agent Provider")
-		}
-		c, err := s.ap.VerifyAgentToken(raw, now)
-		if errors.Is(err, aauth.ErrAgentTokenExpired) {
-			return aauth.JWK{}, aauth.SigErr(aauth.ErrCodeExpiredJWT, "the agent token has expired")
-		}
-		if err != nil {
-			return aauth.JWK{}, aauth.SigErr(aauth.ErrCodeInvalidJWT, "not an agent token from a trusted Agent Provider: %v", err)
-		}
-		claims = c
-		return c.Cnf, nil
-	})
+	body, claims, ok := aauth.VerifyAgentRequest(w, r, maxRequestBody, s.authority, s.now(), s.verifyAgentToken)
 	if !ok {
 		return nil, nil, false
 	}
@@ -296,14 +277,16 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (*agent, [
 	return &agent{claims: claims, row: row, identity: identity}, body, true
 }
 
+// verifyAgentToken verifies an agent token from the trusted Agent Provider.
+func (s *Server) verifyAgentToken(raw string, now time.Time) (*aauth.AgentClaims, error) {
+	if s.ap == nil {
+		return nil, errors.New("this Person Server trusts no Agent Provider")
+	}
+	return s.ap.VerifyAgentToken(raw, now)
+}
+
 // serverError answers a server-side failure with 500, logging its cause.
 func serverError(w http.ResponseWriter, what string, err error) {
 	log.Error().Err(err).Msg("aauth: person server: " + what)
 	aauth.WriteError(w, http.StatusInternalServerError, "server_error", "")
-}
-
-// rateLimited answers a request past its limit: 429 with Retry-After.
-func rateLimited(w http.ResponseWriter, code string, wait time.Duration) {
-	w.Header().Set("Retry-After", fmt.Sprint(aauth.RetrySeconds(wait)))
-	aauth.WriteError(w, http.StatusTooManyRequests, code, "too many requests; retry later")
 }

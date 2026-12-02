@@ -162,3 +162,11 @@ func ValidateServerIdentifier(s string) (string, error) {
 	}
 	return u.Host, nil
 }
+
+// GetID is the policy's id, or "" for no policy.
+func (p *CredentialPolicy) GetID() string {
+	if p == nil {
+		return ""
+	}
+	return p.ID
+}

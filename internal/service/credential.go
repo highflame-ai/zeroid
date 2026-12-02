@@ -678,7 +678,7 @@ func checkAAuthIssuance(req IssueRequest) error {
 		return fmt.Errorf("%w: %s is minted only at its AAuth endpoint", ErrGrantTypeNotIssuable, req.GrantType)
 	case g == domain.GrantTypeAAuthRefresh:
 		return fmt.Errorf("%w: %s is a credential policy opt-in, never issued", ErrGrantTypeNotIssuable, req.GrantType)
-	case (g == domain.GrantTypeAAuthBridge || g == domain.GrantTypeAAuthSubagent || g == domain.GrantTypeAAuthPerson) && req.ParentJTI == "":
+	case g.RequiresParent() && req.ParentJTI == "":
 		return fmt.Errorf("%w: %s needs its parent agent token", ErrGrantTypeNotIssuable, req.GrantType)
 	}
 	return nil

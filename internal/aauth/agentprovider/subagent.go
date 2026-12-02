@@ -53,22 +53,7 @@ type subagentRequest struct {
 // revokes it. A sub-agent cannot have sub-agents.
 func (p *Provider) handleSubagent(w http.ResponseWriter, r *http.Request) {
 	now := p.now()
-	var parent *aauth.AgentClaims
-	body, _, ok := aauth.VerifySigned(w, r, maxSubagentBody, p.authority, p.now(), "jwt", func(params map[string]any) (aauth.JWK, error) {
-		raw, err := aauth.JWTParam(params, "jwt")
-		if err != nil {
-			return aauth.JWK{}, err
-		}
-		claims, err := p.key.verify(raw, p.cfg.Issuer, now)
-		if errors.Is(err, aauth.ErrAgentTokenExpired) {
-			return aauth.JWK{}, aauth.SigErr(aauth.ErrCodeExpiredJWT, "the parent's agent token has expired")
-		}
-		if err != nil {
-			return aauth.JWK{}, aauth.SigErr(aauth.ErrCodeInvalidJWT, "not an agent token from this Agent Provider: %v", err)
-		}
-		parent = claims
-		return claims.Cnf, nil
-	})
+	body, parent, ok := aauth.VerifyAgentRequest(w, r, maxSubagentBody, p.authority, now, p.VerifyAgentToken)
 	if !ok {
 		return
 	}
@@ -174,11 +159,11 @@ func (p *Provider) subagent(ctx context.Context, parent *aauth.AgentClaims, body
 	}
 	parentExp := parent.ExpiresAt
 
-	ictx, icancel := detached(ctx, 10*time.Second)
+	ictx, icancel := aauth.Detached(ctx, 10*time.Second)
 	defer icancel()
 	issued, issuedRow, err := p.creds.IssueCredential(ictx, service.IssueRequest{
 		Identity:            identity,
-		IdentityPolicyID:    policyID(policy),
+		IdentityPolicyID:    policy.GetID(),
 		TTL:                 ttl,
 		GrantType:           domain.GrantTypeAAuthSubagent,
 		ParentJTI:           parent.JTI, // revoking the parent revokes this token

@@ -70,7 +70,7 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if ok, wait := s.polls.Allow("poll:" + p.ID); !ok {
-		rateLimited(w, "slow_down", wait)
+		aauth.WriteRateLimited(w, "slow_down", wait)
 		return
 	}
 	switch p.Status {

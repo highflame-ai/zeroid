@@ -399,7 +399,7 @@ func (p *Provider) bootstrap(ctx context.Context, attestation string, key aauth.
 	// Bookkeeping after the claim must outlive the request: a client that
 	// disconnects mid-issuance must not leave its attestation half-redeemed.
 	bookkeeping := func() (context.Context, context.CancelFunc) {
-		return detached(ctx, 5*time.Second)
+		return aauth.Detached(ctx, 5*time.Second)
 	}
 
 	claim, age, err := p.redemptions.claim(ctx, wa.ReplayKey, jkt, wa.ExpiresAt.Add(service.SingleUseSkew))
@@ -509,11 +509,11 @@ func (p *Provider) bootstrap(ctx context.Context, attestation string, key aauth.
 	ps := p.personServer(identity, policy)
 	// Issued on a detached context: a disconnect after the row commits must
 	// not run cleanup() and release a spend that already minted.
-	ictx, icancel := detached(ctx, 10*time.Second)
+	ictx, icancel := aauth.Detached(ctx, 10*time.Second)
 	defer icancel()
 	issued, issuedRow, err := p.creds.IssueCredential(ictx, service.IssueRequest{
 		Identity:         identity,
-		IdentityPolicyID: policyID(policy),
+		IdentityPolicyID: policy.GetID(),
 		TTL:              ttl,
 		GrantType:        domain.GrantTypeAAuthAgent,
 		// Recorded on the row as the key the token is bound to (its cnf.jwk).
@@ -552,13 +552,6 @@ func (p *Provider) bootstrap(ctx context.Context, attestation string, key aauth.
 func isRefusal(err error) bool {
 	var r *refusal
 	return errors.As(err, &r)
-}
-
-func policyID(p *domain.CredentialPolicy) string {
-	if p == nil {
-		return ""
-	}
-	return p.ID
 }
 
 func (p *Provider) forget(ctx context.Context, wa *service.WorkloadAssertion) {

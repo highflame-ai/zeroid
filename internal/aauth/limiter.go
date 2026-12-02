@@ -1,6 +1,8 @@
 package aauth
 
 import (
+	"net/http"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -73,4 +75,14 @@ func (l *Limiter) Allow(key string) (bool, time.Duration) {
 // at least one.
 func RetrySeconds(wait time.Duration) int {
 	return max(int((wait+time.Second-1)/time.Second), 1)
+}
+
+// RateLimitedDetail is the detail of every AAuth 429.
+const RateLimitedDetail = "too many requests; retry later"
+
+// WriteRateLimited answers a request past its limit: 429 with code (the
+// protocol's rate_limited, or slow_down for a poll) and Retry-After.
+func WriteRateLimited(w http.ResponseWriter, code string, wait time.Duration) {
+	w.Header().Set("Retry-After", strconv.Itoa(RetrySeconds(wait)))
+	WriteError(w, http.StatusTooManyRequests, code, RateLimitedDetail)
 }

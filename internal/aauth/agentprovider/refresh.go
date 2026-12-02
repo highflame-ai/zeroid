@@ -277,7 +277,7 @@ func (p *Provider) refresh(ctx context.Context, d *delegation, now time.Time) (s
 	}
 	sub := p.agentID(identity.ID)
 	ps := p.personServer(identity, policy)
-	ictx, icancel := detached(ctx, 10*time.Second)
+	ictx, icancel := aauth.Detached(ctx, 10*time.Second)
 	defer icancel()
 	issued, issuedRow, err := p.creds.IssueCredential(ictx, service.IssueRequest{
 		Identity:          identity,
