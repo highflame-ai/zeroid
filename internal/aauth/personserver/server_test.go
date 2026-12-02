@@ -66,6 +66,8 @@ func (f fakeAP) VerifyAgentToken(raw string, now time.Time) (*aauth.AgentClaims,
 		return &aauth.AgentClaims{Subject: "aauth:a@" + host, JTI: "jti-x", ExpiresAt: now.Add(time.Hour), Cnf: f.key, PS: "https://ps.example"}, nil
 	case "expired":
 		return nil, aauth.ErrAgentTokenExpired
+	case "down":
+		return nil, fmt.Errorf("%w: the key set could not be fetched", aauth.ErrUnavailable)
 	}
 	return nil, errors.New("not signed by a key this Agent Provider publishes")
 }
@@ -210,6 +212,7 @@ func TestAuthenticate(t *testing.T) {
 		{name: "created in the future", sigKey: jwt("good"), created: now.Add(2 * time.Minute), status: 401, code: "clock_skew"},
 		{name: "sub-agent refused", sigKey: jwt("sub"), status: http.StatusBadRequest, code: "invalid_request"},
 		{name: "names another Person Server", sigKey: jwt("elsewhere"), status: http.StatusForbidden, code: "invalid_request"},
+		{name: "a key that can't be checked is ours: 500, never a refusal", sigKey: jwt("down"), status: http.StatusInternalServerError, code: "server_error"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tap := tc.ap

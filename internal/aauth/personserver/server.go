@@ -371,10 +371,17 @@ func (s *Server) verifyAgentToken(ctx context.Context, raw string, now time.Time
 		return nil, nil, errors.New("not from an Agent Provider this Person Server trusts")
 	}
 	entry, err := s.issuers.ResolveAgentProvider(ctx, iss)
+	if service.IsIssuerLookupFailure(err) {
+		return nil, nil, fmt.Errorf("%w: reading the Agent Provider's issuer row: %w", aauth.ErrUnavailable, err)
+	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("not from an Agent Provider this Person Server trusts: %w", err)
 	}
-	c, err := aauth.VerifyAgentToken(raw, iss, ed25519Key(ctx, entry), now)
+	var fetchErr error
+	c, err := aauth.VerifyAgentToken(raw, iss, ed25519Key(ctx, entry, &fetchErr), now)
+	if fetchErr != nil {
+		return nil, nil, fmt.Errorf("%w: fetching the Agent Provider's keys: %w", aauth.ErrUnavailable, fetchErr)
+	}
 	if err != nil {
 		return nil, nil, err
 	}

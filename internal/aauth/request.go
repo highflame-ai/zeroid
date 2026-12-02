@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/highflame-ai/zeroid/internal/middleware"
+	"github.com/rs/zerolog/log"
 )
 
 // WriteCacheableJSON writes v as JSON that may be cached for five minutes:
@@ -73,6 +74,11 @@ func VerifySigned(w http.ResponseWriter, r *http.Request, maxBody int, authority
 		ResolveKey:          func(_ string, params map[string]any) (JWK, error) { return resolve(params) },
 	})
 	if err != nil {
+		if errors.Is(err, ErrUnavailable) {
+			log.Error().Err(err).Msg("aauth: a request's key could not be checked")
+			WriteError(w, http.StatusInternalServerError, "server_error", "")
+			return nil, JWK{}, false
+		}
 		var se *SigError
 		if !errors.As(err, &se) {
 			se = SigErr(ErrCodeInvalidSignature, "%v", err)
@@ -82,6 +88,11 @@ func VerifySigned(w http.ResponseWriter, r *http.Request, maxBody int, authority
 	}
 	return body, verified.Key, true
 }
+
+// ErrUnavailable marks a failure to check a request's key that is ZeroID's
+// (a database or key-fetch failure), not the caller's: VerifySigned answers
+// it 500, which a caller retries, never a refusal it may take as final.
+var ErrUnavailable = errors.New("unavailable")
 
 // JWTParam is the jwt parameter of a jwt or jkt-jwt Signature-Key member.
 func JWTParam(params map[string]any, scheme string) (string, error) {
@@ -113,6 +124,9 @@ func VerifyAgentRequest(w http.ResponseWriter, r *http.Request, maxBody int, aut
 			return JWK{}, err
 		}
 		c, err := verify(raw, now)
+		if errors.Is(err, ErrUnavailable) {
+			return JWK{}, err
+		}
 		if errors.Is(err, ErrAgentTokenExpired) {
 			return JWK{}, SigErr(ErrCodeExpiredJWT, "the agent token has expired")
 		}

@@ -236,7 +236,10 @@ func VerifyRequest(r *http.Request, body []byte, opt VerifyOptions) (*Verified, 
 	jwk, err := opt.ResolveKey(string(schemeTok), params)
 	if err != nil {
 		var se *SigError
-		if errors.As(err, &se) {
+		switch {
+		case errors.Is(err, ErrUnavailable):
+			return nil, err
+		case errors.As(err, &se):
 			return nil, se
 		}
 		return nil, SigErr(ErrCodeInvalidKey, "%v", err)
