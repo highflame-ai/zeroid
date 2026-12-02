@@ -10,6 +10,7 @@ import (
 	"context"
 	"database/sql"
 	"io/fs"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -89,9 +90,7 @@ func newRemotePS(t *testing.T, rowFields ...map[string]any) *remotePS {
 		"first_contact": "adopt", "first_contact_project_id": r.tn.project, "first_contact_credential_policy_id": policy["id"],
 	}
 	for _, f := range rowFields {
-		for k, v := range f {
-			rowBody[k] = v
-		}
+		maps.Copy(rowBody, f)
 	}
 	r.policyID = policy["id"].(string)
 	row := r.call(t, http.MethodPost, "/external-issuers", rowBody, http.StatusCreated)
@@ -294,9 +293,7 @@ func TestAAuthPersonServerRemoteAgentProvider(t *testing.T) {
 
 	t.Run("refused: a calling identity may not write the row", func(t *testing.T) {
 		caller := map[string]string{testCallerIdentityIDHeader: "some-identity"}
-		for k, v := range r.tn.headers {
-			caller[k] = v
-		}
+		maps.Copy(caller, r.tn.headers)
 		status, _ := callJSON(t, r.ps.URL, http.MethodPatch, "/external-issuers/"+r.rowID, map[string]any{"display_name": "x"}, caller)
 		assert.Equal(t, http.StatusForbidden, status)
 	})
@@ -354,6 +351,14 @@ func TestAAuthPersonServerSharedAgentProvider(t *testing.T) {
 		"kind": "aauth_agent_provider", "issuer": federationIssuer, "enabled": true,
 	}, http.StatusCreated)["id"].(string)
 	t.Cleanup(func() { _, _ = callJSON(t, r.ps.URL, http.MethodDelete, "/external-issuers/"+rowTwo, nil, two.headers) })
+	twoIdentity := func(t *testing.T) any {
+		return callTwo(t, http.MethodPost, "/identities", map[string]any{
+			"external_id": uid("remote-agent"), "identity_type": "agent", "trust_level": "unverified", "owner_user_id": "tenant-two-person",
+		}, http.StatusCreated)["id"]
+	}
+	ask := func(t *testing.T, k agentKey, token string) apResponse {
+		return r.person(t, k, token, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`)
+	}
 
 	k, token := r.ap.enroll(t)
 	sub := decodeJWTPayload(t, token)["sub"].(string)
@@ -366,11 +371,8 @@ func TestAAuthPersonServerSharedAgentProvider(t *testing.T) {
 		map[string]any{"subject_key": sub, "identity_id": identity["id"]}, http.StatusCreated)
 
 	t.Run("refused: the other tenant binding the same agent", func(t *testing.T) {
-		other := callTwo(t, http.MethodPost, "/identities", map[string]any{
-			"external_id": uid("remote-agent"), "identity_type": "agent", "trust_level": "unverified", "owner_user_id": "tenant-two-person",
-		}, http.StatusCreated)
 		out := callTwo(t, http.MethodPost, "/external-issuers/"+rowTwo+"/bindings",
-			map[string]any{"subject_key": sub, "identity_id": other["id"]}, http.StatusConflict)
+			map[string]any{"subject_key": sub, "identity_id": twoIdentity(t)}, http.StatusConflict)
 		assert.Equal(t, "binding_held_elsewhere", out["code"])
 	})
 
@@ -379,7 +381,7 @@ func TestAAuthPersonServerSharedAgentProvider(t *testing.T) {
 	})
 
 	t.Run("the agent belongs to the tenant that bound it", func(t *testing.T) {
-		res := r.person(t, k, token, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`)
+		res := ask(t, k, token)
 		id := pendingID(t, res)
 		view := r.call(t, http.MethodGet, "/aauth/person-server/pending/"+id, nil, http.StatusOK)
 		assert.Equal(t, identity["id"], view["agent_identity_id"])
@@ -388,12 +390,9 @@ func TestAAuthPersonServerSharedAgentProvider(t *testing.T) {
 	})
 
 	t.Run("another tenant's disabled binding changes nothing", func(t *testing.T) {
-		other := callTwo(t, http.MethodPost, "/identities", map[string]any{
-			"external_id": uid("remote-agent"), "identity_type": "agent", "trust_level": "unverified", "owner_user_id": "tenant-two-person",
-		}, http.StatusCreated)
 		callTwo(t, http.MethodPost, "/external-issuers/"+rowTwo+"/bindings",
-			map[string]any{"subject_key": sub, "identity_id": other["id"], "enabled": false}, http.StatusCreated)
-		id := pendingID(t, r.person(t, k, token, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`))
+			map[string]any{"subject_key": sub, "identity_id": twoIdentity(t), "enabled": false}, http.StatusCreated)
+		id := pendingID(t, ask(t, k, token))
 		assert.Equal(t, identity["id"], r.call(t, http.MethodGet, "/aauth/person-server/pending/"+id, nil, http.StatusOK)["agent_identity_id"])
 	})
 
@@ -403,14 +402,14 @@ func TestAAuthPersonServerSharedAgentProvider(t *testing.T) {
 		n, err := r.ap.f.srv.RunAAuthPersonServerRevocationsOnce(context.Background())
 		require.NoError(t, err)
 		require.Equal(t, 1, n)
-		res := r.person(t, k2, token2, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`)
+		res := ask(t, k2, token2)
 		assert.Contains(t, res.headers.Get("Signature-Error"), "revoked_jwt", "body=%v", res.body)
 	})
 
 	t.Run("an agent no tenant has bound is refused before its keys are fetched", func(t *testing.T) {
 		k3, token3 := r.ap.otherAgent(t)
 		before := r.apFetchs.Load()
-		res := r.person(t, k3, token3, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`)
+		res := ask(t, k3, token3)
 		assert.Equal(t, http.StatusUnauthorized, res.status, "body=%v", res.body)
 		assert.Contains(t, res.headers.Get("Signature-Error"), "invalid_jwt")
 		assert.Equal(t, before, r.apFetchs.Load())
@@ -418,7 +417,7 @@ func TestAAuthPersonServerSharedAgentProvider(t *testing.T) {
 
 	t.Run("disabling the tenant's row refuses its agents; they don't fall through", func(t *testing.T) {
 		r.call(t, http.MethodPatch, "/external-issuers/"+r.rowID, map[string]any{"enabled": false}, http.StatusOK)
-		res := r.person(t, k, token, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`)
+		res := ask(t, k, token)
 		assert.Equal(t, http.StatusForbidden, res.status, "body=%v", res.body)
 		assert.Equal(t, "access_denied", res.body["error"])
 	})

@@ -22,6 +22,7 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/highflame-ai/zeroid/domain"
+	"github.com/highflame-ai/zeroid/internal/aauth"
 	"github.com/highflame-ai/zeroid/internal/service"
 	"github.com/highflame-ai/zeroid/internal/store/postgres"
 )
@@ -1198,7 +1199,7 @@ func (c *Config) Validate() error {
 		if c.AAuth.AgentProvider.MaxLiveSubagents < 0 || c.AAuth.AgentProvider.MaxLiveSubagents > 1000 {
 			return fmt.Errorf("aauth.agent_provider.max_live_subagents must be 0 (the default, 16) to 1000, got %d", c.AAuth.AgentProvider.MaxLiveSubagents)
 		}
-		if err := validateDisplayURIs("aauth.agent_provider", ap.LogoURI, ap.LogoDarkURI, ap.DocumentationURI, ap.TOSURI, ap.PolicyURI); err != nil {
+		if err := validateDisplayURIs("aauth.agent_provider", ap.display()); err != nil {
 			return err
 		}
 	}
@@ -1222,7 +1223,7 @@ func (c *Config) Validate() error {
 		if err := validateInteractionURL(ps.InteractionURL); err != nil {
 			return fmt.Errorf("aauth.person_server.interaction_url %w", err)
 		}
-		if err := validateDisplayURIs("aauth.person_server", ps.LogoURI, ps.LogoDarkURI, ps.DocumentationURI, ps.TOSURI, ps.PolicyURI); err != nil {
+		if err := validateDisplayURIs("aauth.person_server", ps.display()); err != nil {
 			return err
 		}
 	}
@@ -1876,14 +1877,28 @@ func validateAAuthKeys(section, path string, retiredPaths, retiredIDs []string) 
 // validateDisplayURIs requires each display URL a role sets to be https:
 // logo_uri, logo_dark_uri, documentation_uri, tos_uri, policy_uri, in that
 // order.
-func validateDisplayURIs(section string, uris ...string) error {
-	names := []string{"logo_uri", "logo_dark_uri", "documentation_uri", "tos_uri", "policy_uri"}
-	for i, v := range uris {
-		if u, err := url.Parse(v); v != "" && (err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil) {
-			return fmt.Errorf("%s.%s must be an https URL, got %q", section, names[i], v)
+func validateDisplayURIs(section string, d aauth.DisplayMetadata) error {
+	for _, f := range []struct{ name, v string }{
+		{"logo_uri", d.LogoURI}, {"logo_dark_uri", d.LogoDarkURI}, {"documentation_uri", d.DocumentationURI},
+		{"tos_uri", d.TOSURI}, {"policy_uri", d.PolicyURI},
+	} {
+		if u, err := url.Parse(f.v); f.v != "" && (err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil) {
+			return fmt.Errorf("%s.%s must be an https URL, got %q", section, f.name, f.v)
 		}
 	}
 	return nil
+}
+
+// display is the Person Server's metadata display members.
+func (c AAuthPersonServerConfig) display() aauth.DisplayMetadata {
+	return aauth.DisplayMetadata{Name: c.Name, Description: c.Description, LogoURI: c.LogoURI, LogoDarkURI: c.LogoDarkURI,
+		DocumentationURI: c.DocumentationURI, TOSURI: c.TOSURI, PolicyURI: c.PolicyURI}
+}
+
+// display is the Agent Provider's metadata display members.
+func (c AAuthAgentProviderConfig) display() aauth.DisplayMetadata {
+	return aauth.DisplayMetadata{Name: c.Name, Description: c.Description, LogoURI: c.LogoURI, LogoDarkURI: c.LogoDarkURI,
+		DocumentationURI: c.DocumentationURI, TOSURI: c.TOSURI, PolicyURI: c.PolicyURI}
 }
 
 // validateInteractionURL accepts an empty URL or an https URL without

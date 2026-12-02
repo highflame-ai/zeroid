@@ -240,7 +240,7 @@ const AAuthAgentGrant = "aauth_agent"
 var ErrAAuthAgentUnbound = errors.New("no account that trusts this Agent Provider has bound the agent")
 
 // SelectAAuthAgentRow chooses, among the rows of the accounts that trust a
-// remote Agent Provider (ExternalIssuerRegistry.ResolveAgentProviders), the
+// remote Agent Provider (ExternalIssuerRegistry.AgentProviderRows), the
 // one an agent belongs to, by its agent identifier, before its token is
 // verified: the caller then verifies the token with that row's key set
 // alone, so the account and the keys that vouch for the agent are one row's.
@@ -254,19 +254,17 @@ func (s *OAuthService) SelectAAuthAgentRow(ctx context.Context, rows []*domain.E
 	if s.issuerBindings == nil {
 		return nil, errors.New("credential bindings are not configured")
 	}
-	var bound []*domain.ExternalIssuer
-	for _, row := range rows {
-		all, err := s.issuerBindings.BindingsFor(ctx, row.ID, agentID)
-		if err != nil {
-			return nil, fmt.Errorf("reading the agent's credential binding: %w", err)
-		}
-		if len(all) > 0 && all[0].Enabled {
-			bound = append(bound, row)
-		}
+	ids := make([]string, len(rows))
+	for i, row := range rows {
+		ids[i] = row.ID
+	}
+	bound, err := s.issuerBindings.EnabledBindingIssuers(ctx, ids, agentID)
+	if err != nil {
+		return nil, fmt.Errorf("reading the agent's credential binding: %w", err)
 	}
 	switch len(bound) {
 	case 1:
-		return bound[0], nil
+		return rows[slices.Index(ids, bound[0])], nil
 	case 0:
 		return nil, ErrAAuthAgentUnbound
 	}

@@ -407,3 +407,16 @@ func (r *ExternalIssuerRepository) AgentProviderBindingHeldElsewhere(ctx context
 		Where("b.enabled AND b.subject_key = ? AND b.account_id <> ?", subjectKey, accountID).
 		Exists(ctx)
 }
+
+// EnabledBindingIssuers returns which of issuerIDs have an enabled binding
+// of subjectKey.
+func (r *ExternalIssuerRepository) EnabledBindingIssuers(ctx context.Context, issuerIDs []string, subjectKey string) ([]string, error) {
+	var ids []string
+	err := dbOrTx(ctx, r.db).NewSelect().Table("external_issuer_bindings").Column("issuer_id").
+		Where("issuer_id IN (?) AND subject_key = ? AND enabled AND deleted_at IS NULL", bun.List(issuerIDs), subjectKey).
+		Scan(ctx, &ids)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read bindings: %w", err)
+	}
+	return ids, nil
+}

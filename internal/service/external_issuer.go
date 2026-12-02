@@ -2,9 +2,7 @@ package service
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -259,9 +257,6 @@ func (s *ExternalIssuerService) Create(ctx context.Context, accountID, actor str
 		return nil, nil, err
 	}
 	row.ConstraintsKey = row.UniquenessKey(pin)
-	if row.Kind == domain.IssuerKindAAuthAgentProvider {
-		row.ConstraintsKey = agentProviderConstraintsKey(accountID)
-	}
 
 	// A conflict is answered before anything is fetched; the transaction
 	// below re-checks under the lock.
@@ -413,15 +408,6 @@ func agentProviderConflict(existing []*domain.ExternalIssuer, row *domain.Extern
 	return false
 }
 
-// agentProviderConstraintsKey is an AAuth Agent Provider row's
-// constraints_key: its account, so the unique index on (issuer, kind,
-// constraints_key) allows one row per account and several accounts per
-// provider. Who may hold it is agentProviderConflict's to decide.
-func agentProviderConstraintsKey(accountID string) string {
-	sum := sha256.Sum256([]byte("aauth_agent_provider\x00" + accountID))
-	return hex.EncodeToString(sum[:])
-}
-
 // agentProviderBindingConflict refuses an enabled binding of an AAuth Agent
 // Provider's agent identifier when another account's row on the same
 // provider already has one: an agent belongs to one tenant. Run in the
@@ -546,22 +532,13 @@ func (s *ExternalIssuerService) Update(ctx context.Context, accountID, id, actor
 		// rows manageable when the deployment's rules moved under them (an
 		// issuer dropped from the shared list leaves rows in several
 		// accounts); the first-contact fields are still checked on their own.
-		if !p.onlyNameFirstContactOrDisable() {
-			pin := s.sharedPin(r.Issuer, r.Kind)
+		full := !p.onlyNameFirstContactOrDisable()
+		pin := s.sharedPin(r.Issuer, r.Kind)
+		if full {
 			if err := r.Validate(domain.IssuerValidation{AllowHTTP: s.cfg.AllowPrivateEndpoints, PinClaim: pin}); err != nil {
 				return validationToAPIError(err)
 			}
 			r.ConstraintsKey = r.UniquenessKey(pin)
-			if r.Kind == domain.IssuerKindAAuthAgentProvider {
-				r.ConstraintsKey = agentProviderConstraintsKey(r.AccountID)
-			}
-			existing, err := s.repo.ListByCanonicalIssuer(ctx, domain.CanonicalIssuer(r.Issuer))
-			if err != nil {
-				return err
-			}
-			if uniquenessConflict(existing, r, pin) {
-				return errIssuerAlreadyTrusted
-			}
 		} else {
 			if r.DisplayName = strings.TrimSpace(r.DisplayName); len(r.DisplayName) > 255 {
 				return issuerErr(http.StatusBadRequest, "invalid_request", "display_name is at most 255 characters")
@@ -569,16 +546,16 @@ func (s *ExternalIssuerService) Update(ctx context.Context, accountID, id, actor
 			if err := r.ValidateFirstContact(); err != nil {
 				return validationToAPIError(err)
 			}
-			// Turning first contact on decides who holds a shared Agent
-			// Provider: checked however small the patch.
-			if r.Kind == domain.IssuerKindAAuthAgentProvider {
-				existing, err := s.repo.ListByCanonicalIssuer(ctx, domain.CanonicalIssuer(r.Issuer))
-				if err != nil {
-					return err
-				}
-				if uniquenessConflict(existing, r, "") {
-					return errIssuerAlreadyTrusted
-				}
+		}
+		// Turning first contact on decides who holds a shared Agent
+		// Provider: checked however small the patch.
+		if full || r.Kind == domain.IssuerKindAAuthAgentProvider {
+			existing, err := s.repo.ListByCanonicalIssuer(ctx, domain.CanonicalIssuer(r.Issuer))
+			if err != nil {
+				return err
+			}
+			if uniquenessConflict(existing, r, pin) {
+				return errIssuerAlreadyTrusted
 			}
 		}
 		if err := s.checkFirstContactPolicy(ctx, r, &before, true); err != nil {

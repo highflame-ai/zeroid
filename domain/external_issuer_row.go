@@ -308,9 +308,7 @@ func (e *ExternalIssuer) ValidateFirstContact() error {
 				"first_contact discover needs first_contact_project_id, the project agents are registered into")
 		}
 	case FirstContactAdopt:
-		// An AAuth Agent Provider's agents may be adopted with no owner: the
-		// first person who approves one of them becomes its owner.
-		if e.FirstContactProjectID == "" || e.FirstContactOwnerUserID == "" && e.Kind != IssuerKindAAuthAgentProvider {
+		if e.FirstContactProjectID == "" || e.FirstContactOwnerUserID == "" && !e.AdoptsWithoutOwner() {
 			return issuerInvalid("first_contact_mapping_required",
 				"first_contact adopt needs first_contact_project_id and first_contact_owner_user_id: the agents it registers are adopted into that project, owned by that user")
 		}
@@ -476,10 +474,23 @@ func (e *ExternalIssuer) Validate(v IssuerValidation) error {
 	return e.ValidateFirstContact()
 }
 
+// AdoptsWithoutOwner reports whether first contact adopts the row's agents
+// with no owner. Only an AAuth Agent Provider's may: the first person who
+// approves the agent at the Person Server becomes its owner.
+func (e *ExternalIssuer) AdoptsWithoutOwner() bool {
+	return e.Kind == IssuerKindAAuthAgentProvider && e.FirstContactOwnerUserID == ""
+}
+
 // UniquenessKey is the constraints_key column: empty for a customer-unique
 // issuer, so the unique index allows one row per kind, and a hash of the
-// pinning claim's values for a shared one (pin is that claim).
+// pinning claim's values for a shared one (pin is that claim). An AAuth
+// Agent Provider row's is its account, so several accounts may trust one
+// provider; who may hold it is the service's to decide.
 func (e *ExternalIssuer) UniquenessKey(pin string) string {
+	if e.Kind == IssuerKindAAuthAgentProvider {
+		sum := sha256.Sum256([]byte("aauth_agent_provider\x00" + e.AccountID))
+		return hex.EncodeToString(sum[:])
+	}
 	if pin == "" {
 		return ""
 	}

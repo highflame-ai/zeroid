@@ -80,8 +80,9 @@ CREATE INDEX IF NOT EXISTS idx_aauth_ps_remote_issued_expires_at
     ON aauth_ps_remote_issued (expires_at);
 
 -- The Person Server's rate limits: requests per key in each clock minute,
--- counted here so every replica shares one budget.
-CREATE TABLE IF NOT EXISTS aauth_ps_rate_limits (
+-- counted here so every replica shares one budget. Unlogged: a crash that
+-- empties it only resets the counts.
+CREATE UNLOGGED TABLE IF NOT EXISTS aauth_ps_rate_limits (
     key           TEXT        NOT NULL,
     window_start  TIMESTAMPTZ NOT NULL,
     count         INTEGER     NOT NULL,
