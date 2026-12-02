@@ -300,6 +300,9 @@ func (s *Server) loadAgent(ctx context.Context, claims *aauth.AgentClaims) (*age
 	if err != nil {
 		return nil, err
 	}
+	if row.GrantType != domain.GrantTypeAAuthAgent {
+		return nil, aauth.SigErr(aauth.ErrCodeInvalidJWT, "not an agent token")
+	}
 	identity, err := s.ids.GetIdentity(ctx, *row.IdentityID, row.AccountID, row.ProjectID)
 	if errors.Is(err, sql.ErrNoRows) || err == nil && identity.Status != domain.IdentityStatusActive {
 		return nil, aauth.SigErr(aauth.ErrCodeRevokedJWT, "the agent is no longer active")

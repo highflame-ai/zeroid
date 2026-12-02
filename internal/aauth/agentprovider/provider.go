@@ -451,6 +451,8 @@ func (p *Provider) bootstrap(ctx context.Context, attestation string, key aauth.
 				description: "an agent token of this key was revoked; enroll with a fresh platform token"}
 		}
 	}
+	// One policy read for this resolve and the issuance's enforcement.
+	ctx = service.WithPolicyMemo(ctx)
 	policy, err := p.oauth.ResolveWorkloadPolicy(ctx, identity)
 	if err != nil {
 		cleanup()

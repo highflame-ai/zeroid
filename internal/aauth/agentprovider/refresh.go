@@ -241,6 +241,8 @@ func (p *Provider) refresh(ctx context.Context, d *delegation, now time.Time) (s
 	if identity.ID != e.IdentityID {
 		return "", 0, notEnrolled("the binding now maps the subject to another identity")
 	}
+	// One policy read for this resolve and the issuance's enforcement.
+	ctx = service.WithPolicyMemo(ctx)
 	policy, err := p.oauth.ResolveWorkloadPolicy(ctx, identity)
 	if err != nil {
 		return "", 0, err

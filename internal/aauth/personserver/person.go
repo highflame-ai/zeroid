@@ -225,6 +225,8 @@ func writePending(w http.ResponseWriter, id string) {
 func (s *Server) issue(w http.ResponseWriter, r *http.Request, a *agent, resource, person string) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
 	defer cancel()
+	// One policy read for this resolve and the issuance's enforcement.
+	ctx = service.WithPolicyMemo(ctx)
 	policy, err := s.ids.ResolveCredentialPolicy(ctx, a.identity)
 	if err != nil {
 		serverError(w, "resolving the agent's credential policy", err)

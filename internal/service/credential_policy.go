@@ -88,7 +88,7 @@ func NewCredentialPolicyService(repo *postgres.CredentialPolicyRepository) *Cred
 // EnsureDefaultPolicy returns the tenant's default credential policy, creating it if it doesn't exist.
 // This is called during agent registration to guarantee every agent has a policy from day one.
 func (s *CredentialPolicyService) EnsureDefaultPolicy(ctx context.Context, accountID, projectID string) (*domain.CredentialPolicy, error) {
-	// Within a token request (see withPolicyMemo) the default is read once,
+	// Within a token request (see WithPolicyMemo) the default is read once,
 	// and is then also a hit for GetPolicy by its ID.
 	existing, err := memoPolicy(ctx, defaultPolicyKey(accountID, projectID), func() (*domain.CredentialPolicy, error) {
 		p, err := s.repo.GetDefaultByTenant(ctx, accountID, projectID)
@@ -286,7 +286,7 @@ func (s *CredentialPolicyService) CreatePolicy(ctx context.Context, req CreatePo
 }
 
 // GetPolicy retrieves a credential policy by ID.
-// Within a token request (see withPolicyMemo) each policy is read once.
+// Within a token request (see WithPolicyMemo) each policy is read once.
 func (s *CredentialPolicyService) GetPolicy(ctx context.Context, id, accountID, projectID string) (*domain.CredentialPolicy, error) {
 	return memoPolicy(ctx, policyByIDKey(accountID, projectID, id), func() (*domain.CredentialPolicy, error) {
 		policy, err := s.repo.GetByID(ctx, id, accountID, projectID)

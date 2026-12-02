@@ -162,6 +162,8 @@ func (p *Provider) subagent(ctx context.Context, parent *aauth.AgentClaims, body
 	if err != nil {
 		return "", 0, fmt.Errorf("loading the parent's identity: %w", err)
 	}
+	// One policy read for this resolve and the issuance's enforcement.
+	ctx = service.WithPolicyMemo(ctx)
 	policy, err := p.oauth.ResolveWorkloadPolicy(ctx, identity)
 	if err != nil {
 		return "", 0, err

@@ -34,9 +34,9 @@ func TestMemoPolicy(t *testing.T) {
 
 	// With one, a request fetches each policy once.
 	calls = 0
-	ctx := withPolicyMemo(context.Background())
+	ctx := WithPolicyMemo(context.Background())
 	a, _ := memoPolicy(ctx, "p1", fetch)
-	b, _ := memoPolicy(withPolicyMemo(ctx), "p1", fetch) // nesting keeps the same memo
+	b, _ := memoPolicy(WithPolicyMemo(ctx), "p1", fetch) // nesting keeps the same memo
 	if calls != 1 {
 		t.Fatalf("memo: %d fetches, want 1", calls)
 	}
