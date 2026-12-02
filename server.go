@@ -30,7 +30,7 @@ import (
 	"github.com/highflame-ai/zeroid/domain"
 	"github.com/highflame-ai/zeroid/pkg/dpop"
 
-	"github.com/highflame-ai/zeroid/internal/aauth"
+	"github.com/highflame-ai/zeroid/internal/aauth/agentprovider"
 	"github.com/highflame-ai/zeroid/internal/attestation"
 	"github.com/highflame-ai/zeroid/internal/database"
 	"github.com/highflame-ai/zeroid/internal/handler"
@@ -165,7 +165,7 @@ type Server struct {
 	workerCancel  context.CancelFunc
 	// aauthProvider is the AAuth Agent Provider when aauth.agent_provider.enabled; Start
 	// runs its person-server revocation worker.
-	aauthProvider *aauth.Provider
+	aauthProvider *agentprovider.Provider
 
 	// Extensibility
 	mu                 sync.RWMutex
@@ -721,11 +721,12 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	humaPublic := handler.NewHumaAPI(r)
 	apiHandler.RegisterPublic(humaPublic, r)
 
-	// AAuth Agent Provider (internal/aauth), on the public router behind
-	// RequestURLMiddleware, which records the authority a signature covers.
-	var aauthProvider *aauth.Provider
+	// AAuth Agent Provider (internal/aauth/agentprovider), on the public
+	// router behind RequestURLMiddleware, which records the authority a
+	// signature covers.
+	var aauthProvider *agentprovider.Provider
 	if cfg.AAuth.AgentProvider.Enabled {
-		provider, err := aauth.New(aauth.Config{
+		provider, err := agentprovider.New(agentprovider.Config{
 			Issuer:                 cfg.AAuthAgentProviderIssuer(),
 			SigningKeyPath:         cfg.AAuth.AgentProvider.SigningKeyPath,
 			SigningKeyID:           cfg.AAuth.AgentProvider.SigningKeyID,
@@ -735,11 +736,11 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 			MaxLiveSubagents:       cfg.AAuth.AgentProvider.MaxLiveSubagents,
 			RequestsPerMinute:      cfg.AAuth.AgentProvider.RequestsPerMinute,
 			EnrollmentTTL:          time.Duration(cfg.AAuth.AgentProvider.EnrollmentTTLSeconds) * time.Second,
-			Display: aauth.DisplayMetadata{
+			Display: agentprovider.DisplayMetadata{
 				Name: cfg.AAuth.AgentProvider.Name, Description: cfg.AAuth.AgentProvider.Description, LogoURI: cfg.AAuth.AgentProvider.LogoURI, LogoDarkURI: cfg.AAuth.AgentProvider.LogoDarkURI,
 				DocumentationURI: cfg.AAuth.AgentProvider.DocumentationURI, TOSURI: cfg.AAuth.AgentProvider.TOSURI, PolicyURI: cfg.AAuth.AgentProvider.PolicyURI,
 			},
-		}, aauth.Deps{OAuth: oauthSvc, Credentials: credentialSvc, Identities: identitySvc, DB: db,
+		}, agentprovider.Deps{OAuth: oauthSvc, Credentials: credentialSvc, Identities: identitySvc, DB: db,
 			// Person servers are tenant-configured URLs: SSRF-guarded unless
 			// the embedder supplies its own client for them.
 			RevocationClient: revocationClient(options.aauthRevocationClient, cfg.Federation.AllowPrivateEndpoints)})

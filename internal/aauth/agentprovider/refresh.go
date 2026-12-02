@@ -1,4 +1,4 @@
-package aauth
+package agentprovider
 
 import (
 	"context"
@@ -18,6 +18,7 @@ import (
 	"github.com/uptrace/bun"
 
 	"github.com/highflame-ai/zeroid/domain"
+	"github.com/highflame-ai/zeroid/internal/aauth"
 	"github.com/highflame-ai/zeroid/internal/service"
 	"github.com/highflame-ai/zeroid/pkg/dpop"
 )
@@ -54,7 +55,7 @@ const maxNamingJWTLifetime = 10 * time.Minute
 // delegation is a verified naming JWT: the durable key and the ephemeral key
 // it delegated to.
 type delegation struct {
-	durable, ephemeral JWK
+	durable, ephemeral aauth.JWK
 	durableJKT         string
 	jti                string
 	exp                time.Time
@@ -74,9 +75,9 @@ func verifyNamingJWT(raw string, now time.Time) (*delegation, error) {
 		return nil, errors.New("unreadable header")
 	}
 	var hdr struct {
-		Typ string `json:"typ"`
-		Alg string `json:"alg"`
-		JWK *JWK   `json:"jwk"`
+		Typ string     `json:"typ"`
+		Alg string     `json:"alg"`
+		JWK *aauth.JWK `json:"jwk"`
 	}
 	if err := json.Unmarshal(hb, &hdr); err != nil || hdr.JWK == nil {
 		return nil, errors.New("the header needs typ, alg and jwk")
@@ -85,7 +86,7 @@ func verifyNamingJWT(raw string, now time.Time) (*delegation, error) {
 		return nil, fmt.Errorf("typ is %q, not %s", hdr.Typ, namingJWTType)
 	}
 	durable := *hdr.JWK
-	if hdr.Alg != durable.Alg() || !slices.Contains(SupportedAlgs, hdr.Alg) {
+	if hdr.Alg != durable.Alg() || !slices.Contains(aauth.SupportedAlgs, hdr.Alg) {
 		return nil, fmt.Errorf("alg %q must be the jwk's, and Ed25519 or ES256", hdr.Alg)
 	}
 	pub, err := durable.PublicKey()
@@ -93,7 +94,7 @@ func verifyNamingJWT(raw string, now time.Time) (*delegation, error) {
 		return nil, fmt.Errorf("header jwk: %w", err)
 	}
 	alg := jwa.EdDSAEd25519()
-	if hdr.Alg == AlgES256 {
+	if hdr.Alg == aauth.AlgES256 {
 		alg = jwa.ES256()
 	}
 	payload, err := jws.Verify([]byte(raw), jws.WithKey(alg, pub))
@@ -106,7 +107,7 @@ func verifyNamingJWT(raw string, now time.Time) (*delegation, error) {
 		Exp *int64 `json:"exp"`
 		JTI string `json:"jti"`
 		Cnf struct {
-			JWK *JWK `json:"jwk"`
+			JWK *aauth.JWK `json:"jwk"`
 		} `json:"cnf"`
 	}
 	if err := json.Unmarshal(payload, &claims); err != nil {
@@ -130,9 +131,9 @@ func verifyNamingJWT(raw string, now time.Time) (*delegation, error) {
 	switch {
 	case !now.Before(exp):
 		return nil, errAgentTokenExpired
-	case exp.Sub(now) > maxNamingJWTLifetime+DefaultSignatureWindow:
+	case exp.Sub(now) > maxNamingJWTLifetime+aauth.DefaultSignatureWindow:
 		return nil, fmt.Errorf("exp is more than %v ahead", maxNamingJWTLifetime)
-	case iat.Sub(now) > DefaultSignatureWindow:
+	case iat.Sub(now) > aauth.DefaultSignatureWindow:
 		return nil, errors.New("iat is ahead of this server's clock")
 	}
 	ephemeral := *claims.Cnf.JWK
@@ -149,17 +150,17 @@ func verifyNamingJWT(raw string, now time.Time) (*delegation, error) {
 func (p *Provider) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	now := p.now()
 	var d *delegation
-	_, _, ok := p.verifySigned(w, r, maxBootstrapBody, "jkt-jwt", func(params map[string]any) (JWK, error) {
+	_, _, ok := p.verifySigned(w, r, maxBootstrapBody, "jkt-jwt", func(params map[string]any) (aauth.JWK, error) {
 		raw, err := jwtParam(params, "jkt-jwt")
 		if err != nil {
-			return JWK{}, err
+			return aauth.JWK{}, err
 		}
 		got, err := verifyNamingJWT(raw, now)
 		if errors.Is(err, errAgentTokenExpired) {
-			return JWK{}, sigErr(ErrCodeExpiredJWT, "the naming JWT has expired")
+			return aauth.JWK{}, aauth.SigErr(aauth.ErrCodeExpiredJWT, "the naming JWT has expired")
 		}
 		if err != nil {
-			return JWK{}, sigErr(ErrCodeInvalidJWT, "naming JWT: %v", err)
+			return aauth.JWK{}, aauth.SigErr(aauth.ErrCodeInvalidJWT, "naming JWT: %v", err)
 		}
 		d = got
 		return got.ephemeral, nil
@@ -258,7 +259,7 @@ func (p *Provider) refresh(ctx context.Context, d *delegation, now time.Time) (s
 	// the upgrade.
 	if err := p.oauth.SpendSingleUse(ctx, "aauth-refresh"+d.durableJKT+d.jti, d.exp); err != nil {
 		if errors.Is(err, dpop.ErrReplay) {
-			return "", 0, sigErr(ErrCodeInvalidJWT, "the naming JWT has already been used")
+			return "", 0, aauth.SigErr(aauth.ErrCodeInvalidJWT, "the naming JWT has already been used")
 		}
 		return "", 0, fmt.Errorf("spending the naming JWT: %w", err)
 	}
