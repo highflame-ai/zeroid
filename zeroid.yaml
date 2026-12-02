@@ -393,6 +393,6 @@ cimd:
 #     retired_signing_key_ids: []         # Env: ZEROID_AAUTH_PERSON_SERVER_RETIRED_SIGNING_KEY_IDS — their kids, in order
 #     subject_secret: ""                  # Env: ZEROID_AAUTH_PERSON_SERVER_SUBJECT_SECRET — required, 32+ bytes; keys each person's per-resource sub. Set once and keep
 #     consent_ttl_seconds: 604800         # Env: ZEROID_AAUTH_PERSON_SERVER_CONSENT_TTL_SECONDS — how long an approval is remembered; a policy's aauth_consent_ttl_seconds wins
-#     interaction_url: ""                 # Env: ZEROID_AAUTH_PERSON_SERVER_INTERACTION_URL — your consent page (https, public host); empty = prompts only through the consent notifier
+#     interaction_url: ""                 # Env: ZEROID_AAUTH_PERSON_SERVER_INTERACTION_URL — your consent page (https); empty = prompts only through the consent notifier
 #     requests_per_minute: 60             # Env: ZEROID_AAUTH_PERSON_SERVER_REQUESTS_PER_MINUTE — per agent; polls get twice this, per pending request
 #     name: ""                            # Env: ZEROID_AAUTH_PERSON_SERVER_NAME — shown to a person; also description, logo_uri, logo_dark_uri, documentation_uri, tos_uri, policy_uri
