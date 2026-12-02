@@ -407,6 +407,15 @@ func TestAAuthPersonServerSharedAgentProvider(t *testing.T) {
 		assert.Contains(t, res.headers.Get("Signature-Error"), "revoked_jwt", "body=%v", res.body)
 	})
 
+	t.Run("an agent no tenant has bound is refused before its keys are fetched", func(t *testing.T) {
+		k3, token3 := r.ap.otherAgent(t)
+		before := r.apFetchs.Load()
+		res := r.person(t, k3, token3, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`)
+		assert.Equal(t, http.StatusUnauthorized, res.status, "body=%v", res.body)
+		assert.Contains(t, res.headers.Get("Signature-Error"), "invalid_jwt")
+		assert.Equal(t, before, r.apFetchs.Load())
+	})
+
 	t.Run("disabling the tenant's row refuses its agents; they don't fall through", func(t *testing.T) {
 		r.call(t, http.MethodPatch, "/external-issuers/"+r.rowID, map[string]any{"enabled": false}, http.StatusOK)
 		res := r.person(t, k, token, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`)

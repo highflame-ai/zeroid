@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -263,7 +264,7 @@ type agent struct {
 // failure it writes the answer and returns false.
 func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (*agent, []byte, bool) {
 	ctx := r.Context()
-	var remote []*service.ExternalIssuerEntry
+	var remote *service.ExternalIssuerEntry
 	body, claims, ok := aauth.VerifyAgentRequest(w, r, maxRequestBody, s.authority, s.now(), func(raw string, now time.Time) (*aauth.AgentClaims, error) {
 		c, entry, err := s.verifyAgentToken(ctx, raw, now)
 		remote = entry
@@ -285,7 +286,7 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (*agent, [
 	if remote != nil {
 		// Its token has no row here: its Agent Provider revokes it at this
 		// Person Server's revocation endpoint.
-		provider := remote[0].Row.Issuer
+		provider := remote.Row.Issuer
 		switch revoked, err := s.remoteRevoked(ctx, provider, claims.JTI); {
 		case err != nil:
 			serverError(w, "reading revocations", err)
@@ -296,11 +297,7 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (*agent, [
 		}
 		// The agent's identity, through its binding under the trusted row,
 		// or first contact.
-		rows := make([]*domain.ExternalIssuer, len(remote))
-		for i, e := range remote {
-			rows[i] = e.Row
-		}
-		identity, err := s.oauth.ResolveAAuthAgent(ctx, rows, claims.Subject)
+		identity, err := s.oauth.ResolveAAuthAgent(ctx, remote.Row, claims.Subject)
 		var oe *service.OAuthError
 		switch {
 		case errors.As(err, &oe) && oe.HTTPStatus < http.StatusInternalServerError:
@@ -333,8 +330,8 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (*agent, [
 // token's iss, with the keys that row's discovery found. Trust is decided
 // on the unverified iss first, so an untrusted issuer costs no fetch. The
 // entry is returned for a remote agent.
-func (s *Server) verifyAgentToken(ctx context.Context, raw string, now time.Time) (*aauth.AgentClaims, []*service.ExternalIssuerEntry, error) {
-	iss := aauth.UnverifiedIssuer(raw)
+func (s *Server) verifyAgentToken(ctx context.Context, raw string, now time.Time) (*aauth.AgentClaims, *service.ExternalIssuerEntry, error) {
+	iss, sub := aauth.UnverifiedIssuerSubject(raw)
 	if s.ap != nil && iss == s.ap.Issuer() {
 		c, err := s.ap.VerifyAgentToken(raw, now)
 		return c, nil, err
@@ -349,15 +346,30 @@ func (s *Server) verifyAgentToken(ctx context.Context, raw string, now time.Time
 	if err != nil {
 		return nil, nil, fmt.Errorf("not from an Agent Provider this Person Server trusts: %w", err)
 	}
+	// The account first, from the unverified agent identifier, then the
+	// token verified with that account's row alone: the keys that vouch for
+	// the agent and the account it belongs to are one row's.
+	rows := make([]*domain.ExternalIssuer, len(entries))
+	for i, e := range entries {
+		rows[i] = e.Row
+	}
+	row, err := s.oauth.SelectAAuthAgentRow(ctx, rows, sub)
+	if errors.Is(err, service.ErrAAuthAgentUnbound) {
+		return nil, nil, err
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: %w", aauth.ErrUnavailable, err)
+	}
+	entry := entries[slices.Index(rows, row)]
 	var fetchErr error
-	c, err := aauth.VerifyAgentToken(raw, iss, ed25519Key(ctx, entries, &fetchErr), now)
+	c, err := aauth.VerifyAgentToken(raw, iss, ed25519Key(ctx, []*service.ExternalIssuerEntry{entry}, &fetchErr), now)
 	if fetchErr != nil {
 		return nil, nil, fmt.Errorf("%w: fetching the Agent Provider's keys: %w", aauth.ErrUnavailable, fetchErr)
 	}
 	if err != nil {
 		return nil, nil, err
 	}
-	return c, entries, nil
+	return c, entry, nil
 }
 
 // serverError answers a server-side failure with 500, logging its cause.

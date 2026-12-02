@@ -235,33 +235,30 @@ func (s *OAuthService) ResolveWorkloadAgent(ctx context.Context, wa *WorkloadAss
 // agent in first-contact records and the unmatched-agent metrics.
 const AAuthAgentGrant = "aauth_agent"
 
-// ResolveAAuthAgent returns the active identity an enabled binding maps a
-// remote AAuth agent to, under the rows of the accounts that trust its Agent
-// Provider (ExternalIssuerRegistry.ResolveAgentProviders): the subject key
-// is the verified agent token's agent identifier (sub).
-//
-// With one row, an unbound agent is handled as its first_contact says, as a
-// workload is; under adopt with no owner its identity is registered
-// ownerless, and the first person who approves it at the Person Server
-// becomes its owner. With several (none has first contact on: see
-// agentProviderConflict), the agent belongs to the one whose enabled
-// binding names it, and an agent none has bound is refused.
-func (s *OAuthService) ResolveAAuthAgent(ctx context.Context, rows []*domain.ExternalIssuer, agentID string) (*domain.Identity, error) {
-	if len(rows) == 0 || slices.ContainsFunc(rows, func(r *domain.ExternalIssuer) bool { return r.Kind != domain.IssuerKindAAuthAgentProvider }) {
-		return nil, oauthServerError("not AAuth Agent Provider rows", nil)
-	}
+// ErrAAuthAgentUnbound is SelectAAuthAgentRow's refusal of an agent no
+// account that trusts its Agent Provider has bound.
+var ErrAAuthAgentUnbound = errors.New("no account that trusts this Agent Provider has bound the agent")
+
+// SelectAAuthAgentRow chooses, among the rows of the accounts that trust a
+// remote Agent Provider (ExternalIssuerRegistry.ResolveAgentProviders), the
+// one an agent belongs to, by its agent identifier, before its token is
+// verified: the caller then verifies the token with that row's key set
+// alone, so the account and the keys that vouch for the agent are one row's.
+// With one row it is that row. With several (none has first contact on: see
+// agentProviderConflict) it is the one whose enabled binding names the
+// agent; an agent none has bound is ErrAAuthAgentUnbound.
+func (s *OAuthService) SelectAAuthAgentRow(ctx context.Context, rows []*domain.ExternalIssuer, agentID string) (*domain.ExternalIssuer, error) {
 	if len(rows) == 1 {
-		firstContact := s.firstContactFor(rows[0], agentID, AAuthAgentGrant, map[string]any{"sub": agentID}, nil)
-		return s.bindFederatedAgent(ctx, rows[0], agentID, nil, AAuthAgentGrant, firstContact)
+		return rows[0], nil
 	}
 	if s.issuerBindings == nil {
-		return nil, oauthServerError("credential bindings are not configured", nil)
+		return nil, errors.New("credential bindings are not configured")
 	}
 	var bound []*domain.ExternalIssuer
 	for _, row := range rows {
 		all, err := s.issuerBindings.BindingsFor(ctx, row.ID, agentID)
 		if err != nil {
-			return nil, oauthServerError("failed to read the agent's credential binding", err)
+			return nil, fmt.Errorf("reading the agent's credential binding: %w", err)
 		}
 		if len(all) > 0 && all[0].Enabled {
 			bound = append(bound, row)
@@ -269,12 +266,25 @@ func (s *OAuthService) ResolveAAuthAgent(ctx context.Context, rows []*domain.Ext
 	}
 	switch len(bound) {
 	case 1:
-		return s.bindFederatedAgent(ctx, bound[0], agentID, nil, AAuthAgentGrant, nil)
+		return bound[0], nil
 	case 0:
-		return nil, oauthBadRequest(oautherror.InvalidGrant,
-			fmt.Sprintf("no account that trusts this Agent Provider has bound agent %q", agentID))
+		return nil, ErrAAuthAgentUnbound
 	}
-	return nil, oauthServerError("several accounts bind the same agent", nil)
+	return nil, errors.New("several accounts bind the same agent")
+}
+
+// ResolveAAuthAgent returns the active identity an enabled binding maps a
+// remote AAuth agent to under row (SelectAAuthAgentRow's choice): the
+// subject key is the verified agent token's agent identifier (sub). An
+// unbound agent is handled as the row's first_contact says, as a workload
+// is; under adopt with no owner its identity is registered ownerless, and
+// the first person who approves it at the Person Server becomes its owner.
+func (s *OAuthService) ResolveAAuthAgent(ctx context.Context, row *domain.ExternalIssuer, agentID string) (*domain.Identity, error) {
+	if row == nil || row.Kind != domain.IssuerKindAAuthAgentProvider {
+		return nil, oauthServerError("not an AAuth Agent Provider row", nil)
+	}
+	firstContact := s.firstContactFor(row, agentID, AAuthAgentGrant, map[string]any{"sub": agentID}, nil)
+	return s.bindFederatedAgent(ctx, row, agentID, nil, AAuthAgentGrant, firstContact)
 }
 
 // WorkloadGrant is what a workload's identity may be issued on its own
