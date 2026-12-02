@@ -125,14 +125,21 @@ func (a *aauthFed) pendingCall(t *testing.T, k agentKey, method, location, agent
 
 func (a *aauthFed) pendingReq(t *testing.T, k agentKey, method, location, agentToken string) *http.Request {
 	t.Helper()
-	req, err := http.NewRequest(method, a.f.http.URL+location, nil)
+	return pendingReqTo(t, k, method, a.f.http.URL, aauthHost, location, agentToken)
+}
+
+// pendingReqTo is a signed, bodiless request to location on the server at
+// base, signed for authority.
+func pendingReqTo(t *testing.T, k agentKey, method, serverURL, authority, location, agentToken string) *http.Request {
+	t.Helper()
+	req, err := http.NewRequest(method, serverURL+location, nil)
 	require.NoError(t, err)
-	req.Host = aauthHost
+	req.Host = authority
 	sigKey := `sig=jwt;jwt="` + agentToken + `"`
 	req.Header.Set("Signature-Key", sigKey)
 	params := fmt.Sprintf(`("@method" "@authority" "@path" "signature-key");created=%d`, time.Now().Unix())
 	base := strings.Join([]string{
-		`"@method": ` + method, `"@authority": ` + aauthHost, `"@path": ` + location,
+		`"@method": ` + method, `"@authority": ` + authority, `"@path": ` + location,
 		`"signature-key": ` + sigKey, `"@signature-params": ` + params,
 	}, "\n")
 	req.Header.Set("Signature-Input", "sig="+params)

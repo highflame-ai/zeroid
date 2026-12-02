@@ -236,6 +236,9 @@ func (p *Provider) Mount(r chi.Router) {
 
 // VerifyAgentToken verifies an agent token this Agent Provider issued, for
 // the co-hosted Person Server.
+// Issuer is the Agent Provider's issuer: the iss of its agent tokens.
+func (p *Provider) Issuer() string { return p.cfg.Issuer }
+
 func (p *Provider) VerifyAgentToken(raw string, now time.Time) (*aauth.AgentClaims, error) {
 	return p.key.verify(raw, p.cfg.Issuer, now)
 }

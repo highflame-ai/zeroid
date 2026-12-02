@@ -33,7 +33,6 @@ func TestAAuthGrantTypesStayAtTheirEndpoints(t *testing.T) {
 		{"the refresh opt-in is never issued", IssueRequest{Identity: identity, GrantType: domain.GrantTypeAAuthRefresh}},
 		{"sub-agent grant without its parent agent token", IssueRequest{Identity: identity, GrantType: domain.GrantTypeAAuthSubagent, AAuthTokenSigner: signer}},
 		{"person grant without the AAuth token signer", IssueRequest{Identity: identity, GrantType: domain.GrantTypeAAuthPerson}},
-		{"person grant without its parent agent token", IssueRequest{Identity: identity, GrantType: domain.GrantTypeAAuthPerson, AAuthTokenSigner: signer}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

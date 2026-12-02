@@ -183,6 +183,10 @@ type RegisterIdentityRequest struct {
 	// than discovered. First contact sets it under an issuer row whose
 	// standing mapping is the adoption; it needs an owner.
 	adopted bool
+	// ownerFromApproval, set only by first contact under an AAuth Agent
+	// Provider row that maps no owner, lets an adopted agent be registered
+	// without one: the Person Server binds it to its first approver.
+	ownerFromApproval bool
 	// RegisteredBy is the identity the registration request was authenticated
 	// as, acting as itself. Handlers set it from CallerIdentityFromContext and
 	// from nowhere else; it is nil when the caller is not an identity, and on
@@ -294,7 +298,7 @@ func (s *IdentityService) RegisterIdentity(ctx context.Context, req RegisterIden
 	// Ownership is mandatory for native identities and relaxed for discovered
 	// (ownerless is the posture signal). It becomes mandatory again at adoption
 	// (discovered → pending/active), enforced in UpdateIdentity.
-	if (!discovered || req.adopted) && req.OwnerUserID == "" {
+	if (!discovered || req.adopted) && req.OwnerUserID == "" && !req.ownerFromApproval {
 		return nil, fmt.Errorf("owner_user_id is required")
 	}
 

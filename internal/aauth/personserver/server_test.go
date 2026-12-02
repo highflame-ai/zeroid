@@ -72,6 +72,10 @@ func (f fakeAP) VerifyAgentToken(raw string, now time.Time) (*aauth.AgentClaims,
 
 func (f fakeAP) PublishedKeys() []aauth.JWK { return f.keys }
 
+// Issuer is "": the fake's tokens are opaque strings with no iss, so they
+// take the co-hosted path.
+func (f fakeAP) Issuer() string { return "" }
+
 // LiveAgent is never reached: these tests cover the refusals made before
 // storage is read.
 func (f fakeAP) LiveAgent(context.Context, string) (*domain.IssuedCredential, *domain.Identity, error) {

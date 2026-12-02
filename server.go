@@ -756,8 +756,9 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	}
 
 	// AAuth Person Server (internal/aauth/personserver), beside the Agent
-	// Provider on the public router. It trusts only that Agent Provider. Its
-	// decision API joins the admin routes below.
+	// Provider on the public router. It trusts that Agent Provider and the
+	// remote ones a tenant trusts (issuer rows of kind aauth_agent_provider).
+	// Its decision API joins the admin routes below.
 	var personSrv *personserver.Server
 	if cfg.AAuth.PersonServer.Enabled {
 		var ap personserver.AgentProvider // a nil *Provider must stay a nil interface
@@ -774,7 +775,8 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 			ConsentTTL:             time.Duration(cfg.AAuth.PersonServer.ConsentTTLSeconds) * time.Second,
 			InteractionURL:         cfg.AAuth.PersonServer.InteractionURL,
 			RequestsPerMinute:      cfg.AAuth.PersonServer.RequestsPerMinute,
-		}, ap, personserver.Deps{Credentials: credentialSvc, Identities: identitySvc, DB: db})
+		}, ap, personserver.Deps{Credentials: credentialSvc, Identities: identitySvc, DB: db,
+			Issuers: externalIssuerRegistry, OAuth: oauthSvc})
 		if err != nil {
 			return nil, err
 		}

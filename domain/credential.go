@@ -70,10 +70,11 @@ const (
 	GrantTypeAAuthSubagent GrantType = "aauth_subagent"
 	// GrantTypeAAuthPerson is the stored form of an AAuth person token
 	// (aa-person+jwt) issued at the Person Server's POST /ps/person
-	// (internal/aauth/personserver) once the agent's person has consented. It
-	// is always the child of the agent token that asked for it (parent_jti),
-	// so revoking the agent token revokes it. A tenant opts in separately, by
-	// listing it beside aauth_agent.
+	// (internal/aauth/personserver) once the agent's person has consented.
+	// For an agent of this deployment's Agent Provider it is the child of the
+	// agent token that asked for it (parent_jti), so revoking that agent
+	// token revokes it; a remote agent's token has no row here. A tenant opts
+	// in separately, by listing it beside aauth_agent.
 	GrantTypeAAuthPerson GrantType = "aauth_person"
 	// GrantTypeAAuthRefresh is a credential policy opt-in, never a stored
 	// grant: listed beside aauth_agent, it lets an enrolled agent key refresh
@@ -102,10 +103,11 @@ func (g GrantType) IsAAuthAgentToken() bool {
 }
 
 // RequiresParent reports whether g is always issued under a parent agent
-// token (parent_jti): a bridge, sub-agent or person token.
+// token (parent_jti): a bridge or sub-agent token. A person token has one
+// when its agent's token is this deployment's, none for a remote agent's.
 func (g GrantType) RequiresParent() bool {
 	n := NormalizeGrantType(string(g))
-	return n == GrantTypeAAuthBridge || n == GrantTypeAAuthSubagent || n == GrantTypeAAuthPerson
+	return n == GrantTypeAAuthBridge || n == GrantTypeAAuthSubagent
 }
 
 // IsAAuthSigned reports whether g is stored for a token an AAuth role signs

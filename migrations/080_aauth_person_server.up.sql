@@ -67,7 +67,9 @@ ALTER TABLE external_issuers ALTER COLUMN kind TYPE VARCHAR(32);
 ALTER TABLE external_issuers DROP CONSTRAINT IF EXISTS external_issuers_kind_check;
 ALTER TABLE external_issuers ADD CONSTRAINT external_issuers_kind_check
     CHECK (kind IN ('person', 'workload', 'aauth_agent_provider'));
-ALTER TABLE external_issuers DROP CONSTRAINT IF EXISTS external_issuers_audiences_check;
+-- Migration 056's audiences CHECK spans two columns, so Postgres named it
+-- external_issuers_check.
+ALTER TABLE external_issuers DROP CONSTRAINT IF EXISTS external_issuers_check;
 ALTER TABLE external_issuers ADD CONSTRAINT external_issuers_audiences_check
     CHECK (kind <> 'workload' OR cardinality(audiences) > 0);
 ALTER TABLE external_issuers DROP CONSTRAINT IF EXISTS external_issuers_first_contact_check;

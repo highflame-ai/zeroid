@@ -84,27 +84,35 @@ func (s *Server) handlePersonToken(w http.ResponseWriter, r *http.Request) {
 		aauth.WriteError(w, http.StatusBadRequest, "invalid_request", fmt.Sprintf("justification is over %d bytes", maxJustification))
 		return
 	}
-	// Each agent is bound to one person: its identity's owner.
+	// Each agent is bound to one person: its identity's owner. A remote
+	// agent adopted with no owner is bound to the first person who approves
+	// it; until then there is nobody to notify, only the consent page.
 	person := a.identity.OwnerUserID
-	if person == "" {
+	unbound := person == "" && a.remote
+	if person == "" && !unbound {
 		aauth.WriteError(w, http.StatusForbidden, "user_unreachable", "the agent has no person to ask")
 		return
 	}
 	ctx := r.Context()
-	approved, decided, err := s.consent(ctx, a.identity.ID, person, req.Resource)
-	switch {
-	case err != nil:
-		serverError(w, "reading consent", err)
-		return
-	case decided && approved:
-		s.issue(w, r, a, req.Resource, person)
-		return
-	case decided:
-		aauth.WriteError(w, http.StatusForbidden, "denied", "the person denied this agent access to the resource")
-		return
+	if !unbound {
+		approved, decided, err := s.consent(ctx, a.identity.ID, person, req.Resource)
+		switch {
+		case err != nil:
+			serverError(w, "reading consent", err)
+			return
+		case decided && approved:
+			s.issue(w, r, a, req.Resource, person)
+			return
+		case decided:
+			aauth.WriteError(w, http.StatusForbidden, "denied", "the person denied this agent access to the resource")
+			return
+		}
 	}
 	interaction := s.cfg.InteractionURL != "" && slices.Contains(req.Capabilities, "interaction")
 	notify := s.notifier()
+	if unbound {
+		notify = nil
+	}
 	if !interaction && notify == nil {
 		aauth.WriteError(w, http.StatusForbidden, "user_unreachable", "this Person Server has no way to reach the agent's person")
 		return
@@ -248,14 +256,20 @@ func (s *Server) issue(w http.ResponseWriter, r *http.Request, a *agent, resourc
 	}
 	sub := directedSubject([]byte(s.cfg.SubjectSecret), a.identity.AccountID+":"+person, resource)
 	agentExp := a.claims.ExpiresAt
+	// A local agent's person token hangs from its agent token, so revoking
+	// that revokes it; a remote agent's token has no row here.
+	var parentJTI, missionID string
+	if a.row != nil {
+		parentJTI, missionID = a.claims.JTI, a.row.MissionID
+	}
 	issued, _, err := s.creds.IssueCredential(ctx, service.IssueRequest{
 		Identity:            a.identity,
 		IdentityPolicyID:    policy.GetID(),
 		TTL:                 ttl,
 		GrantType:           domain.GrantTypeAAuthPerson,
 		Audience:            []string{resource},
-		ParentJTI:           a.claims.JTI, // revoking the agent token revokes this one
-		MissionID:           a.row.MissionID,
+		ParentJTI:           parentJTI,
+		MissionID:           missionID,
 		CredentialExpiresAt: &agentExp,
 		DPoPKeyThumbprint:   jkt, // recorded as the key the token is bound to
 		AAuthTokenSigner: func(jti string, iat, exp time.Time) (string, error) {

@@ -48,12 +48,18 @@ func (s *Server) tenantPending(ctx context.Context, accountID, projectID, where 
 // person may decide, and only while it is pending. An approval is
 // remembered for the agent at that resource (consentTTL); a denial refuses
 // its repeat requests for denialCooldown.
+//
+// A request from a remote agent that has no person yet (adopted ownerless
+// under its Agent Provider's row) is decided by whoever the product
+// authenticated: an approval binds the agent to them, once and atomically,
+// and a later approver is refused. A denial binds no one.
 func (s *Server) Decide(ctx context.Context, accountID, projectID, id, userID string, approve bool) (*Pending, error) {
 	p, err := s.Pending(ctx, accountID, projectID, id)
 	if err != nil {
 		return nil, err
 	}
-	if userID != p.PersonUserID {
+	bind := p.PersonUserID == ""
+	if !bind && userID != p.PersonUserID {
 		return nil, ErrNotThePerson
 	}
 	now := s.now()
@@ -70,6 +76,24 @@ func (s *Server) Decide(ctx context.Context, accountID, projectID, id, userID st
 		}
 		if n, _ := res.RowsAffected(); n != 1 {
 			return ErrNotPending
+		}
+		if bind && !approve {
+			return nil // no person to remember a denial for
+		}
+		if bind {
+			res, err := tx.NewUpdate().Table("identities").Set("owner_user_id = ?", userID).
+				Where("id = ? AND account_id = ? AND owner_user_id = ''", p.IdentityID, p.AccountID).Exec(ctx)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n != 1 {
+				return ErrNotThePerson // bound to someone else meanwhile
+			}
+			if _, err := tx.NewUpdate().Table("aauth_ps_pending").Set("person_user_id = ?", userID).
+				Where("id = ?", p.ID).Exec(ctx); err != nil {
+				return err
+			}
+			p.PersonUserID = userID
 		}
 		until := now.Add(denialCooldown)
 		if approve {

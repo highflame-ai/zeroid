@@ -2,6 +2,7 @@ package aauth
 
 import (
 	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -119,4 +120,22 @@ func VerifyAgentToken(raw, issuer string, keyFor func(kid string) (ed25519.Publi
 		}
 	}
 	return out, nil
+}
+
+// UnverifiedIssuer is the iss of a compact JWT, read without verifying it:
+// only to choose which keys verify it. "" when it has none.
+func UnverifiedIssuer(raw string) string {
+	parts := strings.Split(raw, ".")
+	if len(parts) != 3 {
+		return ""
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return ""
+	}
+	var c struct {
+		Iss string `json:"iss"`
+	}
+	_ = json.Unmarshal(payload, &c)
+	return c.Iss
 }

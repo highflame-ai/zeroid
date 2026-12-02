@@ -3,13 +3,15 @@
 // auth tokens (protocol draft, "Person Server").
 //
 // It issues person tokens once the agent's person has consented, and
-// remembers that consent for a while. It trusts only the co-hosted Agent
-// Provider's agents, each bound to its identity's owner, and issues no auth
-// tokens yet.
+// remembers that consent for a while. It trusts the co-hosted Agent
+// Provider's agents and those of remote Agent Providers a tenant trusts
+// (issuer rows of kind aauth_agent_provider); each agent is bound to its
+// identity's owner. It issues no auth tokens yet.
 package personserver
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"net/http"
@@ -71,14 +73,19 @@ type Deps struct {
 	Credentials *service.CredentialService
 	Identities  *service.IdentityService
 	DB          *bun.DB
+	// Issuers resolves trusted remote Agent Providers (issuer rows of kind
+	// aauth_agent_provider), and OAuth maps their agents to identities
+	// through bindings and first contact. Without them only the co-hosted
+	// Agent Provider is trusted.
+	Issuers *service.ExternalIssuerRegistry
+	OAuth   *service.OAuthService
 }
 
 // AgentProvider is what the Person Server uses of the co-hosted Agent
-// Provider, the only one it trusts.
-//
-// ponytail: one trusted Agent Provider; remote ones, trusted per tenant,
-// come next.
+// Provider.
 type AgentProvider interface {
+	// Issuer is the iss of its agent tokens.
+	Issuer() string
 	// VerifyAgentToken verifies an agent token the Agent Provider issued.
 	VerifyAgentToken(raw string, now time.Time) (*aauth.AgentClaims, error)
 	// PublishedKeys are its signing keys, current and retired.
@@ -116,6 +123,8 @@ type Server struct {
 	creds     *service.CredentialService
 	ids       *service.IdentityService
 	db        *bun.DB
+	issuers   *service.ExternalIssuerRegistry
+	oauth     *service.OAuthService
 	limits    *aauth.Limiter
 	polls     *aauth.Limiter
 	now       func() time.Time
@@ -149,7 +158,7 @@ func New(cfg Config, ap AgentProvider, deps Deps) (*Server, error) {
 		cfg.ConsentTTL = DefaultConsentTTL
 	}
 	s := &Server{cfg: cfg, authority: host, key: key, ap: ap,
-		creds: deps.Credentials, ids: deps.Identities, db: deps.DB, now: time.Now}
+		creds: deps.Credentials, ids: deps.Identities, db: deps.DB, issuers: deps.Issuers, oauth: deps.OAuth, now: time.Now}
 	perMinute := cfg.RequestsPerMinute
 	if perMinute <= 0 {
 		perMinute = aauth.DefaultRequestsPerMinute
@@ -234,11 +243,12 @@ func (s *Server) handleAuthToken(w http.ResponseWriter, r *http.Request) {
 }
 
 // agent is an authenticated agent: its verified token, that token's
-// credential row, and its identity.
+// credential row (none for a remote agent), and its identity.
 type agent struct {
 	claims   *aauth.AgentClaims
 	row      *domain.IssuedCredential
 	identity *domain.Identity
+	remote   bool // from a trusted remote Agent Provider
 }
 
 // authenticate verifies an agent's request (protocol draft, "Person Server"
@@ -247,7 +257,13 @@ type agent struct {
 // Server as its ps, not a sub-agent's, and neither revoked nor unknown. On
 // failure it writes the answer and returns false.
 func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (*agent, []byte, bool) {
-	body, claims, ok := aauth.VerifyAgentRequest(w, r, maxRequestBody, s.authority, s.now(), s.verifyAgentToken)
+	ctx := r.Context()
+	var remote *service.ExternalIssuerEntry
+	body, claims, ok := aauth.VerifyAgentRequest(w, r, maxRequestBody, s.authority, s.now(), func(raw string, now time.Time) (*aauth.AgentClaims, error) {
+		c, entry, err := s.verifyAgentToken(ctx, raw, now)
+		remote = entry
+		return c, err
+	})
 	if !ok {
 		return nil, nil, false
 	}
@@ -261,10 +277,27 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (*agent, [
 		aauth.WriteError(w, http.StatusBadRequest, "invalid_request", "a sub-agent may not call the Person Server; its parent requests for it")
 		return nil, nil, false
 	}
+	if remote != nil {
+		// The agent's identity, through its binding under the trusted row,
+		// or first contact. Its token has no row here: a remote agent
+		// token's revocation reaches this Person Server only at its
+		// revocation endpoint.
+		identity, err := s.oauth.ResolveAAuthAgent(ctx, remote.Row, claims.Subject)
+		var oe *service.OAuthError
+		switch {
+		case errors.As(err, &oe) && oe.HTTPStatus < http.StatusInternalServerError:
+			aauth.WriteError(w, http.StatusForbidden, "access_denied", oe.Description)
+			return nil, nil, false
+		case err != nil:
+			serverError(w, "resolving a remote agent", err)
+			return nil, nil, false
+		}
+		return &agent{claims: claims, identity: identity, remote: true}, body, true
+	}
 	// Not only the signature: a revoked or unknown agent token, or one whose
 	// agent is no longer active, is refused, failing closed on a storage
 	// error.
-	row, identity, err := s.ap.LiveAgent(r.Context(), claims.JTI)
+	row, identity, err := s.ap.LiveAgent(ctx, claims.JTI)
 	if err != nil {
 		var se *aauth.SigError
 		if errors.As(err, &se) {
@@ -277,12 +310,29 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (*agent, [
 	return &agent{claims: claims, row: row, identity: identity}, body, true
 }
 
-// verifyAgentToken verifies an agent token from the trusted Agent Provider.
-func (s *Server) verifyAgentToken(raw string, now time.Time) (*aauth.AgentClaims, error) {
-	if s.ap == nil {
-		return nil, errors.New("this Person Server trusts no Agent Provider")
+// verifyAgentToken verifies an agent token from a trusted Agent Provider:
+// the co-hosted one, or a remote one whose enabled issuer row names the
+// token's iss, with the keys that row's discovery found. Trust is decided
+// on the unverified iss first, so an untrusted issuer costs no fetch. The
+// entry is returned for a remote agent.
+func (s *Server) verifyAgentToken(ctx context.Context, raw string, now time.Time) (*aauth.AgentClaims, *service.ExternalIssuerEntry, error) {
+	iss := aauth.UnverifiedIssuer(raw)
+	if s.ap != nil && iss == s.ap.Issuer() {
+		c, err := s.ap.VerifyAgentToken(raw, now)
+		return c, nil, err
 	}
-	return s.ap.VerifyAgentToken(raw, now)
+	if s.issuers == nil || s.oauth == nil || iss == "" {
+		return nil, nil, errors.New("not from an Agent Provider this Person Server trusts")
+	}
+	entry, err := s.issuers.ResolveAgentProvider(ctx, iss)
+	if err != nil {
+		return nil, nil, fmt.Errorf("not from an Agent Provider this Person Server trusts: %w", err)
+	}
+	c, err := aauth.VerifyAgentToken(raw, iss, func(kid string) (ed25519.PublicKey, bool) { return entry.Ed25519Key(ctx, kid) }, now)
+	if err != nil {
+		return nil, nil, err
+	}
+	return c, entry, nil
 }
 
 // serverError answers a server-side failure with 500, logging its cause.
