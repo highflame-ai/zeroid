@@ -664,7 +664,7 @@ func TestFirstContact_IDJAG(t *testing.T) {
 		// never be redeemed later, once the agent is adopted.
 		n, err := testDB.NewSelect().Table("id_jag_jti").Where("jti = ?", decodeJWTPayload(t, assertion)["jti"]).Count(context.Background())
 		require.NoError(t, err)
-		assert.Equal(t, 1, n, "the jti is spent")
+		assert.Equal(t, int64(1), n, "the jti is spent")
 		replay := p.redeem(t, assertion, p.keyed)
 		requireRefused(t, replay, "invalid_grant")
 		assert.Len(t, bindingsFor(t, p.f, p.tn.tiTenant, p.rowID, agent), 1, "a replay registers nothing")
@@ -1342,23 +1342,36 @@ func TestFirstContact_StandingAdoption(t *testing.T) {
 
 		t.Run("an approval channel", func(t *testing.T) {
 			sub := newSA()
-			inv := inventoryAgent(t, w.f, w.tn, w.rowID, sub, w.tn.mappedHeaders, nil)
-			// A trusted write makes the discovered agent an approval channel: its
-			// credential policy lists ciba:approve.
-			trusted := maps.Clone(w.tn.mappedHeaders)
-			trusted[testApprovalChannelWriteHeader] = "1"
-			policyID := createRichCredentialPolicy(t, map[string]any{
-				"name": uid("approver"), "max_ttl_seconds": 3600,
-				"allowed_grant_types": []string{"client_credentials"}, "allowed_scopes": []string{"ciba:approve"},
-			}, trusted)
-			resp := doRequest(t, http.MethodPatch, adminPath("/identities/"+inv.id), map[string]any{"credential_policy_id": policyID}, trusted)
-			require.Equal(t, http.StatusOK, resp.StatusCode)
-			_ = resp.Body.Close()
+			// Inventoried as an approval channel (sub_type approval_channel),
+			// which only a trusted write through the Go API can do.
+			id := ingestDiscoveredChannel(t, w.tn.account, w.tn.mapped, uid("inv"), fcInventoryOrigin, "")
+			status, b := w.f.call(t, http.MethodPost, "/external-issuers/"+w.rowID+"/bindings",
+				map[string]any{"subject_key": sub, "identity_id": id}, w.tn.headers)
+			require.Equal(t, http.StatusCreated, status, "bind: %v", b)
+			inv := fcInventoried{id: id, bindingID: b["id"].(string)}
+			require.Equal(t, "approval_channel", w.tn.identity(t, inv.id)["sub_type"])
 
 			tr := w.clientCredentials(t, sub, nil)
 			requireRefused(t, tr, "invalid_grant")
 			assert.Contains(t, tr.RawBody, "agent identity is discovered")
 			requireUntouched(t, w.f, w.tn, w.tn.mappedHeaders, w.rowID, sub, inv, "discovered")
+		})
+
+		t.Run("an agent whose credential policy lists ciba:approve, an ordinary scope, is adopted", func(t *testing.T) {
+			sub := newSA()
+			inv := inventoryAgent(t, w.f, w.tn, w.rowID, sub, w.tn.mappedHeaders, nil)
+			// An ordinary write: listing ciba:approve makes no approval channel.
+			policyID := createRichCredentialPolicy(t, map[string]any{
+				"name": uid("lister"), "max_ttl_seconds": 3600,
+				"allowed_grant_types": []string{"client_credentials"}, "allowed_scopes": []string{"tools:read", "ciba:approve"},
+			}, w.tn.mappedHeaders)
+			resp := doRequest(t, http.MethodPatch, adminPath("/identities/"+inv.id), map[string]any{"credential_policy_id": policyID}, w.tn.mappedHeaders)
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			_ = resp.Body.Close()
+
+			tr := w.clientCredentials(t, sub, nil)
+			require.Equal(t, http.StatusOK, tr.StatusCode, "body=%s", tr.RawBody)
+			assert.Equal(t, "active", w.tn.identity(t, inv.id)["status"], "adopted on its first call")
 		})
 
 		t.Run("two bindings for one subject leave the choice to a person", func(t *testing.T) {

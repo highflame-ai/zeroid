@@ -103,6 +103,7 @@ OAuth/OIDC authenticates a human to a service. **ZeroID implements true delegate
 - **Continuous Access Evaluation (CAE)** — Revoke credentials in real time when risk signals fire via the OpenID Shared Signals Framework (SSF). Revoke the orchestrator's credential and the entire downstream chain is invalidated immediately—no waiting for token expiry.
 - **Attestation Framework** — Pluggable verifiers behind a fail-closed contract: software, platform, and hardware attestation elevate trust levels before credentials are issued. Ships with an OIDC verifier (GitHub Actions, GCP Workload Identity, Kubernetes projected SA tokens, etc.) plus per-tenant `AttestationPolicy` for issuer allowlisting and claim binding. Full reference: [`docs/attestation.md`](docs/attestation.md).
 - **Trusted issuers** — agents registered in a customer IdP reach ZeroID with the IdP's own tokens: an ID-JAG redeemed with `jwt-bearer`, or the person's OpenID Connect ID token exchanged by the agent it was issued to (RFC 8693, `private_key_jwt` only, positively an ID token). Issuers are per-account rows (`federation.issuer_store: db`) of kind `person` or `workload`, read live on every grant, with credential bindings that map the agent to its own identity, the tenant derived rather than requested, adopted agents only, and a hook (`Server.SetFederatedPersonResolver`) that maps the IdP person to the deployer's user. Standalone deployments keep the static `external_issuers` list. Full reference: [`docs/external-issuers.md`](docs/external-issuers.md); a mock IdP for local runs is [`cmd/zeroid-mockidp`](cmd/zeroid-mockidp/README.md).
+- **AAuth Agent Provider** — [AAuth](https://aauth.dev) (`draft-hardt-oauth-aauth-protocol-11`), off by default. A workload trades its platform identity token (Kubernetes service account, AWS STS, Google Cloud, SPIFFE) at `POST /ap/token` for an AAuth agent token bound to a key it holds, with no API key or client secret anywhere. Requests are signed with RFC 9421 HTTP Message Signatures; sub-agents (`/ap/subagent`) and two-key refresh (`/ap/refresh`) are supported, and the bridge grant exchanges an agent token for a DPoP-bound OAuth token for one resource, for MCP servers and other OAuth-only resources. Agent tokens carry the agent's person server (`ps`) and are revoked there when ZeroID revokes them. Interop-tested against aauth-go. Full reference: [`docs/aauth/agent-provider.md`](docs/aauth/agent-provider.md); walkthrough: [`examples/aauth`](examples/aauth/README.md).
 - **WIMSE Proof Tokens** — Single-use, nonce-bound tokens for service-to-service verification and replay protection.
 
 ---
@@ -113,57 +114,36 @@ ZeroID covers every agentic deployment pattern — from a single autonomous agen
 
 | Flow | Grant Type | Human in the loop? | Description |
 |------|-----------|-------------------|-------------|
-| **Fully autonomous agent** | `api_key` | No | Agent acts entirely on its own. Token carries `sub` (agent WIMSE URI) and `owner_user_id` (who provisioned it). Under `rfc8693` there is no `act`, since the key's creator is not acting; the legacy profile puts the creator in `act.sub`. |
+| **Fully autonomous agent** | `api_key` | No | Agent acts entirely on its own. Token carries `sub` (agent WIMSE URI) and `owner_user_id` (who provisioned it). There is no `act`: the key's creator is not acting. |
 | **Human authorizes once, agent runs autonomously** | `authorization_code` (PKCE) | At registration only | A human authenticates via OAuth and authorizes the client. Token carries `sub` = the user's ID and `client_id` = the client. There is no `act` on this root token: the client becomes the first actor when it exchanges the token onward. |
 | **Agent acting on its own assertion** | `jwt_bearer` (RFC 7523) | No | Agent presents a JWT signed with its own registered key. Token carries `sub` = the agent's WIMSE URI and no `act`. (An enterprise ID-JAG redeemed on the same grant instead carries `sub` = the IdP user.) |
-| **Orchestrator → sub-agent delegation** | `token_exchange` (RFC 8693) | No | Orchestrator delegates a subset of its own scope to a sub-agent. Sub-agent proves its identity via a signed JWT assertion. ZeroID enforces scope intersection — sub-agent cannot receive more than the orchestrator holds. `client_id` is the sub-agent. Under `rfc8693`, `sub` stays the chain's principal and `act.sub` is the sub-agent; under legacy, `sub` is the sub-agent and `act.sub` the orchestrator. |
-| **Multi-hop agent chain** | `token_exchange` chained | No | Sub-agent delegates further to a tool agent (depth 2), and so on. `delegation_depth` increments at each hop. `CredentialPolicy.max_delegation_depth` caps how far the chain can go. Under `rfc8693`, `act` nests every agent in the chain, current one outermost (capped at 16). Under legacy, `act` holds one level and the full lineage is in the `parent_jti` chain the delegation API walks. |
+| **Orchestrator → sub-agent delegation** | `token_exchange` (RFC 8693) | No | Orchestrator delegates a subset of its own scope to a sub-agent. Sub-agent proves its identity via a signed JWT assertion. ZeroID enforces scope intersection — sub-agent cannot receive more than the orchestrator holds. `client_id` is the sub-agent. `sub` stays the chain's principal and `act.sub` is the sub-agent. |
+| **Multi-hop agent chain** | `token_exchange` chained | No | Sub-agent delegates further to a tool agent (depth 2), and so on. `delegation_depth` increments at each hop. `CredentialPolicy.max_delegation_depth` caps how far the chain can go. `act` nests every agent in the chain, current one outermost (capped at 16); the full lineage is also in the `parent_jti` chain the delegation API walks. |
 | **Service-to-service (no user context)** | `client_credentials` | No | Agent authenticates as itself with no user association. Used for background jobs, scheduled tasks, and internal services where no human delegation chain exists. |
 | **Long-running / async agent** | `refresh_token` | No | Agent refreshes its access token without re-authenticating. Used for agents executing multi-day workflows where the original access token would otherwise expire. |
 | **Out-of-band user approval** | `urn:openid:params:grant-type:ciba` (OpenID CIBA Core 1.0) | Yes, asynchronous | Agent calls `/oauth2/bc-authorize` with `login_hint` + `binding_message`. The deployer's `BackchannelNotifier` prompts the user out-of-band (email, Slack, mobile push). User approves or denies. Agent retrieves the token via poll, ping callback, or push delivery. Token `sub` = approving user; `backchannel_client_id` identifies the initiating agent. |
+| **Workload with no stored secret (AAuth)** | `POST /ap/token`, then the `urn:highflame:params:oauth:grant-type:aauth-agent-token` bridge for OAuth resources | No | The workload presents its platform identity token in a request signed with its own key and gets an AAuth agent token bound to that key. AAuth resources verify it against ZeroID's published keys; OAuth-only resources get a DPoP-bound token through the bridge. See [`docs/aauth/agent-provider.md`](docs/aauth/agent-provider.md). |
 
-**Revocation works across all flows.** A single `revoke` call on any token in a chain invalidates it and everything downstream, in real time.
+**Revocation works across all flows.** A single `revoke` call on any token in a chain invalidates it and everything downstream, in real time. (An AAuth agent token is revoked by its credential through the admin API, not at the RFC 7009 endpoint; see [`docs/aauth/agent-provider.md`](docs/aauth/agent-provider.md).)
 
 ### Token profiles
 
-Each tenant (account and project) issues tokens in one of two shapes, set with `PUT /tenant-settings` (`token_profile`). The default is `rfc8693`; set `legacy` for a tenant whose consumers still read only the older shape.
+ZeroID issues one claim shape, `rfc8693`. It is the only value `PUT /tenant-settings` (`token_profile`) accepts, and the shape a tenant that has never set one gets.
 
-| | `legacy` | `rfc8693` (default) |
-|---|---|---|
-| `sub` on an exchanged token | the actor (the sub-agent) | the principal the whole chain acts for — a person or the root workload — fixed at every hop (RFC 8693 §4.1) |
-| `act` | one level; its meaning depends on the grant | nested agents, current one outermost; the person is never an actor |
-| `principal_type` | absent | `user`, `workload`, or `unknown` for a chain whose principal predates recording it |
-| Actor attributes (`identity_type`, `trust_level`, `external_id`) on an exchanged token | top level | inside the outermost `act` |
-| `scope` (RFC 9068 space-delimited string) | absent | present beside `scopes` |
-| api-key tokens | `act.sub` = the key's creator | no `act` |
+| | `rfc8693` |
+|---|---|
+| `sub` on an exchanged token | the principal the whole chain acts for — a person or the root workload — fixed at every hop (RFC 8693 §4.1) |
+| `act` | nested agents, current one outermost; the person is never an actor |
+| `principal_type` | `user`, `workload`, or `unknown` for a chain whose principal predates recording it |
+| Actor attributes (`identity_type`, `trust_level`, `external_id`) on an exchanged token | inside the outermost `act` |
+| `scope` (RFC 9068 space-delimited string) | present beside `scopes` |
+| api-key tokens | no `act` |
 
-Every tenant gets access tokens typed `at+jwt` (RFC 9068 §2.1; a credential policy can choose `JWT` with `jwt_typ` to keep an agent's tokens valid JWT-SVIDs), `issued_token_type` on exchange responses, `client_id` on exchanged and ID-JAG tokens, and `client_id`, `aud`, `mission_id`, `owner_user_id` and the recorded principal (`principal_type`, `principal_sub`, `principal_iss`) on introspection. Switching a tenant to `rfc8693` also revokes its user access tokens longer-lived than the short default; refresh-capable clients simply refresh. Read tokens of either shape with `pkg/authjwt`: `PrincipalType()`, `CurrentActor()`, `PriorActors()`, `IsLegacyProfile()`.
+Tokens are typed `at+jwt` (RFC 9068 §2.1; a credential policy can choose `JWT` with `jwt_typ` to keep an agent's tokens valid JWT-SVIDs), exchange responses carry `issued_token_type`, exchanged and ID-JAG tokens carry `client_id`, and introspection returns `client_id`, `aud`, `mission_id`, `owner_user_id` and the recorded principal (`principal_type`, `principal_sub`, `principal_iss`). Setting `rfc8693` also revokes the tenant's user access tokens longer-lived than the short default; refresh-capable clients simply refresh.
 
-**Rule for resource servers (RFC 8693 §4.1).** Decide on the top-level claims and the current actor. The person behind a call is `sub` when `principal_type` is `user`; otherwise there is none. The agent is `act.sub`, or `sub` when there is no `act` (for a legacy token, always `sub`). Nested actors are audit history, not grounds for access. Forward-auth hands upstreams the same reading as `X-Zeroid-Subject` (the recorded principal, for either profile), `X-Zeroid-Principal-Type` and `X-Zeroid-Actor`.
+**The retired `legacy` profile.** Before this shape, an exchanged token's `sub` was the actor and `act` held a single level, so the chain's principal was lost at each hop. That profile is retired: it can no longer be selected, and a tenant still set to it must be moved with `PUT /tenant-settings` before the schema migration that drops it will run. **Reading one is unaffected** — a legacy token issued before the retirement stays valid until it expires, and `pkg/authjwt` still reads it: `PrincipalType()`, `CurrentActor()`, `PriorActors()`, `IsLegacyProfile()`. Readers tell the shapes apart by the presence of `principal_type`, never by a tenant setting.
 
----
-
-## Coding Agent Scope Vocabulary
-
-Standard scopes for coding agents and MCP servers. Using this vocabulary ensures `CredentialPolicy` configs, MCP server `require_scope()` checks, and `allowed_tools` claims are consistent across teams and tools.
-
-| Scope | Covers |
-|-------|--------|
-| `tools:read` | Read-only tool calls (Read, Glob, Grep, WebFetch, WebSearch) |
-| `tools:write` | File mutation (Write, Edit, NotebookEdit) |
-| `tools:execute` | Shell execution (Bash) |
-| `tools:network` | Outbound network (WebFetch, WebSearch) |
-| `tools:agent` | Spawning sub-agents |
-| `tools:vcs` | Git operations |
-
-**Common agent personas:**
-
-| Persona | Scopes | Max delegation depth |
-|---------|--------|---------------------|
-| `read-only-reviewer` | `tools:read` | 1 |
-| `code-editor` | `tools:read tools:write tools:vcs` | 2 |
-| `test-runner` | `tools:read tools:execute` | 1 |
-| `full-autonomy` | `tools:read tools:write tools:execute tools:network tools:agent tools:vcs` | 5 |
+**Rule for resource servers (RFC 8693 §4.1).** Decide on the top-level claims and the current actor. The person behind a call is `sub` when `principal_type` is `user`; otherwise there is none. The agent is `act.sub`, or `sub` when there is no `act` (for a legacy token still in flight, always `sub`). Nested actors are audit history, not grounds for access. Forward-auth hands upstreams the same reading as `X-Zeroid-Subject` (the recorded principal, whatever the token's shape), `X-Zeroid-Principal-Type` and `X-Zeroid-Actor`.
 
 ---
 
@@ -355,13 +335,12 @@ delegated = client.tokens.delegate(
     scope="data:read",
 )
 
-# Under the default rfc8693 profile the delegated token carries:
+# The delegated token carries:
 #   sub:              spiffe://.../agent/orchestrator-1 ← the chain's principal
 #   act.sub:          spiffe://.../agent/data-fetcher   ← who is acting now
 #   owner:            ops@company.com                   ← who provisioned the actor
 #   scope:            data:read                         ← capped by intersection
 #   delegation_depth: 1
-# Under the legacy profile sub is data-fetcher and act.sub is orchestrator-1.
 # See "Token profiles".
 ```
 
@@ -742,7 +721,7 @@ curl -s -X POST https://auth.highflame.ai/oauth2/token \
 
 **Who may start a request, and for what.** The client authenticates at `/oauth2/bc-authorize` (CIBA Core §7.1): a confidential client with its `client_secret`. A public client has nothing to authenticate with, so its requests are accepted only from a caller your `TrustedServiceValidator` accepts — typically the service of yours that fronts it — and are otherwise refused with `invalid_client` (`backchannel.allow_unauthenticated_public_clients` restores the old behaviour while callers migrate; it defaults to off). The requested `scope` must be within the client's registered `scopes`; anything else is refused with `invalid_scope` before a prompt is sent, and checked again when the token is issued. `openid` is always allowed. A public client registered with no scopes may request only `openid`; a confidential client registered with none has no client-level ceiling, as on the other grants. Redemption carries no scope: the token holds what the user was asked to approve, never more.
 
-**Requests made with a `requesting_token`.** A bc-authorize request may carry the access token of the request it is for (`requesting_token`, accepted from an authenticated client or a caller your `TrustedServiceValidator` accepts). The approved token then keeps that token's `sub`, `act`, identity claims and DPoP binding (`cnf.jkt`) and never outlives it. It also keeps that token's scopes: `scope=openid` (the CIBA protocol scope) or no scope means "no narrowing", other named scopes narrow the result to those, and a named scope the requesting token does not hold is refused with `invalid_scope`, because a step-up never adds a scope to its chain. The requesting identity's `allowed_scopes` and credential policy still bound the result; for a chain acting for a person the policy's `user_grant_scopes` applies in place of its `allowed_scopes`. A requesting token issued to no identity is bounded instead by the polling client's bound identity, as a root grant is, and `ciba:approve` is never issued by an approval. Each of these refusals leaves the approval redeemable. Redeeming such a request requires the same token on every poll, as the `requesting_token` form parameter (`-d 'requesting_token=<token>'`); when that token is DPoP-bound, the poll must also carry a `DPoP` proof for its key. A poll without them gets `access_denied` and leaves the approval redeemable. Requests made without `requesting_token` are polled as shown above.
+**Requests made with a `requesting_token`.** A bc-authorize request may carry the access token of the request it is for (`requesting_token`, accepted from an authenticated client or a caller your `TrustedServiceValidator` accepts). The approved token then keeps that token's `sub`, `act`, identity claims and DPoP binding (`cnf.jkt`) and never outlives it. It also keeps that token's scopes: `scope=openid` (the CIBA protocol scope) or no scope means "no narrowing", other named scopes narrow the result to those, and a named scope the requesting token does not hold is refused with `invalid_scope`, because a step-up never adds a scope to its chain. The requesting identity's `allowed_scopes` and credential policy still bound the result; for a chain acting for a person the policy's `user_grant_scopes` applies in place of its `allowed_scopes`. A requesting token issued to no identity is bounded instead by the polling client's bound identity, as a root grant is. Each of these refusals leaves the approval redeemable. Redeeming such a request requires the same token on every poll, as the `requesting_token` form parameter (`-d 'requesting_token=<token>'`); when that token is DPoP-bound, the poll must also carry a `DPoP` proof for its key. A poll without them gets `access_denied` and leaves the approval redeemable. Requests made without `requesting_token` are polled as shown above.
 
 **Ping mode** delivers a callback to the client's registered `client_notification_endpoint` the moment the user resolves — agents that don't want to poll can wait for the ping and then call `/oauth2/token` once. **Push mode** delivers the full access token to the callback directly. Both modes require `backchannel_token_delivery_mode` set on the client at registration; the callback endpoint is SSRF-guarded.
 
@@ -897,8 +876,8 @@ graph TD
 | Flow | Algorithm | Default TTL | Subject | User Claims |
 |------|-----------|-------------|---------|-------------|
 | NHI (`client_credentials` / `jwt_bearer`) | ES256 | 1 hour | WIMSE URI | `owner_user_id` = registrant |
-| SDK (`api_key`) | RS256 | 1 hour | WIMSE URI | `owner_user_id`; no `act` (legacy: `act.sub` = key creator) |
-| Delegated (`token_exchange`) | ES256 | 1 hour | Chain principal (legacy: sub-agent WIMSE URI) | `act.sub` = sub-agent, prior actors nested (legacy: `act.sub` = orchestrator) |
+| SDK (`api_key`) | RS256 | 1 hour | WIMSE URI | `owner_user_id`; no `act` |
+| Delegated (`token_exchange`) | ES256 | 1 hour | Chain principal | `act.sub` = sub-agent, prior actors nested |
 | CLI (`authorization_code`) | RS256 | 90 days | User ID | — |
 | MCP (`authorization_code` + refresh) | RS256 | 1 hour | User ID | — |
 | CIBA (`urn:openid:params:grant-type:ciba`) | RS256 | 15 min | Approving user ID | `email`, `name`, `backchannel_client_id`, `token_exchange="ciba"` |
@@ -929,6 +908,8 @@ graph TD
 | POST | `/oauth2/register` | Dynamic client registration (RFC 7591). Requires initial access token with `client:register` scope. |
 | GET / PUT / DELETE | `/oauth2/register/{client_id}` | Client management (RFC 7592). Authenticated by `registration_access_token`. |
 | GET | `/oauth2/token/verify` | Forward-auth endpoint for reverse proxies (nginx `auth_request`, Caddy `forward_auth`) |
+| POST | `/ap/token`, `/ap/subagent`, `/ap/refresh` | AAuth Agent Provider: enrollment, sub-agents, two-key refresh. Signed requests (RFC 9421); only when `aauth.agent_provider.enabled` ([reference](docs/aauth/agent-provider.md)) |
+| GET | `/ap/jwks.json`, `/.well-known/aauth-agent.json` | AAuth Agent Provider signing keys and metadata |
 
 ### Admin (protect at network layer)
 
@@ -957,29 +938,23 @@ location /oauth2/ { proxy_pass http://zeroid; }                          # publi
 Deployments that never use CIBA should still add that rule: the endpoints are registered
 regardless, and the default credential policy permits the CIBA grant.
 
-**Approval channels and `ciba:approve`.** The `ciba:approve` scope (held by a service that
-resolves CIBA requests for the users it names, such as a chat or email bridge) is issued
-only to identities that list it explicitly — in the identity's `allowed_scopes` or on a
-credential policy that governs the issuance — and never to `agent` or `mcp_server`
-identities. An empty scope ceiling never yields it. Register such a service with
-`identity_type: service` and `sub_type: approval_channel` so a gateway can recognise it
-from the token's `sub_type` claim. Admin writes that set `sub_type: approval_channel` or
-put `ciba:approve` on an identity, a credential policy or an API key (directly or by
-attaching a policy that lists it) are refused with 403 unless your `AdminAuth` layer marks
-the request with `zeroid.WithTrustedApprovalChannelWrite(ctx)`; set it for your most
+**Approval channels.** An approval channel is a service that resolves CIBA requests for
+the users it names, such as a chat or email bridge. Register it with
+`identity_type: service` and `sub_type: approval_channel`; the sub-type is what makes it
+one, and a gateway recognises it from the token's `sub_type` claim. No scope makes an
+identity an approval channel, and no scope is special to ZeroID: `ciba:approve` is an
+ordinary scope string, issued from a ceiling that lists it like any other. Admin writes
+that set `sub_type: approval_channel` are refused with 403 unless your `AdminAuth` layer
+marks the request with `zeroid.WithTrustedApprovalChannelWrite(ctx)`; set it for your most
 trusted caller class only. The check runs on the decoded request values, so it does not
 depend on how the body was spelled. The same mark is required to issue any credential for an
-approval channel (an identity with `sub_type: approval_channel` or whose scope ceiling lists
-`ciba:approve`): API keys, including keys that inherit the identity's ceiling, key rotation,
-`public_key_pem` writes, and OAuth clients bound to the identity or whose `client_id` is its
-`external_id`, admin `/credentials/issue` and `/credentials/{id}/rotate` (refused before
-anything is revoked), plus rotating the secret of, deleting, or revoking a client or API key
-registered under the mark. Discovery ingest and the discovery source sweeps (prune,
-release, purge) leave approval channels unchanged.
-`ciba:approve` is then minted only from an API key, OAuth client or public key that was
-written under the mark, so credentials obtained before an identity became an approval
-channel do not carry it. Clients declared in configuration are registered under the mark
-only when `Server.EnsureClient` is called with a marked context.
+approval channel: API keys, key rotation, `public_key_pem` writes, and OAuth clients bound to
+the identity or whose `client_id` is its `external_id`, admin `/credentials/issue` and
+`/credentials/{id}/rotate` (refused before anything is revoked), plus rotating the secret of,
+deleting, or revoking a client or API key registered under the mark. Discovery ingest and
+the discovery source sweeps (prune, release, purge) leave approval channels unchanged.
+Clients declared in configuration are registered under the mark only when
+`Server.EnsureClient` is called with a marked context.
 
 | Method | Path | Description |
 |--------|------|-------------|
@@ -1057,6 +1032,8 @@ How the whole stack maps onto the CoSAI/OASIS **ODIS** draft (Layers 1–2, nati
 | OAuth 2.1 | RFC 6749 + BCP | Foundational auth framework |
 | JWT Profile for OAuth 2.0 | RFC 7523 | Agent JWT assertions (`jwt_bearer`) |
 | OAuth 2.0 Token Exchange | RFC 8693 | Agent-to-agent delegation, `act` claim |
+| AAuth | draft-hardt-oauth-aauth-protocol-11 | Agent Provider: agent tokens from platform identity, sub-agents, two-key refresh |
+| HTTP Message Signatures | RFC 9421 | AAuth request signing |
 | Token Introspection | RFC 7662 | Credential status verification |
 | Token Revocation | RFC 7009 | Credential revocation |
 | PKCE | RFC 7636 | Authorization code flow |
@@ -1089,7 +1066,7 @@ How the whole stack maps onto the CoSAI/OASIS **ODIS** draft (Layers 1–2, nati
 - Ecosystem integrations (LangGraph, CrewAI, Strands)
 - **CIBA (Client-Initiated Backchannel Authentication)** — full OpenID CIBA Core 1.0 server-side flow with poll, ping, and push delivery modes; deployer-pluggable `BackchannelNotifier` for out-of-band user prompts (email, Slack, push); SSRF-guarded outbound callbacks
 - **Rich Authorization Requests (RFC 9396)** — typed `authorization_details` JSON array on CIBA `/oauth2/bc-authorize`; outer-shape + per-type validator hooks; raw payload threaded verbatim through to the `BackchannelNotifier` for typed approver UX; both JSON and form-encoded bodies; RFC 9396 §5 error-code mapping (`invalid_authorization_details`). On approval the granted payload is embedded in the access-token JWT (§6.1), surfaced on the token response body (§5.2), and exposed in introspection (§7) — resource servers can read the typed grant from either the JWT or `/oauth2/token/introspect`.
-- **Delegation Explorer** — three read-only endpoints that expose the delegation graph stored in `issued_credentials`: `/delegations/graph` (depth-bounded subgraph centered on any identity, with per-edge scope attenuation), `/delegations/by-jti/{jti}` (forensic lineage walk root → leaf), and `/delegations/chains` (mission summary list with time-window filtering). All three are tenant-scoped and driven by `parent_jti` recursive CTEs — no dependency on `mission_id` for correctness.
+- **Delegation Explorer** — three read-only endpoints that expose the delegation graph stored in `issued_credentials`: `/delegations/graph` (depth-bounded subgraph centered on any identity, with per-edge scope attenuation), `/delegations/by-jti/{jti}` (forensic lineage walk root → leaf), and `/delegations/chains` (mission summary list with time-window filtering). All three are tenant-scoped and driven by `parent_jti` recursive CTEs — no dependency on `mission_id` for correctness. `/delegations/graph` and `/delegations/by-jti/{jti}` also name the principal each chain acts for; a person, who has no identity row, gets a node of their own above their agents — one node per person on `/delegations/graph`, however many of that graph's chains act for them.
 
 **Planned**
 - Human-in-the-loop approval workflow (`/approvals`)

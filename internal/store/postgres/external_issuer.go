@@ -13,7 +13,7 @@ import (
 )
 
 // ExternalIssuerRepository stores per-account trusted issuers and their
-// credential bindings (ADR 0042 D4, D6). The grant paths read it on every
+// credential bindings. The grant paths read it on every
 // federated mint, by issuer and by (issuer row, subject key); both are
 // indexed lookups.
 type ExternalIssuerRepository struct {
@@ -85,7 +85,7 @@ func (r *ExternalIssuerRepository) CountBindingsWrittenBySince(ctx context.Conte
 	if err != nil {
 		return 0, fmt.Errorf("failed to count bindings: %w", err)
 	}
-	return n, nil
+	return int(n), nil
 }
 
 // SetAuditActor names who makes this transaction's writes, for the audit
@@ -136,7 +136,7 @@ func (r *ExternalIssuerRepository) CountByAccount(ctx context.Context, accountID
 	if err != nil {
 		return 0, fmt.Errorf("failed to count issuers: %w", err)
 	}
-	return n, nil
+	return int(n), nil
 }
 
 // Insert writes a new row.
@@ -202,7 +202,8 @@ func (r *ExternalIssuerRepository) Update(ctx context.Context, row *domain.Exter
 		Column("display_name", "audiences", "algorithms", "claim_mapping", "propagate_claims",
 			"claim_constraints", "constraints_key", "max_token_age_seconds", "jwks_cache_ttl_seconds",
 			"trust_email", "enabled", "first_contact", "first_contact_project_id", "first_contact_owner_user_id",
-			"first_contact_credential_policy_id", "first_contact_updated_by", "first_contact_updated_at", "updated_by").
+			"first_contact_credential_policy_id", "first_contact_updated_by", "first_contact_updated_at", "updated_by",
+			"held_since").
 		Set("updated_at = clock_timestamp()").
 		Where("id = ?", row.ID).
 		Where("account_id = ?", row.AccountID).

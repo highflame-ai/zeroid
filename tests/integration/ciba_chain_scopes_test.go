@@ -11,10 +11,10 @@ import (
 	"github.com/highflame-ai/zeroid/internal/store/postgres"
 )
 
-// A CIBA step-up approved into a requesting chain extends that chain (ADR 0041
-// D15): the approved token's scopes are the chain's own, the chain's principal
-// decides which policy rules apply, and the requesting identity's policy still
-// shapes the token. These tests pin each of those.
+// A CIBA step-up approved into a requesting chain extends that chain: the
+// approved token's scopes are the chain's own, the chain's principal decides
+// which policy rules apply, and the requesting identity's policy still shapes
+// the token. These tests pin each of those.
 
 // bcAuthorizeIn posts bc-authorize for c in the given tenant.
 func bcAuthorizeIn(t *testing.T, c cibaClient, account, project string, body map[string]any) string {
@@ -143,7 +143,7 @@ func TestCIBAStepUp_RequiredPrincipalTypeUsesTheChainsPrincipal(t *testing.T) {
 }
 
 // Bug 3: a chain acting for a person is capped by the requesting identity's
-// policy user_grant_scopes, not its allowed_scopes (ADR 0041 D2).
+// policy user_grant_scopes, not its allowed_scopes.
 func TestCIBAStepUp_UserChainCappedByUserGrantScopes(t *testing.T) {
 	tn := newTenant(t, "rfc8693")
 	own := []string{"nhi:manage"}
@@ -240,12 +240,17 @@ func TestCIBAStepUp_UnanchoredChainCheckedAgainstTheBoundClientBeforeTheBurn(t *
 	requireRefusedWithoutConsuming(t, bound, id, requesting, "tools:read")
 }
 
-// ciba:approve is issued only from a trusted approval-channel credential, so
-// an approval never carries it into a chain. A step-up into a chain holding it
-// is refused before the burn.
-func TestCIBAStepUp_ChainHoldingCIBAApproveRefusedBeforeTheBurn(t *testing.T) {
-	ch := registerChannel(t, "approval_channel", "")
-	resp := mintAPIKeyScope(t, ch.APIKey, "ciba:approve")
+// ciba:approve is an ordinary scope, so a step-up into a chain holding it is
+// approved into that chain like any other: the token keeps the chain's
+// scopes, ciba:approve among them, whether the request names openid or the
+// scope itself.
+func TestCIBAStepUp_ChainHoldingCIBAApproveIsOrdinary(t *testing.T) {
+	plain := registerPlainServiceIdentity(t)
+	up := doRequest(t, http.MethodPatch, adminPath("/identities/"+plain.ID),
+		map[string]any{"allowed_scopes": []string{"ciba:approve"}}, adminHeaders())
+	require.Equal(t, http.StatusOK, up.StatusCode)
+	_ = up.Body.Close()
+	resp := mintAPIKeyScope(t, plain.APIKey, "ciba:approve")
 	body := decode(t, resp)
 	require.Equal(t, http.StatusOK, resp.StatusCode, "%v", body)
 	requesting := body["access_token"].(string)
@@ -257,7 +262,9 @@ func TestCIBAStepUp_ChainHoldingCIBAApproveRefusedBeforeTheBurn(t *testing.T) {
 				"login_hint": "user-a", "requesting_token": requesting, "scope": scope,
 			})
 			approveAs(t, id, "user-a")
-			requireRefusedWithoutConsuming(t, c, id, requesting, "ciba:approve")
+			status, got := pollCIBARaw(t, c, id, requesting)
+			require.Equal(t, http.StatusOK, status, "poll: %v", got)
+			assert.Contains(t, decodeJWTPayload(t, got["access_token"].(string))["scopes"], "ciba:approve")
 		})
 	}
 }

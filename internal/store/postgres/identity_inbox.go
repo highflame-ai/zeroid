@@ -130,7 +130,7 @@ func (r *IdentityRepository) ListByExternalIDInAccountForUpdate(ctx context.Cont
 
 // holdsCredentialSQL is true when the identity ? holds a credential: an
 // active service key, an unrevoked issued credential or refresh token, or an
-// OAuth client. Migration 076 checks the same four.
+// OAuth client. Migration 080 checks the same four.
 const holdsCredentialSQL = `SELECT
 	EXISTS (SELECT 1 FROM service_keys sk WHERE sk.identity_id = ?0 AND sk.state = 'active')
 	OR EXISTS (SELECT 1 FROM issued_credentials ic WHERE ic.identity_id = ?0 AND NOT ic.is_revoked)
@@ -151,7 +151,7 @@ func (r *IdentityRepository) HoldsCredential(ctx context.Context, identityID str
 
 // HasEnabledBinding reports whether the identity has an enabled, live
 // issuer binding: a subject that authenticates as it. A discovered identity
-// never has one; one that does is never merged away (migration 076 aborts on
+// never has one; one that does is never merged away (migration 080 aborts on
 // it the same way).
 func (r *IdentityRepository) HasEnabledBinding(ctx context.Context, identityID string) (bool, error) {
 	n, err := dbOrTx(ctx, r.db).NewSelect().TableExpr("external_issuer_bindings").
@@ -235,7 +235,7 @@ func (r *IdentityRepository) InsertIdentityAudit(ctx context.Context, identity *
 }
 
 // MergeDiscoveredInto merges the discovered identity loser into winner, in
-// the caller's transaction (migration 076 applies the same rule in SQL):
+// the caller's transaction (migration 080 applies the same rule in SQL):
 // loser's live bindings are re-pointed to winner where winner has none for
 // the same (issuer_id, subject_key) and deleted where it has, one
 // identity.merged audit row names winner (winner.ProjectID is the project
@@ -384,7 +384,7 @@ func (r *IdentityRepository) LocateByOriginExternalIDs(ctx context.Context, acco
 // the given origin whose source_id is one of sourceIDs, in any project:
 // status pending, active or suspended, or any other status but discovered
 // with adopted_at set. Served by idx_identities_account_origin_source
-// (migration 076).
+// (migration 080).
 func (r *IdentityRepository) LocateAdoptedBySource(ctx context.Context, accountID string, origin domain.Origin, sourceIDs []string) ([]LocatedIdentity, error) {
 	out := []LocatedIdentity{}
 	if len(sourceIDs) == 0 {

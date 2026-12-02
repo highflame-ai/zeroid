@@ -74,11 +74,20 @@ type GraphEdge struct {
 // local subgraph centered on a focal identity. FocalID is the
 // identity_id the request was anchored on. Truncated is set when the
 // raw walk would have exceeded MaxGraphNodes.
+//
+// Principals are the parties the graph's chains act for, one entry per
+// distinct principal rather than one per chain: a person is one entry and one
+// node, with the agents of every chain in the graph that acts for them
+// beneath it. That sharing is what the aggregate view is for. Note the walk
+// is still anchored on an identity — a chain of the same person that shares
+// no identity with the focal one is not in the graph to be shared with.
+// Empty for a graph whose credentials all predate principal recording.
 type Graph struct {
-	Nodes     []*GraphNode `json:"nodes"`
-	Edges     []*GraphEdge `json:"edges"`
-	FocalID   string       `json:"focal_id"`
-	Truncated bool         `json:"truncated,omitempty"`
+	Nodes      []*GraphNode      `json:"nodes"`
+	Edges      []*GraphEdge      `json:"edges"`
+	FocalID    string            `json:"focal_id"`
+	Truncated  bool              `json:"truncated,omitempty"`
+	Principals []*ChainPrincipal `json:"principals,omitempty"`
 }
 
 // Chain is the response shape for /delegations/by-jti/{jti} — one full
@@ -86,8 +95,9 @@ type Graph struct {
 //
 // Principal is the party the whole chain acts for (RFC 8693 §4.1). A user
 // principal has no identity row, so the chain also carries a node for the
-// person, first in Nodes, and the root credential's edge points at it rather
-// than nowhere.
+// person, first in Nodes, and the edges that would otherwise dangle around
+// that missing row — the root grant's own edge, and the edge of the agent
+// exchanged from it — are joined to the person instead.
 type Chain struct {
 	Nodes     []*GraphNode    `json:"nodes"`
 	Edges     []*GraphEdge    `json:"edges"`
@@ -143,6 +153,9 @@ func NewDelegationService(credRepo *postgres.CredentialRepository, delegRepo *po
 //
 // When the identity has issued no credentials yet, returns a one-node
 // graph (just the identity, no edges).
+//
+// attachPrincipals then adds the parties the tree acts for: a person is one
+// node above their agents, shared by every chain they authorized.
 func (s *DelegationService) GetGraph(ctx context.Context, identityID string, _ int, accountID, projectID string) (*Graph, error) {
 	creds, err := s.credRepo.ListByIdentity(ctx, identityID, accountID, projectID)
 	if err != nil {
@@ -245,6 +258,7 @@ func (s *DelegationService) GetGraph(ctx context.Context, identityID string, _ i
 	}
 
 	graph := s.buildGraph(ctx, all, accountID, projectID, identityID)
+	attachPrincipals(graph, all)
 	return graph, nil
 }
 
@@ -340,9 +354,9 @@ func (s *DelegationService) WalkByJTI(ctx context.Context, jti, accountID, proje
 
 // attachPrincipal sets the chain's principal from its credentials, which all
 // carry the same one because exchange copies it unchanged. A user principal
-// gets a node of its own, and an edge with no holder identity — a person's
-// root grant — points at it. Chains minted before principals were recorded
-// get none.
+// gets a node of its own, and the edges that dangle around a person — who has
+// no identity row — are joined to it. Chains minted before principals were
+// recorded get none.
 func attachPrincipal(chain *Chain, creds []*domain.IssuedCredential) {
 	var p *domain.IssuedCredential
 	for _, c := range creds {
@@ -366,10 +380,128 @@ func attachPrincipal(chain *Chain, creds []*domain.IssuedCredential) {
 		Name:         p.PrincipalSub,
 		IdentityType: string(domain.PrincipalUser),
 	}}, chain.Nodes...)
-	for _, e := range chain.Edges {
+	// One chain, one principal: every edge in it belongs to this person.
+	personNodeByJTI := make(map[string]string, len(creds))
+	for _, c := range creds {
+		personNodeByJTI[c.JTI] = nodeID
+	}
+	relinkPersonEdges(chain.Edges, creds, personNodeByJTI)
+}
+
+// attachPrincipals gives the aggregate graph the parties its chains act for:
+// one entry per distinct (type, iss, sub), in the order the credentials come
+// in, so the response is stable from one call to the next. A person has no
+// identity row, so a user principal also gets a node — exactly one, however
+// many of the graph's chains act for that person, which is the whole point of
+// the aggregate view. A workload principal gets an entry and no node: the workload is
+// already an identity node in the graph. Credentials minted before principals
+// were recorded contribute nothing.
+//
+// MaxGraphNodes caps the size of the response, and person nodes count against
+// it: buildGraph has already capped the credentials, so at most one new node
+// per distinct person among them. When that budget runs out the remaining
+// people keep their entry but get no node, the graph is marked Truncated, and
+// their edges stay as they were — so every endpoint an edge names is a node
+// the response carries, truncated or not.
+func attachPrincipals(g *Graph, creds []*domain.IssuedCredential) {
+	if g == nil || len(creds) == 0 {
+		return
+	}
+	// Only credentials the graph carries an edge for: buildGraph truncates,
+	// and a principal whose chain is not in the response names nothing the
+	// caller can see.
+	inGraph := make(map[string]struct{}, len(g.Edges))
+	for _, e := range g.Edges {
+		inGraph[e.JTI] = struct{}{}
+	}
+
+	type principalKey struct{ typ, iss, sub string }
+	byKey := make(map[principalKey]*ChainPrincipal)
+	personNodeByJTI := make(map[string]string, len(creds))
+	var people []*GraphNode
+	budget := MaxGraphNodes - len(g.Nodes)
+
+	for _, c := range creds {
+		if c.PrincipalType == "" {
+			continue
+		}
+		if _, ok := inGraph[c.JTI]; !ok {
+			continue
+		}
+		key := principalKey{typ: string(c.PrincipalType), iss: c.PrincipalIss, sub: c.PrincipalSub}
+		p, known := byKey[key]
+		if !known {
+			p = &ChainPrincipal{Type: string(c.PrincipalType), Sub: c.PrincipalSub, Iss: c.PrincipalIss}
+			byKey[key] = p
+			g.Principals = append(g.Principals, p)
+			if c.PrincipalType == domain.PrincipalUser {
+				if budget > 0 {
+					p.NodeID = userPrincipalNodeID(c.PrincipalIss, c.PrincipalSub)
+					people = append(people, &GraphNode{
+						ID:           p.NodeID,
+						Name:         c.PrincipalSub,
+						IdentityType: string(domain.PrincipalUser),
+					})
+					budget--
+				} else {
+					g.Truncated = true
+				}
+			}
+		}
+		if p.NodeID != "" {
+			personNodeByJTI[c.JTI] = p.NodeID
+		}
+	}
+
+	// People first, above the identities: the tree is read from whoever
+	// authorized it downwards. Guarded so a graph with no person keeps the
+	// empty-but-not-nil Nodes slice buildGraph returns, which marshals as []
+	// rather than null.
+	if len(people) > 0 {
+		g.Nodes = append(people, g.Nodes...)
+	}
+	relinkPersonEdges(g.Edges, creds, personNodeByJTI)
+}
+
+// relinkPersonEdges joins to the person the edges that dangle because a person
+// has no identity row to point at. personNodeByJTI maps a credential's JTI to
+// the node of the person ITS OWN chain acts for, so in an aggregate graph one
+// chain's edge is never joined to another chain's person.
+//
+// Two ends dangle around a person, not one. The person's root grant holds no
+// identity, so its own edge has no To; and the agent exchanged from that grant
+// has no From either, because buildGraph reads an edge's From off the parent
+// credential's identity. Repointing only the empty To — as the chain view did
+// — leaves the agent hanging from nothing and the person with nothing beneath
+// them.
+func relinkPersonEdges(edges []*GraphEdge, creds []*domain.IssuedCredential, personNodeByJTI map[string]string) {
+	if len(personNodeByJTI) == 0 {
+		return
+	}
+	byJTI := make(map[string]*domain.IssuedCredential, len(creds))
+	for _, c := range creds {
+		byJTI[c.JTI] = c
+	}
+	for _, e := range edges {
+		nodeID, ok := personNodeByJTI[e.JTI]
+		if !ok {
+			continue
+		}
 		if e.To == "" {
 			e.To = nodeID
 		}
+		// The source is the person only where the parent credential is the
+		// person's own grant — the one with no identity of its own. A parent
+		// that is merely absent (truncated away, or above the walk) stays
+		// unnamed: its holder may well be an agent.
+		if e.From != "" || e.To == nodeID {
+			continue
+		}
+		parent, ok := byJTI[e.ParentJTI]
+		if !ok || identityIDOrEmpty(parent.IdentityID) != "" {
+			continue
+		}
+		e.From = nodeID
 	}
 }
 

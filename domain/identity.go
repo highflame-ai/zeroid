@@ -113,7 +113,7 @@ const (
 	SubTypeEvaluator    SubType = "evaluator"
 	// SubTypeCodeAgent is a code-generation/analysis agent (e.g. a coding-agent
 	// workspace). It is valid for BOTH identity_type=agent (a delegated code
-	// agent, e.g. forge's per-sandbox mint) and identity_type=application (a
+	// agent, e.g. a broker's per-sandbox mint) and identity_type=application (a
 	// code-gen product registered as an application) — see the two sets below.
 	SubTypeCodeAgent SubType = "code_agent"
 
@@ -188,7 +188,7 @@ func (s SubType) ValidForIdentityType(t IdentityType) bool {
 // While a row sits in the discovered inbox it is a credential-less posture
 // signal (never an auth principal), so the connector remains the source of truth
 // for its classification. This lets an improved or late classification (e.g.
-// application → mcp_server once the connector recognises it, CAP-DSC-003) reach
+// application → mcp_server once the connector recognises it) reach
 // identities ingested before the classifier could type them — the reconcile path
 // otherwise leaves identity_type untouched. Once a row is adopted (status !=
 // discovered) its type may be human-curated, so it is never re-typed.
@@ -513,13 +513,17 @@ type Identity struct {
 	// registered by another identity (ParentIdentityID set), where empty means
 	// it holds no scope (ScopeCeilingRestricts). See docs/scope-ceilings.md and
 	// docs/identity-tree.md.
-	OwnerUserID        string   `bun:"owner_user_id,type:varchar(255)" json:"owner_user_id"`
-	CredentialPolicyID string   `bun:"credential_policy_id,type:uuid,nullzero" json:"credential_policy_id,omitempty"`
-	AllowedScopes      []string `bun:"allowed_scopes,array"            json:"allowed_scopes"` // The identity's absolute scope ceiling; see above.
-	PublicKeyPEM       string   `bun:"public_key_pem,type:text"        json:"public_key_pem,omitempty"`
+	OwnerUserID        string `bun:"owner_user_id,type:varchar(255)" json:"owner_user_id"`
+	CredentialPolicyID string `bun:"credential_policy_id,type:uuid,nullzero" json:"credential_policy_id,omitempty"`
+	// AAuthPersonServer is this agent's AAuth person server: the ps claim of
+	// its agent tokens and where ZeroID revokes them. It wins over its
+	// credential policy's; empty means the policy's.
+	AAuthPersonServer string   `bun:"aauth_person_server,type:text,nullzero" json:"aauth_person_server,omitempty"`
+	AllowedScopes     []string `bun:"allowed_scopes,array"            json:"allowed_scopes"` // The identity's absolute scope ceiling; see above.
+	PublicKeyPEM      string   `bun:"public_key_pem,type:text"        json:"public_key_pem,omitempty"`
 	// PublicKeyChannelTrusted records that PublicKeyPEM was last written by a
-	// caller marked with WithTrustedApprovalChannelWrite. ciba:approve is
-	// issued on the jwt-bearer grant only when it is set.
+	// caller marked with WithTrustedApprovalChannelWrite. It is a record only:
+	// no grant reads it.
 	PublicKeyChannelTrusted bool `bun:"public_key_channel_trusted,notnull" json:"-"`
 
 	// Identity metadata — embedded into JWT claims for downstream services.

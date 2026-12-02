@@ -108,13 +108,6 @@ func (s *APIKeyService) CreateKey(ctx context.Context, req CreateAPIKeyRequest) 
 			return nil, fmt.Errorf("%w: %q", ErrScopeHasWhitespace, sc)
 		}
 	}
-	// Approval-channel grants need a trusted caller (approval_channel_write.go).
-	if err := requireTrustedApprovalChannelWrite(ctx, "", req.Scopes); err != nil {
-		return nil, err
-	}
-	if err := requireTrustedPolicyAttachment(ctx, s.credentialPolicySvc, req.CredentialPolicyID, req.AccountID, req.ProjectID); err != nil {
-		return nil, err
-	}
 	// Reserved scopes (the deployer's own, see ReservedScopes) go onto a key
 	// only from the deployer's trusted path. Keys have no scope-update path,
 	// so this create is the only place a key's scopes are written.
@@ -146,8 +139,8 @@ func (s *APIKeyService) CreateKey(ctx context.Context, req CreateAPIKeyRequest) 
 	if err != nil {
 		return nil, fmt.Errorf("failed to load identity %s: %w", req.IdentityID, err)
 	}
-	// A key for an approval channel, including one that inherits the
-	// channel's ceiling, needs a trusted caller (approval_channel_write.go).
+	// A key for an approval channel needs a trusted caller
+	// (approval_channel_write.go).
 	if err := s.identitySvc.RequireTrustedCredentialWrite(ctx, identity); err != nil {
 		return nil, err
 	}

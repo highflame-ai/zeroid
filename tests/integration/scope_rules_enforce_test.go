@@ -291,7 +291,9 @@ func refreshModes(t *testing.T, clientID string, families []string) enforceRun {
 // TestScopeRulesEnforce_OmittedRequest (rule A): a request that names no scope
 // is issued only an API key's stored scopes or an audience profile's, and
 // otherwise none, where today it gets a default. A request today's rules refuse
-// stays refused.
+// stays refused, except the ones refused whatever they name because a ceiling
+// is empty (TestScopeRulesEnforce_ScopelessClient and the federated client
+// assertion tests).
 func TestScopeRulesEnforce_OmittedRequest(t *testing.T) {
 	t.Run("client_credentials is issued none, not the client's scopes", func(t *testing.T) {
 		tn := newTenant(t, "")
@@ -406,17 +408,6 @@ func TestScopeRulesEnforce_OmittedRequest(t *testing.T) {
 		assert.Empty(t, run.records.lines(t), "the refusal's code is already invalid_scope, and it is not turned into a token")
 	})
 
-	t.Run("a client with no scopes, asked for none, stays refused with today's answer", func(t *testing.T) {
-		tn := newTenant(t, "")
-		extID := uid("sre-a-none")
-		tn.register(t, extID, tn.policy(t, nil), "", nil)
-		client := registerOAuthClient(t, extID, nil)
-		run := offShadowEnforce(t, clientCredentialsRequest(tn, client, ""))
-		require.Equal(t, http.StatusBadRequest, run.today["status"])
-		assert.Equal(t, "invalid_scope", run.today["error"])
-		assert.Equal(t, run.today, run.enforced, "no scope was named, so the description keeps today's")
-		assert.Empty(t, run.records.lines(t))
-	})
 }
 
 // newScopeRulesCIMDServer is a second server whose CIMD document fetcher
@@ -1141,6 +1132,113 @@ func TestScopeRulesEnforce_FederatedClientCredentials(t *testing.T) {
 		assert.Equal(t, "tools:read", run.today["scope"], "precondition: today the policy narrows the request")
 		requireInvalidScope(t, run.enforced, `scope tools:write is not granted: the identity's credential policy's allowed_scopes must list it`)
 		assert.Equal(t, "all_or_nothing", enforceLine(t, run.records)["rule"])
+	})
+}
+
+// TestScopeRulesEnforce_ScopelessClient: client_credentials for a client
+// registered with no scopes, for an identity whose credential policy and own
+// ceiling list sr:read. Today (off and shadow) it is refused whatever it
+// names. In enforce, rules A and B bound it instead: a request that names no
+// scope is issued a token with no scopes, which shadow records as rule A, and
+// a named scope stays refused in every mode, since the client lists none.
+// Every other check the grant makes still applies.
+func TestScopeRulesEnforce_ScopelessClient(t *testing.T) {
+	const refusal = "client is registered with no scopes and cannot be granted any"
+	tn := newTenant(t, "")
+	extID := uid("sre-scopeless")
+	wimse := tn.register(t, extID, tn.policy(t, []string{"sr:read"}), "", []string{"sr:read"})
+	client := registerOAuthClient(t, extID, nil)
+
+	t.Run("a request that names no scope is issued none in enforce", func(t *testing.T) {
+		// runModes, by hand: shadow refuses before the identity is resolved,
+		// so its record names the client but not the identity or tenant,
+		// which enforce, going on, does name. Every field both carry agrees.
+		request := clientCredentialsRequest(tn, client, "")
+		require.NoError(t, testZeroIDServer.SetScopeRulesMode(zeroid.ScopeRulesModeOff))
+		t.Cleanup(func() { require.NoError(t, testZeroIDServer.SetScopeRulesMode(zeroid.ScopeRulesModeOff)) })
+		today := tokenOutcome(t, request(t))
+		requireInvalidScope(t, today, refusal)
+
+		require.NoError(t, testZeroIDServer.SetScopeRulesMode(zeroid.ScopeRulesModeShadow))
+		shadowRecords := captureScopeRules(t)
+		assert.Equal(t, today, tokenOutcome(t, request(t)), "shadow must answer exactly as off does")
+
+		require.NoError(t, testZeroIDServer.SetScopeRulesMode(zeroid.ScopeRulesModeEnforce))
+		records := captureScopeRules(t)
+		enforced := tokenOutcome(t, request(t))
+		requireNoScopes(t, enforced)
+		claims := enforced["access_token.claims"].(map[string]any)
+		assert.Equal(t, wimse, claims["sub"], "the token is the identity's")
+
+		shadow := scopeRuleLine(t, shadowRecords)
+		line := enforceLine(t, records)
+		assert.Equal(t, "shadow", shadow["mode"])
+		assert.Equal(t, "omitted_request", line["rule"])
+		assert.Equal(t, "client_credentials", line["grant_type"])
+		assert.Equal(t, client.ClientID, line["client_id"])
+		assert.Equal(t, "refused", line["today"])
+		assert.Equal(t, "invalid_scope", line["today_code"])
+		assert.Equal(t, "issued", line["would"])
+		assert.Equal(t, []any{}, line["would_scopes"])
+		for _, k := range []string{"rule", "grant_type", "client_id", "requested_scopes", "today", "today_code", "would", "would_scopes"} {
+			assert.Equal(t, shadow[k], line[k], "shadow and enforce agree on %s", k)
+		}
+		assert.Empty(t, shadow["identity_id"], "shadow refused before the identity was resolved")
+		assert.NotEmpty(t, line["identity_id"])
+		assert.Equal(t, tn.account, line["account_id"])
+		assert.Equal(t, shadowRecords.counts(t), records.counts(t))
+	})
+
+	for _, scope := range []string{"sr:read", "sr:write"} {
+		t.Run("a named scope stays refused in every mode: "+scope, func(t *testing.T) {
+			run := offShadowEnforce(t, clientCredentialsRequest(tn, client, scope))
+			requireInvalidScope(t, run.today, refusal)
+			assert.Equal(t, run.today, run.enforced, "the policy and the identity list sr:read, but the client lists nothing")
+			assert.Empty(t, run.records.lines(t))
+		})
+	}
+
+	t.Run("the grant's other checks still apply in enforce", func(t *testing.T) {
+		setScopeRules(t, zeroid.ScopeRulesModeEnforce)
+		mint := func(t *testing.T, extID string) map[string]any {
+			t.Helper()
+			resp := clientCredentialsRequest(tn, registerOAuthClient(t, extID, nil), "")(t)
+			out := decode(t, resp)
+			out["status"] = resp.StatusCode
+			return out
+		}
+
+		// The identity's credential policy caps the lifetime.
+		short := uid("sre-scopeless-ttl")
+		tn.register(t, short, tn.policyWith(t, []string{"sr:read"}, map[string]any{"max_ttl_seconds": 300}), "", nil)
+		got := mint(t, short)
+		require.Equal(t, http.StatusOK, got["status"], "%v", got)
+		claims := decodeJWTPayload(t, got["access_token"].(string))
+		assert.NotContains(t, claims, "scopes")
+		assert.LessOrEqual(t, lifetime(t, claims), 300*time.Second)
+
+		// A credential policy that does not allow the grant refuses it.
+		noGrant := uid("sre-scopeless-grant")
+		tn.register(t, noGrant, tn.policyWith(t, []string{"sr:read"}, map[string]any{"allowed_grant_types": []string{"token_exchange"}}), "", nil)
+		got = mint(t, noGrant)
+		assert.Equal(t, http.StatusBadRequest, got["status"], "%v", got)
+		assert.NotContains(t, got, "access_token")
+
+		// A suspended identity is refused.
+		suspended := uid("sre-scopeless-suspended")
+		resp := post(t, adminPath("/identities"), map[string]any{
+			"external_id": suspended, "trust_level": "unverified", "owner_user_id": "user-test-owner",
+			"credential_policy_id": tn.policy(t, []string{"sr:read"}),
+		}, tn.headers)
+		require.Equal(t, http.StatusCreated, resp.StatusCode)
+		id, _ := decode(t, resp)["id"].(string)
+		up := doRequest(t, http.MethodPatch, adminPath("/identities/"+id), map[string]any{"status": "suspended"}, tn.headers)
+		require.Equal(t, http.StatusOK, up.StatusCode)
+		_ = up.Body.Close()
+		got = mint(t, suspended)
+		assert.Equal(t, http.StatusBadRequest, got["status"], "%v", got)
+		assert.Equal(t, "invalid_grant", got["error"])
+		assert.NotContains(t, got, "access_token")
 	})
 }
 

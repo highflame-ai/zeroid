@@ -171,7 +171,7 @@ func (r *IdentityRepository) CountByOriginAndStatus(ctx context.Context, account
 	if err != nil {
 		return 0, fmt.Errorf("failed to count identities: %w", err)
 	}
-	return n, nil
+	return int(n), nil
 }
 
 // GetByOriginAndMetadata returns the oldest identity in a tenant with the
@@ -329,21 +329,21 @@ func (r *IdentityRepository) List(ctx context.Context, accountID, projectID stri
 	}
 
 	if limit > 0 {
-		q = q.Limit(limit)
+		q = q.Limit(int64(limit))
 	}
 	if offset > 0 {
-		q = q.Offset(offset)
+		q = q.Offset(int64(offset))
 	}
 
 	if err := q.Scan(ctx); err != nil {
 		return nil, 0, fmt.Errorf("failed to list identities: %w", err)
 	}
-	return identities, total, nil
+	return identities, int(total), nil
 }
 
 // ListByOwnerForOffboard returns every not-yet-deactivated identity owned by
 // ownerUserID within accountID — deliberately ACROSS ALL PROJECTS, unlike List:
-// offboarding a human (INV-IDN-010 / ADR 0028 D5) must sweep every project the
+// offboarding a human must sweep every project the
 // account has, mirroring the (owner_user_id, account_id) scoping of the
 // revoke_credentials_by_owner cascade (migration 041). No status default is
 // applied beyond excluding already-deactivated rows: discovered/pending/
@@ -542,7 +542,7 @@ func (r *IdentityRepository) GetFacets(ctx context.Context, accountID, projectID
 	if err != nil {
 		return nil, fmt.Errorf("failed to get ownerless count: %w", err)
 	}
-	facets.Ownerless = ownerless
+	facets.Ownerless = int(ownerless)
 
 	// discovered count — separate from the registered facets above.
 	discovered, err := db.NewSelect().TableExpr("identities").
@@ -553,7 +553,7 @@ func (r *IdentityRepository) GetFacets(ctx context.Context, accountID, projectID
 	if err != nil {
 		return nil, fmt.Errorf("failed to get discovered count: %w", err)
 	}
-	facets.Discovered = discovered
+	facets.Discovered = int(discovered)
 
 	return facets, nil
 }
@@ -645,6 +645,11 @@ func (r *IdentityRepository) DeactivateIfActive(ctx context.Context, id, account
 	return true, identity, nil
 }
 
+// notApprovalChannel is the predicate the discovery sweeps (prune, release,
+// purge) add so they never touch an approval channel: an identity whose
+// sub_type is approval_channel. No scope makes an identity one.
+const notApprovalChannel = `identities.sub_type IS DISTINCT FROM 'approval_channel'`
+
 // DeactivateStaleDiscovered flips to 'deactivated' every still-`discovered`
 // identity of the account, in any project (ADR 0009 Amendment 2 (f)), from
 // the given (origin, source_id) whose updated_at predates
@@ -653,15 +658,6 @@ func (r *IdentityRepository) DeactivateIfActive(ctx context.Context, id, account
 // caller_name on the context stamps modified_by so the audit trigger records who
 // pruned. Scoped by source_id so one connector's sweep never touches another's
 // agents of the same origin. Returns the number of rows deactivated.
-// notApprovalChannel is the predicate the discovery sweeps (prune, release,
-// purge) add so they never touch an approval channel: sub_type
-// approval_channel, or ciba:approve listed on the identity or its credential
-// policy.
-const notApprovalChannel = `identities.sub_type IS DISTINCT FROM 'approval_channel'
-	AND NOT COALESCE('ciba:approve' = ANY(identities.allowed_scopes), false)
-	AND NOT EXISTS (SELECT 1 FROM credential_policies cp
-		WHERE cp.id = identities.credential_policy_id AND 'ciba:approve' = ANY(cp.allowed_scopes))`
-
 func (r *IdentityRepository) DeactivateStaleDiscovered(ctx context.Context, accountID, origin, sourceID string, notSeenSince time.Time) (int, error) {
 	db := dbOrTx(ctx, r.db)
 	q := db.NewUpdate().
@@ -737,7 +733,7 @@ func (r *IdentityRepository) ReleaseDiscoveredSource(ctx context.Context, accoun
 //
 // Called when a discovery connector is deleted: the agents it found are
 // inventory belonging to that connection, so removing the connection removes
-// them (highflame-discovery#65). A `discovered` row carries no owner and no
+// them. A `discovered` row carries no owner and no
 // credentials — nothing cascades — so this is a plain delete rather than the
 // deactivation cascade a real identity would need.
 //

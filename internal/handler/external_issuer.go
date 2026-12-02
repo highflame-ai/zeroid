@@ -14,7 +14,7 @@ import (
 	"github.com/highflame-ai/zeroid/internal/service"
 )
 
-// Trusted issuers and credential bindings (ADR 0042 D4, D4a, D6). The
+// Trusted issuers and credential bindings. The
 // account is always the caller's tenant; another account's rows are 404.
 // The contract is docs/external-issuers.md.
 
@@ -56,7 +56,7 @@ func issuerTenant(ctx context.Context) (string, string, error) {
 
 // ExternalIssuerCreateBody is POST /external-issuers.
 type ExternalIssuerCreateBody struct {
-	Preset                         string              `json:"preset,omitempty" enum:"entra,okta,generic" doc:"Check the issuer's shape and fill IdP-fixed fields: entra (RS256, user key oid, email_verified from xms_edov, tid pinned) or okta (RS256, user key sub). Never overrides a field the request sets. jwks_uri always comes from the issuer's discovery document. Neither needs audiences: bind each agent's app id instead."`
+	Preset                         string              `json:"preset,omitempty" enum:"entra,okta,gcp,generic" doc:"Check the issuer's shape and fill IdP-fixed fields: entra (RS256, user key oid, email_verified from xms_edov, tid pinned), okta (RS256, user key sub), or gcp (a workload row for Google-signed ID tokens: issuer https://accounts.google.com, RS256, max token age 3600 s; claim_constraints.email must list the service accounts it trusts). Never overrides a field the request sets. jwks_uri always comes from the issuer's discovery document. Neither needs audiences: bind each agent's app id instead."`
 	Kind                           string              `json:"kind" enum:"person,workload" doc:"person: an IdP whose ID-JAGs and ID tokens name people. workload: a client-assertion issuer."`
 	Issuer                         string              `json:"issuer" doc:"The iss value tokens carry, matched exactly. https. Its {issuer}/.well-known/openid-configuration must name this issuer and the jwks_uri ZeroID uses."`
 	DisplayName                    string              `json:"display_name,omitempty"`
@@ -74,7 +74,7 @@ type ExternalIssuerCreateBody struct {
 	FirstContact                   string              `json:"first_contact,omitempty" enum:"off,discover,adopt" doc:"What a credential that verified under this row does when no binding maps its subject key yet (a federated client assertion's sub on a workload row, an ID-JAG's act.sub on a person row). off (default): refused. discover: registers a discovered identity in first_contact_project_id with a disabled binding, labelled discovered_via:first_contact, then refuses. adopt: registers an active identity in first_contact_project_id owned by first_contact_owner_user_id, governed by first_contact_credential_policy_id when set, with an enabled binding, and serves the request. Stored on a disabled row, but acts only once the row is enabled."`
 	FirstContactProjectID          string              `json:"first_contact_project_id,omitempty" doc:"The project first contact registers agents into. Required for discover and adopt (first_contact_mapping_required). ZeroID checks its shape, not that the project exists."`
 	FirstContactOwnerUserID        string              `json:"first_contact_owner_user_id,omitempty" doc:"The owner of the agents first contact adopts. Required for adopt (first_contact_mapping_required), optional for discover."`
-	FirstContactCredentialPolicyID string              `json:"first_contact_credential_policy_id,omitempty" doc:"Adopt only: the credential policy every agent the row adopts is assigned as its own, whether registered on first contact or adopted by standing adoption. Must be an active, unexpired credential policy in first_contact_project_id that does not list ciba:approve (first_contact_policy_invalid). Empty (default): none, so the project's default policy governs the agents."`
+	FirstContactCredentialPolicyID string              `json:"first_contact_credential_policy_id,omitempty" doc:"Adopt only: the credential policy every agent the row adopts is assigned as its own, whether registered on first contact or adopted by standing adoption. Must be an active, unexpired credential policy in first_contact_project_id (first_contact_policy_invalid). Empty (default): none, so the project's default policy governs the agents."`
 }
 
 // ExternalIssuerPatchBody is PATCH /external-issuers/{id}. Absent fields are

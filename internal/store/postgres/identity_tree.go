@@ -280,7 +280,7 @@ func (r *IdentityRepository) CreateUnderParent(ctx context.Context, identity *do
 			if err != nil {
 				return fmt.Errorf("count the parent identity's children: %w", err)
 			}
-			if n >= limits.MaxChildren {
+			if n >= int64(limits.MaxChildren) {
 				return fmt.Errorf("%w: it has %d that are not deactivated; the limit is %d",
 					ErrTooManyChildren, n, limits.MaxChildren)
 			}
@@ -357,7 +357,7 @@ func (r *IdentityRepository) Update(ctx context.Context, identity *domain.Identi
 				if err != nil {
 					return fmt.Errorf("count the parent identity's children: %w", err)
 				}
-				if n >= u.MaxChildren {
+				if n >= int64(u.MaxChildren) {
 					return fmt.Errorf("%w: it has %d that are not deactivated; the limit is %d",
 						ErrTooManyChildren, n, u.MaxChildren)
 				}
@@ -549,7 +549,7 @@ func (r *IdentityRepository) ListCascadePending(ctx context.Context, limit int) 
 	if err := dbOrTx(ctx, r.db).NewSelect().Model(&identities).
 		Where("cascade_pending_at IS NOT NULL").
 		OrderExpr("cascade_pending_at ASC").
-		Limit(limit).
+		Limit(int64(limit)).
 		Scan(ctx); err != nil {
 		return nil, fmt.Errorf("list identities with a pending cascade: %w", err)
 	}

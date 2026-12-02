@@ -20,7 +20,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/uptrace/bun"
 
-	"github.com/highflame-ai/zeroid"
 	"github.com/highflame-ai/zeroid/domain"
 	"github.com/highflame-ai/zeroid/internal/service"
 	"github.com/highflame-ai/zeroid/internal/store/postgres"
@@ -447,37 +446,6 @@ func TestDiscoveryInbox_AdoptIntoProject(t *testing.T) {
 			assert.Equal(t, "external_id_taken", body["code"])
 		})
 
-		t.Run("an approval-channel policy needs a trusted write", func(t *testing.T) {
-			aid, aext := ingest()
-			trusted := tn.headers(tn.a)
-			trusted[testApprovalChannelWriteHeader] = "1"
-			policyID := createRichCredentialPolicy(t, map[string]any{
-				"name": uid("approver"), "max_ttl_seconds": 3600,
-				"allowed_grant_types": []string{"client_credentials"}, "allowed_scopes": []string{"ciba:approve"},
-			}, trusted)
-			status, body := tn.adoptInto(t, tn.inbox, aid, map[string]any{"project_id": tn.a, "owner_user_id": "u", "credential_policy_id": policyID})
-			assert.Equal(t, http.StatusForbidden, status, "%v", body)
-			assert.Equal(t, tn.inbox, onlyRow(t, tn.account, aext).ProjectID)
-		})
-
-		t.Run("a target default policy that grants ciba:approve needs a trusted write", func(t *testing.T) {
-			tn := newInboxTenant(t)
-			// The target's default exists (a discovered row there carries it)
-			// and has been edited to grant ciba:approve.
-			tn.ingest(t, tn.b, uid("seed"), nil)
-			_, err := testDB.NewUpdate().Table("credential_policies").
-				Set("allowed_scopes = array_append(allowed_scopes, 'ciba:approve')").
-				Where("id = ?", defaultPolicyID(t, tn.account, tn.b)).Exec(context.Background())
-			require.NoError(t, err)
-			ext := uid("agent")
-			aid := tn.ingest(t, tn.inbox, ext, nil)["identity"].(map[string]any)["id"].(string)
-			status, body := tn.adoptInto(t, tn.inbox, aid, map[string]any{"project_id": tn.b, "owner_user_id": "u"})
-			assert.Equal(t, http.StatusForbidden, status, "%v", body)
-			row := onlyRow(t, tn.account, ext)
-			assert.Equal(t, tn.inbox, row.ProjectID)
-			assert.Equal(t, domain.IdentityStatusDiscovered, row.Status)
-		})
-
 		t.Run("a refused request creates no default policy in the target", func(t *testing.T) {
 			pid, _ := ingest()
 			resp := post(t, adminPath("/identities/"+pid+"/adopt"), map[string]any{"owner_user_id": "u"}, tn.headers(tn.inbox))
@@ -772,7 +740,7 @@ func TestDiscoveryInbox_Relocate(t *testing.T) {
 	assert.Empty(t, auditActions(t, crossEntra, "identity.merged"))
 	n, err := testDB.NewSelect().Table("external_issuer_bindings").Where("identity_id = ?", crossOkta).Count(ctx)
 	require.NoError(t, err)
-	assert.Equal(t, 1, n, "the okta agent keeps its binding")
+	assert.EqualValues(t, 1, n, "the okta agent keeps its binding")
 
 	moves := auditActions(t, plainAID, "identity.moved")
 	require.Len(t, moves, 1)
@@ -1043,7 +1011,7 @@ func TestDiscoveryInbox_SourceSweepsAcrossAccount(t *testing.T) {
 	})
 }
 
-// ── Migration 076 ────────────────────────────────────────────────────────────
+// ── Migration 080 ────────────────────────────────────────────────────────────
 
 func readMigration(t *testing.T, name string) string {
 	t.Helper()
@@ -1070,14 +1038,14 @@ func seedBinding(t *testing.T, ctx context.Context, db bun.IDB, account, issuerI
 	require.NoError(t, err)
 }
 
-// replay076 runs migration 076 in a transaction that first drops its index
+// replay080 runs migration 080 in a transaction that first drops its index
 // and seeds rows with seed, so duplicates the live index forbids can exist,
 // then calls check and rolls everything back. It returns the migration's
 // error.
-func replay076(t *testing.T, seed func(ctx context.Context, tx bun.Tx), check func(ctx context.Context, tx bun.Tx)) error {
+func replay080(t *testing.T, seed func(ctx context.Context, tx bun.Tx), check func(ctx context.Context, tx bun.Tx)) error {
 	t.Helper()
 	ctx := context.Background()
-	up := readMigration(t, "076_identity_discovered_one_per_agent.up.sql")
+	up := readMigration(t, "080_identity_discovered_one_per_agent.up.sql")
 	tx, err := testDB.BeginTx(ctx, nil)
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
@@ -1111,14 +1079,14 @@ func seedIdentity(t *testing.T, ctx context.Context, tx bun.Tx, account, project
 	return row
 }
 
-func TestMigration076_MergesDiscoveredDuplicates(t *testing.T) {
-	account := uid("m076")
+func TestMigration080_MergesDiscoveredDuplicates(t *testing.T) {
+	account := uid("m080")
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	var (
 		winner, loserOld, loserTie, keep, adopted, other *domain.Identity
 		issuerID                                         string
 	)
-	err := replay076(t, func(ctx context.Context, tx bun.Tx) {
+	err := replay080(t, func(ctx context.Context, tx bun.Tx) {
 		// Prod shape: the same agent discovered in three projects. The
 		// most recently refreshed wins.
 		winner = seedIdentity(t, ctx, tx, account, "p1", "dup", domain.IdentityStatusDiscovered, now, now.Add(-time.Hour))
@@ -1129,7 +1097,7 @@ func TestMigration076_MergesDiscoveredDuplicates(t *testing.T) {
 		// A single discovered row is left alone.
 		keep = seedIdentity(t, ctx, tx, account, "p1", "single", domain.IdentityStatusDiscovered, now, now)
 		// Another account's row of the same id is another agent.
-		other = seedIdentity(t, ctx, tx, uid("m076-other"), "p2", "dup", domain.IdentityStatusDiscovered, now, now)
+		other = seedIdentity(t, ctx, tx, uid("m080-other"), "p2", "dup", domain.IdentityStatusDiscovered, now, now)
 
 		issuerID = seedIssuer(t, ctx, tx, account)
 		bind := func(identityID, subject string) { seedBinding(t, ctx, tx, account, issuerID, subject, identityID) }
@@ -1145,7 +1113,7 @@ func TestMigration076_MergesDiscoveredDuplicates(t *testing.T) {
 		assert.ElementsMatch(t, []string{winner.ID, adopted.ID}, ids, "the losers are gone, the adopted copy stays")
 		n, err := tx.NewSelect().Table("identities").Where("id IN (?)", bun.List([]string{keep.ID, other.ID})).Count(ctx)
 		require.NoError(t, err)
-		assert.Equal(t, 2, n)
+		assert.EqualValues(t, 2, n)
 
 		var subjects []string
 		require.NoError(t, tx.NewSelect().Table("external_issuer_bindings").Column("subject_key").
@@ -1162,14 +1130,14 @@ func TestMigration076_MergesDiscoveredDuplicates(t *testing.T) {
 		require.Len(t, merged, 2)
 		for _, m := range merged {
 			assert.Contains(t, []string{loserOld.ID, loserTie.ID}, m.IdentityID)
-			assert.Equal(t, "system:migration_076", m.Caller)
+			assert.Equal(t, "system:migration_080", m.Caller)
 			assert.Contains(t, string(m.NewData), winner.ID)
 		}
-		var deletes int
+		var deletes int64
 		deletes, err = tx.NewSelect().Table("identity_audit_logs").
 			Where("action = 'DELETE' AND identity_id IN (?)", bun.List([]string{loserOld.ID, loserTie.ID})).Count(ctx)
 		require.NoError(t, err)
-		assert.Equal(t, 2, deletes, "the trigger audits each delete")
+		assert.EqualValues(t, 2, deletes, "the trigger audits each delete")
 
 		var indexed bool
 		require.NoError(t, tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = 'identities_discovered_account_origin_external_uq')`).Scan(ctx, &indexed))
@@ -1178,11 +1146,11 @@ func TestMigration076_MergesDiscoveredDuplicates(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestMigration076_TieBreaksOnCreatedAtThenID(t *testing.T) {
-	account := uid("m076-tie")
+func TestMigration080_TieBreaksOnCreatedAtThenID(t *testing.T) {
+	account := uid("m080-tie")
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	var oldest, younger, sameA, sameB *domain.Identity
-	err := replay076(t, func(ctx context.Context, tx bun.Tx) {
+	err := replay080(t, func(ctx context.Context, tx bun.Tx) {
 		oldest = seedIdentity(t, ctx, tx, account, "p1", "tie", domain.IdentityStatusDiscovered, now, now.Add(-time.Hour))
 		younger = seedIdentity(t, ctx, tx, account, "p2", "tie", domain.IdentityStatusDiscovered, now, now)
 		sameA = seedIdentity(t, ctx, tx, account, "p1", "same", domain.IdentityStatusDiscovered, now, now)
@@ -1201,7 +1169,7 @@ func TestMigration076_TieBreaksOnCreatedAtThenID(t *testing.T) {
 	require.NoError(t, err)
 }
 
-// unmergeableLosers are the ways a would-be loser of migration 076's merge
+// unmergeableLosers are the ways a would-be loser of migration 080's merge
 // makes it abort, each applied to the loser in the seeding transaction.
 func unmergeableLosers(t *testing.T) map[string]func(ctx context.Context, tx bun.Tx, account string, loser *domain.Identity) {
 	return map[string]func(ctx context.Context, tx bun.Tx, account string, loser *domain.Identity){
@@ -1243,13 +1211,13 @@ func unmergeableLosers(t *testing.T) map[string]func(ctx context.Context, tx bun
 	}
 }
 
-func TestMigration076_AbortsOnALoserThatCannotBeMerged(t *testing.T) {
+func TestMigration080_AbortsOnALoserThatCannotBeMerged(t *testing.T) {
 	for name, hold := range unmergeableLosers(t) {
 		t.Run(name, func(t *testing.T) {
-			account := uid("m076-abort")
+			account := uid("m080-abort")
 			now := time.Now().UTC()
 			var loser *domain.Identity
-			err := replay076(t, func(ctx context.Context, tx bun.Tx) {
+			err := replay080(t, func(ctx context.Context, tx bun.Tx) {
 				seedIdentity(t, ctx, tx, account, "p1", "dup", domain.IdentityStatusDiscovered, now, now)
 				loser = seedIdentity(t, ctx, tx, account, "p2", "dup", domain.IdentityStatusDiscovered, now.Add(-time.Minute), now)
 				hold(ctx, tx, account, loser)
@@ -1262,19 +1230,19 @@ func TestMigration076_AbortsOnALoserThatCannotBeMerged(t *testing.T) {
 	}
 }
 
-// TestMigration076_DownDropsTheIndex replays the down migration and the up
+// TestMigration080_DownDropsTheIndex replays the down migration and the up
 // again in one rolled-back transaction.
-func TestMigration076_DownDropsTheIndex(t *testing.T) {
+func TestMigration080_DownDropsTheIndex(t *testing.T) {
 	ctx := context.Background()
 	tx, err := testDB.BeginTx(ctx, nil)
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
-	_, err = tx.ExecContext(ctx, readMigration(t, "076_identity_discovered_one_per_agent.down.sql"))
+	_, err = tx.ExecContext(ctx, readMigration(t, "080_identity_discovered_one_per_agent.down.sql"))
 	require.NoError(t, err)
 	var indexed bool
 	require.NoError(t, tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = 'identities_discovered_account_origin_external_uq')`).Scan(ctx, &indexed))
 	assert.False(t, indexed)
-	_, err = tx.ExecContext(ctx, readMigration(t, "076_identity_discovered_one_per_agent.up.sql"))
+	_, err = tx.ExecContext(ctx, readMigration(t, "080_identity_discovered_one_per_agent.up.sql"))
 	require.NoError(t, err, "the up migration runs again after the down")
 }
 
@@ -1384,10 +1352,10 @@ func TestDiscoveryInbox_SourceIDKept(t *testing.T) {
 	assert.Equal(t, "conn-1", row.SourceID, "relocate")
 }
 
-// TestMigration076_SourceIndexServesAccountWideQueries checks the planner can
+// TestMigration080_SourceIndexServesAccountWideQueries checks the planner can
 // answer the account-wide source queries from the new index, with source_id
 // in its index condition.
-func TestMigration076_SourceIndexServesAccountWideQueries(t *testing.T) {
+func TestMigration080_SourceIndexServesAccountWideQueries(t *testing.T) {
 	ctx := context.Background()
 	tx, err := testDB.BeginTx(ctx, nil)
 	require.NoError(t, err)
@@ -1525,33 +1493,17 @@ func TestDiscoveryInbox_CallerIdentityRevertNeedingMergeRefused(t *testing.T) {
 	assert.Contains(t, string(raw), "caller_identity_not_allowed")
 	n, err := testDB.NewSelect().Table("identities").Where("id = ?", stale.ID).Count(ctx)
 	require.NoError(t, err)
-	assert.Equal(t, 1, n, "the other project's row is untouched")
+	assert.EqualValues(t, 1, n, "the other project's row is untouched")
 	assert.Equal(t, "pending", getTreeIdentity(t, tn, child.ID).Status)
 }
 
 // ── Approval channels, deleted policies and the other round-2 guards ─────────
 
-// makeApprovalChannel gives identity id, in project, a credential policy of
-// that project that lists ciba:approve (as a trusted write would).
-func (tn inboxTenant) makeApprovalChannel(t *testing.T, project, id string) {
+// makeApprovalChannel makes identity id an approval channel (sub_type
+// approval_channel), as a trusted write would.
+func (tn inboxTenant) makeApprovalChannel(t *testing.T, _ string, id string) {
 	t.Helper()
-	trusted := tn.headers(project)
-	trusted[testApprovalChannelWriteHeader] = "1"
-	policyID := createRichCredentialPolicy(t, map[string]any{
-		"name": uid("approver"), "max_ttl_seconds": 3600,
-		"allowed_grant_types": []string{"client_credentials"}, "allowed_scopes": []string{"ciba:approve"},
-	}, trusted)
-	_, err := testDB.NewUpdate().Table("identities").Set("credential_policy_id = ?", policyID).Where("id = ?", id).Exec(context.Background())
-	require.NoError(t, err)
-}
-
-// grantDefaultCIBA edits the default credential policy of (account, project)
-// to list ciba:approve.
-func grantDefaultCIBA(t *testing.T, account, project string) {
-	t.Helper()
-	_, err := testDB.NewUpdate().Table("credential_policies").
-		Set("allowed_scopes = array_append(allowed_scopes, 'ciba:approve')").
-		Where("id = ?", defaultPolicyID(t, account, project)).Exec(context.Background())
+	_, err := testDB.NewUpdate().Table("identities").Set("sub_type = 'approval_channel'").Where("id = ?", id).Exec(context.Background())
 	require.NoError(t, err)
 }
 
@@ -1609,18 +1561,6 @@ func TestDiscoveryInbox_ApprovalChannels(t *testing.T) {
 		}
 	})
 
-	t.Run("dismiss refuses a destination default that grants ciba:approve", func(t *testing.T) {
-		tn := newInboxTenant(t)
-		id, ext := adopted(t, tn)
-		grantDefaultCIBA(t, tn.account, tn.inbox)
-		status, body := tn.call(t, tn.a, "/identities/"+id+"/dismiss", map[string]any{"return_to_project_id": tn.inbox})
-		assert.Equal(t, http.StatusConflict, status, "%v", body)
-		assert.Equal(t, "identity_is_approval_channel", body["code"])
-		row := onlyRow(t, tn.account, ext)
-		assert.Equal(t, tn.a, row.ProjectID)
-		assert.Equal(t, domain.IdentityStatusPending, row.Status)
-	})
-
 	t.Run("relocate skips an approval channel", func(t *testing.T) {
 		tn := newInboxTenant(t)
 		ext := uid("agent")
@@ -1629,18 +1569,6 @@ func TestDiscoveryInbox_ApprovalChannels(t *testing.T) {
 		status, res := tn.call(t, tn.inbox, "/identities/discovered/relocate", nil)
 		require.Equal(t, http.StatusOK, status, "%v", res)
 		assert.Equal(t, []any{map[string]any{"id": id, "reason": "identity_is_approval_channel"}}, res["skipped"])
-		assert.Equal(t, tn.a, onlyRow(t, tn.account, ext).ProjectID)
-	})
-
-	t.Run("relocate refuses a destination default that grants ciba:approve", func(t *testing.T) {
-		tn := newInboxTenant(t)
-		tn.ingest(t, tn.inbox, uid("seed"), nil)
-		grantDefaultCIBA(t, tn.account, tn.inbox)
-		ext := uid("agent")
-		tn.ingest(t, tn.a, ext, nil)
-		status, res := tn.call(t, tn.inbox, "/identities/discovered/relocate", nil)
-		assert.Equal(t, http.StatusConflict, status, "%v", res)
-		assert.Equal(t, "identity_is_approval_channel", res["code"])
 		assert.Equal(t, tn.a, onlyRow(t, tn.account, ext).ProjectID)
 	})
 }
@@ -1711,27 +1639,10 @@ func TestDiscoveryInbox_PatchCannotSetDiscovered(t *testing.T) {
 	assert.Equal(t, "u", row.OwnerUserID)
 }
 
-// TestDiscoveryInbox_StandingAdoptionChecksTheTargetPolicy: a standing
-// adoption that moves an agent into the mapped project checks the policy it
-// ends with, the mapped project's default, for ciba:approve before it moves
-// anything.
-func TestDiscoveryInbox_StandingAdoptionChecksTheTargetPolicy(t *testing.T) {
-	w := newFCWorkload(t, zeroid.FirstContactConfig{RatePerMinute: 100}, nil)
-	w.set(t, adoptSettings(w.tn))
-	grantDefaultCIBA(t, w.tn.account, w.tn.mapped)
-
-	sub := newSA()
-	inv := inventoryAgent(t, w.f, w.tn, w.rowID, sub, w.tn.headers, nil)
-	tr := w.clientCredentials(t, sub, nil)
-	requireRefused(t, tr, "invalid_grant")
-	requireUntouched(t, w.f, w.tn, w.tn.headers, w.rowID, sub, inv, "discovered")
-	assert.Empty(t, auditActions(t, inv.id, "identity.adopted"), "nothing moved")
-}
-
-// TestMigration076_PreflightListsTheAborts runs the read-only preflight query
-// in 076's header over each kind of loser the migration aborts on.
-func TestMigration076_PreflightListsTheAborts(t *testing.T) {
-	up := readMigration(t, "076_identity_discovered_one_per_agent.up.sql")
+// TestMigration080_PreflightListsTheAborts runs the read-only preflight query
+// in 080's header over each kind of loser the migration aborts on.
+func TestMigration080_PreflightListsTheAborts(t *testing.T) {
+	up := readMigration(t, "080_identity_discovered_one_per_agent.up.sql")
 	begin, end := strings.Index(up, "-- PREFLIGHT BEGIN\n"), strings.Index(up, "-- PREFLIGHT END")
 	require.True(t, begin >= 0 && end > begin, "the header carries the preflight query")
 	var query strings.Builder
@@ -1748,7 +1659,7 @@ func TestMigration076_PreflightListsTheAborts(t *testing.T) {
 		defer func() { _ = tx.Rollback() }()
 		_, err = tx.ExecContext(ctx, "DROP INDEX identities_discovered_account_origin_external_uq")
 		require.NoError(t, err)
-		account := uid("m076-pre")
+		account := uid("m080-pre")
 		want := seed(ctx, tx, account)
 		var found []string
 		require.NoError(t, tx.NewRaw("SELECT loser_id::text FROM ("+preflight+") p WHERE account_id = ?", account).Scan(ctx, &found))
@@ -1810,7 +1721,7 @@ func TestOAuthClient_LinkFollowsTheIdentitysProject(t *testing.T) {
 	clientRows := func(clientID string) int {
 		n, err := testDB.NewSelect().Table("oauth_clients").Where("client_id = ?", clientID).Count(ctx)
 		require.NoError(t, err)
-		return n
+		return int(n)
 	}
 
 	t.Run("another project is refused", func(t *testing.T) {

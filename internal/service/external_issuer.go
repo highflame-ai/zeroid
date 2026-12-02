@@ -29,7 +29,7 @@ const MaxExternalIssuersPerAccount = 20
 const maxJWKSProbeBytes = 1 << 20
 
 // IssuerStore says where trusted issuers come from: static configuration
-// (standalone) or account rows (ADR 0042 D4).
+// (standalone) or account rows.
 type IssuerStore string
 
 const (
@@ -108,7 +108,7 @@ type IssuerPolicyReader interface {
 }
 
 // ExternalIssuerService manages trusted issuers and bindings for the admin
-// API (ADR 0042 D4, D4a, D6).
+// API.
 type ExternalIssuerService struct {
 	repo           *postgres.ExternalIssuerRepository
 	identityLookup linkedIdentityLookup
@@ -137,9 +137,10 @@ func NewExternalIssuerService(repo *postgres.ExternalIssuerRepository, identityL
 // Store reports where this deployment reads issuers from.
 func (s *ExternalIssuerService) Store() IssuerStore { return s.cfg.Store }
 
-// sharedPin returns iss's pinning claim, or "" for a customer-unique issuer.
-func (s *ExternalIssuerService) sharedPin(iss string) string {
-	pin, _ := domain.SharedPin(s.cfg.SharedIssuers, iss)
+// sharedPin returns iss's pinning claim for a row of kind, or "" for a
+// customer-unique issuer.
+func (s *ExternalIssuerService) sharedPin(iss string, kind domain.IssuerKind) string {
+	pin, _ := domain.SharedPin(s.cfg.SharedIssuers, iss, kind)
 	return pin
 }
 
@@ -204,7 +205,7 @@ type IssuerPatch struct {
 }
 
 // Create adds a trusted issuer to accountID. The JWKS must be reachable and
-// non-empty. Uniqueness (ADR 0042 D4) is checked under a per-issuer lock.
+// non-empty. Uniqueness is checked under a per-issuer lock.
 func (s *ExternalIssuerService) Create(ctx context.Context, accountID, actor string, in IssuerInput) (*domain.ExternalIssuer, *JWKSCheck, error) {
 	if err := s.requireDB(); err != nil {
 		return nil, nil, err
@@ -238,6 +239,7 @@ func (s *ExternalIssuerService) Create(ctx context.Context, accountID, actor str
 		return nil, nil, validationToAPIError(err)
 	}
 	row.Normalize()
+	row.MarkHeld(time.Now())
 	stampFirstContact(row, nil, actor)
 	// Trusting ZeroID's own issuer would let its tokens (or ID-JAGs it might
 	// be tricked into signing) federate back in as an external person.
@@ -245,7 +247,7 @@ func (s *ExternalIssuerService) Create(ctx context.Context, accountID, actor str
 		return nil, nil, issuerErr(http.StatusUnprocessableEntity, "issuer_is_self",
 			"this is ZeroID's own issuer; it cannot be trusted as an external issuer")
 	}
-	pin := s.sharedPin(row.Issuer)
+	pin := s.sharedPin(row.Issuer, row.Kind)
 	if err := row.Validate(domain.IssuerValidation{AllowHTTP: s.cfg.AllowPrivateEndpoints, PinClaim: pin, JWKSURIPending: true}); err != nil {
 		return nil, nil, validationToAPIError(err)
 	}
@@ -269,7 +271,7 @@ func (s *ExternalIssuerService) Create(ctx context.Context, accountID, actor str
 
 	// The keys come from the issuer's own discovery document, never from the
 	// caller: a caller-chosen key set would let an admin sign tokens for any
-	// person their IdP's issuer names (ADR 0042 D4).
+	// person their IdP's issuer names.
 	doc, err := s.discover(ctx, row.Issuer)
 	if err != nil {
 		return nil, nil, err
@@ -323,8 +325,8 @@ func (s *ExternalIssuerService) Create(ctx context.Context, accountID, actor str
 }
 
 // warnWorkloadIssuerConflict logs a refused workload issuer: the first
-// account to add an issuer holds it, so a 409 here can be a rightful customer
-// blocked by a squatter's row (ADR 0042 open question 8), which an operator
+// account to enable an issuer holds it, so a 409 here can be a rightful
+// customer blocked by another account's enabled row, which an operator
 // resolves. The other account is not named; operators find it by issuer.
 func warnWorkloadIssuerConflict(row *domain.ExternalIssuer, accountID, actor string) {
 	if row.Kind != domain.IssuerKindWorkload {
@@ -334,8 +336,8 @@ func warnWorkloadIssuerConflict(row *domain.ExternalIssuer, accountID, actor str
 		Str("reason", "issuer_already_trusted").Msg("workload issuer refused: already trusted by an account")
 }
 
-// uniquenessConflict applies ADR 0042 D4 to a candidate row against the rows
-// already stored for its issuer, compared canonically (other than itself).
+// uniquenessConflict applies the one-source rule to a candidate row against the
+// rows already stored for its issuer, compared canonically (other than itself).
 // pin is the shared-issuer list's pinning claim, "" for a customer-unique
 // issuer.
 //
@@ -346,9 +348,21 @@ func warnWorkloadIssuerConflict(row *domain.ExternalIssuer, accountID, actor str
 //     intersect. The token's pinning claim must be a single string, so
 //     disjoint values cannot both match; other constraints only narrow a
 //     row and play no part here.
+//
+// Only a row that is or has been enabled holds an issuer (see
+// domain.ExternalIssuer.Holds). A row never enabled matches no
+// token and conflicts with nothing, and enabling it is checked against the
+// rows that hold. An account that writes a row naming someone else's issuer
+// or service account, and cannot prove control of it, leaves it disabled and
+// blocks no one; a deployer creates rows disabled and enables them once
+// control is proven. A row that has been enabled keeps its issuer while
+// disabled, so disabling it during an incident hands it to no one.
 func uniquenessConflict(existing []*domain.ExternalIssuer, row *domain.ExternalIssuer, pin string) bool {
+	if !row.Holds() {
+		return false
+	}
 	for _, e := range existing {
-		if e.ID == row.ID {
+		if e.ID == row.ID || !e.Holds() {
 			continue
 		}
 		if pin == "" && e.AccountID != row.AccountID {
@@ -463,6 +477,7 @@ func (s *ExternalIssuerService) Update(ctx context.Context, accountID, id, actor
 		applyIssuerPatch(r, p)
 		r.UpdatedBy = actor
 		r.Normalize()
+		r.MarkHeld(time.Now())
 		stampFirstContact(r, &before, actor)
 		// A rename, a disable or a first-contact change touches nothing
 		// uniqueness or the token checks decide on. Skipping both keeps such
@@ -470,7 +485,7 @@ func (s *ExternalIssuerService) Update(ctx context.Context, accountID, id, actor
 		// issuer dropped from the shared list leaves rows in several
 		// accounts); the first-contact fields are still checked on their own.
 		if !p.onlyNameFirstContactOrDisable() {
-			pin := s.sharedPin(r.Issuer)
+			pin := s.sharedPin(r.Issuer, r.Kind)
 			if err := r.Validate(domain.IssuerValidation{AllowHTTP: s.cfg.AllowPrivateEndpoints, PinClaim: pin}); err != nil {
 				return validationToAPIError(err)
 			}
@@ -636,7 +651,7 @@ func applyIssuerPatch(r *domain.ExternalIssuer, p IssuerPatch) {
 }
 
 // Delete removes an issuer and its bindings. New mints stop at once; tokens
-// already issued live out their 15 minutes (ADR 0042 open question 6).
+// already issued live out their 15 minutes.
 func (s *ExternalIssuerService) Delete(ctx context.Context, accountID, id, actor string) error {
 	if err := s.requireDB(); err != nil {
 		return err
@@ -849,7 +864,7 @@ func signingKey(key jwk.Key) bool {
 
 // ── Bindings ─────────────────────────────────────────────────────────────────
 
-// BindingInput is a create request for a credential binding (ADR 0042 D6).
+// BindingInput is a create request for a credential binding.
 type BindingInput struct {
 	SubjectKey string
 	IdentityID string

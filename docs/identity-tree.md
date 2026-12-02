@@ -545,7 +545,7 @@ apply 071 and 072 by hand first:
 
 ### Migrations that lock identities
 
-Migration 076 (one discovered row per agent, see
+Migration 080 (one discovered row per agent, see
 [identity-lifecycle.md](identity-lifecycle.md#one-discovered-row-per-agent))
 also runs as one transaction. It takes
 `LOCK TABLE identities IN SHARE ROW EXCLUSIVE MODE` first: reads go on, and
@@ -559,7 +559,7 @@ discovered rows (a few dozen groups in practice) and the unique index is
 partial, so the lock is short; `lock_timeout` is 3 seconds and
 `statement_timeout` 60 seconds, so a table too large for an in-place build
 aborts the migration instead of holding writes up. A timeout or an abort
-leaves `(76, dirty)`: `migrate force 75` and run it again. It refuses to
+leaves `(80, dirty)`: `migrate force 79` and run it again. It refuses to
 start, before merging anything, on an INVALID index of the same name (a
 failed hand-built `CONCURRENTLY`). Run it with discovery syncs paused: a transaction that holds
 a duplicate's row lock and then writes `identities` deadlocks with it, and
@@ -568,19 +568,19 @@ PostgreSQL aborts one of the two.
 During the rollout, a pod on the previous release that ingests an agent
 already discovered in another project of the account gets a unique violation
 and answers 409 for that agent until it is replaced. Rolling the application
-back past this release means running 076 down first.
+back past this release means running 080 down first.
 
 Because AuthN applies migrations as it boots and stops on an error, an abort
-keeps every new AuthN pod from starting. Before deploying 076, run the
+keeps every new AuthN pod from starting. Before deploying 080, run the
 read-only preflight query in the header of
-`migrations/076_identity_discovered_one_per_agent.up.sql` (between
+`migrations/080_identity_discovered_one_per_agent.up.sql` (between
 `PREFLIGHT BEGIN` and `PREFLIGHT END`; strip the leading `--   `) against the
 database. Each row it returns is a duplicate the migration would abort on,
 with one boolean column per reason (active service key, unrevoked issued
 credential, active refresh token, OAuth client, enabled binding, parent,
 children). Fix or retire those rows until it returns none, then deploy.
 
-On a large `identities` table, build the index by hand first and let 076 find
+On a large `identities` table, build the index by hand first and let 080 find
 it:
 
 1. Merge the duplicates with the migration's statements up to (not including)
@@ -599,7 +599,7 @@ it:
    A duplicate written between the two steps makes the build fail and leaves
    an invalid index: drop it (`DROP INDEX CONCURRENTLY`), repeat step 1, and
    build it again.
-3. Deploy. 076 merges nothing and finds both indexes.
+3. Deploy. 080 merges nothing and finds both indexes.
 
 ### Rolling back
 

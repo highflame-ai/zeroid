@@ -30,6 +30,7 @@ import (
 	"github.com/highflame-ai/zeroid/domain"
 	"github.com/highflame-ai/zeroid/pkg/dpop"
 
+	"github.com/highflame-ai/zeroid/internal/aauth"
 	"github.com/highflame-ai/zeroid/internal/attestation"
 	"github.com/highflame-ai/zeroid/internal/database"
 	"github.com/highflame-ai/zeroid/internal/handler"
@@ -162,6 +163,9 @@ type Server struct {
 	// Cleanup
 	cleanupWorker *worker.CleanupWorker
 	workerCancel  context.CancelFunc
+	// aauthProvider is the AAuth Agent Provider when aauth.agent_provider.enabled; Start
+	// runs its person-server revocation worker.
+	aauthProvider *aauth.Provider
 
 	// Extensibility
 	mu                 sync.RWMutex
@@ -201,6 +205,7 @@ type ServerOption func(*serverOptions)
 type serverOptions struct {
 	externalIssuerJWKSOpts   []jwks.Option
 	externalIssuerHTTPClient *http.Client
+	aauthRevocationClient    *http.Client
 	cimdHTTPClient           *http.Client
 }
 
@@ -222,6 +227,18 @@ func WithExternalIssuerJWKSOption(opt jwks.Option) ServerOption {
 func WithExternalIssuerHTTPClient(c *http.Client) ServerOption {
 	return func(o *serverOptions) {
 		o.externalIssuerHTTPClient = c
+	}
+}
+
+// WithAAuthRevocationHTTPClient replaces the HTTP client the AAuth Agent
+// Provider uses to revoke agent tokens at person servers (reading each one's
+// metadata for its revocation_endpoint, then posting the revocation), whose
+// URLs come from credential policies and the person servers' own metadata.
+// For tests against httptest.NewTLSServer. SUPPLYING ONE REPLACES THE SSRF
+// GUARD; federation.allow_private_endpoints is the supported relaxation.
+func WithAAuthRevocationHTTPClient(c *http.Client) ServerOption {
+	return func(o *serverOptions) {
+		o.aauthRevocationClient = c
 	}
 }
 
@@ -350,9 +367,15 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	credentialPolicySvc := service.NewCredentialPolicyService(credentialPolicyRepo)
 	tenantSettingsSvc := service.NewTenantSettingsService(tenantSettingsRepo)
 	credentialSvc := service.NewCredentialService(credentialRepo, jwksSvc, credentialPolicySvc, attestationRepo, cfg.Token.Issuer, cfg.Token.DefaultTTL, cfg.Token.MaxTTL, cfg.Token.AuditRetentionDays)
-	// The token profile decides the claim shape of every token, so the
-	// issuance chokepoint reads it (human-rooted delegation, phase 1).
-	credentialSvc.SetTenantSettingsService(tenantSettingsSvc)
+	// Per-principal revocation must kill refresh families as well as access
+	// tokens. Without this, revoking everything acting for a person leaves the
+	// refresh families alive, the client refreshes, and the offboarding reports
+	// success while the chains keep running.
+	credentialSvc.SetPrincipalRefreshRevoker(refreshTokenRepo)
+	// Setting the token profile revokes the long-lived user-subject tokens the
+	// rfc8693 shape does not keep (D14), so the settings service needs the
+	// credential service. Issuance no longer reads the profile: with the legacy
+	// profile retired there is only one claim shape.
 	tenantSettingsSvc.SetCredentialService(credentialSvc)
 	// The stricter scope rules' mode. Validate() already rejected an unknown
 	// value; empty is off.
@@ -472,14 +495,17 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	// fail on an unreachable issuer, to survive transient IdP outages during
 	// deploy); an issuer that never loads fails closed at token-exchange time.
 	//
-	// federation.issuer_store=db reads per-account rows live instead (ADR 0042
-	// D4); Validate() has already refused it alongside static entries.
+	// federation.issuer_store=db reads per-account rows live instead;
+	// Validate() has already refused it alongside static entries.
 	externalIssuerRepo := postgres.NewExternalIssuerRepository(db)
 	issuerStore := service.IssuerStore(cfg.Federation.IssuerStore)
 	if issuerStore == "" {
 		issuerStore = service.IssuerStoreConfig
 	}
 	var externalIssuerRegistry *service.ExternalIssuerRegistry
+
+	var ssfReceiver *service.SSFReceiver
+
 	if issuerStore == service.IssuerStoreDB {
 		jwksOpts := slices.Clone(options.externalIssuerJWKSOpts)
 		if options.externalIssuerHTTPClient != nil {
@@ -494,6 +520,13 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 			RatePerMinute:           cfg.Federation.FirstContact.RatePerMinute,
 			MaxDiscoveredPerAccount: cfg.Federation.FirstContact.MaxDiscoveredPerAccount,
 		}))
+		// The SSF receiver turns an IdP's session-revoked signal into
+		// per-principal revocation. Database mode only, and not by choice: it
+		// resolves an issuer row to its JWKS through EntryForRow, which
+		// refuses a static registry. A config-mode deployment therefore
+		// registers no receiver and exposes no /ssf/events route.
+		ssfReceiver = service.NewSSFReceiver(externalIssuerRegistry, externalIssuerRepo, credentialSvc, cfg.Token.Issuer)
+
 		log.Info().Bool("allow_private_endpoints", cfg.Federation.AllowPrivateEndpoints).
 			Msg("Trusted issuers are per-account rows (federation.issuer_store=db)")
 	} else if len(cfg.ExternalIssuers) > 0 {
@@ -506,7 +539,7 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 		log.Info().Int("count", len(cfg.ExternalIssuers)).Msg("Direct OIDC IdP federation enabled")
 	}
 
-	// ID-JAG single-use replay store (ADR 0010 D2a). Wired unconditionally — the
+	// ID-JAG single-use replay store. Wired unconditionally — the
 	// idJAGBearer path consumes the ID-JAG jti against this store as its final
 	// gate, and ID-JAG redemption is only reachable when external issuers are
 	// configured anyway. Wiring it always (not only when ExternalIssuers is
@@ -592,7 +625,7 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	// Verifier logic lives in pkg/dpop (the public OSS primitive); the
 	// Postgres-backed ReplayStore impl lives in internal/store/postgres so
 	// pkg/dpop stays bun-free for downstream consumers that bring their own
-	// storage (Cerberus, Shield, Firehog).
+	// storage (downstream services).
 	dpopVerifier, err := dpop.NewVerifier(dpop.Config{
 		Store: postgres.NewDPoPReplayStore(db),
 	})
@@ -614,6 +647,7 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	// Validate() already rejected a malformed value; empty keeps the default.
 	apiHandler.SetRegistrationEndpoint(cfg.Token.RegistrationEndpoint)
 	apiHandler.SetTenantSettingsService(tenantSettingsSvc)
+	apiHandler.SetSSFReceiver(ssfReceiver)
 	apiHandler.SetExternalIssuerService(service.NewExternalIssuerService(externalIssuerRepo, identityRepo.GetByIDInAccounts, oauthClientSvc,
 		service.ExternalIssuerServiceConfig{
 			Store:                 issuerStore,
@@ -686,6 +720,36 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	}))
 	humaPublic := handler.NewHumaAPI(r)
 	apiHandler.RegisterPublic(humaPublic, r)
+
+	// AAuth Agent Provider (internal/aauth), on the public router behind
+	// RequestURLMiddleware, which records the authority a signature covers.
+	var aauthProvider *aauth.Provider
+	if cfg.AAuth.AgentProvider.Enabled {
+		provider, err := aauth.New(aauth.Config{
+			Issuer:                 cfg.AAuthAgentProviderIssuer(),
+			SigningKeyPath:         cfg.AAuth.AgentProvider.SigningKeyPath,
+			SigningKeyID:           cfg.AAuth.AgentProvider.SigningKeyID,
+			RetiredSigningKeyPaths: cfg.AAuth.AgentProvider.RetiredSigningKeyPaths,
+			RetiredSigningKeyIDs:   cfg.AAuth.AgentProvider.RetiredSigningKeyIDs,
+			AgentTokenTTL:          time.Duration(cfg.AAuth.AgentProvider.AgentTokenTTLSeconds) * time.Second,
+			MaxLiveSubagents:       cfg.AAuth.AgentProvider.MaxLiveSubagents,
+			RequestsPerMinute:      cfg.AAuth.AgentProvider.RequestsPerMinute,
+			EnrollmentTTL:          time.Duration(cfg.AAuth.AgentProvider.EnrollmentTTLSeconds) * time.Second,
+			Display: aauth.DisplayMetadata{
+				Name: cfg.AAuth.AgentProvider.Name, Description: cfg.AAuth.AgentProvider.Description, LogoURI: cfg.AAuth.AgentProvider.LogoURI, LogoDarkURI: cfg.AAuth.AgentProvider.LogoDarkURI,
+				DocumentationURI: cfg.AAuth.AgentProvider.DocumentationURI, TOSURI: cfg.AAuth.AgentProvider.TOSURI, PolicyURI: cfg.AAuth.AgentProvider.PolicyURI,
+			},
+		}, aauth.Deps{OAuth: oauthSvc, Credentials: credentialSvc, Identities: identitySvc, DB: db,
+			// Person servers are tenant-configured URLs: SSRF-guarded unless
+			// the embedder supplies its own client for them.
+			RevocationClient: revocationClient(options.aauthRevocationClient, cfg.Federation.AllowPrivateEndpoints)})
+		if err != nil {
+			return nil, err
+		}
+		provider.Mount(r)
+		aauthProvider = provider
+		log.Info().Str("issuer", cfg.AAuthAgentProviderIssuer()).Msg("AAuth Agent Provider enabled")
+	}
 
 	// AgentAuthMiddleware config — verifies an agent's own ZeroID-issued ES256
 	// access token and sets tenant/identity from the validated claims. Shared by
@@ -766,6 +830,7 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	idleTimeout := parseDurationOrDefault(cfg.Server.IdleTimeout, 60*time.Second)
 
 	srv := &Server{
+		aauthProvider:          aauthProvider,
 		cfg:                    cfg,
 		db:                     db,
 		router:                 r,
@@ -835,6 +900,9 @@ func (s *Server) Start() error {
 	workerCtx, workerCancel := context.WithCancel(context.Background())
 	s.workerCancel = workerCancel
 	go s.cleanupWorker.Run(workerCtx)
+	if s.aauthProvider != nil {
+		go s.aauthProvider.RunPersonServerRevocations(workerCtx)
+	}
 
 	// Start HTTP server.
 	errCh := make(chan error, 1)
@@ -850,7 +918,7 @@ func (s *Server) Start() error {
 		// moved from /api/v1 to the router root (PR #318) a network rule that
 		// matched /api/v1/* no longer covers it. Say so loudly on every start
 		// of a root-mounted deployment that has NOT installed an AdminAuth
-		// hook — embedders such as highflame-authn mount at the root by
+		// hook — embedders that mount at the root by
 		// design and gate the admin group themselves, so for them the warning
 		// would be noise. (Config loading materializes the default into
 		// AdminPathPrefix, so test the effective value; the hook is checked
@@ -1138,8 +1206,8 @@ func (s *Server) OnClaimsIssue(enricher ClaimsEnricher) {
 // Rendering and CSRF-protecting the consent screen itself remains yours.
 // Server.Use middleware is the other option if you want to own the whole
 // interaction, including the 302, before the handler runs; it chains, so
-// it composes with whatever you already registered. See docs/cimd.md and
-// highflame-authn#157 for a worked example.
+// it composes with whatever you already registered. See docs/cimd.md for a
+// worked example.
 //
 // Header-based resolvers (api_key, mTLS, a signed assertion) do not have
 // this exposure: a browser cannot set a custom header on a top-level
@@ -1518,6 +1586,32 @@ func (s *Server) SetBackchannelNotifier(fn BackchannelNotifier) {
 // Can be called any time after NewServer; safe to call concurrently. Passing
 // nil clears the notifier. When unset (the default), revocation behaviour is
 // unchanged — no new required config.
+// SetPrincipalRevocationNotifier installs the per-person revocation notifier.
+// See PrincipalRevocationNotifier for the contract. Passing nil clears it, and
+// with none installed, revocation behaviour is unchanged.
+func (s *Server) SetPrincipalRevocationNotifier(fn PrincipalRevocationNotifier) {
+	if s.credentialSvc == nil {
+		return
+	}
+
+	if fn == nil {
+		s.credentialSvc.SetPrincipalRevocationNotifier(nil)
+
+		return
+	}
+
+	s.credentialSvc.SetPrincipalRevocationNotifier(func(ctx context.Context, e service.PrincipalRevocationEvent) error {
+		return fn(ctx, PrincipalRevocationEvent{
+			AccountID:              e.AccountID,
+			Subject:                e.Subject,
+			Reason:                 e.Reason,
+			RevokedAt:              e.RevokedAt,
+			CredentialsRevoked:     e.CredentialsRevoked,
+			RefreshFamiliesRevoked: e.RefreshFamiliesRevoked,
+		})
+	})
+}
+
 func (s *Server) SetRevocationNotifier(fn RevocationNotifier) {
 	if s.revocationDispatcher == nil {
 		return
@@ -1583,19 +1677,19 @@ func (s *Server) RegisterAuthorizationDetailValidator(typ string, fn Authorizati
 
 // SetFederatedPersonResolver installs the hook that resolves the person in
 // an IdP token to the deployer's user on ID-JAG redemption and the ID-token
-// exchange (ADR 0042 D5a). It runs before any single-use credential is
+// exchange. It runs before any single-use credential is
 // consumed. nil removes it: static issuers then keep the IdP subject as sub,
 // and issuer rows refuse to mint. Safe to call at any time.
 func (s *Server) SetFederatedPersonResolver(fn FederatedPersonResolver) {
 	s.oauthSvc.SetFederatedPersonResolver(fn)
 }
 
-// SetPersonGrantResolver installs the deployer's person-grant hook (ADR 0041
-// D15 in Highflame's deployment). Every token minted for a person is then
-// bounded by the ceiling fn returns: in enforce mode the issued scope is the
-// request (or its default) ∩ the ceiling and a request that leaves nothing is
-// refused; in shadow mode issuance is unchanged and each narrowing, refusal or
-// resolver failure is logged as person_scope_ceiling_violation and counted in
+// SetPersonGrantResolver installs the deployer's person-grant hook. Every token
+// minted for a person is then bounded by the ceiling fn returns: in enforce
+// mode the issued scope is the request (or its default) ∩ the ceiling and a
+// request that leaves nothing is refused; in shadow mode issuance is unchanged
+// and each narrowing, refusal or resolver failure is logged as
+// person_scope_ceiling_violation and counted in
 // zeroid_person_scope_ceiling_total. In both modes the returned roles are
 // stamped as the `roles` claim on the person's own token. PersonGrantModeOff
 // removes the hook (fn is ignored). A nil fn with shadow or enforce, an empty
@@ -1825,6 +1919,27 @@ func (s *Server) Router() chi.Router {
 // the periodic loop. Production callers should let Start manage timing.
 func (s *Server) RunCleanupOnce(ctx context.Context) {
 	s.cleanupWorker.RunOnce(ctx)
+}
+
+// RunAAuthPersonServerRevocationsOnce runs one pass of the AAuth
+// person-server revocation worker and returns how many revocations reached a
+// terminal outcome. Exposed so integration tests can drive it
+// deterministically; Start runs it periodically. A no-op without aauth.
+func (s *Server) RunAAuthPersonServerRevocationsOnce(ctx context.Context) (int, error) {
+	if s.aauthProvider == nil {
+		return 0, nil
+	}
+	return s.aauthProvider.SendPersonServerRevocations(ctx)
+}
+
+// revocationClient is the HTTP client that revokes agent tokens at person
+// servers: the one WithAAuthRevocationHTTPClient supplied, else an
+// SSRF-guarded one.
+func revocationClient(embedder *http.Client, allowPrivate bool) *http.Client {
+	if embedder != nil {
+		return embedder
+	}
+	return attestation.NewSSRFGuardedHTTPClient(allowPrivate)
 }
 
 // SetHandler overrides the HTTP handler used by the server.
@@ -2512,6 +2627,9 @@ func oauthFormCompatMiddleware(next http.Handler) http.Handler {
 // arrives here still form-encoded and must be exempted explicitly.
 var nonJSONContentTypeExemptPaths = map[string]struct{}{
 	"/oauth2/authorize": {},
+	// RFC 8935 delivers a Security Event Token as a compact JWS with the
+	// media type application/secevent+jwt. It is never JSON.
+	"/ssf/events": {},
 }
 
 // requestValidationMiddleware limits request body size to 10 MiB and enforces

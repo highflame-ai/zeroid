@@ -35,50 +35,16 @@ const (
 	MoveCodeExternalIDTaken          = "external_id_taken"
 	MoveCodeIdentityChanged          = "identity_changed"
 	MoveCodeCallerIdentityNotAllowed = "caller_identity_not_allowed"
-	// MoveCodeIdentityIsApprovalChannel: the identity, a row a merge would
-	// delete, or the destination's default policy is an approval channel,
-	// which only a trusted write moves or attaches (and nothing merges away).
+	// MoveCodeIdentityIsApprovalChannel: the identity, or a row a merge
+	// would delete, is an approval channel (sub_type approval_channel), which
+	// only a trusted write moves and nothing merges away.
 	MoveCodeIdentityIsApprovalChannel = "identity_is_approval_channel"
 )
 
 // approvalChannelConflict is the refusal of a move or merge that would touch
-// an approval channel.
+// an approval channel (sub_type approval_channel).
 func approvalChannelConflict(format string, args ...any) *IdentityMoveError {
 	return moveConflict(MoveCodeIdentityIsApprovalChannel, format, args...)
-}
-
-// policyGrantsApprovalChannel reports whether the credential policy policyID
-// of (accountID, projectID) lists ciba:approve. Unlike
-// requireTrustedPolicyAttachment it fails closed: a lookup failure is an
-// error, and a policy that is not there grants nothing.
-func (s *IdentityService) policyGrantsApprovalChannel(ctx context.Context, policyID, accountID, projectID string) (bool, error) {
-	if policyID == "" || s.policySvc == nil {
-		return false, nil
-	}
-	policy, err := s.policySvc.GetPolicy(ctx, policyID, accountID, projectID)
-	if err != nil {
-		if errors.Is(err, ErrPolicyNotFound) {
-			return false, nil
-		}
-		return false, fmt.Errorf("check the credential policy for ciba:approve: %w", err)
-	}
-	return slices.Contains(policy.AllowedScopes, domain.ScopeCIBAApprove), nil
-}
-
-// refuseApprovalChannelDefault refuses attaching dest's default policy
-// (policyID) when it grants ciba:approve and the write is not trusted.
-func (s *IdentityService) refuseApprovalChannelDefault(ctx context.Context, policyID, accountID, dest string) error {
-	if TrustedApprovalChannelWrite(ctx) {
-		return nil
-	}
-	grants, err := s.policyGrantsApprovalChannel(ctx, policyID, accountID, dest)
-	if err != nil {
-		return err
-	}
-	if grants {
-		return approvalChannelConflict("the destination project's default credential policy grants ciba:approve; only a trusted write attaches it")
-	}
-	return nil
 }
 
 // IdentityMoveError is a refused inbox operation (adopt-into-project,
@@ -273,9 +239,8 @@ func (s *IdentityService) AdoptIntoProject(ctx context.Context, id, accountID, p
 
 // targetPolicy returns the credential policy a move into target assigns:
 // supplied, which must be an active, unexpired policy of (accountID, target),
-// or the target's default, created when missing. Either is refused when it
-// is an approval-channel policy and the write is not trusted: the default
-// may have been edited to grant ciba:approve.
+// or the target's default, created when missing. No policy makes an identity
+// an approval channel (its sub_type does), so neither needs a trusted write.
 func (s *IdentityService) targetPolicy(ctx context.Context, accountID, target, supplied string) (string, error) {
 	if s.policySvc == nil {
 		return "", errors.New("identity service is missing credential policy dependency")
@@ -284,9 +249,6 @@ func (s *IdentityService) targetPolicy(ctx context.Context, accountID, target, s
 		p, err := s.policySvc.EnsureDefaultPolicy(ctx, accountID, target)
 		if err != nil {
 			return "", fmt.Errorf("ensure the target project's default credential policy: %w", err)
-		}
-		if err := requireTrustedPolicyAttachment(ctx, s.policySvc, p.ID, accountID, target); err != nil {
-			return "", err
 		}
 		return p.ID, nil
 	}
@@ -303,9 +265,6 @@ func (s *IdentityService) targetPolicy(ctx context.Context, accountID, target, s
 	}
 	if !policy.IsActive || policy.IsExpired() {
 		return "", notFound
-	}
-	if err := requireTrustedPolicyAttachment(ctx, s.policySvc, policy.ID, accountID, target); err != nil {
-		return "", err
 	}
 	return policy.ID, nil
 }
@@ -359,14 +318,8 @@ func (s *IdentityService) checkMovable(ctx context.Context, identity *domain.Ide
 	if related {
 		return moveConflict(MoveCodeIdentityHasRelatives, "the identity has a parent or children in the registration tree; it is not moved")
 	}
-	if !TrustedApprovalChannelWrite(ctx) {
-		channel, err := s.IsApprovalChannel(ctx, identity)
-		if err != nil {
-			return err
-		}
-		if channel {
-			return approvalChannelConflict("the identity is an approval channel; only a trusted write moves it")
-		}
+	if IsApprovalChannel(identity) && !TrustedApprovalChannelWrite(ctx) {
+		return approvalChannelConflict("the identity is an approval channel; only a trusted write moves it")
 	}
 	for _, other := range others {
 		if other.ProjectID != target {
@@ -439,9 +392,6 @@ func (s *IdentityService) revertAdoption(ctx context.Context, before *domain.Ide
 	if err != nil {
 		return nil, fmt.Errorf("resolve default policy on dismiss: %w", err)
 	}
-	if err := s.refuseApprovalChannelDefault(ctx, defaultPolicy, before.AccountID, dest); err != nil {
-		return nil, err
-	}
 
 	var reverted *domain.Identity
 	err = s.repo.RunInTx(ctx, func(ctx context.Context) error {
@@ -500,11 +450,7 @@ func (s *IdentityService) revertAdoption(ctx context.Context, before *domain.Ide
 				return moveConflict(MoveCodeIdentityHasEnabledBind, "another discovered identity of the same agent has an enabled issuer binding and cannot be merged")
 			}
 			// A merge never deletes an approval channel, trusted or not.
-			channel, err := s.IsApprovalChannel(ctx, other)
-			if err != nil {
-				return err
-			}
-			if channel {
+			if IsApprovalChannel(other) {
 				return approvalChannelConflict("another discovered identity of the same agent is an approval channel and cannot be merged")
 			}
 			if err := s.repo.MergeDiscoveredInto(ctx, &next, other, "unadopted", nil); err != nil {
@@ -585,7 +531,7 @@ var errRelocateDryRun = errors.New("relocate dry run")
 // adopted elsewhere in the account (a row of the same origin that is not
 // discovered) is deleted with an identity.superseded audit row; the other
 // discovered rows, with any already in dest, are merged into one winner
-// (migration 076's rule), which moves into dest with its WIMSE URI rebuilt
+// (migration 080's rule), which moves into dest with its WIMSE URI rebuilt
 // and dest's default policy. A row holding a credential, with relatives, or
 // whose external_id dest holds on a row that is not discovered is skipped
 // and listed. Idempotent: with nothing left outside dest it returns zeros.
@@ -628,11 +574,6 @@ func (s *IdentityService) RelocateDiscovered(ctx context.Context, accountID, des
 			return nil, fmt.Errorf("ensure the destination's default credential policy: %w", err)
 		}
 		policyID = p.ID
-		// Every moved row would take this policy: fail closed on one that
-		// grants ciba:approve rather than make approval channels in bulk.
-		if err := s.refuseApprovalChannelDefault(ctx, policyID, accountID, dest); err != nil {
-			return nil, err
-		}
 	}
 	acted := 0
 	for i, key := range keys {
@@ -905,18 +846,14 @@ func (s *IdentityService) relocatable(ctx context.Context, row *domain.Identity)
 	if enabled {
 		return false, MoveCodeIdentityHasEnabledBind, nil
 	}
-	channel, err := s.IsApprovalChannel(ctx, row)
-	if err != nil {
-		return false, "", err
-	}
-	if channel {
+	if IsApprovalChannel(row) {
 		return false, MoveCodeIdentityIsApprovalChannel, nil
 	}
 	return true, "", nil
 }
 
 // discoveredWinner picks the row a group of discovered rows is merged into
-// (migration 076's rule): the most recently refreshed (updated_at), then the
+// (migration 080's rule): the most recently refreshed (updated_at), then the
 // oldest (created_at), then the lowest id.
 func discoveredWinner(rows []*domain.Identity) *domain.Identity {
 	var winner *domain.Identity
@@ -993,11 +930,7 @@ func (s *IdentityService) LocateDiscovered(ctx context.Context, accountID string
 // identity that cannot move is a first-contact outcome, and nothing is
 // written: one holding a credential or with relatives is "other_project",
 // and one whose external_id target already holds is "external_id_taken".
-// The policy the adoption ends with (rowPolicyID, the row's, else target's
-// default) is checked before anything moves: one that grants ciba:approve is
-// "approval_channel", since first contact is never a trusted write and the
-// check the caller made saw the identity's policy before the move.
-func (s *IdentityService) moveForStandingAdoption(ctx context.Context, identity *domain.Identity, target, rowPolicyID string) (*domain.Identity, firstContactOutcome, error) {
+func (s *IdentityService) moveForStandingAdoption(ctx context.Context, identity *domain.Identity, target string) (*domain.Identity, firstContactOutcome, error) {
 	holds, err := s.repo.HoldsCredential(ctx, identity.ID)
 	if err != nil {
 		return nil, "", err
@@ -1017,15 +950,6 @@ func (s *IdentityService) moveForStandingAdoption(ctx context.Context, identity 
 	policy, err := s.policySvc.EnsureDefaultPolicy(ctx, identity.AccountID, target)
 	if err != nil {
 		return nil, "", err
-	}
-	effective := policy.ID
-	if rowPolicyID != "" {
-		effective = rowPolicyID
-	}
-	if grants, err := s.policyGrantsApprovalChannel(ctx, effective, identity.AccountID, target); err != nil {
-		return nil, "", err
-	} else if grants {
-		return nil, firstContactApprovalChannel, nil
 	}
 	from := identity.ProjectID
 	next := *identity

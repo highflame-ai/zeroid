@@ -13,6 +13,10 @@ import (
 const (
 	IssuerPresetEntra = "entra"
 	IssuerPresetOkta  = "okta"
+	// IssuerPresetGCP is a workload issuer for Google Cloud service accounts:
+	// the ID tokens a GCE VM, Cloud Run, Cloud Functions or GKE (through the
+	// metadata server) gets for any audience.
+	IssuerPresetGCP = "gcp"
 )
 
 var entraIssuerPath = regexp.MustCompile(`^/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/v2\.0$`)
@@ -26,8 +30,37 @@ func ApplyIssuerPreset(e *ExternalIssuer, preset string) error {
 		return applyEntraPreset(e)
 	case IssuerPresetOkta:
 		return applyOktaPreset(e)
+	case IssuerPresetGCP:
+		return applyGCPPreset(e)
 	}
-	return issuerInvalid("invalid_preset", "preset must be entra, okta or generic")
+	return issuerInvalid("invalid_preset", "preset must be entra, okta, gcp or generic")
+}
+
+// applyGCPPreset makes a workload row for Google service-account ID tokens:
+// the Google issuer, RS256, and their one-hour lifetime. The admin lists the
+// service accounts in claim_constraints.email; bindings map each one's sub
+// (its numeric unique id) to an agent.
+func applyGCPPreset(e *ExternalIssuer) error {
+	if e.Kind != IssuerKindWorkload {
+		return issuerInvalid("invalid_preset", "the gcp preset makes a workload issuer")
+	}
+	switch iss := strings.TrimRight(strings.TrimSpace(e.Issuer), "/"); iss {
+	case "":
+		e.Issuer = GoogleIssuer
+	case GoogleIssuer:
+		e.Issuer = iss
+	default:
+		return issuerInvalid("invalid_issuer", "the gcp preset's issuer is "+GoogleIssuer)
+	}
+	if len(e.Algorithms) == 0 {
+		e.Algorithms = []string{"RS256"}
+	}
+	if e.MaxTokenAgeSeconds == 0 {
+		// A metadata-server ID token lives an hour, its whole life, so a
+		// shorter cap would refuse every one.
+		e.MaxTokenAgeSeconds = 3600
+	}
+	return nil
 }
 
 // EntraTenantID returns the tenant id of a single-tenant Entra v2.0 issuer.
@@ -93,7 +126,7 @@ func applyOktaPreset(e *ExternalIssuer) error {
 
 // IdentityMappingKeys decide who a token's person is: the user key, and the
 // email and its verification that first-sight linking trusts. They are
-// fixed at create (ADR 0042 D5a).
+// fixed at create.
 var IdentityMappingKeys = []string{"user_id", "email", "email_verified"}
 
 // pinMapping sets keys a preset fixes, refusing a request that names

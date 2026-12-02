@@ -71,12 +71,12 @@ var (
 
 	// FederationUnmatchedAgent counts federated person grants refused
 	// because no enabled credential binding maps the agent, or the presenting
-	// client is registered to a different identity (ADR 0042 D6, ADR 0027).
+	// client is registered to a different identity.
 	// Attributes: account_id, grant_type, reason.
 	FederationUnmatchedAgent metric.Int64Counter
 
 	// FederationAgentNotAdopted counts federated grants refused because the
-	// bound agent is not active (ADR 0042 D7): the adoption queue's demand.
+	// bound agent is not active: the adoption queue's demand.
 	// Attributes: account_id, grant_type, status.
 	FederationAgentNotAdopted metric.Int64Counter
 
@@ -89,6 +89,16 @@ var (
 	// credential from an issuer row with first_contact on, naming an agent no
 	// binding mapped. Attributes: account_id, grant_type, mode, outcome.
 	FederationFirstContact metric.Int64Counter
+
+	// AAuthRequests counts AAuth Agent Provider requests. Attributes:
+	// endpoint (token, subagent, refresh), outcome (issued, refused,
+	// rate_limited, signature_error, error) and code (the AAuth error or
+	// Signature-Error code, "" when issued).
+	AAuthRequests metric.Int64Counter
+	// AAuthPSRevocations counts attempts to revoke agent tokens at person
+	// servers. Attribute: outcome (revoked, revocation_unsupported,
+	// rejected, retry).
+	AAuthPSRevocations metric.Int64Counter
 )
 
 func init() {
@@ -144,6 +154,12 @@ func registerInstruments(m metric.Meter) {
 	)
 	FederationFirstContact, _ = m.Int64Counter("zeroid.federation.first_contact",
 		metric.WithDescription("First-contact attempts on issuer rows, by mode and outcome"),
+	)
+	AAuthRequests, _ = m.Int64Counter("zeroid.aauth.requests",
+		metric.WithDescription("AAuth Agent Provider requests, by endpoint, outcome and error code"),
+	)
+	AAuthPSRevocations, _ = m.Int64Counter("zeroid.aauth.ps_revocations",
+		metric.WithDescription("Agent token revocations sent to person servers, by outcome"),
 	)
 }
 

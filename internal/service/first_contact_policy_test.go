@@ -89,12 +89,12 @@ func TestFirstContactPolicyProblem(t *testing.T) {
 		mutate func(*domain.CredentialPolicy)
 		want   string
 	}{
-		"active, no expiry":       {func(*domain.CredentialPolicy) {}, ""},
-		"expires later":           {func(p *domain.CredentialPolicy) { p.ExpiresAt = &future }, ""},
-		"inactive":                {func(p *domain.CredentialPolicy) { p.IsActive = false }, "is inactive"},
-		"expired":                 {func(p *domain.CredentialPolicy) { p.ExpiresAt = &past }, "has expired"},
-		"lists ciba:approve":      {func(p *domain.CredentialPolicy) { p.AllowedScopes = append(p.AllowedScopes, domain.ScopeCIBAApprove) }, "ciba:approve"},
-		"no scope ceiling at all": {func(p *domain.CredentialPolicy) { p.AllowedScopes = nil }, ""},
+		"active, no expiry":                     {func(*domain.CredentialPolicy) {}, ""},
+		"expires later":                         {func(p *domain.CredentialPolicy) { p.ExpiresAt = &future }, ""},
+		"inactive":                              {func(p *domain.CredentialPolicy) { p.IsActive = false }, "is inactive"},
+		"expired":                               {func(p *domain.CredentialPolicy) { p.ExpiresAt = &past }, "has expired"},
+		"lists ciba:approve, an ordinary scope": {func(p *domain.CredentialPolicy) { p.AllowedScopes = append(p.AllowedScopes, "ciba:approve") }, ""},
+		"no scope ceiling at all":               {func(p *domain.CredentialPolicy) { p.AllowedScopes = nil }, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			p := fcPolicy(fcPolicyID)
@@ -132,6 +132,13 @@ func TestFirstContactPolicyDeclines(t *testing.T) {
 		assert.Equal(t, []string{"get acct-a|proj-fc|" + fcPolicyID}, store.reads, "read in the mapped tenant, unlocked")
 	})
 
+	t.Run("a policy listing ciba:approve, an ordinary scope: no decline", func(t *testing.T) {
+		store := policyStore(func(p *domain.CredentialPolicy) { p.AllowedScopes = []string{"ciba:approve"} })
+		res, err := (&FirstContactRegistrar{policies: store}).policyDeclines(ctx, adoptRow(fcPolicyID))
+		require.NoError(t, err)
+		assert.Empty(t, res.outcome)
+	})
+
 	for name, tc := range map[string]struct {
 		store *fakePolicies
 		row   *domain.ExternalIssuer
@@ -140,7 +147,6 @@ func TestFirstContactPolicyDeclines(t *testing.T) {
 		"missing (deleted, or in another project)": {policyStore(nil), adoptRow(fcOtherPolicy), true},
 		"inactive":                       {policyStore(func(p *domain.CredentialPolicy) { p.IsActive = false }), adoptRow(fcPolicyID), true},
 		"expired":                        {policyStore(func(p *domain.CredentialPolicy) { p.ExpiresAt = &past }), adoptRow(fcPolicyID), true},
-		"lists ciba:approve":             {policyStore(func(p *domain.CredentialPolicy) { p.AllowedScopes = []string{domain.ScopeCIBAApprove} }), adoptRow(fcPolicyID), true},
 		"not a policy id at all":         {policyStore(nil), adoptRow("not-a-uuid"), false},
 		"the row's project has moved on": {policyStore(nil), func() *domain.ExternalIssuer { r := adoptRow(fcPolicyID); r.FirstContactProjectID = "proj-2"; return r }(), true},
 	} {
@@ -323,17 +329,21 @@ func TestCheckFirstContactPolicy(t *testing.T) {
 		id    string
 		says  string
 	}{
-		"missing":            {policyStore(nil), fcOtherPolicy, "names no credential policy in first_contact_project_id"},
-		"not a policy id":    {policyStore(nil), "policy-name", "names no credential policy"},
-		"inactive":           {policyStore(func(p *domain.CredentialPolicy) { p.IsActive = false }), fcPolicyID, `"workloads", which is inactive`},
-		"expired":            {policyStore(func(p *domain.CredentialPolicy) { p.ExpiresAt = &past }), fcPolicyID, "has expired"},
-		"lists ciba:approve": {policyStore(func(p *domain.CredentialPolicy) { p.AllowedScopes = []string{domain.ScopeCIBAApprove} }), fcPolicyID, "approval channel"},
+		"missing":         {policyStore(nil), fcOtherPolicy, "names no credential policy in first_contact_project_id"},
+		"not a policy id": {policyStore(nil), "policy-name", "names no credential policy"},
+		"inactive":        {policyStore(func(p *domain.CredentialPolicy) { p.IsActive = false }), fcPolicyID, `"workloads", which is inactive`},
+		"expired":         {policyStore(func(p *domain.CredentialPolicy) { p.ExpiresAt = &past }), fcPolicyID, "has expired"},
 	} {
 		t.Run("refused: "+name, func(t *testing.T) {
 			msg := refusal(t, svc(tc.store).checkFirstContactPolicy(ctx, adoptRow(tc.id), nil, true))
 			assert.Contains(t, msg, tc.says)
 		})
 	}
+
+	t.Run("a policy listing ciba:approve, an ordinary scope, is accepted", func(t *testing.T) {
+		store := policyStore(func(p *domain.CredentialPolicy) { p.AllowedScopes = []string{"ciba:approve"} })
+		require.NoError(t, svc(store).checkFirstContactPolicy(ctx, adoptRow(fcPolicyID), nil, true))
+	})
 
 	t.Run("an update that keeps the policy and the project reads nothing", func(t *testing.T) {
 		// Inactive since it was set: a rename or a disable must still go

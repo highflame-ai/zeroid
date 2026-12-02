@@ -1,4 +1,4 @@
--- 076_identity_discovered_one_per_agent.up.sql
+-- 080_identity_discovered_one_per_agent.up.sql
 -- At most one discovered identity per (account_id, origin, external_id), in
 -- any project of the account (ADR 0009 Amendment 2 (b), INV-DSC-004), and an
 -- account-wide index on (account_id, origin, source_id) for the source sweeps
@@ -29,7 +29,7 @@
 --     binding that authenticates traffic, drop a registered child out of its
 --     parent's tree, or orphan the children (parent_identity_id has no
 --     foreign key). The application's merges refuse the same rows. Recover
---     with `migrate force 75`, fix or retire the row, and run it again. Run
+--     with `migrate force 79`, fix or retire the row, and run it again. Run
 --     the PREFLIGHT query below first, so an abort never surprises a deploy.
 --   * what else goes with a loser: revoked service keys, proof tokens and
 --     attestation records cascade away (the service key trigger audits the
@@ -53,7 +53,7 @@
 -- long any one statement holds writes up once it has it: on a table too
 -- large for that, the migration aborts instead of stalling writes, and the
 -- by-hand path in docs/identity-tree.md applies. A timeout or an abort
--- leaves (76, dirty): recover with `migrate force 75` and run it again.
+-- leaves (80, dirty): recover with `migrate force 79` and run it again.
 --
 -- ROLLOUT. Once the index exists, a pod on the previous release that ingests
 -- an agent already discovered in another project of the account gets a
@@ -96,8 +96,11 @@
 --   ORDER BY account_id, loser_id;
 -- PREFLIGHT END
 --
--- NUMBERING. zeroid#512 also holds 076 and 077: whichever of the two PRs
--- merges second renumbers its migrations past the other's.
+-- NUMBERING. First written as 076; renumbered to 080 when main took 076 to
+-- 079 (zeroid#512's 076_aauth and 077_external_issuers_held, then 078 and
+-- 079). A database that ran a pre-merge build of this branch as 076 is
+-- recorded at a version main now uses for 076_aauth: reset it before
+-- deploying (migrate force to the last version it really ran).
 SET LOCAL lock_timeout = '3s';
 SET LOCAL statement_timeout = '60s';
 
@@ -116,13 +119,13 @@ BEGIN
           AND c.relname IN ('identities_discovered_account_origin_external_uq', 'idx_identities_account_origin_source')
           AND NOT i.indisvalid
     ) THEN
-        RAISE EXCEPTION 'migration 076: an index it needs exists but is INVALID (a failed CREATE INDEX CONCURRENTLY); drop it and run the migration again';
+        RAISE EXCEPTION 'migration 080: an index it needs exists but is INVALID (a failed CREATE INDEX CONCURRENTLY); drop it and run the migration again';
     END IF;
 END $$;
 
 -- Every write below is attributed to the migration: the identity and binding
 -- audit triggers read zeroid.audit_actor (migration 066).
-SELECT set_config('zeroid.audit_actor', 'system:migration_076', true);
+SELECT set_config('zeroid.audit_actor', 'system:migration_080', true);
 
 CREATE TEMP TABLE identity_discovered_merge ON COMMIT DROP AS
 SELECT ranked.id AS loser_id, ranked.account_id, ranked.project_id, ranked.winner_id
@@ -154,7 +157,7 @@ BEGIN
     ORDER BY m.loser_id
     LIMIT 1;
     IF FOUND THEN
-        RAISE EXCEPTION 'migration 076: discovered identity % (account %, project %) holds a credential and cannot be merged into %; a discovered identity should hold none, so retire or fix it and run the migration again',
+        RAISE EXCEPTION 'migration 080: discovered identity % (account %, project %) holds a credential and cannot be merged into %; a discovered identity should hold none, so retire or fix it and run the migration again',
             bad.loser_id, bad.account_id, bad.project_id, bad.winner_id;
     END IF;
 
@@ -170,7 +173,7 @@ BEGIN
     ORDER BY m.loser_id
     LIMIT 1;
     IF FOUND THEN
-        RAISE EXCEPTION 'migration 076: discovered identity % (account %, project %) has an enabled binding, a parent or children in the registration tree and cannot be merged into %; a discovered identity should have none of them, so fix it and run the migration again',
+        RAISE EXCEPTION 'migration 080: discovered identity % (account %, project %) has an enabled binding, a parent or children in the registration tree and cannot be merged into %; a discovered identity should have none of them, so fix it and run the migration again',
             bad.loser_id, bad.account_id, bad.project_id, bad.winner_id;
     END IF;
 END $$;
@@ -194,7 +197,7 @@ USING loser_bindings lb
 WHERE b.id = lb.id AND (lb.winner_has OR lb.rn > 1);
 
 UPDATE external_issuer_bindings b
-SET identity_id = m.winner_id, updated_by = 'system:migration_076', updated_at = now()
+SET identity_id = m.winner_id, updated_by = 'system:migration_080', updated_at = now()
 FROM identity_discovered_merge m
 WHERE b.identity_id = m.loser_id AND b.deleted_at IS NULL;
 
@@ -202,10 +205,10 @@ INSERT INTO identity_audit_logs (
     account_id, project_id, caller_user_id, identity_id,
     table_name, action, status, old_data, new_data, created_at
 )
-SELECT m.account_id, m.project_id, 'system:migration_076', m.loser_id::text,
+SELECT m.account_id, m.project_id, 'system:migration_080', m.loser_id::text,
        'identities', 'identity.merged', 'SUCCESS',
        NULL,
-       jsonb_build_object('merged_into', m.winner_id, 'winner_project_id', w.project_id, 'reason', 'migration_076'),
+       jsonb_build_object('merged_into', m.winner_id, 'winner_project_id', w.project_id, 'reason', 'migration_080'),
        current_timestamp
 FROM identity_discovered_merge m
 JOIN identities w ON w.id = m.winner_id;

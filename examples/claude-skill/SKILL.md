@@ -119,8 +119,6 @@ Request body fields:
 
 The response is an `AccessToken` object with `access_token`, `token_type`, `expires_in`, and `scope`.
 
-Standard scopes for coding agents: `tools:read`, `tools:write`, `tools:execute`, `tools:network`, `tools:agent`, `tools:vcs`.
-
 Ask the user which grant type they want and collect the necessary fields.
 
 ### Delegate to a Sub-Agent (RFC 8693 Token Exchange)

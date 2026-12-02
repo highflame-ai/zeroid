@@ -50,7 +50,49 @@ const (
 	// grant_type claim. Credential policies cannot name it: server
 	// configuration governs the grant, not a tenant's policy.
 	GrantTypeAssertedTenant GrantType = "asserted_tenant"
+	// GrantTypeAAuthAgent is the stored form of an AAuth agent token
+	// (aa-agent+jwt) minted at the Agent Provider endpoint, POST /ap/token
+	// (internal/aauth). It is issued only there, never by an admin issue or a
+	// rotation. A tenant opts in by listing it in a credential policy's
+	// allowed_grant_types; the default policy does not.
+	GrantTypeAAuthAgent GrantType = "aauth_agent"
+	// GrantTypeAAuthBridge is the stored form of an OAuth access token
+	// exchanged for an AAuth agent token at the token endpoint
+	// (GrantTypeAAuthBridgeURN). It is always the child of that agent token
+	// (parent_jti), so revoking the agent token revokes it. A tenant opts in
+	// separately, by listing it beside aauth_agent.
+	GrantTypeAAuthBridge GrantType = "aauth_bridge"
+	// GrantTypeAAuthSubagent is the stored form of an AAuth sub-agent token
+	// (an aa-agent+jwt with parent_agent) minted at POST /ap/subagent for a
+	// parent agent token. It is always the child of that agent token
+	// (parent_jti), so revoking the parent revokes it. A tenant opts in
+	// separately, by listing it beside aauth_agent.
+	GrantTypeAAuthSubagent GrantType = "aauth_subagent"
+	// GrantTypeAAuthRefresh is a credential policy opt-in, never a stored
+	// grant: listed beside aauth_agent, it lets an enrolled agent key refresh
+	// its agent token at POST /ap/refresh without a fresh platform token
+	// (the bootstrap draft's two-key refresh). Refreshed tokens are stored as
+	// aauth_agent, children of the enrollment's first token.
+	GrantTypeAAuthRefresh GrantType = "aauth_refresh"
 )
+
+// GrantTypeAAuthBridgeURN is the grant_type a client sends to exchange an
+// AAuth agent token for an OAuth access token.
+const GrantTypeAAuthBridgeURN = "urn:highflame:params:oauth:grant-type:aauth-agent-token"
+
+// IsAAuth reports whether g, in its short or URN form, is minted only by the
+// AAuth endpoints.
+func (g GrantType) IsAAuth() bool {
+	n := NormalizeGrantType(string(g))
+	return n == GrantTypeAAuthAgent || n == GrantTypeAAuthBridge || n == GrantTypeAAuthSubagent || n == GrantTypeAAuthRefresh
+}
+
+// IsAAuthAgentToken reports whether g is stored for an aa-agent+jwt: an
+// agent token or a sub-agent token.
+func (g GrantType) IsAAuthAgentToken() bool {
+	n := NormalizeGrantType(string(g))
+	return n == GrantTypeAAuthAgent || n == GrantTypeAAuthSubagent
+}
 
 // GrantTypeAssertedTenantURN is the grant_type a client sends for the
 // asserted-tenant grant.
@@ -60,6 +102,7 @@ const GrantTypeAssertedTenantURN = "urn:highflame:params:oauth:grant-type:assert
 var urnToShortGrantType = map[string]GrantType{
 	"urn:ietf:params:oauth:grant-type:jwt-bearer":     GrantTypeJWTBearer,
 	"urn:ietf:params:oauth:grant-type:token-exchange": GrantTypeTokenExchange,
+	GrantTypeAAuthBridgeURN:                           GrantTypeAAuthBridge,
 }
 
 // allValidGrantTypes is the set of all recognised canonical short forms.
@@ -71,6 +114,10 @@ var allValidGrantTypes = map[GrantType]bool{
 	GrantTypeAuthorizationCode: true,
 	GrantTypeRefreshToken:      true,
 	GrantTypeCIBA:              true,
+	GrantTypeAAuthAgent:        true,
+	GrantTypeAAuthBridge:       true,
+	GrantTypeAAuthSubagent:     true,
+	GrantTypeAAuthRefresh:      true,
 }
 
 // NormalizeGrantType converts a grant type string to its canonical short form.

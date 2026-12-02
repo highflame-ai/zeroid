@@ -221,7 +221,7 @@ type FederatedPersonRequest = service.FederatedPersonRequest
 // FederatedPersonResolver maps the person in an IdP token to the deployer's
 // user id, which becomes the minted token's sub; the IdP subject is carried
 // in the reserved user_idp_iss and user_idp_sub claims, and user_id_iss becomes
-// ZeroID's issuer, since it names sub's issuer (ADR 0042 D5a). Install with
+// ZeroID's issuer, since it names sub's issuer. Install with
 // Server.SetFederatedPersonResolver. Return ErrPersonNotMember for a person
 // who is not a member of the account (invalid_grant); any other error, an
 // empty id or a panic fails the grant with server_error. Required when
@@ -441,6 +441,51 @@ type RevocationEvent struct {
 // existing deployers.
 type RevocationNotifier func(ctx context.Context, e RevocationEvent) error
 
+// PrincipalSubject is an RFC 9493 `iss_sub` subject identifier: the shape a
+// CAEP `session-revoked` Security Event Token names its subject with. Format
+// is always "iss_sub", so the value marshals straight into a SET.
+type PrincipalSubject = service.PrincipalSubject
+
+// PrincipalRevocationEvent reports that every chain acting for one person has
+// been revoked, naming the person rather than the tokens.
+type PrincipalRevocationEvent struct {
+	AccountID string           `json:"account_id"`
+	Subject   PrincipalSubject `json:"sub_id"`
+	Reason    string           `json:"reason"`
+	RevokedAt time.Time        `json:"revoked_at"`
+	// CredentialsRevoked and RefreshFamiliesRevoked say how much the call
+	// killed. Zero for either is normal and is not an error: a person with no
+	// live sessions still produces an event, so an offboarding is auditable as
+	// having run rather than having been skipped.
+	CredentialsRevoked     int `json:"credentials_revoked"`
+	RefreshFamiliesRevoked int `json:"refresh_families_revoked"`
+}
+
+// PrincipalRevocationNotifier observes per-person revocation, so the embedding
+// application can emit a CAEP `session-revoked` SET to its receivers. zeroid
+// ships no transport; set one via Server.SetPrincipalRevocationNotifier.
+//
+// This is NOT a replacement for RevocationNotifier, and both fire. A
+// subscriber maintaining a JTI deny-set wants the per-JTI stream, which fires
+// once per revoked credential. A subscriber speaking CAEP wants this one,
+// because a `session-revoked` SET names a subject, not a list of token
+// identifiers. A deployer that wants both sets both.
+//
+// It fires AFTER the revocation has committed, exactly once per person per
+// call, and it fires even when nothing was revoked — a person with no live
+// sessions still produces an event, so an offboarding run is auditable.
+//
+// It does NOT fire when the revocation only partly succeeded. Saying a
+// person's sessions are gone while their refresh families still live is a
+// false statement that a receiver acts on, so the event waits for the
+// idempotent retry to complete the revocation.
+//
+// Unlike RevocationNotifier this runs inline, under a bounded timeout, rather
+// than on a detached goroutine: it fires once per call so it cannot burst.
+// Returning an error is logged at warn level and never propagated — a failed
+// fan-out must not roll back a revocation that has already committed.
+type PrincipalRevocationNotifier func(ctx context.Context, e PrincipalRevocationEvent) error
+
 // ApproverAuth says how the user resolving a CIBA request was authenticated:
 // ApproverAuthSession (their own session or ID token) or
 // ApproverAuthChannelAttested (an approval channel vouched for them).
@@ -487,15 +532,13 @@ func ApproverIdentityFromContext(ctx context.Context) (ApproverIdentity, bool) {
 
 // WithTrustedApprovalChannelWrite returns ctx marked as coming from a caller
 // the deployer trusts to create and manage CIBA approval channels. Without
-// the mark, admin writes that set sub_type approval_channel, or put the
-// ciba:approve scope on an identity, a credential policy or an API key
-// (directly or by attaching a policy that lists it), are refused with 403, as
-// are writes that issue a credential for an approval channel: API keys, key
-// rotation, public keys, OAuth clients bound to or named after it, and secret
-// rotation for a client registered with the mark, admin credential issue and
-// rotate, and deleting or revoking a client or API key registered with the
-// mark. ciba:approve is minted only from an API key, OAuth client or public
-// key written with the mark, or by an admin issue or rotate made with it.
+// the mark, admin writes that set sub_type approval_channel are refused with
+// 403, as are writes that issue a credential for an approval channel (an
+// identity whose sub_type is approval_channel): API keys, key rotation,
+// public keys, OAuth clients bound to or named after it, and secret rotation
+// for a client registered with the mark, admin credential issue and rotate,
+// and deleting or revoking a client or API key registered with the mark. No
+// scope makes an identity an approval channel, and no scope needs the mark.
 // Set it in the AdminAuth layer for the most trusted caller class only.
 func WithTrustedApprovalChannelWrite(ctx context.Context) context.Context {
 	return service.WithTrustedApprovalChannelWrite(ctx)

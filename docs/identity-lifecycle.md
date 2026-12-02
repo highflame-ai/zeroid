@@ -216,8 +216,8 @@ A native row never matches steps 1 and 2: the key includes `origin`. Agents adop
 several projects before this rule existed stay valid, and every sync refreshes all of them.
 
 The partial unique index `identities_discovered_account_origin_external_uq ON identities
-(account_id, origin, external_id) WHERE status = 'discovered'` (migration 076) keeps the
-account to one discovered row per agent. Migration 076 first merges the duplicates that
+(account_id, origin, external_id) WHERE status = 'discovered'` (migration 080) keeps the
+account to one discovered row per agent. Migration 080 first merges the duplicates that
 existed: per group, the row refreshed most recently wins (then the oldest, then the lowest
 id) and stays in its project; each loser's bindings move to the winner (or are deleted
 where the winner already has one for the same issuer and subject), an `identity.merged`
@@ -262,7 +262,6 @@ projects an account owns, but never changes `account_id`.
 | 400 | `invalid_field` | `project_id` missing, the current project, longer than 255 bytes or not a WIMSE path segment; `owner_user_id` missing or longer than 255 bytes |
 | 400 | `credential_policy_not_found` | `credential_policy_id` is not an active policy of the target, or the policy was deleted while the request was applied |
 | 403 | `caller_identity_not_allowed` | the request is authenticated as an identity |
-| 403 | | the policy (given, or the target's default) grants `ciba:approve` and the write is not trusted |
 | 404 | `identity_not_found` | the identity is not in the request's account and project |
 | 409 | `identity_not_discovered` | it is not `discovered` |
 | 409 | `identity_has_credentials` | it holds a credential |
@@ -287,9 +286,8 @@ relatives, has an enabled binding or is an approval channel refuses the dismiss 
 `identity_is_approval_channel`; a merge never deletes an approval channel, trusted or
 not), and a request authenticated as an identity that would merge one is refused (403
 `caller_identity_not_allowed`). A pending identity that is itself an approval channel is
-moved only by a trusted write (409 `identity_is_approval_channel`), and the revert refuses
-to attach a destination default that grants `ciba:approve` unless the write is trusted
-(the same 409). A policy deleted while the dismiss was applied is 400
+moved only by a trusted write (409 `identity_is_approval_channel`). An approval channel is
+an identity whose `sub_type` is `approval_channel`; no credential policy makes one. A policy deleted while the dismiss was applied is 400
 `credential_policy_not_found`.
 
 **`POST /identities/discovered/relocate`**, `X-Project-ID` = the destination, body
@@ -303,7 +301,7 @@ to attach a destination default that grants `ciba:approve` unless the write is t
   `dismissed_elsewhere` when every such row is `deactivated` and was never adopted (a
   dismissal holds across the account);
 - otherwise the group's `discovered` rows, with any already in the destination, are merged
-  into a winner by migration 076's rule, which moves into the destination (WIMSE URI
+  into a winner by migration 080's rule, which moves into the destination (WIMSE URI
   rebuilt, the destination's default policy, everything else kept) with an
   `identity.moved` audit row naming both projects and, as `requested_by`, the caller. Only
   rows of one origin are merged: rows of different origins that share an `external_id`
@@ -325,10 +323,7 @@ with its `external_id` created in the destination: `external_id_taken`; the winn
 changed, or the destination's default policy was deleted meanwhile: `identity_changed`):
 that group's transaction rolls back, the others go on, it lists the winner and the rows
 the group skipped anyway, and it counts in `remaining`, so the next call retries it. The
-merge and superseded audit rows of a relocation carry `requested_by` too. A destination
-whose default policy grants `ciba:approve` is refused outright (409
-`identity_is_approval_channel`) rather than turn moved rows into approval channels; a
-dry run does not check it. The answer is `{"moved", "merged", "superseded",
+merge and superseded audit rows of a relocation carry `requested_by` too. The answer is `{"moved", "merged", "superseded",
 "remaining", "skipped"}`; `remaining` counts the groups beyond `limit` and the groups
 rolled back by a race, so the caller repeats until it is 0. A group that only has skipped rows does not count towards `limit`.
 With `dry_run` nothing is written and the counts are what would happen. Repeating the call
@@ -359,7 +354,7 @@ same-origin row's.
 
 No move and no reconcile ever clears `source_id`: adopt-into-project, dismiss,
 relocate and a standing adoption keep it, and a reconcile sets it only on a row that has
-none. Migration 076 also adds `idx_identities_account_origin_source ON identities
+none. Migration 080 also adds `idx_identities_account_origin_source ON identities
 (account_id, origin, source_id) WHERE source_id IS NOT NULL` for locate by source and
 the account-wide prune, release and purge.
 

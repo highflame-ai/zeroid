@@ -118,7 +118,7 @@ counting what that would change before enforcing it; see
 | A child whose `allowed_scopes` is empty | Holds no scope on every grant and in every `token.scope_rules` mode: a named scope is refused as an unlisted one is, an omitted request is issued a token with no `scopes` claim, a token exchange delegates it none, and an API key for it cannot list a scope (`400`) |
 | API key with its own policy | The key's policy must be a subset of the identity's policy; the identity ceiling then applies on top. A key for a child may list only scopes the child's `allowed_scopes` lists |
 | `client_credentials`, `jwt_bearer`, `api_key` | Scopes = request ∩ client or key scopes ∩ key policy ∩ identity policy ∩ identity ceiling; an omitted request gets the narrowest layer; nothing left is refused |
-| `client_credentials` with a federated client assertion | No client or key scopes, so: request ∩ identity policy ∩ identity ceiling. An agent with neither set is refused with `invalid_scope` ([external-issuers.md](external-issuers.md)) |
+| `client_credentials` with a federated client assertion | No client or key scopes, so: request ∩ identity policy ∩ identity ceiling. An agent with neither set is refused with `invalid_scope` ([external-issuers.md](external-issuers.md)), except under `token.scope_rules=enforce`, where rule A issues one that names no scope with none |
 | Token exchange (agent to sub-agent) | Scopes = request ∩ the subject token's scopes ∩ the actor's policy ∩ the actor's ceiling; every hop narrows; a denial names the layer that excluded each scope. When the chain acts for a person, the actor's policy term is its `user_grant_scopes`; the actor's ceiling still binds |
 | `authorization_code`, refresh, ID-JAG, ID-token exchange, broker exchange, CIBA | Scopes come from the person's grant and the client; when an identity is linked, a requested scope outside its ceiling or policy is refused at issuance rather than narrowed. With a person-grant resolver in enforce mode they are also narrowed to the person's ceiling |
 | A person's role is reduced | The next refresh is narrowed to the new ceiling, or refused with `invalid_grant` without consuming the refresh token; restoring the role restores the family's scopes |
@@ -132,7 +132,7 @@ counting what that would change before enforcing it; see
 ZeroID does not know a deployer's roles, so it cannot decide which scopes a
 person may hold. A deployer that can supplies a `PersonGrantResolver` with
 `Server.SetPersonGrantResolver(fn, mode)`. Highflame's deployment uses it to
-apply each role's scopes (ADR 0041 D15).
+apply each role's scopes.
 
 **Which tokens.** Every grant that mints for a person consults it:
 `authorization_code`, `refresh_token`, a root CIBA grant, ID-JAG, ID-token
@@ -148,7 +148,7 @@ and, on the external-principal exchange only, the role the trusted service
 asserted. It returns a ceiling and the person's roles.
 
 On ID-JAG and the ID-token exchange, when a federated person resolver is
-installed (`Server.SetFederatedPersonResolver`, ADR 0042 D5a), it runs first:
+installed (`Server.SetFederatedPersonResolver`), it runs first:
 the person this resolver sees is the deployer's user it returned, not the IdP
 subject, which the token carries as `user_idp_iss`/`user_idp_sub`
 ([external-issuers.md](external-issuers.md#person-resolution)).
@@ -251,7 +251,7 @@ with the request.
 
 | Rule | Recorded as | In `enforce` | Today (`off` and `shadow`) |
 |---|---|---|---|
-| A, omitted request | `omitted_request` | A request that names no scope is issued only the scopes stored on the API key it exchanges (`api_key`) or an audience profile's scopes (the trusted external-principal exchange), and otherwise none. A request refused today stays refused. | An omitted request gets the client's registered scopes on `authorization_code` (for a client identified by a metadata document, the scopes the document publishes) and the first restricting ceiling on the self-mint grants. |
+| A, omitted request | `omitted_request` | A request that names no scope is issued only the scopes stored on the API key it exchanges (`api_key`) or an audience profile's scopes (the trusted external-principal exchange), and otherwise none. A request refused today stays refused, except two refused whatever they name because an empty ceiling would otherwise grant any scope: a federated client assertion of an agent with no scope limit, and `client_credentials` for a client registered with no scopes. Rules A and B already keep them from any scope nothing lists, so one that names no scope is issued an identity-only token, and one that names a scope stays refused. | An omitted request gets the client's registered scopes on `authorization_code` (for a client identified by a metadata document, the scopes the document publishes) and the first restricting ceiling on the self-mint grants. |
 | B, listing | `listing` | A scope is issued only when at least one ceiling the deployer controls lists it: the API key's scopes or the key's own credential policy, the identity's `allowed_scopes`, the governing credential policy's ceiling (`allowed_scopes`, or `user_grant_scopes` for a chain bounded by a person's grant), or the registered scopes of a client created through the admin API. A client's own metadata (a metadata document's `scope`, or a dynamically registered client's `scope`) is a request, never a listing. An empty ceiling neither lists nor excludes, except a child identity's empty `allowed_scopes`, which lists nothing and excludes everything; issuance applies that itself, so the rule never counts it as a change. | An empty ceiling places no restriction, so a scope nothing lists is granted. |
 | C, all or nothing | `all_or_nothing` | A request is issued every scope it names, or refused whole with `invalid_scope`. A delegation (RFC 8693) that names no scope is issued none. | A named scope is dropped silently where a layer narrows (delegation, the self-mint grants, an enforced person ceiling). A delegation that names no scope is refused. |
 | D, one code | `one_code` | Every scope refusal at the token endpoint answers `invalid_scope`. | A scope refusal answers `invalid_scope`, `insufficient_scope` (outside the identity's `allowed_scopes`), `policy_violation` (outside a credential policy), `invalid_grant` (a person ceiling at the token endpoint) or `access_denied` (a CIBA policy refusal, or a person ceiling sent to a push client). |
@@ -304,8 +304,11 @@ follows:
   audience profile's scopes, and still succeeds; with nothing left, its token
   has no `scopes` claim. A refresh repeats its family's scopes.
 - A request today's rules refuse stays refused. Enforcement never turns a
-  refusal into a token without a `scopes` claim. The one exception is rule
-  C's: a delegation that names no scope is issued with no `scopes` claim.
+  refusal into a token without a `scopes` claim, with three exceptions, each
+  for a request that names no scope: rule C's delegation, and rule A's
+  federated client assertion of an agent with no scope limit and
+  `client_credentials` for a client registered with no scopes. Each is
+  issued with no `scopes` claim.
 - Otherwise the request is refused whole when a scope it would be issued is
   one no deployer-controlled ceiling lists (rule B), or when a scope it named
   would be dropped (rule C). In a delegation the subject token's scopes are one
@@ -329,8 +332,8 @@ follows:
   or bound identity's), the API key's scopes, the subject token's scopes, a
   requesting token's scopes, the person's scope ceiling and the authenticated
   principal's scopes. A scope refusal no recorded ceiling explains (a scope
-  never issued to an identity type, for one) keeps its own description, under
-  `invalid_scope`.
+  named by a client registered with no scopes, for one) keeps its own
+  description, under `invalid_scope`.
 - `insufficient_scope` stays where a resource server refuses a token for the
   scope it lacks (RFC 6750 §3.1). Refusals that are not about scopes (grant
   type, trust level, lifetime, an unusable identity or a stopped identity

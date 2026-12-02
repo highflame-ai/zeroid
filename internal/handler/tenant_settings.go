@@ -17,10 +17,10 @@ import (
 
 // UpdateTenantSettingsInput is the request body for changing a tenant's
 // settings. The tenant itself always comes from the authenticated context,
-// never from the body (INV-IDN-002).
+// never from the body.
 type UpdateTenantSettingsInput struct {
 	Body struct {
-		TokenProfile string `json:"token_profile" required:"true" enum:"legacy,rfc8693" doc:"Claim shape the tenant's new tokens are issued in. legacy keeps today's shape; rfc8693 issues the RFC 8693 delegation shape (sub is the principal for the whole chain, act nests the actors). Already-issued tokens keep their shape until they expire."`
+		TokenProfile string `json:"token_profile" required:"true" enum:"rfc8693" doc:"Claim shape the tenant's new tokens are issued in. rfc8693 is the only value: sub is the principal for the whole chain, act nests the actors, and principal_type says whether sub is a person or a workload. The legacy profile is retired and no longer accepted; tokens already issued in it keep verifying until they expire."`
 	}
 }
 
@@ -35,7 +35,7 @@ type TenantSettingsOutput struct {
 type UpdateTenantSettingsOutput struct {
 	Body struct {
 		*domain.TenantSettings
-		RevokedLongLivedTokens int `json:"revoked_long_lived_tokens" doc:"Credentials revoked because they were user-subject access tokens longer-lived than the short default, which the rfc8693 profile does not keep. Always 0 when setting legacy."`
+		RevokedLongLivedTokens int `json:"revoked_long_lived_tokens" doc:"Credentials revoked because they were user-subject access tokens longer-lived than the short default, which the rfc8693 profile does not keep."`
 	}
 }
 
@@ -54,7 +54,7 @@ func (a *API) registerTenantSettingsRoutes(api huma.API) {
 		Method:        http.MethodPut,
 		Path:          "/tenant-settings",
 		Summary:       "Update the current tenant's settings",
-		Description:   "Sets the tenant's token profile. The switch applies to tokens issued from this point on; tokens already issued keep their shape until they expire.",
+		Description:   "Sets the tenant's token profile. rfc8693 is the only accepted value; the legacy profile is retired. Tokens already issued keep their shape until they expire.",
 		Tags:          []string{"Tenant Settings"},
 		DefaultStatus: http.StatusOK,
 	}, a.updateTenantSettingsOp)
