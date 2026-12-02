@@ -1,4 +1,4 @@
-// Coverage for the Shared Signals receiver (highflame-authn#242).
+// Coverage for the Shared Signals receiver.
 //
 // The gap it closes: ZeroID mints short-lived tokens from a person's ID-JAG,
 // and those tokens keep working after the IdP has ended the session they came

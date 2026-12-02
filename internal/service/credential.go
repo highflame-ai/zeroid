@@ -279,8 +279,8 @@ type IssueRequest struct {
 	// key for a product, so their owner is only whoever created the first key.
 	OwnerUserIDOverride string
 	// ActingUserID is the human an api-key credential was created by. It is
-	// identity metadata, not an actor: it never reaches a token's `act` (D6,
-	// highflame-firehog#669), and since the legacy profile was retired no
+	// identity metadata, not an actor: it never reaches a token's `act` (D6),
+	// and since the legacy profile was retired no
 	// claim is written from it at all. The accountable human reaches the
 	// token as owner_user_id and introspection instead. Kept because the
 	// api_key grant still carries the key's creator through issuance.

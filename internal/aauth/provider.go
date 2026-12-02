@@ -81,9 +81,8 @@ func personServer(identity *domain.Identity, policy *domain.CredentialPolicy) st
 func (p *Provider) agentID(local string) string { return "aauth:" + local + "@" + p.authority }
 
 // DefaultAgentTokenTTL is the agent token's lifetime when none is configured:
-// the 15 minutes ZeroID gives every externally authenticated token (ADR 0042
-// D9), inside the bootstrap draft's 15–30 minute range for higher-assurance
-// deployments.
+// the 15 minutes ZeroID gives every externally authenticated token, inside
+// the bootstrap draft's 15–30 minute range for higher-assurance deployments.
 const DefaultAgentTokenTTL = 15 * time.Minute
 
 // MaxAgentTokenTTL is the longest agent token the protocol allows: it SHOULD

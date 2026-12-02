@@ -1,6 +1,6 @@
 -- 077_external_issuers_held.up.sql
--- Only a row that is or has been enabled holds an issuer (ADR 0042 open
--- question 8). A row never enabled matches no token, so it no longer
+-- Only a row that is or has been enabled holds an issuer. A row never
+-- enabled matches no token, so it no longer
 -- occupies the issuer, or a shared issuer's pinned values, against other
 -- accounts: an account that writes a row naming someone else's issuer, and
 -- cannot prove control of it, leaves it disabled and blocks no one. Enabling

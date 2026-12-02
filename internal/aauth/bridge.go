@@ -94,7 +94,7 @@ func (p *Provider) bridgeGrant(ctx context.Context, req service.TokenRequest) (*
 		return nil, err
 	}
 	// A request that names a tenant must name the agent's, as on the
-	// federated grant (ADR 0042 D5): a tenant-routed embedder must not mint
+	// federated grant: a tenant-routed embedder must not mint
 	// for another tenant through its endpoint. Checked before the identity
 	// is read, so it says nothing about that identity.
 	if (req.AccountID != "" && req.AccountID != row.AccountID) || (req.ProjectID != "" && req.ProjectID != row.ProjectID) {

@@ -349,8 +349,8 @@ func warnWorkloadIssuerConflict(row *domain.ExternalIssuer, accountID, actor str
 //     disjoint values cannot both match; other constraints only narrow a
 //     row and play no part here.
 //
-// Only a row that is or has been enabled holds an issuer (ADR 0042 open
-// question 8; domain.ExternalIssuer.Holds). A row never enabled matches no
+// Only a row that is or has been enabled holds an issuer (see
+// domain.ExternalIssuer.Holds). A row never enabled matches no
 // token and conflicts with nothing, and enabling it is checked against the
 // rows that hold. An account that writes a row naming someone else's issuer
 // or service account, and cannot prove control of it, leaves it disabled and
