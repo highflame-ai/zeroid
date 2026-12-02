@@ -78,10 +78,13 @@ func (t *AutoTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	origin := req.URL.Scheme + "://" + req.URL.Host
 	if tok, ok := t.cached(origin); ok {
 		res, err := t.sendDPoP(req, tok)
-		if err == nil && res.StatusCode == http.StatusUnauthorized {
-			t.forget(origin) // expired or revoked: the next request starts over
+		if err != nil || res.StatusCode != http.StatusUnauthorized {
+			return res, err
 		}
-		return res, err
+		// Refused: the token expired or was revoked, or this endpoint wants
+		// something else (an AAuth person token, say). Start over.
+		drainBody(res.Body)
+		t.forget(origin)
 	}
 	res, err := t.AAuth.RoundTrip(req)
 	if err != nil || res.StatusCode != http.StatusUnauthorized {
