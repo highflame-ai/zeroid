@@ -79,6 +79,17 @@ CREATE INDEX IF NOT EXISTS idx_aauth_ps_remote_issued_agent
 CREATE INDEX IF NOT EXISTS idx_aauth_ps_remote_issued_expires_at
     ON aauth_ps_remote_issued (expires_at);
 
+-- The Person Server's rate limits: requests per key in each clock minute,
+-- counted here so every replica shares one budget.
+CREATE TABLE IF NOT EXISTS aauth_ps_rate_limits (
+    key           TEXT        NOT NULL,
+    window_start  TIMESTAMPTZ NOT NULL,
+    count         INTEGER     NOT NULL,
+    PRIMARY KEY (key, window_start)
+);
+CREATE INDEX IF NOT EXISTS idx_aauth_ps_rate_limits_window_start
+    ON aauth_ps_rate_limits (window_start);
+
 -- How long the agents a policy governs keep a person's approval. NULL: the
 -- Person Server's aauth.person_server.consent_ttl_seconds.
 ALTER TABLE credential_policies ADD COLUMN IF NOT EXISTS aauth_consent_ttl_seconds INTEGER;

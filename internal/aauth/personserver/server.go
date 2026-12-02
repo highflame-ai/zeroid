@@ -64,8 +64,8 @@ type Config struct {
 	// InteractionURL is the deployer's consent page, or empty.
 	InteractionURL string
 	// RequestsPerMinute bounds one agent's /ps/person requests, and one
-	// pending request's polls at twice that. Zero means
-	// aauth.DefaultRequestsPerMinute.
+	// pending request's polls at twice that, shared by every replica.
+	// Zero means aauth.DefaultRequestsPerMinute.
 	RequestsPerMinute int
 	// Display are the optional display members of the metadata document,
 	// validated by the caller.
@@ -129,8 +129,8 @@ type Server struct {
 	db        *bun.DB
 	issuers   *service.ExternalIssuerRegistry
 	oauth     *service.OAuthService
-	limits    *aauth.Limiter
-	polls     *aauth.Limiter
+	limits    *sharedLimiter
+	polls     *sharedLimiter
 	now       func() time.Time
 
 	mu     sync.RWMutex
@@ -170,9 +170,8 @@ func New(cfg Config, ap AgentProvider, deps Deps) (*Server, error) {
 	if perMinute <= 0 {
 		perMinute = aauth.DefaultRequestsPerMinute
 	}
-	clock := func() time.Time { return s.now() }
-	s.limits = aauth.NewLimiter(perMinute, clock)
-	s.polls = aauth.NewLimiter(2*perMinute, clock)
+	s.limits = &sharedLimiter{db: deps.DB, perMinute: perMinute}
+	s.polls = &sharedLimiter{db: deps.DB, perMinute: 2 * perMinute}
 	return s, nil
 }
 
