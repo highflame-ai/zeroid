@@ -9,7 +9,8 @@
 -- the interaction code the person brings to the consent page, cleared once
 -- the request is decided, so a code works once. status moves pending →
 -- approved or denied (the person) or cancelled (the agent), then delivered
--- once the agent has the answer; every later poll is told 410 Gone.
+-- once the agent has the answer; every later poll is told 410 Gone. A
+-- request past its expiry is marked expired when a new one replaces it.
 CREATE TABLE IF NOT EXISTS aauth_ps_pending (
     id              VARCHAR(64)  PRIMARY KEY,
     account_id      VARCHAR(255) NOT NULL,
@@ -26,8 +27,9 @@ CREATE TABLE IF NOT EXISTS aauth_ps_pending (
     expires_at      TIMESTAMPTZ  NOT NULL
 );
 
--- A repeat request for the same resource reuses the open one.
-CREATE INDEX IF NOT EXISTS idx_aauth_ps_pending_open
+-- One open request per agent and resource: a repeat request, or one racing
+-- it, reuses it.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_aauth_ps_pending_open
     ON aauth_ps_pending (identity_id, resource) WHERE status = 'pending';
 CREATE INDEX IF NOT EXISTS idx_aauth_ps_pending_expires_at
     ON aauth_ps_pending (expires_at);

@@ -402,6 +402,70 @@ func TestAAuthPersonServerCoHosted(t *testing.T) {
 		assert.Equal(t, "denied", again.body["error"])
 	})
 
+	t.Run("two first requests at once: one pending request, one prompt", func(t *testing.T) {
+		k, token := p.enroll(t)
+		resource := "https://" + uid("res") + ".example"
+		body := `{"resource":"` + resource + `"}`
+		reqs := []*http.Request{
+			p.signedAP(t, k, "/ps/person", `sig=jwt;jwt="`+token+`"`, body, aauthHost, time.Now()),
+			p.signedAP(t, k, "/ps/person", `sig=jwt;jwt="`+token+`"`, body, aauthHost, time.Now()),
+		}
+		locs := make([]string, len(reqs))
+		var wg sync.WaitGroup
+		for i, req := range reqs {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if resp, err := http.DefaultClient.Do(req); err == nil {
+					locs[i] = resp.Header.Get("Location")
+					_ = resp.Body.Close()
+				}
+			}()
+		}
+		wg.Wait()
+		require.NotEmpty(t, locs[0])
+		assert.Equal(t, locs[0], locs[1], "the same pending URL")
+		time.Sleep(100 * time.Millisecond)
+		var n int
+		p.mu.Lock()
+		for _, pr := range p.prompts {
+			if pr.Resource == resource {
+				n++
+			}
+		}
+		p.mu.Unlock()
+		assert.Equal(t, 1, n, "one prompt")
+	})
+
+	t.Run("an expired request is replaced, and still answers 408", func(t *testing.T) {
+		k, token := p.enroll(t)
+		resource := "https://" + uid("res") + ".example"
+		old := pendingID(t, p.personToken(t, k, token, resource))
+		_, err := testDB.NewRaw(`UPDATE aauth_ps_pending SET expires_at = NOW() - INTERVAL '1 second' WHERE id = ?`, old).Exec(context.Background())
+		require.NoError(t, err)
+		fresh := pendingID(t, p.personToken(t, k, token, resource))
+		assert.NotEqual(t, old, fresh)
+		assert.Equal(t, http.StatusRequestTimeout, p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+old, token).status)
+		assert.Equal(t, http.StatusAccepted, p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+fresh, token).status)
+	})
+
+	t.Run("an approval survives a failed issuance: the next poll gets the token", func(t *testing.T) {
+		k, token := p.enroll(t)
+		id := pendingID(t, p.personToken(t, k, token, "https://"+uid("res")+".example"))
+		status, _ := p.decide(t, id, psOwner, true, p.tn.headers)
+		require.Equal(t, http.StatusOK, status)
+		setGrants := func(grants ...string) {
+			status, body := p.f.call(t, http.MethodPatch, "/credential-policies/"+p.policy, map[string]any{"allowed_grant_types": grants}, p.tn.headers)
+			require.Equal(t, http.StatusOK, status, "%v", body)
+		}
+		setGrants("aauth_agent", "aauth_subagent")
+		refused := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+id, token)
+		setGrants("aauth_agent", "aauth_subagent", "aauth_person")
+		assert.Equal(t, http.StatusForbidden, refused.status, "the policy no longer allows person tokens: %v", refused.body)
+		got := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+id, token)
+		assert.Equal(t, http.StatusOK, got.status, "body=%v", got.body)
+	})
+
 	t.Run("refused: a request that times out", func(t *testing.T) {
 		k, token := p.enroll(t)
 		id := pendingID(t, p.personToken(t, k, token, "https://"+uid("res")+".example"))

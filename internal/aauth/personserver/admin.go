@@ -57,14 +57,9 @@ func (s *Server) Decide(ctx context.Context, accountID, projectID, id, userID st
 		return nil, ErrNotThePerson
 	}
 	now := s.now()
-	status, until := statusDenied, now.Add(denialCooldown)
+	status := statusDenied
 	if approve {
 		status = statusApproved
-		ttl, err := s.consentTTL(ctx, p)
-		if err != nil {
-			return nil, err
-		}
-		until = now.Add(ttl)
 	}
 	err = s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		res, err := tx.NewUpdate().Table("aauth_ps_pending").
@@ -75,6 +70,14 @@ func (s *Server) Decide(ctx context.Context, accountID, projectID, id, userID st
 		}
 		if n, _ := res.RowsAffected(); n != 1 {
 			return ErrNotPending
+		}
+		until := now.Add(denialCooldown)
+		if approve {
+			ttl, err := s.consentTTL(ctx, p)
+			if err != nil {
+				return err
+			}
+			until = now.Add(ttl)
 		}
 		_, err = tx.NewRaw(`INSERT INTO aauth_ps_consents
 			(identity_id, person_user_id, resource, account_id, project_id, approved, decided_at, expires_at)

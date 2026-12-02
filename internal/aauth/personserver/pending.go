@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/rs/zerolog/log"
 
 	"github.com/highflame-ai/zeroid/internal/aauth"
 )
@@ -36,6 +37,7 @@ const (
 	statusDenied    = "denied"
 	statusCancelled = "cancelled"
 	statusDelivered = "delivered"
+	statusExpired   = "expired" // closed when a new request found it past its expiry
 )
 
 // ownPending loads pending request id, only for the agent that made it:
@@ -64,18 +66,18 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if ok, wait := s.polls.Allow("poll:" + chi.URLParam(r, "id")); !ok {
+		aauth.WriteRateLimited(w, "slow_down", wait)
+		return
+	}
 	ctx := r.Context()
 	p, ok := s.ownPending(ctx, w, r, a)
 	if !ok {
 		return
 	}
-	if ok, wait := s.polls.Allow("poll:" + p.ID); !ok {
-		aauth.WriteRateLimited(w, "slow_down", wait)
-		return
-	}
 	switch p.Status {
-	case statusPending:
-		if !s.now().Before(p.ExpiresAt) {
+	case statusPending, statusExpired:
+		if p.Status == statusExpired || !s.now().Before(p.ExpiresAt) {
 			aauth.WriteError(w, http.StatusRequestTimeout, "expired", "the person did not answer in time")
 			return
 		}
@@ -89,7 +91,13 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 				aauth.WriteError(w, http.StatusForbidden, "denied", "the agent's person changed since the approval")
 				return
 			}
-			s.issue(w, r, a, p.Resource, p.PersonUserID)
+			if !s.issue(w, r, a, p.Resource, p.PersonUserID) {
+				// The answer was not handed over: the agent may poll again.
+				if _, err := s.db.NewUpdate().Table("aauth_ps_pending").Set("status = ?", statusApproved).
+					Where("id = ? AND status = ?", p.ID, statusDelivered).Exec(context.WithoutCancel(ctx)); err != nil {
+					log.Warn().Err(err).Str("pending_id", p.ID).Msg("aauth: person server: could not reopen an approved request")
+				}
+			}
 		})
 	case statusDenied:
 		s.claim(ctx, w, p.ID, statusDenied, statusDelivered, func() {
@@ -103,10 +111,6 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 // claim moves pending request id from status from to status to, then
 // answers with respond. Of two concurrent calls one wins; the other is told
 // 410.
-//
-// ponytail: an issuance that fails after the claim leaves the request
-// delivered; the agent asks again and is answered from the remembered
-// consent.
 func (s *Server) claim(ctx context.Context, w http.ResponseWriter, id, from, to string, respond func()) {
 	res, err := s.db.NewUpdate().Table("aauth_ps_pending").Set("status = ?", to).
 		Where("id = ? AND status = ?", id, from).Exec(ctx)
