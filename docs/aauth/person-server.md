@@ -207,7 +207,7 @@ Each remote agent maps to an identity in the tenant through a binding on its age
 
 - **`off`**: only agents the deployer binds are served.
 - **`discover`**: an unknown agent is registered `discovered` and refused until it is adopted.
-- **`adopt`**: an unknown agent is registered active in `first_contact_project_id`, governed by `first_contact_credential_policy_id`, with first contact's per-row rate and per-account caps. With `first_contact_owner_user_id` set, that user is every such agent's person. **Left empty, each agent's person is whoever first approves it**: until then nobody can be notified, so the agent must send its person to the consent page (`requirement=interaction`), and the first approval through the decision API binds the agent to the approver, once. Any other approver is refused afterwards; requests opened before the binding are then decided by that person. A denial binds no one.
+- **`adopt`**: an unknown agent is registered active in `first_contact_project_id`, governed by `first_contact_credential_policy_id`, with first contact's per-row rate and per-account caps. With `first_contact_owner_user_id` set, that user is every such agent's person. **Left empty, each agent's person is whoever first approves it**, whether first contact registers it or adopts a `discovered` identity already bound to it ([standing adoption](../external-issuers.md#standing-adoption)), unless that identity already has an owner: until then nobody can be notified, so the agent must send its person to the consent page (`requirement=interaction`), and the first approval through the decision API binds the agent to the approver, once. Any other approver is refused afterwards; requests opened before the binding are then decided by that person. A denial binds no one.
 
 Disabling or deleting the row refuses the provider's agents at the next request.
 
@@ -227,6 +227,5 @@ ZeroID's own Agent Provider sends exactly this to a remote Person Server; the co
 
 - **No auth tokens yet.** `POST /ps/token` answers `501`.
 - **A remote Agent Provider is trusted by one account at most.**
-- **Standing adoption** of a `discovered` remote agent needs the row to name an owner, as for other kinds.
 - **No missions, sub-agent or upstream tokens** in a person token request.
 - **Revocation takes agent tokens only**, from remote Agent Providers; resource tokens come with auth tokens.
