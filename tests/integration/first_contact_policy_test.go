@@ -88,12 +88,6 @@ func TestFirstContactPolicy_IssuerAPI(t *testing.T) {
 	}
 
 	t.Run("create refuses a policy that cannot be assigned", func(t *testing.T) {
-		trusted := maps.Clone(tn.mappedHeaders)
-		trusted[testApprovalChannelWriteHeader] = "1"
-		approver := createRichCredentialPolicy(t, map[string]any{
-			"name": uid("approver"), "max_ttl_seconds": 3600,
-			"allowed_grant_types": []string{"client_credentials"}, "allowed_scopes": []string{"ciba:approve"},
-		}, trusted)
 		otherProject := createRichCredentialPolicy(t, map[string]any{
 			"name": uid("elsewhere"), "max_ttl_seconds": 3600, "allowed_grant_types": []string{"client_credentials"},
 		}, tn.headers)
@@ -109,7 +103,6 @@ func TestFirstContactPolicy_IssuerAPI(t *testing.T) {
 			"a policy of another project":     adoptWithPolicy(tn, otherProject),
 			"an inactive policy":              adoptWithPolicy(tn, inactive),
 			"an expired policy":               adoptWithPolicy(tn, expired),
-			"a policy listing ciba:approve":   adoptWithPolicy(tn, approver),
 		} {
 			status, body := create(t, extra)
 			refused(t, status, body, "%s: %v", name, body)
@@ -126,6 +119,18 @@ func TestFirstContactPolicy_IssuerAPI(t *testing.T) {
 		status, body = f.call(t, http.MethodGet, "/external-issuers/"+rowID, nil, tn.headers)
 		require.Equal(t, http.StatusOK, status)
 		assert.Equal(t, policy, body["first_contact_credential_policy_id"])
+	})
+
+	t.Run("a policy listing ciba:approve, an ordinary scope, can be assigned", func(t *testing.T) {
+		lister := tn.adoptPolicy(t, map[string]any{"allowed_scopes": []string{"tools:read", "ciba:approve"}})
+		status, body := f.call(t, http.MethodPatch, "/external-issuers/"+rowID,
+			map[string]any{"first_contact_credential_policy_id": lister}, tn.headers)
+		require.Equal(t, http.StatusOK, status, "%v", body)
+		assert.Equal(t, lister, body["first_contact_credential_policy_id"])
+
+		status, body = f.call(t, http.MethodPatch, "/external-issuers/"+rowID,
+			map[string]any{"first_contact_credential_policy_id": policy}, tn.headers)
+		require.Equal(t, http.StatusOK, status, "%v", body)
 	})
 
 	t.Run("a row that names none returns it empty", func(t *testing.T) {

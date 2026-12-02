@@ -240,12 +240,17 @@ func TestCIBAStepUp_UnanchoredChainCheckedAgainstTheBoundClientBeforeTheBurn(t *
 	requireRefusedWithoutConsuming(t, bound, id, requesting, "tools:read")
 }
 
-// ciba:approve is issued only from a trusted approval-channel credential, so
-// an approval never carries it into a chain. A step-up into a chain holding it
-// is refused before the burn.
-func TestCIBAStepUp_ChainHoldingCIBAApproveRefusedBeforeTheBurn(t *testing.T) {
-	ch := registerChannel(t, "approval_channel", "")
-	resp := mintAPIKeyScope(t, ch.APIKey, "ciba:approve")
+// ciba:approve is an ordinary scope, so a step-up into a chain holding it is
+// approved into that chain like any other: the token keeps the chain's
+// scopes, ciba:approve among them, whether the request names openid or the
+// scope itself.
+func TestCIBAStepUp_ChainHoldingCIBAApproveIsOrdinary(t *testing.T) {
+	plain := registerPlainServiceIdentity(t)
+	up := doRequest(t, http.MethodPatch, adminPath("/identities/"+plain.ID),
+		map[string]any{"allowed_scopes": []string{"ciba:approve"}}, adminHeaders())
+	require.Equal(t, http.StatusOK, up.StatusCode)
+	_ = up.Body.Close()
+	resp := mintAPIKeyScope(t, plain.APIKey, "ciba:approve")
 	body := decode(t, resp)
 	require.Equal(t, http.StatusOK, resp.StatusCode, "%v", body)
 	requesting := body["access_token"].(string)
@@ -257,7 +262,9 @@ func TestCIBAStepUp_ChainHoldingCIBAApproveRefusedBeforeTheBurn(t *testing.T) {
 				"login_hint": "user-a", "requesting_token": requesting, "scope": scope,
 			})
 			approveAs(t, id, "user-a")
-			requireRefusedWithoutConsuming(t, c, id, requesting, "ciba:approve")
+			status, got := pollCIBARaw(t, c, id, requesting)
+			require.Equal(t, http.StatusOK, status, "poll: %v", got)
+			assert.Contains(t, decodeJWTPayload(t, got["access_token"].(string))["scopes"], "ciba:approve")
 		})
 	}
 }

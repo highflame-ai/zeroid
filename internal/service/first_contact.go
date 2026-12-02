@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -180,9 +179,9 @@ const (
 	// firstContactPolicyUnusable: the adopt row's
 	// first_contact_credential_policy_id names no credential policy in the
 	// row's account and first_contact_project_id, or one that cannot be
-	// assigned (firstContactPolicyProblem): inactive, expired, or listing
-	// ciba:approve. Nothing is registered or adopted, under the lock or
-	// before it; the grant refuses as without first contact.
+	// assigned (firstContactPolicyProblem): inactive or expired. Nothing is
+	// registered or adopted, under the lock or before it; the grant refuses
+	// as without first contact.
 	firstContactPolicyUnusable firstContactOutcome = "policy_unusable"
 )
 
@@ -476,9 +475,7 @@ func (r *FirstContactRegistrar) adoptLocked(ctx context.Context, a firstContactA
 	if res.outcome = standingAdoptionRefusal(fresh, binding, identity); res.outcome != "" {
 		return res, nil
 	}
-	if channel, err := r.identities.IsApprovalChannel(ctx, identity); err != nil {
-		return firstContactResult{}, err
-	} else if channel {
+	if IsApprovalChannel(identity) {
 		res.outcome = firstContactApprovalChannel
 		return res, nil
 	}
@@ -583,18 +580,15 @@ func (r *FirstContactRegistrar) policyDeclines(ctx context.Context, row *domain.
 
 // firstContactPolicyProblem says why policy cannot be the credential policy an
 // adopt row assigns to the agents it adopts, or "" when it can. It must be
-// active and unexpired, as every policy that governs a mint must be. And it
-// must not list ciba:approve: that would make every agent the row adopts an
-// approval channel, which only a person activates, and first contact is no
-// trusted approval-channel write, so registering under it would fail anyway.
+// active and unexpired, as every policy that governs a mint must be. The
+// scopes it lists do not matter here: no scope makes an agent an approval
+// channel.
 func firstContactPolicyProblem(policy *domain.CredentialPolicy) string {
 	switch {
 	case !policy.IsActive:
 		return "is inactive"
 	case policy.IsExpired():
 		return "has expired"
-	case slices.Contains(policy.AllowedScopes, domain.ScopeCIBAApprove):
-		return "lists ciba:approve, which would make every agent the row adopts an approval channel, and only a person activates one"
 	}
 	return ""
 }
@@ -618,8 +612,8 @@ func standingAdoptionBinding(existing []*domain.IssuerBinding) (*domain.IssuerBi
 // standingAdoptionRefusal says why row's standing mapping does not adopt
 // identity through binding, or "" when it does: the binding must still be
 // disabled and not explicitly, and the identity discovered, in the row's
-// account and first_contact_project_id. The approval-channel check, which
-// reads the identity's policy, is left to the caller.
+// account and first_contact_project_id. The approval-channel check is left
+// to the caller.
 func standingAdoptionRefusal(row *domain.ExternalIssuer, binding *domain.IssuerBinding, identity *domain.Identity) firstContactOutcome {
 	switch {
 	case binding.Enabled:
@@ -656,11 +650,7 @@ func (r *FirstContactRegistrar) standingAdoptionCandidate(ctx context.Context, r
 	if outcome := standingAdoptionRefusal(row, binding, identity); outcome != "" {
 		return identity.ID, outcome, nil
 	}
-	channel, err := r.identities.IsApprovalChannel(ctx, identity)
-	if err != nil {
-		return "", "", err
-	}
-	if channel {
+	if IsApprovalChannel(identity) {
 		return identity.ID, firstContactApprovalChannel, nil
 	}
 	declined, err := r.policyDeclines(ctx, row)

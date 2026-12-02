@@ -522,8 +522,8 @@ type Identity struct {
 	AllowedScopes     []string `bun:"allowed_scopes,array"            json:"allowed_scopes"` // The identity's absolute scope ceiling; see above.
 	PublicKeyPEM      string   `bun:"public_key_pem,type:text"        json:"public_key_pem,omitempty"`
 	// PublicKeyChannelTrusted records that PublicKeyPEM was last written by a
-	// caller marked with WithTrustedApprovalChannelWrite. ciba:approve is
-	// issued on the jwt-bearer grant only when it is set.
+	// caller marked with WithTrustedApprovalChannelWrite. It is a record only:
+	// no grant reads it.
 	PublicKeyChannelTrusted bool `bun:"public_key_channel_trusted,notnull" json:"-"`
 
 	// Identity metadata — embedded into JWT claims for downstream services.

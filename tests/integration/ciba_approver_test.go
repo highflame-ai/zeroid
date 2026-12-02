@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io/fs"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -702,41 +703,6 @@ func TestCIBAApproverMigration(t *testing.T) {
 	require.Equal(t, len(columns), countColumns(tx), "up must add every column")
 }
 
-// TestCIBAApproveScopeRefusedForAgentIdentity pins that the ciba:approve
-// scope is never minted for an agent identity, even when its ceiling lists it.
-func TestCIBAApproveScopeRefusedForAgentIdentity(t *testing.T) {
-	externalID := uid("agent-ciba-approve")
-	resp := post(t, adminPath("/agents/register"), map[string]any{
-		"name":           externalID,
-		"external_id":    externalID,
-		"sub_type":       "tool_agent",
-		"trust_level":    "first_party",
-		"created_by":     "test-user",
-		"allowed_scopes": []string{"tools:read", "ciba:approve"},
-	}, channelWriteHeaders())
-	require.Equal(t, http.StatusCreated, resp.StatusCode)
-	apiKey, _ := decode(t, resp)["api_key"].(string)
-	require.NotEmpty(t, apiKey)
-
-	tokenResp := post(t, "/oauth2/token", map[string]any{
-		"grant_type": "api_key",
-		"api_key":    apiKey,
-		"scope":      "ciba:approve",
-	}, nil)
-	require.Equal(t, http.StatusBadRequest, tokenResp.StatusCode)
-	body := decode(t, tokenResp)
-	require.NotEmpty(t, body["error"])
-
-	// Other scopes on the same ceiling still mint.
-	ok := post(t, "/oauth2/token", map[string]any{
-		"grant_type": "api_key",
-		"api_key":    apiKey,
-		"scope":      "tools:read",
-	}, nil)
-	require.Equal(t, http.StatusOK, ok.StatusCode)
-	_ = ok.Body.Close()
-}
-
 // registerServiceIdentity registers a service identity through the admin API,
 // as a trusted approval-channel write, and returns its bootstrap API key.
 func registerServiceIdentity(t *testing.T, identityType, subType string, allowedScopes []string, policyID string) string {
@@ -773,27 +739,28 @@ func mintAPIKeyScope(t *testing.T, apiKey, scope string) *http.Response {
 	}, nil)
 }
 
-// TestCIBAApproveScopeRequiresExplicitListing pins that ciba:approve is issued
-// only to identities that list it explicitly: an empty scope ceiling never
-// yields it, and MCP server identities never receive it.
-func TestCIBAApproveScopeRequiresExplicitListing(t *testing.T) {
-	t.Run("service identity without a listing is refused", func(t *testing.T) {
+// TestCIBAApproveScopeIsOrdinary pins that ciba:approve is issued and refused
+// like any other scope: an empty ceiling answers it exactly as it answers any
+// other scope nothing lists, and a credential policy that lists it grants it.
+// An approval channel is recognised by its sub_type, which its tokens carry.
+func TestCIBAApproveScopeIsOrdinary(t *testing.T) {
+	t.Run("an empty ceiling answers it as any other unlisted scope", func(t *testing.T) {
 		apiKey := registerServiceIdentity(t, "service", "", nil, "")
-		resp := mintAPIKeyScope(t, apiKey, "ciba:approve")
-		require.Equal(t, http.StatusBadRequest, resp.StatusCode)
-		require.NotEmpty(t, decode(t, resp)["error"])
+		answer := func(scope string) (int, string) {
+			resp := mintAPIKeyScope(t, apiKey, scope)
+			body := decode(t, resp)
+			got, _ := body["scope"].(string)
+			return resp.StatusCode, strings.ReplaceAll(got, scope, "<scope>")
+		}
+		cibaStatus, cibaScope := answer("ciba:approve")
+		otherStatus, otherScope := answer("other:unlisted")
+		require.Equal(t, otherStatus, cibaStatus)
+		require.Equal(t, otherScope, cibaScope)
 	})
 
-	t.Run("mcp_server identity listing it is refused", func(t *testing.T) {
-		apiKey := registerServiceIdentity(t, "mcp_server", "", []string{"ciba:approve"}, "")
-		resp := mintAPIKeyScope(t, apiKey, "ciba:approve")
-		require.Equal(t, http.StatusBadRequest, resp.StatusCode)
-		_ = resp.Body.Close()
-	})
-
-	t.Run("approval channel listing it on the identity is issued", func(t *testing.T) {
-		apiKey := registerServiceIdentity(t, "service", "approval_channel", []string{"ciba:approve"}, "")
-		resp := mintAPIKeyScope(t, apiKey, "ciba:approve")
+	t.Run("approval channel is issued its scope, with its sub_type claim", func(t *testing.T) {
+		apiKey := registerServiceIdentity(t, "service", "approval_channel", []string{channelScope}, "")
+		resp := mintAPIKeyScope(t, apiKey, channelScope)
 		require.Equal(t, http.StatusOK, resp.StatusCode)
 		tok, _ := decode(t, resp)["access_token"].(string)
 		claims := decodeJWTPayload(t, tok)
@@ -801,21 +768,22 @@ func TestCIBAApproveScopeRequiresExplicitListing(t *testing.T) {
 		require.Equal(t, "service", claims["identity_type"])
 	})
 
-	t.Run("listing on the credential policy is honoured", func(t *testing.T) {
+	t.Run("listing it on the credential policy is honoured", func(t *testing.T) {
 		pol := post(t, adminPath("/credential-policies"), map[string]any{
 			"name":                uid("ciba-approve-policy"),
 			"max_ttl_seconds":     3600,
 			"allowed_grant_types": []string{"api_key"},
 			"allowed_scopes":      []string{"ciba:approve"},
-		}, channelWriteHeaders())
+		}, adminHeaders())
 		require.Equal(t, http.StatusCreated, pol.StatusCode)
 		policyID, _ := decode(t, pol)["id"].(string)
 		require.NotEmpty(t, policyID)
 
-		apiKey := registerServiceIdentity(t, "service", "approval_channel", nil, policyID)
+		apiKey := registerServiceIdentity(t, "service", "", nil, policyID)
 		resp := mintAPIKeyScope(t, apiKey, "ciba:approve")
 		require.Equal(t, http.StatusOK, resp.StatusCode)
-		_ = resp.Body.Close()
+		tok, _ := decode(t, resp)["access_token"].(string)
+		require.NotEqual(t, "approval_channel", decodeJWTPayload(t, tok)["sub_type"], "listing it makes no approval channel")
 	})
 
 	t.Run("approval_channel is not a valid agent sub_type", func(t *testing.T) {

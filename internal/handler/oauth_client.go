@@ -177,9 +177,8 @@ func (a *API) createOAuthClientOp(ctx context.Context, input *CreateOAuthClientI
 
 	// client_credentials resolves the identity whose external_id equals the
 	// client_id, so a client named after an approval channel in the caller's
-	// tenant is a credential for it. Other tenants are covered at issuance:
-	// ciba:approve is minted only from a client registered in the trusted
-	// context.
+	// tenant is a credential for it. Only the caller's tenant is checked
+	// here.
 	if tenant, terr := internalMiddleware.GetTenant(ctx); terr == nil && input.Body.ClientID != "" {
 		named, err := a.identitySvc.GetIdentityByExternalID(ctx, input.Body.ClientID, tenant.AccountID, tenant.ProjectID)
 		if err == nil {
