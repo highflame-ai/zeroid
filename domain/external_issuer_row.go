@@ -22,12 +22,22 @@ const (
 	IssuerKindPerson IssuerKind = "person"
 	// IssuerKindWorkload is a client-assertion issuer for workloads.
 	IssuerKindWorkload IssuerKind = "workload"
+	// IssuerKindAAuthAgentProvider is a remote AAuth Agent Provider whose
+	// agents ZeroID's Person Server acts for: its agent tokens (Ed25519,
+	// aa-agent+jwt) are verified against the keys its
+	// /.well-known/aauth-agent.json names, and each agent maps to an
+	// identity through a binding on its agent identifier.
+	IssuerKindAAuthAgentProvider IssuerKind = "aauth_agent_provider"
 )
 
 // Valid reports whether k is a known kind.
 func (k IssuerKind) Valid() bool {
-	return k == IssuerKindPerson || k == IssuerKindWorkload
+	return k == IssuerKindPerson || k == IssuerKindWorkload || k == IssuerKindAAuthAgentProvider
 }
+
+// AAuthAgentProviderAlgorithm is the one algorithm an AAuth Agent Provider
+// row accepts: AAuth agent tokens are Ed25519.
+const AAuthAgentProviderAlgorithm = "Ed25519"
 
 // IssuerSource says who created an external issuer.
 type IssuerSource string
@@ -228,7 +238,11 @@ func (e *ExternalIssuer) Normalize() {
 	e.Issuer = strings.TrimSpace(e.Issuer)
 	e.JWKSURI = strings.TrimSpace(e.JWKSURI)
 	e.DisplayName = strings.TrimSpace(e.DisplayName)
-	if len(e.Algorithms) == 0 {
+	switch {
+	case len(e.Algorithms) > 0:
+	case e.Kind == IssuerKindAAuthAgentProvider:
+		e.Algorithms = []string{AAuthAgentProviderAlgorithm}
+	default:
 		// ES384 for AWS STS, which signs with RS256 or ES384 as the caller asks.
 		e.Algorithms = []string{"RS256", "ES256", "ES384", "PS256"}
 	}
@@ -294,7 +308,9 @@ func (e *ExternalIssuer) ValidateFirstContact() error {
 				"first_contact discover needs first_contact_project_id, the project agents are registered into")
 		}
 	case FirstContactAdopt:
-		if e.FirstContactProjectID == "" || e.FirstContactOwnerUserID == "" {
+		// An AAuth Agent Provider's agents may be adopted with no owner: the
+		// first person who approves one of them becomes its owner.
+		if e.FirstContactProjectID == "" || e.FirstContactOwnerUserID == "" && e.Kind != IssuerKindAAuthAgentProvider {
 			return issuerInvalid("first_contact_mapping_required",
 				"first_contact adopt needs first_contact_project_id and first_contact_owner_user_id: the agents it registers are adopted into that project, owned by that user")
 		}
@@ -314,7 +330,19 @@ func (e *ExternalIssuer) ValidateFirstContact() error {
 // Validate checks a row before it is written. Call Normalize first.
 func (e *ExternalIssuer) Validate(v IssuerValidation) error {
 	if !e.Kind.Valid() {
-		return issuerInvalid("invalid_kind", "kind must be person or workload")
+		return issuerInvalid("invalid_kind", "kind must be person, workload or aauth_agent_provider")
+	}
+	if e.Kind == IssuerKindAAuthAgentProvider {
+		// An agent token carries nothing these would apply to: no aud, and
+		// a provider names only its own agents, so it is one account's.
+		switch {
+		case len(e.Algorithms) != 1 || e.Algorithms[0] != AAuthAgentProviderAlgorithm:
+			return issuerInvalid("invalid_algorithms", "an AAuth Agent Provider signs with %s only", AAuthAgentProviderAlgorithm)
+		case len(e.Audiences) > 0:
+			return issuerInvalid("invalid_audiences", "an AAuth Agent Provider row takes no audiences")
+		case len(e.ClaimMapping) > 0 || len(e.ClaimConstraints) > 0 || len(e.PropagateClaims) > 0:
+			return issuerInvalid("invalid_claim_mapping", "an AAuth Agent Provider row takes no claim_mapping, claim_constraints or propagate_claims")
+		}
 	}
 	if err := checkIssuerURL(e.Issuer, v.AllowHTTP); err != nil {
 		return issuerInvalid("invalid_issuer", "issuer %v", err)
@@ -354,7 +382,7 @@ func (e *ExternalIssuer) Validate(v IssuerValidation) error {
 		return issuerInvalid("invalid_audiences", "at most %d audiences of at most %d bytes", maxAudiences, MaxIssuerURLBytes)
 	}
 	for _, alg := range e.Algorithms {
-		if !ExternalIssuerAlgorithmAllowed(alg) {
+		if e.Kind != IssuerKindAAuthAgentProvider && !ExternalIssuerAlgorithmAllowed(alg) {
 			return issuerInvalid("invalid_algorithms", "algorithm %q is not supported (allowed: RS256, ES256, ES384, PS256)", alg)
 		}
 	}

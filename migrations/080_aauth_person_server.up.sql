@@ -57,6 +57,27 @@ CREATE INDEX IF NOT EXISTS idx_aauth_ps_consents_expires_at
 -- Person Server's aauth.person_server.consent_ttl_seconds.
 ALTER TABLE credential_policies ADD COLUMN IF NOT EXISTS aauth_consent_ttl_seconds INTEGER;
 
+-- Trusted remote AAuth Agent Providers are issuer rows of their own kind
+-- (aauth_agent_provider): keys from {issuer}/.well-known/aauth-agent.json,
+-- Ed25519, no audiences. Such a row may adopt agents with no owner: the
+-- first person who approves one becomes its owner. The ALTERs take an
+-- ACCESS EXCLUSIVE lock on external_issuers, as migration 075's do.
+SET LOCAL lock_timeout = '3s';
+ALTER TABLE external_issuers ALTER COLUMN kind TYPE VARCHAR(32);
+ALTER TABLE external_issuers DROP CONSTRAINT IF EXISTS external_issuers_kind_check;
+ALTER TABLE external_issuers ADD CONSTRAINT external_issuers_kind_check
+    CHECK (kind IN ('person', 'workload', 'aauth_agent_provider'));
+ALTER TABLE external_issuers DROP CONSTRAINT IF EXISTS external_issuers_audiences_check;
+ALTER TABLE external_issuers ADD CONSTRAINT external_issuers_audiences_check
+    CHECK (kind <> 'workload' OR cardinality(audiences) > 0);
+ALTER TABLE external_issuers DROP CONSTRAINT IF EXISTS external_issuers_first_contact_check;
+ALTER TABLE external_issuers ADD CONSTRAINT external_issuers_first_contact_check CHECK (
+    first_contact IN ('off', 'discover', 'adopt')
+    AND (first_contact = 'off' OR first_contact_project_id <> '')
+    AND (first_contact <> 'adopt' OR first_contact_owner_user_id <> '' OR kind = 'aauth_agent_provider')
+    AND (first_contact = 'adopt' OR first_contact_credential_policy_id = '')
+);
+
 -- A child token issued while its parent is being revoked must not outlive
 -- it. Issuance locks the parent row FOR SHARE while it inserts the child and
 -- refuses a revoked parent (CredentialRepository.Create); this redefinition

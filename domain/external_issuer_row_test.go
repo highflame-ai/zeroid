@@ -39,6 +39,28 @@ func TestExternalIssuerValidate(t *testing.T) {
 		{name: "ES384 (AWS STS)", mutate: func(e *ExternalIssuer) { e.Algorithms = []string{"RS256", "ES384"} }},
 		{name: "ES512 unsupported", mutate: func(e *ExternalIssuer) { e.Algorithms = []string{"ES512"} }, want: "invalid_algorithms"},
 		{name: "bad kind", mutate: func(e *ExternalIssuer) { e.Kind = "robot" }, want: "invalid_kind"},
+		{name: "aauth agent provider", mutate: agentProviderRow},
+		{name: "aauth agent provider adopts with no owner", mutate: func(e *ExternalIssuer) {
+			agentProviderRow(e)
+			e.FirstContact, e.FirstContactProjectID = FirstContactAdopt, "proj"
+		}},
+		{name: "a workload row adopts only with an owner", mutate: func(e *ExternalIssuer) {
+			e.Kind, e.Audiences, e.ClaimMapping = IssuerKindWorkload, []string{"https://zeroid.example"}, map[string]string{}
+			e.FirstContact, e.FirstContactProjectID = FirstContactAdopt, "proj"
+		}, want: "first_contact_mapping_required"},
+		{name: "aauth agent provider with RS256", mutate: func(e *ExternalIssuer) {
+			agentProviderRow(e)
+			e.Algorithms = []string{"RS256"}
+		}, want: "invalid_algorithms"},
+		{name: "aauth agent provider with audiences", mutate: func(e *ExternalIssuer) {
+			agentProviderRow(e)
+			e.Audiences = []string{"https://zeroid.example"}
+		}, want: "invalid_audiences"},
+		{name: "aauth agent provider with a claim mapping", mutate: func(e *ExternalIssuer) {
+			agentProviderRow(e)
+			e.ClaimMapping = map[string]string{"name": "name"}
+		}, want: "invalid_claim_mapping"},
+		{name: "Ed25519 on a person row", mutate: func(e *ExternalIssuer) { e.Algorithms = []string{"Ed25519"} }, want: "invalid_algorithms"},
 		{name: "http issuer", mutate: func(e *ExternalIssuer) { e.Issuer = "http://acme.okta.com" }, want: "invalid_issuer"},
 		{name: "http issuer allowed with private endpoints", mutate: func(e *ExternalIssuer) {
 			e.Issuer = "http://mockidp:8080/okta"
@@ -626,4 +648,10 @@ func TestConstraintsMatchRequiresThePin(t *testing.T) {
 	if !(&ExternalIssuer{}).ConstraintsMatch(map[string]any{}, "") {
 		t.Fatal("an unshared issuer's row with no constraints must match")
 	}
+}
+
+// agentProviderRow turns the test row into a valid AAuth Agent Provider row.
+func agentProviderRow(e *ExternalIssuer) {
+	e.Kind, e.Audiences, e.ClaimMapping = IssuerKindAAuthAgentProvider, nil, map[string]string{}
+	e.Algorithms = []string{AAuthAgentProviderAlgorithm}
 }
