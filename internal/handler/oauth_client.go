@@ -149,12 +149,16 @@ func (a *API) createOAuthClientOp(ctx context.Context, input *CreateOAuthClientI
 	// the new client to an identity outside their tenant gets a 400 with
 	// "not found in this tenant" — same response shape we use for any
 	// caller-supplied foreign reference. Performed at the handler
-	// boundary so the service layer stays tenant-agnostic.
+	// boundary so the service layer stays tenant-agnostic. The insert then
+	// locks the identity in this tenant again (linkAccount, linkProject), so
+	// a move to another project between the check and the insert refuses it.
+	var linkAccount, linkProject string
 	if input.Body.IdentityID != "" {
 		tenant, terr := internalMiddleware.GetTenant(ctx)
 		if terr != nil {
 			return nil, huma.Error401Unauthorized("missing tenant context")
 		}
+		linkAccount, linkProject = tenant.AccountID, tenant.ProjectID
 		bound, err := a.identitySvc.GetIdentity(ctx, input.Body.IdentityID, tenant.AccountID, tenant.ProjectID)
 		if err == nil {
 			// A client bound to an approval channel is a credential for it.
@@ -209,12 +213,17 @@ func (a *API) createOAuthClientOp(ctx context.Context, input *CreateOAuthClientI
 		Contacts:                     input.Body.Contacts,
 		Metadata:                     input.Body.Metadata,
 		IdentityID:                   input.Body.IdentityID,
+		IdentityAccountID:            linkAccount,
+		IdentityProjectID:            linkProject,
 		ClientNotificationEndpoint:   input.Body.ClientNotificationEndpoint,
 		BackchannelTokenDeliveryMode: input.Body.BackchannelTokenDeliveryMode,
 	})
 	if err != nil {
 		if errors.Is(err, service.ErrOAuthClientAlreadyExists) {
 			return nil, huma.Error409Conflict("oauth client with this client_id already exists")
+		}
+		if errors.Is(err, service.ErrLinkedIdentityNotInTenant) {
+			return nil, huma.Error400BadRequest("identity_id not found in this tenant")
 		}
 		// Caller's metadata is bad — a 400 carrying the reason, not a 500 that
 		// blames the server and hides the actionable message in a log line.

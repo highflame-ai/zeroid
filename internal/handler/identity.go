@@ -285,7 +285,7 @@ func (a *API) registerIdentityRoutes(api huma.API) {
 		Method:      http.MethodPost,
 		Path:        "/identities/discovered",
 		Summary:     "Ingest (idempotent upsert) an identity discovered in an external IdP",
-		Description: "Idempotent on (account, project, external_id): a re-sync reconciles to the same row rather than 409ing. Creates the identity in the `discovered` state (owner-optional, credential-less, not usable). Called by the discovery connector framework, not end users.",
+		Description: "Reconciled across the account on (origin, external_id): if the agent has rows that are not `discovered` in any project, all of them are refreshed (descriptive fields only) and nothing is created; else its one `discovered` row is refreshed where it is; else the per-project lookup by external_id applies. Only a new agent is created, in the `discovered` state (owner-optional, credential-less, not usable), in the request's project. 409 when the ingest keeps losing races with concurrent writes of the same agent (the connector retries on its next sync), or when external_id belongs to a native identity of the project. Called by the discovery connector framework, not end users.",
 		Tags:        []string{"Identities"},
 	}, a.ingestDiscoveredIdentityOp)
 
@@ -302,8 +302,8 @@ func (a *API) registerIdentityRoutes(api huma.API) {
 		OperationID: "dismiss-identity",
 		Method:      http.MethodPost,
 		Path:        "/identities/{id}/dismiss",
-		Summary:     "Dismiss a discovered identity as out-of-scope (discovered → deactivated)",
-		Description: "Archives a discovered identity an operator has marked out of scope (audit-retained, never hard-deleted). Idempotent. Only valid for identities still in the `discovered` state.",
+		Summary:     "Dismiss a discovered identity (discovered → deactivated) or revert an adoption (pending → discovered)",
+		Description: "On a `discovered` identity: archives it as out of scope (audit-retained, never hard-deleted); any body is ignored. Idempotent. On a `pending` identity: reverts the adoption (owner and adopted_at cleared, the project's default policy). With `return_to_project_id` set and different from the current project (X-Project-ID), the identity also moves there in the same transaction, WIMSE URI rebuilt and that project's default policy, refused with 409 identity_has_credentials, identity_has_relatives, identity_is_approval_channel or external_id_taken as adopt-into-project is, and 400 invalid_field for a return_to_project_id that is not a WIMSE path segment. Another discovered identity of the same agent in the account is merged into the returning one; one that holds a credential, has relatives, has an enabled issuer binding or is an approval channel refuses the dismiss (409 identity_has_credentials, identity_has_relatives, identity_has_enabled_binding, identity_is_approval_channel). A policy deleted meanwhile is 400 credential_policy_not_found; a concurrent change is 409 identity_changed. A pending approval channel (sub_type approval_channel) is reverted only on a trusted write, and nothing is merged into it (409 identity_is_approval_channel). A request authenticated as an identity is refused (403 caller_identity_not_allowed) when the dismiss would move the identity or merge another row. Active, suspended and expired identities are refused.",
 		Tags:        []string{"Identities"},
 	}, a.dismissIdentityOp)
 
@@ -324,7 +324,7 @@ func (a *API) registerIdentityRoutes(api huma.API) {
 		Method:      http.MethodPost,
 		Path:        "/identities/discovered/prune",
 		Summary:     "Deactivate discovered identities a sync no longer sees (offboarding)",
-		Description: "Scoped to one (origin, source_id): deactivates only still-`discovered` rows last seen before `not_seen_since`. Never touches adopted/active identities, and never another connector's rows. The offboarding half of a connector reconcile.",
+		Description: "Scoped to one (origin, source_id), in every project of the account: deactivates only still-`discovered` rows last seen before `not_seen_since`. Never touches adopted/active identities, and never another connector's rows. The offboarding half of a connector reconcile.",
 		Tags:        []string{"Identities"},
 	}, a.pruneStaleDiscoveredOp)
 
@@ -333,7 +333,7 @@ func (a *API) registerIdentityRoutes(api huma.API) {
 		Method:      http.MethodPost,
 		Path:        "/identities/discovered/release-source",
 		Summary:     "Unclaim a deleted connector's discovered identities so another can adopt them",
-		Description: "Scoped to one (origin, source_id): clears source_id on still-`discovered` rows so a future connector's reconcile can claim them. Called when a connector is DELETED — otherwise its rows stay bound to a source that never syncs again, and prune (which is source-scoped) can never reach them. Does NOT deactivate: adopt/dismiss remains a human decision. Adopted and dismissed rows keep their source_id as provenance.",
+		Description: "Scoped to one (origin, source_id), in every project of the account: clears source_id on still-`discovered` rows so a future connector's reconcile can claim them. Called when a connector is DELETED — otherwise its rows stay bound to a source that never syncs again, and prune (which is source-scoped) can never reach them. Does NOT deactivate: adopt/dismiss remains a human decision. Adopted and dismissed rows keep their source_id as provenance.",
 		Tags:        []string{"Identities"},
 	}, a.releaseDiscoveredSourceOp)
 
@@ -342,9 +342,11 @@ func (a *API) registerIdentityRoutes(api huma.API) {
 		Method:      http.MethodPost,
 		Path:        "/identities/discovered/purge-source",
 		Summary:     "Remove a deleted connector's discovered identities",
-		Description: "Scoped to one (origin, source_id): hard-deletes still-`discovered` rows so no stale agents remain visible after a connector is removed. Identities a human has acted on — pending/active/suspended — are left alone; retiring those is a deliberate identity decision. A delete rather than a deactivation because `deactivated` is terminal, so a deactivated row could never be rediscovered if the connector were re-added. The audit trigger records the removal.",
+		Description: "Scoped to one (origin, source_id), in every project of the account: hard-deletes still-`discovered` rows so no stale agents remain visible after a connector is removed. Identities a human has acted on — pending/active/suspended — are left alone; retiring those is a deliberate identity decision. A delete rather than a deactivation because `deactivated` is terminal, so a deactivated row could never be rediscovered if the connector were re-added. The audit trigger records the removal.",
 		Tags:        []string{"Identities"},
 	}, a.purgeDiscoveredSourceOp)
+
+	registerIdentityInboxRoutes(api, a)
 }
 
 type IdentitySchemaOutput struct {
@@ -876,6 +878,9 @@ func (a *API) ingestDiscoveredIdentityOp(ctx context.Context, input *CreateDisco
 		if errors.Is(err, service.ErrIdentityAlreadyExists) {
 			return nil, huma.Error409Conflict("external_id already belongs to a native identity in this tenant")
 		}
+		if errors.Is(err, service.ErrIdentityChanged) {
+			return nil, huma.Error409Conflict(err.Error())
+		}
 		if errors.Is(err, service.ErrInvalidIdentityField) {
 			return nil, huma.Error400BadRequest(err.Error())
 		}
@@ -918,14 +923,30 @@ func (a *API) adoptIdentityOp(ctx context.Context, input *AdoptIdentityInput) (*
 	return &IdentityOutput{Body: identity}, nil
 }
 
-func (a *API) dismissIdentityOp(ctx context.Context, input *IdentityIDInput) (*IdentityOutput, error) {
+// DismissIdentityInput is POST /identities/{id}/dismiss. The body is optional:
+// without it a pending identity is reverted in place, as before.
+type DismissIdentityInput struct {
+	ID   string `path:"id" doc:"Identity UUID"`
+	Body *struct {
+		ReturnToProjectID string `json:"return_to_project_id,omitempty" maxLength:"255" doc:"On a pending identity: the project it returns to as discovered (the deployer's inbox), moved in the same transaction with its WIMSE URI rebuilt and that project's default policy. Ignored on a discovered identity. Omitted or equal to the current project: reverted in place."`
+	}
+}
+
+func (a *API) dismissIdentityOp(ctx context.Context, input *DismissIdentityInput) (*IdentityOutput, error) {
 	tenant, err := internalMiddleware.GetTenant(ctx)
 	if err != nil {
 		return nil, huma.Error401Unauthorized("missing tenant context")
 	}
+	returnTo := ""
+	if input.Body != nil {
+		returnTo = input.Body.ReturnToProjectID
+	}
 
-	identity, err := a.identitySvc.DismissIdentity(ctx, input.ID, tenant.AccountID, tenant.ProjectID)
+	identity, err := a.identitySvc.DismissIdentity(ctx, input.ID, tenant.AccountID, tenant.ProjectID, returnTo)
 	if err != nil {
+		if herr := moveProblemFrom(err); herr != nil {
+			return nil, herr
+		}
 		if errors.Is(err, service.ErrInvalidIdentityField) {
 			return nil, huma.Error400BadRequest(err.Error())
 		}
@@ -1047,7 +1068,7 @@ func (a *API) pruneStaleDiscoveredOp(ctx context.Context, input *PruneDiscovered
 		return nil, huma.Error400BadRequest("invalid not_seen_since: must be an RFC3339 timestamp")
 	}
 
-	n, err := a.identitySvc.PruneStaleDiscovered(ctx, tenant.AccountID, tenant.ProjectID, domain.Origin(input.Body.Origin), input.Body.SourceID, notSeenSince)
+	n, err := a.identitySvc.PruneStaleDiscovered(ctx, tenant.AccountID, domain.Origin(input.Body.Origin), input.Body.SourceID, notSeenSince)
 	if err != nil {
 		if errors.Is(err, service.ErrInvalidIdentityField) {
 			return nil, huma.Error400BadRequest(err.Error())
@@ -1083,7 +1104,7 @@ func (a *API) releaseDiscoveredSourceOp(ctx context.Context, input *ReleaseDisco
 		return nil, huma.Error401Unauthorized("missing tenant context")
 	}
 
-	n, err := a.identitySvc.ReleaseDiscoveredSource(ctx, tenant.AccountID, tenant.ProjectID, domain.Origin(input.Body.Origin), input.Body.SourceID)
+	n, err := a.identitySvc.ReleaseDiscoveredSource(ctx, tenant.AccountID, domain.Origin(input.Body.Origin), input.Body.SourceID)
 	if err != nil {
 		if errors.Is(err, service.ErrInvalidIdentityField) {
 			return nil, huma.Error400BadRequest(err.Error())
@@ -1119,7 +1140,7 @@ func (a *API) purgeDiscoveredSourceOp(ctx context.Context, input *PurgeDiscovere
 		return nil, huma.Error401Unauthorized("missing tenant context")
 	}
 
-	n, err := a.identitySvc.PurgeDiscoveredSource(ctx, tenant.AccountID, tenant.ProjectID, domain.Origin(input.Body.Origin), input.Body.SourceID)
+	n, err := a.identitySvc.PurgeDiscoveredSource(ctx, tenant.AccountID, domain.Origin(input.Body.Origin), input.Body.SourceID)
 	if err != nil {
 		if errors.Is(err, service.ErrInvalidIdentityField) {
 			return nil, huma.Error400BadRequest(err.Error())
