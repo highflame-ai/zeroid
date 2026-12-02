@@ -71,6 +71,12 @@ func newRemotePS(t *testing.T) *remotePS {
 			next.ServeHTTP(w, req)
 		})
 	})
+	// The Person Server over TLS at its host too, where the Agent
+	// Provider's revocation worker finds it.
+	psTLS := httptest.NewTLSServer(srv.Router())
+	t.Cleanup(psTLS.Close)
+	aauthDialOverrides.Store(remotePSHost+":443", psTLS.Listener.Addr().String())
+	t.Cleanup(func() { aauthDialOverrides.Delete(remotePSHost + ":443") })
 	r := &remotePS{ap: ap, ps: ps, tn: newTITenant(t), apFetchs: fetches}
 	policy := r.call(t, http.MethodPost, "/credential-policies", map[string]any{
 		"name": uid("remote-agents"), "allowed_grant_types": []string{"aauth_person"}, "max_ttl_seconds": 3600,
@@ -176,6 +182,43 @@ func TestAAuthPersonServerRemoteAgentProvider(t *testing.T) {
 				map[string]any{"user_id": "same-approver", "approve": true}, http.StatusOK)
 			assert.Equal(t, http.StatusOK, r.poll(t, k3, token3, id).status)
 		}
+	})
+
+	t.Run("its Agent Provider revokes an agent token: refused, and its person tokens revoked", func(t *testing.T) {
+		k4, token4 := r.ap.enroll(t) // the agent bound above: no prompt once approved
+		resource := "https://" + uid("res") + ".example"
+		id := pendingID(t, r.person(t, k4, token4, resource, `,"capabilities":["interaction"]`))
+		r.call(t, http.MethodPost, "/aauth/person-server/pending/"+id+"/decision", map[string]any{"user_id": owner, "approve": true}, http.StatusOK)
+		got := r.poll(t, k4, token4, id)
+		require.Equal(t, http.StatusOK, got.status, "body=%v", got.body)
+		personJTI := decodeJWTPayload(t, got.body["person_token"].(string))["jti"].(string)
+
+		// Revoked at the Agent Provider, whose worker tells this Person
+		// Server, signing as itself.
+		r.ap.revokeAgentToken(t, token4)
+		n, err := r.ap.f.srv.RunAAuthPersonServerRevocationsOnce(ctx)
+		require.NoError(t, err)
+		require.Equal(t, 1, n, "the revocation reached the Person Server")
+
+		// A resource with no remembered approval: refused before anything
+		// is asked or issued.
+		res := r.person(t, k4, token4, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`)
+		assert.Equal(t, http.StatusUnauthorized, res.status, "body=%v", res.body)
+		assert.Contains(t, res.headers.Get("Signature-Error"), "revoked_jwt")
+		var revoked bool
+		require.NoError(t, testDB.NewRaw(`SELECT is_revoked FROM issued_credentials WHERE jti = ?`, personJTI).Scan(ctx, &revoked))
+		assert.True(t, revoked, "the person token issued under it is revoked")
+	})
+
+	t.Run("refused: a revocation from an Agent Provider it does not trust", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodPost, r.ps.URL+"/ps/revoke", strings.NewReader(`{"jti":"x","exp":9999999999}`))
+		require.NoError(t, err)
+		req.Host = remotePSHost
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Signature-Key", `sig=jwks_uri;id="https://stranger.example";dwk="aauth-agent.json";kid="k"`)
+		res := r.ap.do(t, req)
+		assert.Equal(t, http.StatusForbidden, res.status)
+		assert.Equal(t, "unsupported_iss", res.body["error"])
 	})
 
 	t.Run("a disabled row is refused at once, whatever keys are cached", func(t *testing.T) {

@@ -262,7 +262,7 @@ func (s *Server) issue(w http.ResponseWriter, r *http.Request, a *agent, resourc
 	if a.row != nil {
 		parentJTI, missionID = a.claims.JTI, a.row.MissionID
 	}
-	issued, _, err := s.creds.IssueCredential(ctx, service.IssueRequest{
+	issued, cred, err := s.creds.IssueCredential(ctx, service.IssueRequest{
 		Identity:            a.identity,
 		IdentityPolicyID:    policy.GetID(),
 		TTL:                 ttl,
@@ -292,6 +292,21 @@ func (s *Server) issue(w http.ResponseWriter, r *http.Request, a *agent, resourc
 	case err != nil:
 		serverError(w, "issuing a person token", err)
 		return false
+	}
+	if a.remote {
+		// Linked to the remote agent token, so its revocation reaches it.
+		stands, err := s.linkRemoteIssued(ctx, a.provider, a.claims.JTI, cred.JTI, cred.ExpiresAt)
+		if err != nil || !stands {
+			if rErr := s.creds.RevokeCredential(ctx, cred.ID, cred.AccountID, cred.ProjectID, "aauth: agent token revoked during issuance"); rErr != nil {
+				log.Error().Err(rErr).Str("jti", cred.JTI).Msg("aauth: person server: could not revoke a person token never handed out")
+			}
+			if err != nil {
+				serverError(w, "linking a person token to its agent token", err)
+			} else {
+				aauth.WriteSigError(w, aauth.SigErr(aauth.ErrCodeRevokedJWT, "the agent token was revoked by its Agent Provider"))
+			}
+			return false
+		}
 	}
 	aauth.WriteJSON(w, http.StatusOK, map[string]any{"person_token": issued.AccessToken, "expires_in": issued.ExpiresIn})
 	return true

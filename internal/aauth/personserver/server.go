@@ -11,7 +11,6 @@ package personserver
 
 import (
 	"context"
-	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"net/http"
@@ -215,6 +214,7 @@ func (s *Server) Mount(r chi.Router) {
 	r.Post(PathAuthToken, aauth.Observed("ps_token", s.handleAuthToken))
 	r.Get(PathPending+"{id}", aauth.Observed("ps_pending", s.handlePoll))
 	r.Delete(PathPending+"{id}", aauth.Observed("ps_pending", s.handleCancel))
+	r.Post(PathRevoke, aauth.Observed("ps_revoke", s.handleRevoke))
 }
 
 func (s *Server) handleMetadata(w http.ResponseWriter, _ *http.Request) {
@@ -224,8 +224,9 @@ func (s *Server) handleMetadata(w http.ResponseWriter, _ *http.Request) {
 		JWKSURI             string   `json:"jwks_uri"`
 		PersonTokenEndpoint string   `json:"person_token_endpoint"`
 		AuthTokenEndpoint   string   `json:"auth_token_endpoint"`
+		RevocationEndpoint  string   `json:"revocation_endpoint"`
 		Algs                []string `json:"accept_signature_algs"`
-	}{iss, iss + PathJWKS, iss + PathPersonToken, iss + PathAuthToken, aauth.SupportedAlgs})
+	}{iss, iss + PathJWKS, iss + PathPersonToken, iss + PathAuthToken, iss + PathRevoke, aauth.SupportedAlgs})
 }
 
 func (s *Server) handleJWKS(w http.ResponseWriter, _ *http.Request) {
@@ -248,7 +249,8 @@ type agent struct {
 	claims   *aauth.AgentClaims
 	row      *domain.IssuedCredential
 	identity *domain.Identity
-	remote   bool // from a trusted remote Agent Provider
+	remote   bool   // from a trusted remote Agent Provider
+	provider string // that Agent Provider's issuer, for a remote agent
 }
 
 // authenticate verifies an agent's request (protocol draft, "Person Server"
@@ -278,10 +280,18 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (*agent, [
 		return nil, nil, false
 	}
 	if remote != nil {
+		// Its token has no row here: its Agent Provider revokes it at this
+		// Person Server's revocation endpoint.
+		switch revoked, err := s.remoteRevoked(ctx, remote.Row.Issuer, claims.JTI); {
+		case err != nil:
+			serverError(w, "reading revocations", err)
+			return nil, nil, false
+		case revoked:
+			aauth.WriteSigError(w, aauth.SigErr(aauth.ErrCodeRevokedJWT, "the agent token was revoked by its Agent Provider"))
+			return nil, nil, false
+		}
 		// The agent's identity, through its binding under the trusted row,
-		// or first contact. Its token has no row here: a remote agent
-		// token's revocation reaches this Person Server only at its
-		// revocation endpoint.
+		// or first contact.
 		identity, err := s.oauth.ResolveAAuthAgent(ctx, remote.Row, claims.Subject)
 		var oe *service.OAuthError
 		switch {
@@ -292,7 +302,7 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (*agent, [
 			serverError(w, "resolving a remote agent", err)
 			return nil, nil, false
 		}
-		return &agent{claims: claims, identity: identity, remote: true}, body, true
+		return &agent{claims: claims, identity: identity, remote: true, provider: remote.Row.Issuer}, body, true
 	}
 	// Not only the signature: a revoked or unknown agent token, or one whose
 	// agent is no longer active, is refused, failing closed on a storage
@@ -328,7 +338,7 @@ func (s *Server) verifyAgentToken(ctx context.Context, raw string, now time.Time
 	if err != nil {
 		return nil, nil, fmt.Errorf("not from an Agent Provider this Person Server trusts: %w", err)
 	}
-	c, err := aauth.VerifyAgentToken(raw, iss, func(kid string) (ed25519.PublicKey, bool) { return entry.Ed25519Key(ctx, kid) }, now)
+	c, err := aauth.VerifyAgentToken(raw, iss, ed25519Key(ctx, entry), now)
 	if err != nil {
 		return nil, nil, err
 	}

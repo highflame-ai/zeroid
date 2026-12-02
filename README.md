@@ -913,6 +913,7 @@ graph TD
 | POST | `/ps/person` | AAuth Person Server person token endpoint: a person token once the agent's person approves, else `202` with a pending URL. Signed requests (RFC 9421); only when `aauth.person_server.enabled` ([reference](docs/aauth/person-server.md)) |
 | GET, DELETE | `/ps/pending/{id}` | Poll or cancel a request waiting on a person; only the agent that made it |
 | POST | `/ps/token` | AAuth Person Server auth token endpoint: authenticates the agent and issues nothing yet (`501`) |
+| POST | `/ps/revoke` | AAuth Person Server revocation endpoint: a trusted remote Agent Provider revokes an agent token it issued (signed, `jwks_uri` scheme) |
 | GET | `/ps/jwks.json`, `/.well-known/aauth-person.json` | AAuth Person Server signing keys and metadata |
 
 ### Admin (protect at network layer)

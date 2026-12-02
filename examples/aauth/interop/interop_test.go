@@ -285,7 +285,7 @@ func TestAAuthInteropPersonServerRemoteAgentProvider(t *testing.T) {
 
 	_, apKey, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
-	remote, err := agentprovider.New(agentprovider.Config{Issuer: "https://" + remoteAPHost, Key: apKey})
+	remote, err := agentprovider.New(agentprovider.Config{Issuer: "https://" + remoteAPHost, Key: apKey, HTTPClient: e.client})
 	require.NoError(t, err)
 	srv := e.ca.serve(t, remoteAPHost, remote)
 	e.addrs.Store(remoteAPHost+":443", srv.Listener.Addr().String())
@@ -338,6 +338,15 @@ func TestAAuthInteropPersonServerRemoteAgentProvider(t *testing.T) {
 	pc, err := aauth.VerifyPersonToken(ctx, res.PersonToken, people, aauth.TokenVerifyOptions{Resolver: aauth.NewJWKSResolver(e.client)})
 	require.NoError(t, err)
 	assert.Equal(t, issuer, pc.Issuer)
+
+	// aauth-go's Agent Provider revokes the agent token at ZeroID's Person
+	// Server, found through its revocation_endpoint and signed as itself;
+	// the agent is refused from then on.
+	require.NoError(t, remote.RevokeAgentToken(ctx, issuer, claims.ID, claims.ExpiresAt.Time),
+		"ZeroID's Person Server takes the revocation from the Agent Provider its tenant trusts")
+	_, err = ps.RequestPersonToken(ctx, aauth.PersonTokenRequest{Resource: people})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "revoked_jwt")
 }
 
 // TestAAuthInteropRefresh: aauth-go's client performs the two-key refresh

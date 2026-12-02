@@ -16,6 +16,8 @@ ALTER TABLE external_issuers DROP CONSTRAINT IF EXISTS external_issuers_kind_che
 ALTER TABLE external_issuers ADD CONSTRAINT external_issuers_kind_check CHECK (kind IN ('person', 'workload'));
 ALTER TABLE external_issuers ALTER COLUMN kind TYPE VARCHAR(16);
 ALTER TABLE credential_policies DROP COLUMN IF EXISTS aauth_consent_ttl_seconds;
+DROP TABLE IF EXISTS aauth_ps_remote_issued;
+DROP TABLE IF EXISTS aauth_ps_revocations_received;
 DROP TABLE IF EXISTS aauth_ps_consents;
 DROP TABLE IF EXISTS aauth_ps_pending;
 

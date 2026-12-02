@@ -53,6 +53,32 @@ CREATE TABLE IF NOT EXISTS aauth_ps_consents (
 CREATE INDEX IF NOT EXISTS idx_aauth_ps_consents_expires_at
     ON aauth_ps_consents (expires_at);
 
+-- Agent tokens their remote Agent Provider revoked here (POST /ps/revoke),
+-- refused until they expire, whether or not this Person Server saw them.
+CREATE TABLE IF NOT EXISTS aauth_ps_revocations_received (
+    agent_provider  TEXT         NOT NULL,
+    jti             VARCHAR(255) NOT NULL,
+    expires_at      TIMESTAMPTZ  NOT NULL,
+    received_at     TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (agent_provider, jti)
+);
+CREATE INDEX IF NOT EXISTS idx_aauth_ps_revocations_received_expires_at
+    ON aauth_ps_revocations_received (expires_at);
+
+-- The remote agent token each person token was issued under: a local
+-- agent's is its parent_jti, but a remote agent token has no row here.
+-- Revoking the agent token revokes the tokens linked to it.
+CREATE TABLE IF NOT EXISTS aauth_ps_remote_issued (
+    credential_jti  VARCHAR(255) PRIMARY KEY,
+    agent_provider  TEXT         NOT NULL,
+    agent_jti       VARCHAR(255) NOT NULL,
+    expires_at      TIMESTAMPTZ  NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_aauth_ps_remote_issued_agent
+    ON aauth_ps_remote_issued (agent_provider, agent_jti);
+CREATE INDEX IF NOT EXISTS idx_aauth_ps_remote_issued_expires_at
+    ON aauth_ps_remote_issued (expires_at);
+
 -- How long the agents a policy governs keep a person's approval. NULL: the
 -- Person Server's aauth.person_server.consent_ttl_seconds.
 ALTER TABLE credential_policies ADD COLUMN IF NOT EXISTS aauth_consent_ttl_seconds INTEGER;

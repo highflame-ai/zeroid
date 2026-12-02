@@ -224,8 +224,12 @@ func (w *CleanupWorker) RunOnce(ctx context.Context) {
 	}
 
 	// AAuth Person Server state: a pending request answers 410 Gone for a
-	// day after it expires, and a remembered consent ends at its expiry.
-	for table, before := range map[string]time.Time{"aauth_ps_pending": now.Add(-24 * time.Hour), "aauth_ps_consents": now} {
+	// day after it expires; a remembered consent, a received revocation and
+	// a remote token's link end at their expiry.
+	for table, before := range map[string]time.Time{
+		"aauth_ps_pending": now.Add(-24 * time.Hour), "aauth_ps_consents": now,
+		"aauth_ps_revocations_received": now, "aauth_ps_remote_issued": now,
+	} {
 		res, err := w.db.NewDelete().TableExpr(table).Where("expires_at < ?", before).Exec(ctx)
 		if err != nil {
 			log.Error().Err(err).Str("table", table).Msg("Cleanup: failed to delete expired aauth person-server rows")

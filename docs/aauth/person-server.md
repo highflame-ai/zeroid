@@ -65,11 +65,12 @@ The paths are aauth-go's defaults. Agents find them through the metadata.
 
 | Method | Path | |
 |---|---|---|
-| GET | `/.well-known/aauth-person.json` | Metadata: `issuer`, `jwks_uri`, `person_token_endpoint`, `auth_token_endpoint`, `accept_signature_algs`. |
+| GET | `/.well-known/aauth-person.json` | Metadata: `issuer`, `jwks_uri`, `person_token_endpoint`, `auth_token_endpoint`, `revocation_endpoint`, `accept_signature_algs`. |
 | GET | `/ps/jwks.json` | The Person Server's signing keys: the current key, then retired ones, each with `alg`. |
 | POST | `/ps/person` | Person token request. |
 | GET, DELETE | `/ps/pending/{id}` | Poll, or cancel, a request waiting on the person. |
 | POST | `/ps/token` | Auth token request. Authenticates the agent, then answers `501`. |
+| POST | `/ps/revoke` | A trusted remote Agent Provider revokes an agent token it issued ([below](#revocation-by-a-remote-agent-provider)). |
 
 ### How an agent request is authenticated
 
@@ -209,14 +210,23 @@ Each remote agent maps to an identity in the tenant through a binding on its age
 
 Disabling or deleting the row refuses the provider's agents at the next request.
 
-A remote agent's person token has no parent credential here, since its agent token isn't this deployment's.
+A remote agent's person token has no parent credential here, since its agent token isn't this deployment's; it is linked to that agent token instead.
+
+### Revocation by a remote Agent Provider
+
+A trusted remote Agent Provider revokes an agent token it issued at `revocation_endpoint` (`POST /ps/revoke`), as the protocol draft's "Token Revocation" says agent tokens are revoked: at their Person Server.
+
+- The request is `{"jti": "...", "exp": <unix time>}`, signed under the `jwks_uri` scheme as the Agent Provider (`id` its issuer, `dwk` `aauth-agent.json`). The caller is the verified signer, never a parameter.
+- A caller that no enabled `aauth_agent_provider` row names is refused with `403` `unsupported_iss`; a bad signature with `401` and `Signature-Error`; a malformed body with `400` `invalid_request`; too many requests from one caller with `429` `rate_limited`.
+- On `200` the agent token is refused from then on (`401` `revoked_jwt`), whether or not this Person Server had seen it, and every person token issued under it is revoked. Repeats are idempotent.
+
+ZeroID's own Agent Provider sends exactly this to a remote Person Server; the co-hosted one sends nothing, since its revocations reach the Person Server through the credential rows.
 
 ## Limits and what is not supported
 
 - **No auth tokens yet.** `POST /ps/token` answers `501`.
-- **A remote agent's revocation isn't seen yet.** Its token has no row here, so revoking it at its Agent Provider reaches this Person Server only through a revocation endpoint, which comes later. Disabling the row, or the agent's binding or identity, stops it at once.
 - **A remote Agent Provider is trusted by one account at most.**
 - **Standing adoption** of a `discovered` remote agent needs the row to name an owner, as for other kinds.
 - **No missions, sub-agent or upstream tokens** in a person token request.
-- **No revocation endpoint** (and so no `revocation_endpoint` or display metadata in `/.well-known/aauth-person.json`) yet.
+- **Revocation takes agent tokens only**, from remote Agent Providers; resource tokens come with auth tokens. No display metadata in `/.well-known/aauth-person.json` yet.
 - **Limits are per instance**: N replicas allow N times `requests_per_minute`.
