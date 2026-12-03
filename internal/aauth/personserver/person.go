@@ -305,11 +305,16 @@ func writePending(w http.ResponseWriter, id string) {
 }
 
 // issue issues the agent the token req asks for, for person, and answers
-// with it, reporting whether it did. The token is an issued_credentials
-// row: a local agent's person token is the child of the agent token that
-// asked, and an auth token the child of the token the agent presented, so
-// revoking either (or the agent token above it) revokes it.
-func (s *Server) issue(w http.ResponseWriter, r *http.Request, a *agent, person string, req tokenRequest) bool {
+// with it, reporting whether it did, and when not, whether that is final:
+// an auth token whose presented token has since expired or been revoked
+// can never be issued, while a fresh agent token or a fixed policy may yet
+// succeed. The token is an issued_credentials row: a local agent's person
+// token is the child of the agent token that asked, and an auth token the
+// child of the person token behind it (the one the agent presented, or the
+// one the auth token it presented was issued on), so revoking that person
+// token, or the agent token above it, revokes it, and step-ups never
+// deepen the chain.
+func (s *Server) issue(w http.ResponseWriter, r *http.Request, a *agent, person string, req tokenRequest) (ok, final bool) {
 	ctx, cancel := aauth.Detached(r.Context(), 10*time.Second)
 	defer cancel()
 	// One policy read for this resolve and the issuance's enforcement.
@@ -317,7 +322,7 @@ func (s *Server) issue(w http.ResponseWriter, r *http.Request, a *agent, person 
 	policy, err := s.identities.ResolveCredentialPolicy(ctx, a.identity)
 	if err != nil {
 		serverError(w, r, "resolving the agent's credential policy", err)
-		return false
+		return false, false
 	}
 	claims := map[string]any{"iss": s.cfg.Issuer, "dwk": aauth.PersonMetadataDWK, "aud": req.resource,
 		"cnf": map[string]any{"jwk": a.claims.Cnf.PublicJWK()}}
@@ -329,16 +334,19 @@ func (s *Server) issue(w http.ResponseWriter, r *http.Request, a *agent, person 
 	if a.row != nil {
 		parentJTI, missionID = a.claims.JTI, a.row.MissionID
 	}
-	// What the token's parent failing means to the agent.
-	expired := func() {
+	// What the token's parent failing means to the agent, and whether it
+	// is final.
+	expired := func() bool {
 		aauth.WriteSigError(w, r, aauth.SigErr(aauth.ErrCodeExpiredJWT, "the agent token has expired"))
+		return false
 	}
-	revoked := func() {
+	revoked := func() bool {
 		aauth.WriteSigError(w, r, aauth.SigErr(aauth.ErrCodeRevokedJWT, "the agent token was revoked"))
+		return false
 	}
 	if g := req.auth; g != nil {
 		typ, grantType, field = AuthTokenType, domain.GrantTypeAAuthAuth, "auth_token"
-		jkt, parentJTI = g.AgentJKT, g.PresentedJTI
+		jkt, parentJTI = g.AgentJKT, g.ParentJTI
 		claims["sub"], claims["ps"] = g.Subject, s.cfg.Issuer
 		if req.scope != "" {
 			claims["scope"] = req.scope
@@ -348,18 +356,20 @@ func (s *Server) issue(w http.ResponseWriter, r *http.Request, a *agent, person 
 		}
 		if g.PresentedExp.Before(notAfter) {
 			notAfter = g.PresentedExp
-			expired = func() {
+			expired = func() bool {
 				aauth.WriteError(w, r, http.StatusBadRequest, "expired_presented_token", "the presented token has expired")
+				return true
 			}
 		}
-		revoked = func() {
+		revoked = func() bool {
 			aauth.WriteError(w, r, http.StatusBadRequest, "revoked_presented_token", "the presented token was revoked")
+			return true
 		}
 	} else {
 		claims["sub"] = directedSubject([]byte(s.cfg.SubjectSecret), a.identity.AccountID+":"+person, req.resource)
 		if jkt, err = a.claims.Cnf.Thumbprint(); err != nil {
 			serverError(w, r, "thumbprinting the agent key", err)
-			return false
+			return false, false
 		}
 	}
 	ttl := min(maxPersonTokenTTL, int(notAfter.Sub(s.now())/time.Second))
@@ -367,8 +377,7 @@ func (s *Server) issue(w http.ResponseWriter, r *http.Request, a *agent, person 
 		ttl = min(ttl, policy.MaxTTLSeconds)
 	}
 	if ttl <= 0 {
-		expired()
-		return false
+		return false, expired()
 	}
 	issued, cred, err := s.creds.IssueCredential(ctx, service.IssueRequest{
 		Identity:            a.identity,
@@ -389,14 +398,13 @@ func (s *Server) issue(w http.ResponseWriter, r *http.Request, a *agent, person 
 	// or revokes the new token with the parent (CredentialRepository.Create).
 	switch {
 	case errors.Is(err, domain.ErrParentRevoked):
-		revoked()
-		return false
+		return false, revoked()
 	case service.IsIssuanceRefusal(err):
 		aauth.WriteError(w, r, http.StatusForbidden, "denied", err.Error())
-		return false
+		return false, false
 	case err != nil:
 		serverError(w, r, "issuing a "+typ, err)
-		return false
+		return false, false
 	}
 	if a.remote {
 		// Linked to the remote agent token, so its revocation reaches it.
@@ -410,11 +418,11 @@ func (s *Server) issue(w http.ResponseWriter, r *http.Request, a *agent, person 
 			} else {
 				aauth.WriteSigError(w, r, aauth.SigErr(aauth.ErrCodeRevokedJWT, "the agent token was revoked by its Agent Provider"))
 			}
-			return false
+			return false, false
 		}
 	}
 	aauth.WriteJSON(w, http.StatusOK, map[string]any{field: issued.AccessToken, "expires_in": issued.ExpiresIn})
-	return true
+	return true, false
 }
 
 // directedSubject is a person's identifier at one resource (protocol draft,

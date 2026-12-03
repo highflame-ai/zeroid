@@ -6,7 +6,8 @@
 // remembers that consent for a while. It trusts the co-hosted Agent
 // Provider's agents and those of remote Agent Providers a tenant trusts
 // (issuer rows of kind aauth_agent_provider); each agent is bound to its
-// identity's owner. It issues no auth tokens yet.
+// identity's owner. It issues auth tokens for the scope a resource asks for
+// (three-party), once that person approves it.
 package personserver
 
 import (
@@ -59,8 +60,9 @@ type Config struct {
 	ConsentTTL time.Duration
 	// InteractionURL is the deployer's consent page, or empty.
 	InteractionURL string
-	// RequestsPerMinute bounds one agent's /ps/person requests, and one
-	// pending request's polls at twice that, shared by every replica.
+	// RequestsPerMinute bounds one agent's /ps/person and /ps/token
+	// requests, and one pending request's polls at twice that, shared by
+	// every replica.
 	// Zero means aauth.DefaultRequestsPerMinute.
 	RequestsPerMinute int
 	// Display are the optional display members of the metadata document,

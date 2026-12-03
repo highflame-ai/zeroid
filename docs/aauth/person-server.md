@@ -213,7 +213,7 @@ Scopes are compared as sets: `write read write` is `read write`, the form shown 
 | `jti`, `iat`, `exp` | At most an hour, never past the agent token, the presented token, or the policy's `max_ttl_seconds` |
 | `cnf.jwk` | The agent's key, with `alg` |
 
-Each auth token is a credential row with grant type `aauth_auth`, the child of the token the agent presented: revoking that person token (or the auth token it stepped up from, or the agent token above them) revokes it. A remote agent's auth token is also linked to its agent token, as its person tokens are.
+Each auth token is a credential row with grant type `aauth_auth`, the child of the person token behind it: the one the agent presented, or the one the auth token it presented was issued on. Revoking that person token, or the agent token above it, revokes it, and a step-up never deepens the chain. An approved request whose presented token expired or was revoked before its poll is answered once (`expired_presented_token`, `revoked_presented_token`) and then gone (`410`). A remote agent's auth token is also linked to its agent token, as its person tokens are.
 
 **Step up.** An agent holding an auth token for `read` that meets a write needing `write` presents that auth token; the resource asks for `write`; the person approves `write`; the new token carries `write` alone.
 

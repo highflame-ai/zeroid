@@ -51,10 +51,14 @@ type authRequest struct {
 // (aauth_ps_pending.auth_request), so the token is issued as the request
 // was verified, after the resource token itself has expired.
 type authGrant struct {
-	Subject      string    `json:"sub"`
-	Account      string    `json:"account,omitempty"`
-	AgentJKT     string    `json:"agent_jkt"`
-	PresentedJTI string    `json:"presented_jti"`
+	Subject      string `json:"sub"`
+	Account      string `json:"account,omitempty"`
+	AgentJKT     string `json:"agent_jkt"`
+	PresentedJTI string `json:"presented_jti"`
+	// ParentJTI is the person token behind the presented token, the
+	// issued auth token's parent: the presented token itself, or the one
+	// the presented auth token was issued on.
+	ParentJTI    string    `json:"parent_jti"`
 	PresentedExp time.Time `json:"presented_exp"`
 }
 
@@ -205,13 +209,14 @@ func (s *Server) verifyAuthRequest(ctx context.Context, a *agent, req authReques
 		return tokenRequest{}, refuse("revoked_presented_token", "the agent is no longer bound to the presented token's person")
 	}
 	return tokenRequest{resource: resource, scope: normalizeScope(claim("scope")), justification: req.Justification,
-		auth: &authGrant{Subject: sub, Account: claim("account"), AgentJKT: jkt, PresentedJTI: p.jti, PresentedExp: p.exp},
+		auth: &authGrant{Subject: sub, Account: claim("account"), AgentJKT: jkt, PresentedJTI: p.jti, PresentedExp: p.exp, ParentJTI: p.parent},
 	}, nil
 }
 
 // presented is a verified presented token.
 type presented struct {
 	jti, sub string
+	parent   string // the person token behind it
 	exp      time.Time
 }
 
@@ -271,7 +276,11 @@ func (s *Server) verifyPresented(ctx context.Context, a *agent, raw, resource, j
 	case row.IsRevoked:
 		return nil, refuse("revoked_presented_token", "the presented token was revoked")
 	}
-	return &presented{jti: jti, sub: sub, exp: exp}, nil
+	parent := jti
+	if grant == domain.GrantTypeAAuthAuth {
+		parent = row.ParentJTI
+	}
+	return &presented{jti: jti, sub: sub, exp: exp, parent: parent}, nil
 }
 
 // decision is what a token request meets before anyone is asked.

@@ -126,7 +126,12 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			req, ok := approvedRequest(w, r, a, p)
-			if !ok || !s.issue(w, r, a, p.PersonUserID, req) {
+			final := false
+			if ok {
+				ok, final = s.issue(w, r, a, p.PersonUserID, req)
+			}
+			// Unless it can never succeed, the agent may poll again.
+			if !ok && !final {
 				s.reopen(ctx, p.ID)
 			}
 		})
