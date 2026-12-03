@@ -115,8 +115,12 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			req, ok := approvedRequest(w, a, p)
-			if !ok || !s.issue(w, r, a, p.PersonUserID, req) {
-				// The answer was not handed over: the agent may poll again.
+			final := false
+			if ok {
+				ok, final = s.issue(w, r, a, p.PersonUserID, req)
+			}
+			// Unless it can never succeed, the agent may poll again.
+			if !ok && !final {
 				if _, err := s.db.NewUpdate().Table("aauth_ps_pending").Set("status = ?", statusApproved).
 					Where("id = ? AND status = ?", p.ID, statusDelivered).Exec(context.WithoutCancel(ctx)); err != nil {
 					log.Warn().Err(err).Str("pending_id", p.ID).Msg("aauth: person server: could not reopen an approved request")

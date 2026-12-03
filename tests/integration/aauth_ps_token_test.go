@@ -166,7 +166,8 @@ func TestAAuthPersonServerAuthTokens(t *testing.T) {
 		require.Equal(t, http.StatusOK, got.status, "body=%v", got.body)
 		c := decodeJWTPayload(t, got.body["auth_token"].(string))
 		assert.Equal(t, "admin", c["scope"], "only what the person approved")
-		assert.Equal(t, decodeJWTPayload(t, auth)["jti"], p.credential(t, c["jti"].(string))["parent_jti"])
+		assert.Equal(t, decodeJWTPayload(t, pt)["jti"], p.credential(t, c["jti"].(string))["parent_jti"],
+			"a step-up hangs from the person token, so the chain never deepens")
 	})
 
 	t.Run("a denial refuses the scope at once, whatever the policy pre-approves", func(t *testing.T) {
@@ -192,6 +193,19 @@ func TestAAuthPersonServerAuthTokens(t *testing.T) {
 		// Beyond the list, the person is asked.
 		asks := p.authToken(t, k, token, res.token(t, k, pt, "export import"), pt)
 		assert.Equal(t, http.StatusAccepted, asks.status, "body=%v", asks.body)
+	})
+
+	t.Run("an approved request whose presented token was revoked meanwhile is answered once", func(t *testing.T) {
+		res4 := newTestResource(t)
+		pt4 := p.approvedPersonToken(t, k, token, res4.url)
+		first := p.authToken(t, k, token, res4.token(t, k, pt4, "archive"), pt4)
+		require.Equal(t, http.StatusAccepted, first.status, "body=%v", first.body)
+		p.revokeAgentToken(t, pt4) // by jti: the person token's row
+		got := p.decideAndPoll(t, k, token, first, true)
+		assert.Equal(t, http.StatusBadRequest, got.status, "body=%v", got.body)
+		assert.Equal(t, "revoked_presented_token", got.body["error"])
+		again := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+pendingID(t, first), token)
+		assert.Equal(t, http.StatusGone, again.status, "final: not reopened, %v", again.body)
 	})
 
 	t.Run("an approved request issues only to the key the resource named", func(t *testing.T) {

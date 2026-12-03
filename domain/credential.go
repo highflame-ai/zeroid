@@ -78,9 +78,10 @@ const (
 	GrantTypeAAuthPerson GrantType = "aauth_person"
 	// GrantTypeAAuthAuth is the stored form of an AAuth auth token
 	// (aa-auth+jwt) issued at the Person Server's POST /ps/token for a
-	// resource's resource token. It is always the child of the person or
-	// auth token the agent presented to that resource (parent_jti), so
-	// revoking that token, or the agent token above it, revokes it. A tenant
+	// resource's resource token. It is always the child of the person token
+	// behind it (parent_jti): the one the agent presented, or the one the
+	// auth token it presented was issued on. Revoking that person token, or
+	// the agent token above it, revokes it. A tenant
 	// opts in separately, by listing it beside aauth_person.
 	GrantTypeAAuthAuth GrantType = "aauth_auth"
 	// GrantTypeAAuthRefresh is a credential policy opt-in, never a stored
