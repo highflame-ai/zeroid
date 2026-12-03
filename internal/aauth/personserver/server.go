@@ -26,6 +26,7 @@ import (
 	"github.com/highflame-ai/zeroid/internal/aauth"
 	"github.com/highflame-ai/zeroid/internal/attestation"
 	"github.com/highflame-ai/zeroid/internal/service"
+	"github.com/highflame-ai/zeroid/pkg/jwks"
 )
 
 // Paths the Person Server serves: aauth-go's personserver defaults, so
@@ -173,8 +174,14 @@ func New(cfg Config, ap AgentProvider, deps Deps) (*Server, error) {
 	if client == nil {
 		client = attestation.NewSSRFGuardedHTTPClient(false)
 	}
-	s.resources = &resourceKeys{client: client, allowHTTP: deps.AllowHTTPResources}
+	s.resources = &resourceKeys{client: client, allowHTTP: deps.AllowHTTPResources, jwksURIs: map[string]string{},
+		sets: service.NewClientJWKSCache(maxResources, jwks.WithHTTPClient(client), jwks.WithRequestTimeout(5*time.Second))}
 	return s, nil
+}
+
+// Close stops the background refresh of the resource key sets it holds.
+func (s *Server) Close() {
+	s.resources.sets.Close()
 }
 
 // SetNotifier sets the consent notifier; nil removes it. With none and no

@@ -3,7 +3,6 @@ package personserver
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -23,19 +22,19 @@ import (
 // from the resource's signed resource token). Justification is the agent's
 // own words, unverified: a consent page shows it apart from the rest.
 type Pending struct {
-	ID            string    `bun:"id" json:"id"`
-	AccountID     string    `bun:"account_id" json:"-"`
-	ProjectID     string    `bun:"project_id" json:"-"`
-	IdentityID    string    `bun:"identity_id" json:"agent_identity_id"`
-	PersonUserID  string    `bun:"person_user_id" json:"person_user_id"`
-	Kind          string    `bun:"kind" json:"kind"`
-	Resource      string    `bun:"resource" json:"resource"`
-	Scope         string    `bun:"scope" json:"scope,omitempty"`
-	AuthRequest   []byte    `bun:"auth_request,type:jsonb" json:"-"`
-	Justification string    `bun:"justification" json:"justification"`
-	Status        string    `bun:"status" json:"status"`
-	CreatedAt     time.Time `bun:"created_at" json:"created_at"`
-	ExpiresAt     time.Time `bun:"expires_at" json:"expires_at"`
+	ID            string     `bun:"id" json:"id"`
+	AccountID     string     `bun:"account_id" json:"-"`
+	ProjectID     string     `bun:"project_id" json:"-"`
+	IdentityID    string     `bun:"identity_id" json:"agent_identity_id"`
+	PersonUserID  string     `bun:"person_user_id" json:"person_user_id"`
+	Kind          string     `bun:"kind" json:"kind"`
+	Resource      string     `bun:"resource" json:"resource"`
+	Scope         string     `bun:"scope" json:"scope,omitempty"`
+	AuthRequest   *authGrant `bun:"auth_request,type:jsonb" json:"-"`
+	Justification string     `bun:"justification" json:"justification"`
+	Status        string     `bun:"status" json:"status"`
+	CreatedAt     time.Time  `bun:"created_at" json:"created_at"`
+	ExpiresAt     time.Time  `bun:"expires_at" json:"expires_at"`
 }
 
 // pendingColumns are Pending's columns, named rather than SELECT *: a column
@@ -115,8 +114,8 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 				aauth.WriteError(w, http.StatusForbidden, "denied", "the agent's person changed since the approval")
 				return
 			}
-			g, ok := pendingGrant(w, a, p)
-			if !ok || !s.issue(w, r, a, g) {
+			req, ok := approvedRequest(w, a, p)
+			if !ok || !s.issue(w, r, a, p.PersonUserID, req) {
 				// The answer was not handed over: the agent may poll again.
 				if _, err := s.db.NewUpdate().Table("aauth_ps_pending").Set("status = ?", statusApproved).
 					Where("id = ? AND status = ?", p.ID, statusDelivered).Exec(context.WithoutCancel(ctx)); err != nil {
@@ -133,23 +132,19 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// pendingGrant is the token approved pending request p issues: an auth
+// approvedRequest is the token approved pending request p issues. An auth
 // token is issued from the tokens its request verified, bound to the key
 // the resource named, so the agent must still sign with it.
-func pendingGrant(w http.ResponseWriter, a *agent, p *Pending) (grant, bool) {
-	g := grant{kind: p.Kind, resource: p.Resource, person: p.PersonUserID, scope: p.Scope}
-	if p.Kind != kindAuth {
-		return g, true
+func approvedRequest(w http.ResponseWriter, a *agent, p *Pending) (tokenRequest, bool) {
+	req := tokenRequest{resource: p.Resource, scope: p.Scope, auth: p.AuthRequest}
+	if req.auth == nil {
+		return req, true
 	}
-	if err := json.Unmarshal(p.AuthRequest, &g.auth); err != nil || g.auth == nil {
-		serverError(w, "reading a pending auth token request", fmt.Errorf("auth_request: %v", err))
-		return g, false
-	}
-	if jkt, err := a.claims.Cnf.Thumbprint(); err != nil || jkt != g.auth.AgentJKT {
+	if jkt, err := a.claims.Cnf.Thumbprint(); err != nil || jkt != req.auth.AgentJKT {
 		aauth.WriteError(w, http.StatusBadRequest, "invalid_resource_token", "the agent signs with another key than the resource token names")
-		return g, false
+		return req, false
 	}
-	return g, true
+	return req, true
 }
 
 // maxWait bounds a poll's Prefer: wait, inside the server's write timeout

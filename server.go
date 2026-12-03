@@ -1027,6 +1027,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if s.clientJWKSCache != nil {
 		s.clientJWKSCache.Close()
 	}
+	if s.personServer != nil {
+		s.personServer.Close()
+	}
 	// Once no request can start a revocation: the delayed revocation sweeps
 	// must not run against a closed database.
 	if s.credentialSvc != nil {

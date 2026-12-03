@@ -30,7 +30,7 @@ type testResource struct {
 
 func newTestResource(t *testing.T) *testResource {
 	t.Helper()
-	host := fmt.Sprintf("api-%d.example", uidSeq.Add(1))
+	host := uid("api") + ".example"
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
 	key, err := aauth.NewSigningKey(priv, "res-1")
@@ -80,15 +80,11 @@ func (r *testResource) token(t *testing.T, k agentKey, presented, scope string, 
 func (p *psFed) approvedPersonToken(t *testing.T, k agentKey, token, resource string) string {
 	t.Helper()
 	res := p.personToken(t, k, token, resource)
-	if res.status == http.StatusOK {
-		return res.body["person_token"].(string)
+	if res.status != http.StatusOK {
+		res = p.decideAndPoll(t, k, token, res, true)
+		require.Equal(t, http.StatusOK, res.status, "body=%v", res.body)
 	}
-	id := pendingID(t, res)
-	status, body := p.decide(t, id, psOwner, true, p.tn.headers)
-	require.Equal(t, http.StatusOK, status, "%v", body)
-	got := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+id, token)
-	require.Equal(t, http.StatusOK, got.status, "body=%v", got.body)
-	return got.body["person_token"].(string)
+	return res.body["person_token"].(string)
 }
 
 // authToken asks POST /ps/token.
@@ -98,9 +94,9 @@ func (p *psFed) authToken(t *testing.T, k agentKey, token, resourceToken, presen
 	return p.psPost(t, k, "/ps/token", token, aauthHost, body)
 }
 
-// decideAuth answers pending auth request res as the agent's person and
-// returns the poll that follows.
-func (p *psFed) decideAuth(t *testing.T, k agentKey, token string, res apResponse, approve bool) apResponse {
+// decideAndPoll answers the request res is waiting on as the agent's
+// person and returns the poll that follows.
+func (p *psFed) decideAndPoll(t *testing.T, k agentKey, token string, res apResponse, approve bool) apResponse {
 	t.Helper()
 	id := pendingID(t, res)
 	status, body := p.decide(t, id, psOwner, approve, p.tn.headers)
@@ -134,7 +130,7 @@ func TestAAuthPersonServerAuthTokens(t *testing.T) {
 		assert.Equal(t, "auth", view["kind"])
 		assert.Equal(t, "read write", view["scope"])
 
-		got := p.decideAuth(t, k, token, first, true)
+		got := p.decideAndPoll(t, k, token, first, true)
 		require.Equal(t, http.StatusOK, got.status, "body=%v", got.body)
 		auth = got.body["auth_token"].(string)
 		assert.Equal(t, "aa-auth+jwt", decodeJWTHeader(t, auth)["typ"])
@@ -166,7 +162,7 @@ func TestAAuthPersonServerAuthTokens(t *testing.T) {
 		require.NotEmpty(t, auth)
 		first := p.authToken(t, k, token, res.token(t, k, auth, "admin"), auth)
 		require.Equal(t, http.StatusAccepted, first.status, "body=%v", first.body)
-		got := p.decideAuth(t, k, token, first, true)
+		got := p.decideAndPoll(t, k, token, first, true)
 		require.Equal(t, http.StatusOK, got.status, "body=%v", got.body)
 		c := decodeJWTPayload(t, got.body["auth_token"].(string))
 		assert.Equal(t, "admin", c["scope"], "only what the person approved")
@@ -176,7 +172,7 @@ func TestAAuthPersonServerAuthTokens(t *testing.T) {
 	t.Run("a denial refuses the scope at once, whatever the policy pre-approves", func(t *testing.T) {
 		first := p.authToken(t, k, token, res.token(t, k, pt, "delete"), pt)
 		require.Equal(t, http.StatusAccepted, first.status, "body=%v", first.body)
-		got := p.decideAuth(t, k, token, first, false)
+		got := p.decideAndPoll(t, k, token, first, false)
 		assert.Equal(t, http.StatusForbidden, got.status)
 		assert.Equal(t, "denied", got.body["error"])
 
@@ -196,6 +192,20 @@ func TestAAuthPersonServerAuthTokens(t *testing.T) {
 		// Beyond the list, the person is asked.
 		asks := p.authToken(t, k, token, res.token(t, k, pt, "export import"), pt)
 		assert.Equal(t, http.StatusAccepted, asks.status, "body=%v", asks.body)
+	})
+
+	t.Run("an approved request issues only to the key the resource named", func(t *testing.T) {
+		first := p.authToken(t, k, token, res.token(t, k, pt, "share"), pt)
+		require.Equal(t, http.StatusAccepted, first.status, "body=%v", first.body)
+		id := pendingID(t, first)
+		status, body := p.decide(t, id, psOwner, true, p.tn.headers)
+		require.Equal(t, http.StatusOK, status, "%v", body)
+		k2, token2 := p.enroll(t) // the same agent, another key
+		got := p.pendingCall(t, k2, http.MethodGet, "/ps/pending/"+id, token2)
+		assert.Equal(t, http.StatusBadRequest, got.status, "body=%v", got.body)
+		assert.Equal(t, "invalid_resource_token", got.body["error"])
+		again := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+id, token)
+		assert.Equal(t, http.StatusOK, again.status, "the right key still gets it: %v", again.body)
 	})
 
 	refusals := map[string]struct {
@@ -281,6 +291,7 @@ func TestAAuthAuthTokensMigration(t *testing.T) {
 	tx, err := testDB.BeginTx(ctx, &sql.TxOptions{})
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
+	const scopeColumn = `SELECT count(*) FROM information_schema.columns WHERE table_name = 'aauth_ps_pending' AND column_name = 'scope'`
 	count := func(q string) int {
 		var n int
 		require.NoError(t, tx.QueryRowContext(ctx, q).Scan(&n))
@@ -288,9 +299,9 @@ func TestAAuthAuthTokensMigration(t *testing.T) {
 	}
 	_, err = tx.ExecContext(ctx, string(down))
 	require.NoError(t, err)
-	assert.Zero(t, count(`SELECT count(*) FROM information_schema.columns WHERE table_name = 'aauth_ps_pending' AND column_name = 'scope'`))
+	assert.Zero(t, count(scopeColumn))
 	_, err = tx.ExecContext(ctx, string(up))
 	require.NoError(t, err)
-	assert.Equal(t, 1, count(`SELECT count(*) FROM information_schema.columns WHERE table_name = 'aauth_ps_pending' AND column_name = 'scope'`))
+	assert.Equal(t, 1, count(scopeColumn))
 	assert.Equal(t, 0, count(`SELECT count(*) FROM aauth_ps_pending WHERE kind = 'auth'`), "down removed the auth requests")
 }

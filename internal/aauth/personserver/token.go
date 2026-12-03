@@ -2,9 +2,7 @@ package personserver
 
 import (
 	"context"
-	"crypto"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -80,18 +78,9 @@ func refuse(code, format string, a ...any) error {
 // server, a resource's own interaction requirement, missions, sub-agent and
 // upstream tokens are refused.
 func (s *Server) handleAuthToken(w http.ResponseWriter, r *http.Request) {
-	a, body, ok := s.authenticate(w, r)
-	if !ok {
-		return
-	}
-	ctx := r.Context()
-	if ok, wait := s.limits.Allow(ctx, "auth:"+a.identity.ID); !ok {
-		aauth.WriteRateLimited(w, "rate_limited", wait)
-		return
-	}
 	var req authRequest
-	if err := json.Unmarshal(body, &req); err != nil {
-		aauth.WriteError(w, http.StatusBadRequest, "invalid_request", "the body is not a JSON object")
+	a, ok := s.begin(w, r, "auth", &req)
+	if !ok {
 		return
 	}
 	switch {
@@ -110,86 +99,71 @@ func (s *Server) handleAuthToken(w http.ResponseWriter, r *http.Request) {
 		aauth.WriteError(w, http.StatusForbidden, "user_unreachable", "the agent has no person to ask")
 		return
 	}
-	resource, scope, g, err := s.verifyAuthRequest(ctx, a, req)
-	if !writeVerifyError(w, err) {
+	// One policy read for the decision and the issuance.
+	r = r.WithContext(service.WithPolicyMemo(r.Context()))
+	ctx := r.Context()
+	tr, err := s.verifyAuthRequest(ctx, a, req)
+	if err != nil {
+		writeVerifyError(w, err)
 		return
 	}
-	switch decision, err := s.authDecision(ctx, a, person, resource, scope); {
+	switch d, err := s.authDecision(ctx, a, person, tr); {
 	case err != nil:
 		serverError(w, "reading consent", err)
-		return
-	case decision == decisionAllow:
-		s.issue(w, r, a, grant{kind: kindAuth, resource: resource, person: person, scope: scope, auth: g})
-		return
-	case decision == decisionDeny:
+	case d == decisionAllow:
+		s.issue(w, r, a, person, tr)
+	case d == decisionDeny:
 		aauth.WriteError(w, http.StatusForbidden, "denied", "the person denied this agent that access at the resource")
-		return
+	default:
+		s.askPerson(w, r, a, person, tr, req.Capabilities, s.notifier())
 	}
-	interaction := s.cfg.InteractionURL != "" && slices.Contains(req.Capabilities, "interaction")
-	notify := s.notifier()
-	if !interaction && notify == nil {
-		aauth.WriteError(w, http.StatusForbidden, "user_unreachable", "this Person Server has no way to reach the agent's person")
-		return
-	}
-	id, code, err := s.openPending(ctx, a, person, pendingRequest{
-		kind: kindAuth, resource: resource, scope: scope, justification: req.Justification, auth: g,
-	}, interaction, notify)
-	if err != nil {
-		serverError(w, "opening a pending request", err)
-		return
-	}
-	writeAccepted(w, id, s.cfg.InteractionURL, code)
 }
 
-// writeVerifyError answers a verification failure, reporting whether there
-// was none: a refusal with its code, a failure to read keys or rows as 500.
-func writeVerifyError(w http.ResponseWriter, err error) bool {
+// writeVerifyError answers a verification failure: a refusal with its
+// code, a failure to read keys or rows as 500.
+func writeVerifyError(w http.ResponseWriter, err error) {
 	var te *tokenError
-	switch {
-	case err == nil:
-		return true
-	case errors.As(err, &te):
+	if errors.As(err, &te) {
 		aauth.WriteError(w, http.StatusBadRequest, te.code, te.detail)
-	default:
-		serverError(w, "verifying an auth token request", err)
+		return
 	}
-	return false
+	serverError(w, "verifying an auth token request", err)
 }
 
 // verifyAuthRequest verifies an auth token request's resource token and
 // presented token together (protocol draft, "Resource Token Verification"),
-// and returns the resource, its requested scope (normalized) and what the
-// token is issued from. The presented token is checked first, against this
+// and returns the token it asks for: the resource, its requested scope
+// (normalized) and what the token is issued from. The presented token is checked first, against this
 // Person Server's own keys and rows, so only a resource the agent's person
 // approved it for is ever fetched from. A refusal is a *tokenError; any
 // other error is a failure to read keys or rows.
-func (s *Server) verifyAuthRequest(ctx context.Context, a *agent, req authRequest) (resource, scope string, g *authGrant, err error) {
+func (s *Server) verifyAuthRequest(ctx context.Context, a *agent, req authRequest) (tokenRequest, error) {
 	unverified, err := jwt.ParseInsecure([]byte(req.ResourceToken))
 	if err != nil {
-		return "", "", nil, refuse("invalid_resource_token", "not a JWT")
+		return tokenRequest{}, refuse("invalid_resource_token", "not a JWT")
 	}
-	resource, _ = unverified.Issuer()
+	resource, _ := unverified.Issuer()
 	if aud, _ := unverified.Audience(); len(aud) != 1 || aud[0] != s.cfg.Issuer {
-		return "", "", nil, refuse("invalid_resource_token", "aud is %v, not this Person Server; it federates with no access server", aud)
+		return tokenRequest{}, refuse("invalid_resource_token", "aud is %v, not this Person Server; it federates with no access server", aud)
 	}
 	if _, err := domain.ValidateServerIdentifier(resource); err != nil {
-		return "", "", nil, refuse("invalid_resource_token", "iss is not an AAuth server identifier")
+		return tokenRequest{}, refuse("invalid_resource_token", "iss is not an AAuth server identifier")
 	}
 	jkt, err := a.claims.Cnf.Thumbprint()
 	if err != nil {
-		return "", "", nil, err
+		return tokenRequest{}, err
 	}
 	p, err := s.verifyPresented(ctx, a, req.PresentedToken, resource, jkt)
 	if err != nil {
-		return "", "", nil, err
+		return tokenRequest{}, err
 	}
 
 	rc, err := aauth.ParseJWT(req.ResourceToken, ResourceTokenType, s.resources.keyFor(ctx, resource))
 	switch {
 	case errors.Is(err, aauth.ErrUnavailable):
-		return "", "", nil, err
+		return tokenRequest{}, err
 	case err != nil:
-		return "", "", nil, refuse("invalid_resource_token", "%v", err)
+		return tokenRequest{}, refuse("invalid_resource_token", "%v", err)
 	}
 	claim := func(name string) string { v, _ := jwt.Get[string](rc, name); return v }
 	iat, okIat := rc.IssuedAt()
@@ -198,35 +172,35 @@ func (s *Server) verifyAuthRequest(ctx context.Context, a *agent, req authReques
 	sub, _ := rc.Subject()
 	switch {
 	case claim("dwk") != ResourceMetadataDWK:
-		return "", "", nil, refuse("invalid_resource_token", "dwk is not %s", ResourceMetadataDWK)
+		return tokenRequest{}, refuse("invalid_resource_token", "dwk is not %s", ResourceMetadataDWK)
 	case !okIat || !okExp || exp.Sub(iat) > maxResourceTokenLifetime:
-		return "", "", nil, refuse("invalid_resource_token", "no iat or exp, or a lifetime over %s", maxResourceTokenLifetime)
+		return tokenRequest{}, refuse("invalid_resource_token", "no iat or exp, or a lifetime over %s", maxResourceTokenLifetime)
 	case !s.now().Before(exp):
-		return "", "", nil, refuse("expired_resource_token", "the resource token has expired")
+		return tokenRequest{}, refuse("expired_resource_token", "the resource token has expired")
 	case jti == "" || sub == "" || claim("ps") == "" || claim("presented_jti") == "" || claim("agent_jkt") == "":
-		return "", "", nil, refuse("invalid_resource_token", "jti, sub, ps, presented_jti and agent_jkt are required")
+		return tokenRequest{}, refuse("invalid_resource_token", "jti, sub, ps, presented_jti and agent_jkt are required")
 	case claim("ps") != s.cfg.Issuer:
-		return "", "", nil, refuse("invalid_resource_token", "ps names another Person Server")
+		return tokenRequest{}, refuse("invalid_resource_token", "ps names another Person Server")
 	case claim("agent_jkt") != jkt:
-		return "", "", nil, refuse("invalid_resource_token", "agent_jkt is not the requesting agent's key")
+		return tokenRequest{}, refuse("invalid_resource_token", "agent_jkt is not the requesting agent's key")
 	case claim("presented_jti") != p.jti:
-		return "", "", nil, refuse("invalid_resource_token", "presented_jti does not name the presented token")
+		return tokenRequest{}, refuse("invalid_resource_token", "presented_jti does not name the presented token")
 	case sub != p.sub:
-		return "", "", nil, refuse("invalid_resource_token", "sub does not match the presented token")
+		return tokenRequest{}, refuse("invalid_resource_token", "sub does not match the presented token")
 	case claim("mission_s256") != "" || claim("tenant") != "":
 		// The presented token carries neither: this Person Server issues none.
-		return "", "", nil, refuse("invalid_resource_token", "mission_s256 and tenant do not match the presented token")
+		return tokenRequest{}, refuse("invalid_resource_token", "mission_s256 and tenant do not match the presented token")
 	}
 	if _, ok := rc.Field("interaction"); ok {
-		return "", "", nil, refuse("invalid_request", "a resource's own interaction requirement is not supported yet")
+		return tokenRequest{}, refuse("invalid_request", "a resource's own interaction requirement is not supported yet")
 	}
 	// The presented token is the agent's current person's: an owner change
 	// since it was issued ends what it vouched for.
 	if p.sub != directedSubject([]byte(s.cfg.SubjectSecret), a.identity.AccountID+":"+a.identity.OwnerUserID, resource) {
-		return "", "", nil, refuse("revoked_presented_token", "the agent is no longer bound to the presented token's person")
+		return tokenRequest{}, refuse("revoked_presented_token", "the agent is no longer bound to the presented token's person")
 	}
-	return resource, normalizeScope(claim("scope")), &authGrant{
-		Subject: sub, Account: claim("account"), AgentJKT: jkt, PresentedJTI: p.jti, PresentedExp: p.exp,
+	return tokenRequest{resource: resource, scope: normalizeScope(claim("scope")), justification: req.Justification,
+		auth: &authGrant{Subject: sub, Account: claim("account"), AgentJKT: jkt, PresentedJTI: p.jti, PresentedExp: p.exp},
 	}, nil
 }
 
@@ -248,12 +222,7 @@ func (s *Server) verifyPresented(ctx context.Context, a *agent, raw, resource, j
 			typ, grant = AuthTokenType, domain.GrantTypeAAuthAuth
 		}
 	}
-	tok, err := aauth.ParseJWT(raw, typ, func(kid string) (crypto.PublicKey, error) {
-		if pub, ok := s.key.PublicKeyFor(kid); ok {
-			return pub, nil
-		}
-		return nil, nil
-	})
+	tok, err := aauth.ParseJWT(raw, typ, s.key.KeyFor)
 	if err != nil {
 		return nil, invalid("%v", err)
 	}
@@ -309,21 +278,22 @@ const (
 	decisionDeny
 )
 
-// authDecision decides an auth token request for scope at resource: a
+// authDecision decides auth token request req: a
 // remembered denial that touches the scope refuses it, a remembered
 // approval of a scope covering it or the credential policy's pre-approved
 // scopes allow it, and otherwise the person is asked. The policy never
 // overrides a person's denial. A resource is never new here: the presented
 // token is a person token the person approved there, or an auth token
 // issued on one.
-func (s *Server) authDecision(ctx context.Context, a *agent, person, resource, scope string) (decision, error) {
+func (s *Server) authDecision(ctx context.Context, a *agent, person string, req tokenRequest) (decision, error) {
+	scope := req.scope
 	var decided []struct {
 		Approved bool   `bun:"approved"`
 		Scope    string `bun:"scope"`
 	}
 	if err := s.db.NewSelect().Table("aauth_ps_consents").Column("approved", "scope").
 		Where("identity_id = ? AND person_user_id = ? AND resource = ? AND kind = ? AND expires_at > ?",
-			a.identity.ID, person, resource, kindAuth, s.now()).
+			a.identity.ID, person, req.resource, kindAuth, s.now()).
 		Scan(ctx, &decided); err != nil {
 		return 0, err
 	}
@@ -332,19 +302,18 @@ func (s *Server) authDecision(ctx context.Context, a *agent, person, resource, s
 		switch {
 		case !d.Approved && (d.Scope == scope || scopesOverlap(d.Scope, scope)):
 			return decisionDeny, nil
-		case d.Approved && scopeWithin(scope, d.Scope):
+		case d.Approved && scopeWithin(scope, strings.Fields(d.Scope)):
 			approved = true
 		}
 	}
 	if approved {
 		return decisionAllow, nil
 	}
-	policy, err := s.identities.ResolveCredentialPolicy(service.WithPolicyMemo(ctx), a.identity)
+	policy, err := s.identities.ResolveCredentialPolicy(ctx, a.identity)
 	if err != nil {
 		return 0, err
 	}
-	if scope != "" && policy != nil && len(policy.AAuthPreapprovedScopes) > 0 &&
-		scopeWithin(scope, strings.Join(policy.AAuthPreapprovedScopes, " ")) {
+	if scope != "" && policy != nil && scopeWithin(scope, policy.AAuthPreapprovedScopes) {
 		return decisionAllow, nil
 	}
 	return decisionAsk, nil
@@ -359,9 +328,8 @@ func normalizeScope(scope string) string {
 	return strings.Join(slices.Compact(f), " ")
 }
 
-// scopeWithin reports whether every value of scope is one of of's.
-func scopeWithin(scope, of string) bool {
-	have := strings.Fields(of)
+// scopeWithin reports whether every value of scope is one of have.
+func scopeWithin(scope string, have []string) bool {
 	for _, v := range strings.Fields(scope) {
 		if !slices.Contains(have, v) {
 			return false

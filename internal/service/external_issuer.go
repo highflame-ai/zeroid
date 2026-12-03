@@ -797,13 +797,13 @@ func (s *ExternalIssuerService) discover(ctx context.Context, iss string, kind d
 	}
 	doc, err := FetchDiscovery(ctx, s.httpClient, iss, document, s.cfg.AllowPrivateEndpoints)
 	switch {
-	case errors.Is(err, ErrDiscoveryUnreachable):
+	case errors.Is(err, errDiscoveryUnreachable):
 		return nil, issuerErr(http.StatusUnprocessableEntity, "discovery_unreachable",
 			"the issuer's OpenID discovery document could not be fetched")
-	case errors.Is(err, ErrDiscoveryIssuerMismatch):
+	case errors.Is(err, errDiscoveryIssuerMismatch):
 		return nil, issuerErr(http.StatusUnprocessableEntity, "discovery_issuer_mismatch",
 			"the discovery document at the issuer names a different issuer")
-	case errors.Is(err, ErrDiscoveryNoJWKS):
+	case errors.Is(err, errDiscoveryNoJWKS):
 		return nil, issuerErr(http.StatusUnprocessableEntity, "discovery_invalid",
 			"the issuer's discovery document names no jwks_uri")
 	case err != nil:
@@ -815,9 +815,9 @@ func (s *ExternalIssuerService) discover(ctx context.Context, iss string, kind d
 
 // Errors of FetchDiscovery.
 var (
-	ErrDiscoveryUnreachable    = errors.New("the discovery document could not be fetched")
-	ErrDiscoveryNoJWKS         = errors.New("the discovery document names no jwks_uri")
-	ErrDiscoveryIssuerMismatch = errors.New("the discovery document names a different issuer")
+	errDiscoveryUnreachable    = errors.New("the discovery document could not be fetched")
+	errDiscoveryNoJWKS         = errors.New("the discovery document names no jwks_uri")
+	errDiscoveryIssuerMismatch = errors.New("the discovery document names a different issuer")
 )
 
 // FetchDiscovery fetches iss's discovery document {iss}/.well-known/{document}
@@ -832,7 +832,7 @@ func FetchDiscovery(ctx context.Context, client *http.Client, iss, document stri
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(iss, "/")+"/.well-known/"+document, nil)
 	if err != nil {
-		return nil, ErrDiscoveryUnreachable
+		return nil, errDiscoveryUnreachable
 	}
 	req.Header.Set("Accept", "application/json")
 	// Discovery is served at the issuer itself (Entra and Okta do not
@@ -848,23 +848,23 @@ func FetchDiscovery(ctx context.Context, client *http.Client, iss, document stri
 			reason = "private_address"
 		}
 		log.Info().Err(err).Str("issuer", iss).Str("reason", reason).Msg("issuer discovery failed")
-		return nil, ErrDiscoveryUnreachable
+		return nil, errDiscoveryUnreachable
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		log.Info().Str("issuer", iss).Int("status", resp.StatusCode).Msg("issuer discovery failed")
-		return nil, ErrDiscoveryUnreachable
+		return nil, errDiscoveryUnreachable
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDiscoveryBytes+1))
 	if err != nil || len(body) > maxDiscoveryBytes {
-		return nil, ErrDiscoveryUnreachable
+		return nil, errDiscoveryUnreachable
 	}
 	var doc DiscoveryDocument
 	if err := json.Unmarshal(body, &doc); err != nil || doc.JWKSURI == "" {
-		return nil, ErrDiscoveryNoJWKS
+		return nil, errDiscoveryNoJWKS
 	}
 	if doc.Issuer != iss {
-		return nil, ErrDiscoveryIssuerMismatch
+		return nil, errDiscoveryIssuerMismatch
 	}
 	if err := domain.ValidateIssuerURL(doc.JWKSURI, allowHTTP); err != nil {
 		return nil, fmt.Errorf("the discovery document names an unusable jwks_uri: %w", err)

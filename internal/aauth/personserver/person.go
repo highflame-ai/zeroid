@@ -59,17 +59,9 @@ type personRequest struct {
 // is remembered; otherwise the request waits on the person (202) and the
 // agent polls its pending URL.
 func (s *Server) handlePersonToken(w http.ResponseWriter, r *http.Request) {
-	a, body, ok := s.authenticate(w, r)
-	if !ok {
-		return
-	}
-	if ok, wait := s.limits.Allow(r.Context(), "person:"+a.identity.ID); !ok {
-		aauth.WriteRateLimited(w, "rate_limited", wait)
-		return
-	}
 	var req personRequest
-	if err := json.Unmarshal(body, &req); err != nil {
-		aauth.WriteError(w, http.StatusBadRequest, "invalid_request", "the body is not a JSON object")
+	a, ok := s.begin(w, r, "person", &req)
+	if !ok {
 		return
 	}
 	switch _, err := domain.ValidateServerIdentifier(req.Resource); {
@@ -94,32 +86,56 @@ func (s *Server) handlePersonToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	if !unbound {
-		approved, decided, err := s.consent(ctx, a.identity.ID, person, req.Resource)
-		switch {
+	tr := tokenRequest{resource: req.Resource, justification: req.Justification}
+	notify := s.notifier()
+	if unbound {
+		notify = nil
+	} else {
+		switch d, err := s.consent(ctx, a.identity.ID, person, req.Resource); {
 		case err != nil:
 			serverError(w, "reading consent", err)
 			return
-		case decided && approved:
-			s.issue(w, r, a, grant{kind: kindPerson, resource: req.Resource, person: person})
+		case d == decisionAllow:
+			s.issue(w, r, a, person, tr)
 			return
-		case decided:
+		case d == decisionDeny:
 			aauth.WriteError(w, http.StatusForbidden, "denied", "the person denied this agent access to the resource")
 			return
 		}
 	}
-	interaction := s.cfg.InteractionURL != "" && slices.Contains(req.Capabilities, "interaction")
-	notify := s.notifier()
-	if unbound {
-		notify = nil
+	s.askPerson(w, r, a, person, tr, req.Capabilities, notify)
+}
+
+// begin authenticates an agent's token request, counts it against the
+// agent's limit for kind, and reads its JSON body into req. On failure it
+// writes the answer and returns false.
+func (s *Server) begin(w http.ResponseWriter, r *http.Request, kind string, req any) (*agent, bool) {
+	a, body, ok := s.authenticate(w, r)
+	if !ok {
+		return nil, false
 	}
+	if ok, wait := s.limits.Allow(r.Context(), kind+":"+a.identity.ID); !ok {
+		aauth.WriteRateLimited(w, "rate_limited", wait)
+		return nil, false
+	}
+	if err := json.Unmarshal(body, req); err != nil {
+		aauth.WriteError(w, http.StatusBadRequest, "invalid_request", "the body is not a JSON object")
+		return nil, false
+	}
+	return a, true
+}
+
+// askPerson puts req to the agent's person and answers 202: through the
+// consent page when the agent can send its person there, and the notifier
+// when there is one (nil when nobody can be notified yet). With neither,
+// it is refused user_unreachable.
+func (s *Server) askPerson(w http.ResponseWriter, r *http.Request, a *agent, person string, req tokenRequest, capabilities []string, notify Notifier) {
+	interaction := s.cfg.InteractionURL != "" && slices.Contains(capabilities, "interaction")
 	if !interaction && notify == nil {
 		aauth.WriteError(w, http.StatusForbidden, "user_unreachable", "this Person Server has no way to reach the agent's person")
 		return
 	}
-	id, code, err := s.openPending(ctx, a, person, pendingRequest{
-		kind: kindPerson, resource: req.Resource, justification: req.Justification,
-	}, interaction, notify)
+	id, code, err := s.openPending(r.Context(), a, person, req, interaction, notify)
 	if err != nil {
 		serverError(w, "opening a pending request", err)
 		return
@@ -127,28 +143,43 @@ func (s *Server) handlePersonToken(w http.ResponseWriter, r *http.Request) {
 	writeAccepted(w, id, s.cfg.InteractionURL, code)
 }
 
-// consent reports the person's remembered decision about the agent's
-// person tokens at resource: decided is false when there is none in force.
-func (s *Server) consent(ctx context.Context, identityID, person, resource string) (approved, decided bool, err error) {
-	err = s.db.NewSelect().Table("aauth_ps_consents").Column("approved").
+// consent is the person's remembered decision about the agent's person
+// tokens at resource: decisionAsk when there is none in force.
+func (s *Server) consent(ctx context.Context, identityID, person, resource string) (decision, error) {
+	var approved bool
+	err := s.db.NewSelect().Table("aauth_ps_consents").Column("approved").
 		Where("identity_id = ? AND person_user_id = ? AND resource = ? AND kind = ? AND expires_at > ?",
 			identityID, person, resource, kindPerson, s.now()).
 		Scan(ctx, &approved)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, false, nil
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return decisionAsk, nil
+	case err != nil:
+		return 0, err
+	case approved:
+		return decisionAllow, nil
 	}
-	return approved, err == nil, err
+	return decisionDeny, nil
 }
 
-// pendingRequest is a token request to put to the agent's person.
-type pendingRequest struct {
-	kind, resource, scope, justification string
-	auth                                 *authGrant // kindAuth
+// tokenRequest is a token an agent asks for: a person token for resource,
+// or, with auth (what its verified resource and presented tokens said), an
+// auth token for scope there.
+type tokenRequest struct {
+	resource, scope, justification string
+	auth                           *authGrant
+}
+
+func (r tokenRequest) kind() string {
+	if r.auth != nil {
+		return kindAuth
+	}
+	return kindPerson
 }
 
 // openPending returns the agent's open request of the same kind for the
 // resource and scope, or opens one and prompts the person.
-func (s *Server) openPending(ctx context.Context, a *agent, person string, req pendingRequest, interaction bool, notify Notifier) (id, code string, err error) {
+func (s *Server) openPending(ctx context.Context, a *agent, person string, req tokenRequest, interaction bool, notify Notifier) (id, code string, err error) {
 	var codeHash any // NULL without interaction
 	if interaction {
 		if code, err = newCode(); err != nil {
@@ -156,20 +187,12 @@ func (s *Server) openPending(ctx context.Context, a *agent, person string, req p
 		}
 		codeHash = hashCode(code)
 	}
-	var authRequest any // NULL for a person token
-	if req.auth != nil {
-		b, err := json.Marshal(req.auth)
-		if err != nil {
-			return "", "", err
-		}
-		authRequest = string(b) // text: bun sends []byte as bytea
-	}
 	now := s.now()
 	// One open request per agent, kind, resource and scope (a unique index);
 	// one past its expiry is closed first, so it no longer holds the place.
 	if _, err = s.db.NewUpdate().Table("aauth_ps_pending").Set("status = ?", statusExpired).
 		Where("identity_id = ? AND kind = ? AND resource = ? AND scope = ? AND status = ? AND expires_at <= ?",
-			a.identity.ID, req.kind, req.resource, req.scope, statusPending, now).
+			a.identity.ID, req.kind(), req.resource, req.scope, statusPending, now).
 		Exec(ctx); err != nil {
 		return "", "", err
 	}
@@ -179,7 +202,7 @@ func (s *Server) openPending(ctx context.Context, a *agent, person string, req p
 	}
 	p := Prompt{
 		PendingID: base64.RawURLEncoding.EncodeToString(b), AccountID: a.identity.AccountID, ProjectID: a.identity.ProjectID,
-		PersonUserID: person, Agent: a.claims.Subject, AgentIdentityID: a.identity.ID, Kind: req.kind, Resource: req.resource,
+		PersonUserID: person, Agent: a.claims.Subject, AgentIdentityID: a.identity.ID, Kind: req.kind(), Resource: req.resource,
 		Scope: req.scope, Justification: req.justification, ExpiresAt: now.Add(pendingTTL),
 	}
 	// A repeat request, or one racing it, gets the open one: no second
@@ -193,7 +216,7 @@ func (s *Server) openPending(ctx context.Context, a *agent, person string, req p
 		DO UPDATE SET code_hash = COALESCE(EXCLUDED.code_hash, aauth_ps_pending.code_hash),
 			auth_request = COALESCE(EXCLUDED.auth_request, aauth_ps_pending.auth_request)
 		RETURNING id, (xmax = 0)`,
-		p.PendingID, p.AccountID, p.ProjectID, p.AgentIdentityID, person, p.Kind, p.Resource, p.Scope, authRequest,
+		p.PendingID, p.AccountID, p.ProjectID, p.AgentIdentityID, person, p.Kind, p.Resource, p.Scope, req.auth,
 		p.Justification, codeHash, now, p.ExpiresAt).
 		Scan(ctx, &id, &inserted); err != nil {
 		return "", "", err
@@ -247,19 +270,12 @@ func writePending(w http.ResponseWriter, id string) {
 	aauth.WriteJSON(w, http.StatusAccepted, map[string]string{"status": "pending"})
 }
 
-// grant is a token to issue an agent: a person token for resource, or an
-// auth token for scope there, from what its request verified.
-type grant struct {
-	kind, resource, person, scope string
-	auth                          *authGrant // kindAuth
-}
-
-// issue issues the agent the token g describes and answers with it,
-// reporting whether it did. The token is an issued_credentials row: a
-// local agent's person token is the child of the agent token that asked,
-// and an auth token the child of the token the agent presented, so
+// issue issues the agent the token req asks for, for person, and answers
+// with it, reporting whether it did. The token is an issued_credentials
+// row: a local agent's person token is the child of the agent token that
+// asked, and an auth token the child of the token the agent presented, so
 // revoking either (or the agent token above it) revokes it.
-func (s *Server) issue(w http.ResponseWriter, r *http.Request, a *agent, g grant) bool {
+func (s *Server) issue(w http.ResponseWriter, r *http.Request, a *agent, person string, req tokenRequest) bool {
 	ctx, cancel := aauth.Detached(r.Context(), 10*time.Second)
 	defer cancel()
 	// One policy read for this resolve and the issuance's enforcement.
@@ -269,57 +285,59 @@ func (s *Server) issue(w http.ResponseWriter, r *http.Request, a *agent, g grant
 		serverError(w, "resolving the agent's credential policy", err)
 		return false
 	}
-	now := s.now()
-	notAfter := a.claims.ExpiresAt
-	if g.kind == kindAuth && g.auth.PresentedExp.Before(notAfter) {
-		notAfter = g.auth.PresentedExp
-	}
-	ttl := min(maxPersonTokenTTL, int(notAfter.Sub(now)/time.Second))
-	if policy != nil && policy.MaxTTLSeconds > 0 {
-		ttl = min(ttl, policy.MaxTTLSeconds)
-	}
-	switch {
-	case ttl > 0:
-	case notAfter.Equal(a.claims.ExpiresAt):
-		aauth.WriteSigError(w, aauth.SigErr(aauth.ErrCodeExpiredJWT, "the agent token has expired"))
-		return false
-	default:
-		aauth.WriteError(w, http.StatusBadRequest, "expired_presented_token", "the presented token has expired")
-		return false
-	}
-	jkt, err := a.claims.Cnf.Thumbprint()
-	if err != nil {
-		serverError(w, "thumbprinting the agent key", err)
-		return false
-	}
-	claims := map[string]any{"iss": s.cfg.Issuer, "dwk": aauth.PersonMetadataDWK, "aud": g.resource,
+	claims := map[string]any{"iss": s.cfg.Issuer, "dwk": aauth.PersonMetadataDWK, "aud": req.resource,
 		"cnf": map[string]any{"jwk": a.claims.Cnf.PublicJWK()}}
 	typ, grantType, field := PersonTokenType, domain.GrantTypeAAuthPerson, "person_token"
+	notAfter := a.claims.ExpiresAt
+	var jkt, parentJTI, missionID string
 	// A local agent's person token hangs from its agent token; a remote
 	// agent's token has no row here.
-	var parentJTI, missionID string
 	if a.row != nil {
 		parentJTI, missionID = a.claims.JTI, a.row.MissionID
 	}
-	if g.kind == kindAuth {
+	// What the token's parent failing means to the agent.
+	expired := func() { aauth.WriteSigError(w, aauth.SigErr(aauth.ErrCodeExpiredJWT, "the agent token has expired")) }
+	revoked := func() { aauth.WriteSigError(w, aauth.SigErr(aauth.ErrCodeRevokedJWT, "the agent token was revoked")) }
+	if g := req.auth; g != nil {
 		typ, grantType, field = AuthTokenType, domain.GrantTypeAAuthAuth, "auth_token"
-		parentJTI = g.auth.PresentedJTI
-		claims["sub"], claims["ps"] = g.auth.Subject, s.cfg.Issuer
-		if g.scope != "" {
-			claims["scope"] = g.scope
+		jkt, parentJTI = g.AgentJKT, g.PresentedJTI
+		claims["sub"], claims["ps"] = g.Subject, s.cfg.Issuer
+		if req.scope != "" {
+			claims["scope"] = req.scope
 		}
-		if g.auth.Account != "" {
-			claims["account"] = g.auth.Account
+		if g.Account != "" {
+			claims["account"] = g.Account
+		}
+		if g.PresentedExp.Before(notAfter) {
+			notAfter = g.PresentedExp
+			expired = func() {
+				aauth.WriteError(w, http.StatusBadRequest, "expired_presented_token", "the presented token has expired")
+			}
+		}
+		revoked = func() {
+			aauth.WriteError(w, http.StatusBadRequest, "revoked_presented_token", "the presented token was revoked")
 		}
 	} else {
-		claims["sub"] = directedSubject([]byte(s.cfg.SubjectSecret), a.identity.AccountID+":"+g.person, g.resource)
+		claims["sub"] = directedSubject([]byte(s.cfg.SubjectSecret), a.identity.AccountID+":"+person, req.resource)
+		if jkt, err = a.claims.Cnf.Thumbprint(); err != nil {
+			serverError(w, "thumbprinting the agent key", err)
+			return false
+		}
+	}
+	ttl := min(maxPersonTokenTTL, int(notAfter.Sub(s.now())/time.Second))
+	if policy != nil && policy.MaxTTLSeconds > 0 {
+		ttl = min(ttl, policy.MaxTTLSeconds)
+	}
+	if ttl <= 0 {
+		expired()
+		return false
 	}
 	issued, cred, err := s.creds.IssueCredential(ctx, service.IssueRequest{
 		Identity:            a.identity,
 		IdentityPolicyID:    policy.GetID(),
 		TTL:                 ttl,
 		GrantType:           grantType,
-		Audience:            []string{g.resource},
+		Audience:            []string{req.resource},
 		ParentJTI:           parentJTI,
 		MissionID:           missionID,
 		CredentialExpiresAt: &notAfter,
@@ -332,11 +350,8 @@ func (s *Server) issue(w http.ResponseWriter, r *http.Request, a *agent, g grant
 	// A revocation of the parent racing this issuance either refuses it here
 	// or revokes the new token with the parent (CredentialRepository.Create).
 	switch {
-	case errors.Is(err, domain.ErrParentRevoked) && g.kind == kindAuth:
-		aauth.WriteError(w, http.StatusBadRequest, "revoked_presented_token", "the presented token was revoked")
-		return false
 	case errors.Is(err, domain.ErrParentRevoked):
-		aauth.WriteSigError(w, aauth.SigErr(aauth.ErrCodeRevokedJWT, "the agent token was revoked"))
+		revoked()
 		return false
 	case service.IsIssuanceRefusal(err):
 		aauth.WriteError(w, http.StatusForbidden, "denied", err.Error())
