@@ -113,7 +113,8 @@ func (g GrantType) IsAAuthAgentToken() bool {
 
 // RequiresParent reports whether g is always issued under a parent token
 // (parent_jti): a bridge or sub-agent token under an agent token, an auth
-// token under the token its agent presented. A person token has one when
+// token under the person token behind the token its agent presented. A
+// person token has one when
 // its agent's token is this deployment's, none for a remote agent's.
 func (g GrantType) RequiresParent() bool {
 	n := NormalizeGrantType(string(g))
