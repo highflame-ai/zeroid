@@ -30,7 +30,7 @@ func main() {
 	waitFor(admin + "/health")
 	policy := call(admin, http.MethodPost, "/credential-policies", headers, map[string]any{
 		"name":                "aauth-demo",
-		"allowed_grant_types": []string{"aauth_agent", "aauth_bridge", "aauth_person"},
+		"allowed_grant_types": []string{"aauth_agent", "aauth_bridge", "aauth_person", "aauth_auth"},
 		"allowed_scopes":      []string{"tools:read"},
 		"max_ttl_seconds":     3600,
 	})

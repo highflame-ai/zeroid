@@ -3,6 +3,9 @@ package demo
 import (
 	"context"
 	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"encoding/json"
 
 	"fmt"
@@ -43,6 +46,11 @@ type ResourceConfig struct {
 //     Server, which the guard asks the agent for (requirement=person-token)
 //     and verifies itself. It answers with the person as this resource
 //     sees them: a directed identifier, its own.
+//   - POST /notes writes for the person: it needs an auth token granting
+//     notes:write, which the guard asks for with a resource token
+//     (requirement=auth-token), signed with this resource's own key and
+//     published at its aauth-resource.json. The agent steps up from the
+//     person token it read with; the person approves that scope alone.
 //   - POST /mcp stands in for an MCP server that only speaks OAuth: it takes
 //     a DPoP-bound access token from ZeroID's bridge grant, checks the DPoP
 //     proof against the token's cnf.jkt, and introspects the token. Without
@@ -53,8 +61,16 @@ func NewResource(cfg ResourceConfig) (http.Handler, error) {
 		cfg.HTTPClient = http.DefaultClient
 	}
 	resolver := trustedProviders{inner: aauth.NewJWKSResolver(cfg.HTTPClient), issuers: append(slices.Clone(cfg.AgentProviders), cfg.ZeroIDIssuer)}
+	// ponytail: a key per process; a stored one if resource tokens must
+	// outlive a restart (they last five minutes).
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
 	guard, err := aauth.NewResourceGuard(aauth.ResourceGuardConfig{
 		Resource:    cfg.Resource,
+		Key:         key,
+		KeyID:       "demo-resource-1",
 		Verify:      aauth.TokenVerifyOptions{Resolver: resolver},
 		TrustIssuer: aauth.TrustIssuers(cfg.ZeroIDIssuer),
 	})
@@ -68,6 +84,8 @@ func NewResource(cfg ResourceConfig) (http.Handler, error) {
 	mux := http.NewServeMux()
 	mux.Handle("GET /whoami", guard.Require(aauth.Access{Level: aauth.AccessAgent}, http.HandlerFunc(whoami)))
 	mux.Handle("GET /me", guard.Require(aauth.Access{Level: aauth.AccessPerson}, http.HandlerFunc(me)))
+	mux.Handle("POST /notes", guard.Require(aauth.Access{Level: aauth.AccessAuth, Scope: "notes:write"}, http.HandlerFunc(me)))
+	mux.Handle("GET /jwks.json", guard.WellKnown())
 	mux.Handle("POST /mcp", &mcpResource{cfg: cfg, dpop: verifier})
 	mux.Handle("GET /.well-known/aauth-resource.json", guard.WellKnown())
 	mux.HandleFunc("GET "+protectedResourcePath, func(w http.ResponseWriter, _ *http.Request) {
@@ -98,6 +116,7 @@ func me(w http.ResponseWriter, r *http.Request) {
 	writeJSONResponse(w, http.StatusOK, map[string]any{
 		"person":        caller.Subject,
 		"person_server": caller.Issuer,
+		"scope":         caller.Scope,
 		"agent_jkt":     caller.AgentJKT,
 		"token_type":    caller.TokenType,
 	})

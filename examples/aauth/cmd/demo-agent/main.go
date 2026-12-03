@@ -94,6 +94,10 @@ func main() {
 	signer := aauth.NewTransport(agent, ps)
 	signer.Capabilities = []string{aauth.CapabilityInteraction}
 	signer.Base = client.Transport
+	// The agent checks a resource's auth-token challenge against the
+	// resource's keys, and the auth token against ZeroID's.
+	keys := aauth.TokenVerifyOptions{Resolver: aauth.NewJWKSResolver(client)}
+	signer.ResourceVerify, signer.AuthVerify = keys, keys
 	auto := &demo.AutoTransport{AAuth: signer, Base: client.Transport, Issuer: issuer, Key: key, AgentToken: agent.MintToken,
 		OnBridge: func(resource, access string) {
 			bc := payload(access)
@@ -133,6 +137,18 @@ func main() {
 	}
 	fmt.Printf("    %d via AAuth with a person token from %v\n      person %v (this resource's own identifier for alice)\n",
 		resp.StatusCode, person["person_server"], person["person"])
+
+	step(7, "Write for alice: the API asks for an auth token granting notes:write (the same client)")
+	resp, err = hc.Post(resource+"/notes", "application/json", strings.NewReader(`{"note":"buy milk"}`))
+	must(err)
+	var wrote map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&wrote)
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 {
+		log.Fatalf("write: status %d %v", resp.StatusCode, wrote)
+	}
+	fmt.Printf("    %d via AAuth with an auth token from %v\n      scope %v, and nothing more: alice approved that scope alone\n",
+		resp.StatusCode, wrote["person_server"], wrote["scope"])
 	fmt.Println("\nDone: no secret was stored, shipped or exchanged, and alice approved what the agent did for her.")
 }
 

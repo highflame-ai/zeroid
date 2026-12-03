@@ -24,6 +24,7 @@ import (
 
 	"github.com/highflame-ai/zeroid/domain"
 	"github.com/highflame-ai/zeroid/internal/aauth"
+	"github.com/highflame-ai/zeroid/internal/attestation"
 	"github.com/highflame-ai/zeroid/internal/service"
 )
 
@@ -77,6 +78,11 @@ type Deps struct {
 	// Agent Provider is trusted.
 	Issuers *service.ExternalIssuerRegistry
 	OAuth   *service.OAuthService
+	// HTTPClient reaches resources, for their metadata and keys: the
+	// SSRF-guarded client unless the embedder supplies its own.
+	// AllowHTTPResources lets their jwks_uri be plain http (tests).
+	HTTPClient         *http.Client
+	AllowHTTPResources bool
 }
 
 // AgentProvider is what the Person Server uses of the co-hosted Agent
@@ -102,9 +108,15 @@ type Prompt struct {
 	PersonUserID    string
 	Agent           string // the agent identifier, verified
 	AgentIdentityID string
-	Resource        string // verified as a server identifier, not that it asked
-	Justification   string // the agent's own words, unverified
-	ExpiresAt       time.Time
+	// Kind is person (a person token) or auth (an auth token for Scope).
+	Kind string
+	// Resource and Scope are the resource's own: verified as a server
+	// identifier for a person token, from its signed resource token for an
+	// auth token.
+	Resource      string
+	Scope         string
+	Justification string // the agent's own words, unverified
+	ExpiresAt     time.Time
 }
 
 // Notifier prompts a person out of band (email, chat, push, the product).
@@ -123,6 +135,7 @@ type Server struct {
 	oauth      *service.OAuthService
 	limits     *sharedLimiter
 	polls      *sharedLimiter
+	resources  *resourceKeys
 	now        func() time.Time
 
 	mu     sync.RWMutex
@@ -156,6 +169,11 @@ func New(cfg Config, ap AgentProvider, deps Deps) (*Server, error) {
 	}
 	s.limits = &sharedLimiter{db: deps.DB, perMinute: perMinute}
 	s.polls = &sharedLimiter{db: deps.DB, perMinute: 2 * perMinute}
+	client := deps.HTTPClient
+	if client == nil {
+		client = attestation.NewSSRFGuardedHTTPClient(false)
+	}
+	s.resources = &resourceKeys{client: client, allowHTTP: deps.AllowHTTPResources}
 	return s, nil
 }
 
@@ -200,16 +218,6 @@ func (s *Server) handleMetadata(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleJWKS(w http.ResponseWriter, _ *http.Request) {
 	aauth.WriteCacheableJSON(w, s.key.JWKS())
-}
-
-// handleAuthToken is POST /ps/token.
-//
-// ponytail: authenticates, then refuses with 501 until auth tokens land.
-func (s *Server) handleAuthToken(w http.ResponseWriter, r *http.Request) {
-	if _, _, ok := s.authenticate(w, r); !ok {
-		return
-	}
-	aauth.WriteError(w, http.StatusNotImplemented, "server_error", "this Person Server does not issue auth tokens yet")
 }
 
 // agent is an authenticated agent: its verified token, that token's
