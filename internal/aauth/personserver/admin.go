@@ -82,10 +82,12 @@ func (s *Server) Decide(ctx context.Context, accountID, projectID, id, userID st
 			// The agent may have been bound meanwhile, by this request's
 			// sibling (a second request opened before the first approval):
 			// then only its person decides, a denial as well as an approval.
-			// Locked, so two first approvals bind one person.
+			// Locked against a concurrent decision, so two first approvals
+			// bind one person; NO KEY UPDATE lets credential inserts for the
+			// agent (their foreign-key check) go on meanwhile.
 			var owner string
 			if err := tx.NewSelect().Table("identities").Column("owner_user_id").
-				Where("id = ? AND account_id = ?", p.IdentityID, p.AccountID).For("UPDATE").Scan(ctx, &owner); err != nil {
+				Where("id = ? AND account_id = ?", p.IdentityID, p.AccountID).For("NO KEY UPDATE").Scan(ctx, &owner); err != nil {
 				return err
 			}
 			switch {

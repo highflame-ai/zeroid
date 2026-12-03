@@ -23,11 +23,10 @@ const (
 	// IssuerKindWorkload is a client-assertion issuer for workloads.
 	IssuerKindWorkload IssuerKind = "workload"
 	// IssuerKindAAuthAgentProvider is a remote AAuth Agent Provider whose
-	// agents ZeroID's Person Server acts for: its agent tokens
-	// (aa-agent+jwt, under AAuthAgentProviderAlgorithms) are verified against
-	// the keys its
-	// /.well-known/aauth-agent.json names, and each agent maps to an
-	// identity through a binding on its agent identifier.
+	// agents ZeroID's Person Server acts for: its agent tokens (aa-agent+jwt,
+	// under AAuthAgentProviderAlgorithms) are verified against the keys its
+	// /.well-known/aauth-agent.json names, and each agent maps to an identity
+	// through a binding on its agent identifier.
 	IssuerKindAAuthAgentProvider IssuerKind = "aauth_agent_provider"
 )
 
