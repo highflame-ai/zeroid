@@ -11,9 +11,9 @@ require (
 	github.com/goccy/go-json v0.12.0
 	github.com/golang-migrate/migrate/v4 v4.20.1
 	github.com/google/uuid v1.6.0
-	github.com/highflame-ai/zeroid/pkg/authjwt v1.39.1
-	github.com/highflame-ai/zeroid/pkg/dpop v1.39.1
-	github.com/highflame-ai/zeroid/pkg/jwks v1.39.1
+	github.com/highflame-ai/zeroid/pkg/authjwt v1.40.0
+	github.com/highflame-ai/zeroid/pkg/dpop v1.40.0
+	github.com/highflame-ai/zeroid/pkg/jwks v1.40.0
 	github.com/knadh/koanf/parsers/yaml v1.1.1
 	github.com/knadh/koanf/providers/file v1.2.1
 	github.com/knadh/koanf/v2 v2.4.1
