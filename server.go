@@ -2319,13 +2319,20 @@ func slicesEqual(a, b []string) bool {
 // Internal helpers
 // ──────────────────────────────────────────────────────────────────────────────
 
+// callerLogging adds the caller to the global logger once per process: a
+// process may build several servers (tests, embedders), and reassigning
+// log.Logger on each would stack a caller hook per server and race any
+// goroutine still logging (zerolog's level is set atomically; the logger
+// is not).
+var callerLogging sync.Once
+
 func initLogging(logLevel string) {
 	level, err := zerolog.ParseLevel(logLevel)
 	if err != nil {
 		level = zerolog.InfoLevel
 	}
 	zerolog.SetGlobalLevel(level)
-	log.Logger = log.With().Caller().Logger()
+	callerLogging.Do(func() { log.Logger = log.With().Caller().Logger() })
 }
 
 func initDatabase(databaseURL string, maxOpenConns, maxIdleConns int) (*bun.DB, error) {
