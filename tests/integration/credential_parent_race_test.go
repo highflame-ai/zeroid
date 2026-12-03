@@ -155,8 +155,10 @@ func TestRevocationSweepsInFlightIssuance(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, tx.Commit())
 
+		// Issued at once after the revocation ended, as an agent
+		// re-authenticating does: left alone, whatever its clock says.
 		later := *inFlight
-		later.ID, later.JTI, later.IssuedAt = uuid.NewString(), uuid.NewString(), time.Now().Add(10*time.Second)
+		later.ID, later.JTI, later.IssuedAt = uuid.NewString(), uuid.NewString(), time.Now()
 		require.NoError(t, repo.Create(ctx, &later))
 
 		revokedSoon(t, repo, inFlight.JTI)

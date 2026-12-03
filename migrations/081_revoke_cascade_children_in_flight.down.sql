@@ -46,3 +46,5 @@ $$ LANGUAGE plpgsql;
 ALTER FUNCTION revoke_credential_cascade(uuid, text, text, timestamptz, text)
     SET enable_hashjoin = off
     SET enable_mergejoin = off;
+
+ALTER TABLE issued_credentials DROP COLUMN IF EXISTS inserted_at;

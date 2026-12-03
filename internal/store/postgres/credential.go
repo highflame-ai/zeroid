@@ -346,8 +346,9 @@ type CredentialRef struct {
 // LiveForIdentityIssuedBefore, LiveForOwnerIssuedBefore and
 // LiveForPrincipalIssuedBefore return the credentials a bulk revocation
 // selects (revoke_credentials_cascade, _by_owner, _by_principal) that are
-// still live and were issued at or before t: what an issuance in flight
-// when the revocation ran inserted after its walk.
+// still live and were inserted (inserted_at, the database's clock) at or
+// before t: what an issuance in flight when the revocation ran inserted
+// after its walk. t is the database's time once the revocation ended (Now).
 func (r *CredentialRepository) LiveForIdentityIssuedBefore(ctx context.Context, identityID string, t time.Time) ([]CredentialRef, error) {
 	return r.liveIssuedBefore(ctx, t, "ic.identity_id = ?", identityID)
 }
@@ -361,12 +362,19 @@ func (r *CredentialRepository) LiveForPrincipalIssuedBefore(ctx context.Context,
 	return r.liveIssuedBefore(ctx, t, "ic.account_id = ? AND ic.principal_iss = ? AND ic.principal_sub = ?", accountID, principalIss, principalSub)
 }
 
+// Now is the database's clock, the one inserted_at is written by.
+func (r *CredentialRepository) Now(ctx context.Context) (time.Time, error) {
+	var t time.Time
+	err := dbOrTx(ctx, r.db).NewRaw("SELECT clock_timestamp()").Scan(ctx, &t)
+	return t, err
+}
+
 func (r *CredentialRepository) liveIssuedBefore(ctx context.Context, t time.Time, where string, args ...any) ([]CredentialRef, error) {
 	var refs []CredentialRef
 	err := dbOrTx(ctx, r.db).NewSelect().TableExpr("issued_credentials AS ic").
 		Column("ic.id", "ic.account_id", "ic.project_id").
 		Where(where, args...).
-		Where("NOT ic.is_revoked AND ic.expires_at > now() AND ic.issued_at <= ?", t).
+		Where("NOT ic.is_revoked AND ic.expires_at > now() AND ic.inserted_at <= ?", t).
 		Scan(ctx, &refs)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list live credentials issued before a revocation: %w", err)
