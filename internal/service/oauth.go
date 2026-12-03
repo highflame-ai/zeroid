@@ -327,16 +327,6 @@ var reservedClaims = map[string]bool{
 // one server-defined scope profile (never caller-supplied scopes).
 const audienceCodeoid = "codeoid"
 
-// audienceAgentSandbox is the audience profile for provisioning a per-sandbox
-// workload identity. A trusted broker requests it on the
-// user_session exchange to obtain a short-lived, user-identity token that
-// registers a per-sandbox agent identity (POST /agents/register) in the user's
-// OWN tenant — the workload-identity mint. Deliberately harness-
-// AGNOSTIC (any agent workspace, not just codeoid) and scoped to just
-// `nhi:manage` — the ONE capability the register call needs; the registered
-// badge's own scopes are set separately in the register request.
-const audienceAgentSandbox = "agent-sandbox"
-
 // defaultAudienceScopeProfiles is the BUILT-IN fallback map of audience name →
 // the fixed scope set minted for that audience on the trusted external-principal
 // exchange. Deployers ADD or OVERRIDE profiles via config
@@ -376,11 +366,6 @@ var defaultAudienceScopeProfiles = map[string][]string{
 		"settings:write",
 		"fleet:read",
 	},
-	// agent-sandbox: just `nhi:manage` — the one capability a broker's token needs
-	// to register a per-sandbox identity on the user's behalf.
-	audienceAgentSandbox: {
-		"nhi:manage",
-	},
 }
 
 // allowedProfileScopes bounds what ANY audience profile (built-in default OR
@@ -399,7 +384,6 @@ var allowedProfileScopes = map[string]bool{
 	"session:read":      true,
 	"session:dispatch":  true,
 	"fs:read":           true,
-	"nhi:manage":        true,
 	"pipeline:read":     true,
 	"pipeline:create":   true,
 	"pipeline:answer":   true,

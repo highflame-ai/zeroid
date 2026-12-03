@@ -78,7 +78,7 @@ type Config struct {
 	// server's allowed profile-scope set (validated at startup, fail closed) —
 	// server-defined, never caller-supplied. Example (config.yaml):
 	//   audience_scope_profiles:
-	//     my-audience: ["nhi:manage"]
+	//     my-audience: ["fs:read"]
 	AudienceScopeProfiles map[string][]string `koanf:"audience_scope_profiles"`
 
 	// ExternalIssuers configures direct OIDC IdP federation (issue #88).

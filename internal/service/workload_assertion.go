@@ -242,7 +242,7 @@ type WorkloadGrant struct {
 
 // ResolveWorkloadGrant narrows requestedScope to identity's policy and row
 // ceilings. With neither set it refuses: a workload with no scope limit would
-// otherwise be issued whatever the request names, nhi:manage included. With
+// otherwise be issued whatever the request names, an admin scope included. With
 // token.scope_rules=enforce on a request whose scope trace was started (the
 // federated client assertion), rules A and B bound it instead: a request
 // that names no scope is issued an identity-only token, and a named scope
