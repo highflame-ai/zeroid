@@ -169,6 +169,9 @@ type CreatePolicyRequest struct {
 	RequiredPrincipalType string
 	// UserGrantScopes caps what the identity may hold for a person.
 	UserGrantScopes []string
+	// AAuthPreapprovedScopes are the resource scopes the Person Server
+	// issues an auth token for with no prompt.
+	AAuthPreapprovedScopes []string
 	// AAuthPersonServer is the AAuth person server of the agents the policy
 	// governs: an AAuth server identifier, or empty for none.
 	AAuthPersonServer string
@@ -239,6 +242,7 @@ func (s *CredentialPolicyService) CreatePolicy(ctx context.Context, req CreatePo
 		JWTTyp:                 req.JWTTyp,
 		RequiredPrincipalType:  req.RequiredPrincipalType,
 		UserGrantScopes:        req.UserGrantScopes,
+		AAuthPreapprovedScopes: req.AAuthPreapprovedScopes,
 		AAuthPersonServer:      req.AAuthPersonServer,
 		AAuthConsentTTLSeconds: req.AAuthConsentTTL,
 		AAuthAllowedResources:  req.AAuthAllowedResources,
@@ -333,6 +337,8 @@ type UpdatePolicyRequest struct {
 	RequiredPrincipalType *string
 	// UserGrantScopes: nil leaves it unchanged; an empty list clears it.
 	UserGrantScopes []string
+	// AAuthPreapprovedScopes: nil leaves it unchanged; an empty list clears it.
+	AAuthPreapprovedScopes []string
 	// AAuthPersonServer: nil leaves it unchanged; "" clears it.
 	AAuthPersonServer *string
 	// AAuthConsentTTL: nil leaves it unchanged; 0 resets it to the default.
@@ -420,6 +426,9 @@ func (s *CredentialPolicyService) UpdatePolicy(ctx context.Context, id, accountI
 	}
 	if req.UserGrantScopes != nil {
 		policy.UserGrantScopes = req.UserGrantScopes
+	}
+	if req.AAuthPreapprovedScopes != nil {
+		policy.AAuthPreapprovedScopes = req.AAuthPreapprovedScopes
 	}
 	if req.IsActive != nil {
 		policy.IsActive = *req.IsActive

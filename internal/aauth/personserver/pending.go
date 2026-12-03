@@ -3,6 +3,7 @@ package personserver
 import (
 	"context"
 	"database/sql"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"net/http"
@@ -18,15 +19,20 @@ import (
 	"github.com/highflame-ai/zeroid/internal/service"
 )
 
-// Pending is a request waiting on a person, as stored. Justification is
-// the agent's own words, unverified.
+// Pending is a request waiting on a person, as stored. Kind is person (a
+// person token for Resource) or auth (an auth token for Scope there, both
+// from the resource's signed resource token). Justification is the agent's
+// own words, unverified: a consent page shows it apart from the rest.
 type Pending struct {
 	ID            string    `bun:"id" json:"id"`
 	AccountID     string    `bun:"account_id" json:"-"`
 	ProjectID     string    `bun:"project_id" json:"-"`
 	IdentityID    string    `bun:"identity_id" json:"agent_identity_id"`
 	PersonUserID  string    `bun:"person_user_id" json:"person_user_id"`
+	Kind          string    `bun:"kind" json:"kind"`
 	Resource      string    `bun:"resource" json:"resource"`
+	Scope         string    `bun:"scope" json:"scope,omitempty"`
+	AuthRequest   []byte    `bun:"auth_request,type:jsonb" json:"-"`
 	Justification string    `bun:"justification" json:"justification"`
 	Status        string    `bun:"status" json:"status"`
 	CreatedAt     time.Time `bun:"created_at" json:"created_at"`
@@ -36,7 +42,7 @@ type Pending struct {
 // pendingColumns are Pending's columns, named rather than SELECT *: a column
 // added to the table later is never scanned by accident.
 var pendingColumns = []string{"id", "account_id", "project_id", "identity_id", "person_user_id",
-	"resource", "justification", "status", "created_at", "expires_at"}
+	"kind", "resource", "scope", "auth_request", "justification", "status", "created_at", "expires_at"}
 
 // selectPending starts a query for pending requests, reading Pending's columns.
 func (s *Server) selectPending() *bun.SelectQuery {
@@ -120,7 +126,8 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 				}
 				return
 			}
-			if !s.issue(w, r, a, p.Resource, p.PersonUserID) {
+			g, ok := pendingGrant(w, r, a, p)
+			if !ok || !s.issue(w, r, a, g) {
 				s.reopen(ctx, p.ID)
 			}
 		})
@@ -131,6 +138,25 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeGone(w, r)
 	}
+}
+
+// pendingGrant is the token approved pending request p issues: an auth
+// token is issued from the tokens its request verified, bound to the key
+// the resource named, so the agent must still sign with it.
+func pendingGrant(w http.ResponseWriter, r *http.Request, a *agent, p *Pending) (grant, bool) {
+	g := grant{kind: p.Kind, resource: p.Resource, person: p.PersonUserID, scope: p.Scope}
+	if p.Kind != kindAuth {
+		return g, true
+	}
+	if err := json.Unmarshal(p.AuthRequest, &g.auth); err != nil || g.auth == nil {
+		serverError(w, r, "reading a pending auth token request", fmt.Errorf("auth_request: %v", err))
+		return g, false
+	}
+	if jkt, err := a.claims.Cnf.Thumbprint(); err != nil || jkt != g.auth.AgentJKT {
+		aauth.WriteError(w, r, http.StatusBadRequest, "invalid_resource_token", "the agent signs with another key than the resource token names")
+		return g, false
+	}
+	return g, true
 }
 
 // maxWait bounds a poll's Prefer: wait, inside the server's write timeout

@@ -47,7 +47,7 @@ type psFed struct {
 func newPSFed(t *testing.T) (*psFed, ed25519.PrivateKey) {
 	t.Helper()
 	mutate, psPriv := withPersonServer(t, "")
-	p := &psFed{aauthFed: newAAuthFedWith(t, mutate, "aauth_agent", "aauth_subagent", "aauth_person")}
+	p := &psFed{aauthFed: newAAuthFedWith(t, mutate, "aauth_agent", "aauth_subagent", "aauth_person", "aauth_auth")}
 	p.f.srv.SetAAuthConsentNotifier(func(_ context.Context, pr zeroid.AAuthConsentPrompt) error {
 		p.mu.Lock()
 		defer p.mu.Unlock()
@@ -198,10 +198,11 @@ func TestAAuthPersonServerCoHosted(t *testing.T) {
 		assert.Equal(t, federationIssuer, decodeJWTPayload(t, token)["ps"])
 	})
 
-	t.Run("the auth token endpoint is not there yet", func(t *testing.T) {
+	t.Run("the auth token endpoint wants a resource token and a presented token", func(t *testing.T) {
 		k, token := p.enroll(t)
 		res := p.psRequest(t, k, "/ps/token", token, aauthHost)
-		assert.Equal(t, http.StatusNotImplemented, res.status, "body=%v", res.body)
+		assert.Equal(t, http.StatusBadRequest, res.status, "body=%v", res.body)
+		assert.Equal(t, "invalid_request", res.body["error"])
 	})
 
 	t.Run("an agent token signed with the Person Server's key is refused", func(t *testing.T) {
@@ -700,7 +701,7 @@ func TestAAuthPersonServerOwnIssuer(t *testing.T) {
 	assert.Contains(t, wrong.headers.Get("Signature-Error"), "invalid_signature")
 
 	right := a.psRequest(t, k, "/ps/token", token, psHost)
-	assert.Equal(t, http.StatusNotImplemented, right.status, "body=%v", right.body)
+	assert.Equal(t, http.StatusBadRequest, right.status, "signed for the right host, then refused for its empty body: %v", right.body)
 }
 
 // TestAAuthPersonServerSharedRateLimit: two replicas of one deployment share

@@ -217,8 +217,6 @@ resource's answer.
     alice signs in to the product, sees the agent and the resource, and approves
     200 via AAuth with a person token from https://auth.zeroid.test
       person YxQH49nm051MJxeIFAN2C4Lmzw5eDMkCVdFn5hu1M5g (this resource's own identifier for alice)
-
-Done: no secret was stored, shipped or exchanged, and alice approved what the agent did for her.
 ```
 
 Some APIs need to know which person an agent is acting for, and that the
@@ -230,7 +228,25 @@ the token and the call goes through.
 
 The person token names alice by an identifier that only this API sees, so
 two APIs can't match their records of her. ZeroID remembers her approval, so
-the agent's next call to this API needs no prompt. See the
+the agent's next call to this API needs no prompt.
+
+```text
+[7] Write for alice: the API asks for an auth token granting notes:write (the same client)
+    202: ZeroID's Person Server asks the agent's person
+      open https://app.zeroid.test/consent and enter HF3B-2CDT
+    alice signs in to the product, sees the agent and the resource, and approves
+    200 via AAuth with an auth token from https://auth.zeroid.test
+      scope notes:write, and nothing more: alice approved that scope alone
+
+Done: no secret was stored, shipped or exchanged, and alice approved what the agent did for her.
+```
+
+Reading was fine with alice's identity, but writing her notes needs her
+permission for that one thing. The API asks the agent for an auth token
+granting `notes:write`, with a signed request that names the scope. The
+client takes it to ZeroID, which asks alice about that scope alone. Once she
+approves, the token carries `notes:write` and nothing else, and the write
+goes through. See the
 [Person Server reference](../../docs/aauth/person-server.md).
 
 ## Try it with your own AWS identity

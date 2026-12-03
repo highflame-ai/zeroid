@@ -46,8 +46,9 @@ func (s *Server) tenantPending(ctx context.Context, accountID, projectID, where 
 
 // Decide records userID's decision on pending request id: only the agent's
 // person may decide, and only while it is pending. An approval is
-// remembered for the agent at that resource (consentTTL); a denial refuses
-// its repeat requests for denialCooldown.
+// remembered for the agent at that resource, for that kind of token and
+// scope (consentTTL); a denial refuses its repeat requests for
+// denialCooldown.
 func (s *Server) Decide(ctx context.Context, accountID, projectID, id, userID string, approve bool) (*Pending, error) {
 	p, err := s.Pending(ctx, accountID, projectID, id)
 	if err != nil {
@@ -80,11 +81,11 @@ func (s *Server) Decide(ctx context.Context, accountID, projectID, id, userID st
 			until = now.Add(ttl)
 		}
 		_, err = tx.NewRaw(`INSERT INTO aauth_ps_consents
-			(identity_id, person_user_id, resource, account_id, project_id, approved, decided_at, expires_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT (identity_id, person_user_id, resource)
+			(identity_id, person_user_id, resource, kind, scope, account_id, project_id, approved, decided_at, expires_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT (identity_id, person_user_id, resource, kind, scope)
 			DO UPDATE SET approved = EXCLUDED.approved, decided_at = EXCLUDED.decided_at, expires_at = EXCLUDED.expires_at`,
-			p.IdentityID, p.PersonUserID, p.Resource, p.AccountID, p.ProjectID, approve, now, until).Exec(ctx)
+			p.IdentityID, p.PersonUserID, p.Resource, p.Kind, p.Scope, p.AccountID, p.ProjectID, approve, now, until).Exec(ctx)
 		return err
 	})
 	if err != nil {

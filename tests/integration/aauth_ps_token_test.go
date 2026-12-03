@@ -1,0 +1,296 @@
+package integration_test
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/highflame-ai/zeroid"
+	"github.com/highflame-ai/zeroid/internal/aauth"
+)
+
+// testResource is an AAuth resource that issues resource tokens: its
+// aauth-resource.json and keys over TLS at its own host, signed with ES256.
+type testResource struct {
+	url string
+	key *aauth.SigningKey
+}
+
+func newTestResource(t *testing.T) *testResource {
+	t.Helper()
+	host := fmt.Sprintf("api-%d.example", uidSeq.Add(1))
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	key, err := aauth.NewSigningKey(priv, "res-1")
+	require.NoError(t, err)
+	r := &testResource{url: "https://" + host, key: key}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/.well-known/aauth-resource.json":
+			_ = json.NewEncoder(w).Encode(map[string]string{"issuer": r.url, "jwks_uri": r.url + "/jwks"})
+		case "/jwks":
+			_ = json.NewEncoder(w).Encode(key.JWKS())
+		default:
+			http.NotFound(w, req)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	aauthDialOverrides.Store(host+":443", srv.Listener.Addr().String())
+	t.Cleanup(func() { aauthDialOverrides.Delete(host + ":443") })
+	return r
+}
+
+// token is a resource token asking for scope, for the agent k that
+// presented presented (a person or auth token), as aauth-go's
+// IssueResourceToken builds one; edit changes its claims.
+func (r *testResource) token(t *testing.T, k agentKey, presented, scope string, edit ...func(map[string]any)) string {
+	t.Helper()
+	pc := decodeJWTPayload(t, presented)
+	now := time.Now()
+	c := map[string]any{
+		"iss": r.url, "dwk": "aauth-resource.json", "aud": []string{federationIssuer}, "ps": federationIssuer,
+		"sub": pc["sub"], "presented_jti": pc["jti"], "agent_jkt": k.thumbprint(),
+		"jti": uid("rt"), "iat": now, "exp": now.Add(5 * time.Minute),
+	}
+	if scope != "" {
+		c["scope"] = scope
+	}
+	for _, e := range edit {
+		e(c)
+	}
+	tok, err := r.key.SignJWT("aa-resource+jwt", c)
+	require.NoError(t, err)
+	return tok
+}
+
+// approvedPersonToken gets the agent a person token for resource, its
+// person approving unless the approval is remembered.
+func (p *psFed) approvedPersonToken(t *testing.T, k agentKey, token, resource string) string {
+	t.Helper()
+	res := p.personToken(t, k, token, resource)
+	if res.status == http.StatusOK {
+		return res.body["person_token"].(string)
+	}
+	id := pendingID(t, res)
+	status, body := p.decide(t, id, psOwner, true, p.tn.headers)
+	require.Equal(t, http.StatusOK, status, "%v", body)
+	got := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+id, token)
+	require.Equal(t, http.StatusOK, got.status, "body=%v", got.body)
+	return got.body["person_token"].(string)
+}
+
+// authToken asks POST /ps/token.
+func (p *psFed) authToken(t *testing.T, k agentKey, token, resourceToken, presented string) apResponse {
+	t.Helper()
+	body := fmt.Sprintf(`{"resource_token":%q,"presented_token":%q}`, resourceToken, presented)
+	return p.psPost(t, k, "/ps/token", token, aauthHost, body)
+}
+
+// decideAuth answers pending auth request res as the agent's person and
+// returns the poll that follows.
+func (p *psFed) decideAuth(t *testing.T, k agentKey, token string, res apResponse, approve bool) apResponse {
+	t.Helper()
+	id := pendingID(t, res)
+	status, body := p.decide(t, id, psOwner, approve, p.tn.headers)
+	require.Equal(t, http.StatusOK, status, "%v", body)
+	return p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+id, token)
+}
+
+// TestAAuthPersonServerAuthTokens: three-party auth tokens (protocol draft,
+// "Auth Token"). A resource asks the agent for an auth token with a
+// resource token; the agent's person approves the scope; the token carries
+// that scope, the resource token's sub, and the agent's key, and hangs from
+// the token the agent presented.
+func TestAAuthPersonServerAuthTokens(t *testing.T) {
+	p, _ := newPSFed(t)
+	res := newTestResource(t)
+	k, token := p.enroll(t)
+	pt := p.approvedPersonToken(t, k, token, res.url)
+
+	var auth string
+	t.Run("the person approves the scope, and the agent gets an auth token", func(t *testing.T) {
+		first := p.authToken(t, k, token, res.token(t, k, pt, "write read write"), pt)
+		require.Equal(t, http.StatusAccepted, first.status, "body=%v", first.body)
+		id := pendingID(t, first)
+		pr, ok := p.prompted(t, id)
+		require.True(t, ok)
+		assert.Equal(t, "auth", pr.Kind)
+		assert.Equal(t, "read write", pr.Scope, "one spelling per scope set")
+		assert.Equal(t, res.url, pr.Resource)
+		status, view := p.f.call(t, http.MethodGet, "/aauth/person-server/pending/"+id, nil, p.tn.headers)
+		require.Equal(t, http.StatusOK, status)
+		assert.Equal(t, "auth", view["kind"])
+		assert.Equal(t, "read write", view["scope"])
+
+		got := p.decideAuth(t, k, token, first, true)
+		require.Equal(t, http.StatusOK, got.status, "body=%v", got.body)
+		auth = got.body["auth_token"].(string)
+		assert.Equal(t, "aa-auth+jwt", decodeJWTHeader(t, auth)["typ"])
+		c := decodeJWTPayload(t, auth)
+		ptc := decodeJWTPayload(t, pt)
+		assert.Equal(t, federationIssuer, c["iss"])
+		assert.Equal(t, federationIssuer, c["ps"])
+		assert.Equal(t, "aauth-person.json", c["dwk"])
+		assert.Equal(t, []any{res.url}, c["aud"])
+		assert.Equal(t, ptc["sub"], c["sub"], "the resource token's sub, the person's at that resource")
+		assert.Equal(t, "read write", c["scope"])
+		assert.Equal(t, k.x, c["cnf"].(map[string]any)["jwk"].(map[string]any)["x"])
+		assert.LessOrEqual(t, c["exp"].(float64), ptc["exp"].(float64), "never past the presented token")
+
+		row := p.credential(t, c["jti"].(string))
+		assert.Equal(t, "aauth_auth", row["grant_type"])
+		assert.Equal(t, ptc["jti"], row["parent_jti"], "it hangs from the presented token")
+	})
+
+	t.Run("a scope the approval covers issues at once", func(t *testing.T) {
+		before := p.promptCount()
+		got := p.authToken(t, k, token, res.token(t, k, pt, "read"), pt)
+		require.Equal(t, http.StatusOK, got.status, "body=%v", got.body)
+		assert.Equal(t, "read", decodeJWTPayload(t, got.body["auth_token"].(string))["scope"])
+		assert.Equal(t, before, p.promptCount(), "no one is asked")
+	})
+
+	t.Run("step up: a wider scope asks again, presenting the auth token", func(t *testing.T) {
+		require.NotEmpty(t, auth)
+		first := p.authToken(t, k, token, res.token(t, k, auth, "admin"), auth)
+		require.Equal(t, http.StatusAccepted, first.status, "body=%v", first.body)
+		got := p.decideAuth(t, k, token, first, true)
+		require.Equal(t, http.StatusOK, got.status, "body=%v", got.body)
+		c := decodeJWTPayload(t, got.body["auth_token"].(string))
+		assert.Equal(t, "admin", c["scope"], "only what the person approved")
+		assert.Equal(t, decodeJWTPayload(t, auth)["jti"], p.credential(t, c["jti"].(string))["parent_jti"])
+	})
+
+	t.Run("a denial refuses the scope at once, whatever the policy pre-approves", func(t *testing.T) {
+		first := p.authToken(t, k, token, res.token(t, k, pt, "delete"), pt)
+		require.Equal(t, http.StatusAccepted, first.status, "body=%v", first.body)
+		got := p.decideAuth(t, k, token, first, false)
+		assert.Equal(t, http.StatusForbidden, got.status)
+		assert.Equal(t, "denied", got.body["error"])
+
+		status, body := p.f.call(t, http.MethodPatch, "/credential-policies/"+p.policy,
+			map[string]any{"aauth_preapproved_scopes": []string{"delete", "export"}}, p.tn.headers)
+		require.Equal(t, http.StatusOK, status, "%v", body)
+		again := p.authToken(t, k, token, res.token(t, k, pt, "delete"), pt)
+		assert.Equal(t, http.StatusForbidden, again.status, "body=%v", again.body)
+		assert.Equal(t, "denied", again.body["error"])
+	})
+
+	t.Run("a scope the policy pre-approves issues with no prompt", func(t *testing.T) {
+		before := p.promptCount()
+		got := p.authToken(t, k, token, res.token(t, k, pt, "export"), pt)
+		require.Equal(t, http.StatusOK, got.status, "body=%v", got.body)
+		assert.Equal(t, before, p.promptCount())
+		// Beyond the list, the person is asked.
+		asks := p.authToken(t, k, token, res.token(t, k, pt, "export import"), pt)
+		assert.Equal(t, http.StatusAccepted, asks.status, "body=%v", asks.body)
+	})
+
+	refusals := map[string]struct {
+		edit func(map[string]any)
+		code string
+	}{
+		"ps names another Person Server":      {func(c map[string]any) { c["ps"] = "https://other-ps.example" }, "invalid_resource_token"},
+		"agent_jkt is another key":            {func(c map[string]any) { c["agent_jkt"] = newAgentKey(t).thumbprint() }, "invalid_resource_token"},
+		"aud is another server":               {func(c map[string]any) { c["aud"] = []string{"https://as.example"} }, "invalid_resource_token"},
+		"presented_jti is another token":      {func(c map[string]any) { c["presented_jti"] = "someone-else" }, "invalid_resource_token"},
+		"sub is another person":               {func(c map[string]any) { c["sub"] = "someone-else" }, "invalid_resource_token"},
+		"a mission the presented token lacks": {func(c map[string]any) { c["mission_s256"] = "abc" }, "invalid_resource_token"},
+		"a lifetime over five minutes":        {func(c map[string]any) { c["exp"] = time.Now().Add(10 * time.Minute) }, "invalid_resource_token"},
+		"expired": {func(c map[string]any) {
+			c["iat"], c["exp"] = time.Now().Add(-4*time.Minute), time.Now().Add(-time.Second)
+		}, "expired_resource_token"},
+		"the resource's own interaction": {func(c map[string]any) {
+			c["interaction"] = map[string]string{"url": "https://api.example/i", "code": "X"}
+		}, "invalid_request"},
+	}
+	for name, tc := range refusals {
+		t.Run("refused: "+name, func(t *testing.T) {
+			got := p.authToken(t, k, token, res.token(t, k, pt, "read", tc.edit), pt)
+			assert.Equal(t, http.StatusBadRequest, got.status, "body=%v", got.body)
+			assert.Equal(t, tc.code, got.body["error"])
+		})
+	}
+
+	t.Run("refused: a resource token another key signed", func(t *testing.T) {
+		other := newTestResource(t)
+		forged := other.token(t, k, pt, "read", func(c map[string]any) { c["iss"] = res.url })
+		got := p.authToken(t, k, token, forged, pt)
+		assert.Equal(t, http.StatusBadRequest, got.status, "body=%v", got.body)
+		assert.Equal(t, "invalid_resource_token", got.body["error"])
+	})
+
+	t.Run("refused: another agent's presented token", func(t *testing.T) {
+		k2, token2 := p.enroll(t)
+		got := p.authToken(t, k2, token2, res.token(t, k2, pt, "read"), pt)
+		assert.Equal(t, http.StatusBadRequest, got.status, "body=%v", got.body)
+		assert.Equal(t, "invalid_presented_token", got.body["error"])
+	})
+
+	t.Run("revoking the presented token revokes the auth tokens issued on it, and refuses it", func(t *testing.T) {
+		got := p.authToken(t, k, token, res.token(t, k, pt, "read"), pt)
+		require.Equal(t, http.StatusOK, got.status, "body=%v", got.body)
+		child := decodeJWTPayload(t, got.body["auth_token"].(string))["jti"].(string)
+		p.revokeAgentToken(t, pt) // by jti: the person token's row
+		assert.Equal(t, true, p.credential(t, child)["is_revoked"], "the cascade reached the auth token")
+		// Refused before anyone is asked, not only at issuance.
+		for _, scope := range []string{"read", "audit"} {
+			again := p.authToken(t, k, token, res.token(t, k, pt, scope), pt)
+			assert.Equal(t, http.StatusBadRequest, again.status, "%s: body=%v", scope, again.body)
+			assert.Equal(t, "revoked_presented_token", again.body["error"], scope)
+		}
+	})
+
+	t.Run("refused: the agent's person changed since the presented token", func(t *testing.T) {
+		pt3 := p.approvedPersonToken(t, k, token, res.url)
+		p.setOwner(t, "someone-new")
+		t.Cleanup(func() { p.setOwner(t, psOwner) })
+		got := p.authToken(t, k, token, res.token(t, k, pt3, "read"), pt3)
+		assert.Equal(t, http.StatusBadRequest, got.status, "body=%v", got.body)
+		assert.Equal(t, "revoked_presented_token", got.body["error"])
+	})
+}
+
+// TestAAuthAuthTokensMigration applies migration 083's down and up scripts
+// with an auth request pending, in a transaction it rolls back.
+func TestAAuthAuthTokensMigration(t *testing.T) {
+	p, _ := newPSFed(t)
+	res := newTestResource(t)
+	k, token := p.enroll(t)
+	pt := p.approvedPersonToken(t, k, token, res.url)
+	pendingID(t, p.authToken(t, k, token, res.token(t, k, pt, "write"), pt))
+
+	ctx := context.Background()
+	const name = "083_aauth_auth_tokens"
+	up, err := fs.ReadFile(zeroid.MigrationFiles(), name+".up.sql")
+	require.NoError(t, err)
+	down, err := fs.ReadFile(zeroid.MigrationFiles(), name+".down.sql")
+	require.NoError(t, err)
+	tx, err := testDB.BeginTx(ctx, &sql.TxOptions{})
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	count := func(q string) int {
+		var n int
+		require.NoError(t, tx.QueryRowContext(ctx, q).Scan(&n))
+		return n
+	}
+	_, err = tx.ExecContext(ctx, string(down))
+	require.NoError(t, err)
+	assert.Zero(t, count(`SELECT count(*) FROM information_schema.columns WHERE table_name = 'aauth_ps_pending' AND column_name = 'scope'`))
+	_, err = tx.ExecContext(ctx, string(up))
+	require.NoError(t, err)
+	assert.Equal(t, 1, count(`SELECT count(*) FROM information_schema.columns WHERE table_name = 'aauth_ps_pending' AND column_name = 'scope'`))
+	assert.Equal(t, 0, count(`SELECT count(*) FROM aauth_ps_pending WHERE kind = 'auth'`), "down removed the auth requests")
+}
