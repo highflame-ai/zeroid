@@ -52,7 +52,8 @@ func (s *Server) tenantPending(ctx context.Context, accountID, projectID, where 
 // A request from a remote agent that has no person yet (adopted ownerless
 // under its Agent Provider's row) is decided by whoever the product
 // authenticated: an approval binds the agent to them, once and atomically,
-// and a later approver is refused. A denial binds no one.
+// and a later approver is refused. A denial binds no one; once bound, only
+// the bound person may deny as well as approve.
 func (s *Server) Decide(ctx context.Context, accountID, projectID, id, userID string, approve bool) (*Pending, error) {
 	p, err := s.Pending(ctx, accountID, projectID, id)
 	if err != nil {
@@ -77,26 +78,25 @@ func (s *Server) Decide(ctx context.Context, accountID, projectID, id, userID st
 		if n, _ := res.RowsAffected(); n != 1 {
 			return ErrNotPending
 		}
-		if bind && !approve {
-			return nil // no person to remember a denial for
-		}
 		if bind {
-			res, err := tx.NewUpdate().Table("identities").Set("owner_user_id = ?", userID).
-				Where("id = ? AND account_id = ? AND owner_user_id = ''", p.IdentityID, p.AccountID).Exec(ctx)
-			if err != nil {
+			// The agent may have been bound meanwhile, by this request's
+			// sibling (a second request opened before the first approval):
+			// then only its person decides, a denial as well as an approval.
+			// Locked, so two first approvals bind one person.
+			var owner string
+			if err := tx.NewSelect().Table("identities").Column("owner_user_id").
+				Where("id = ? AND account_id = ?", p.IdentityID, p.AccountID).For("UPDATE").Scan(ctx, &owner); err != nil {
 				return err
 			}
-			if n, _ := res.RowsAffected(); n != 1 {
-				// Bound meanwhile, by this request's own sibling (a second
-				// request opened before the first approval) or by someone
-				// else: only the bound person may go on.
-				var owner string
-				if err := tx.NewSelect().Table("identities").Column("owner_user_id").
-					Where("id = ? AND account_id = ?", p.IdentityID, p.AccountID).Scan(ctx, &owner); err != nil {
+			switch {
+			case owner != "" && owner != userID:
+				return ErrNotThePerson
+			case owner == "" && !approve:
+				return nil // no person to remember a denial for
+			case owner == "":
+				if _, err := tx.NewUpdate().Table("identities").Set("owner_user_id = ?", userID).
+					Where("id = ? AND account_id = ?", p.IdentityID, p.AccountID).Exec(ctx); err != nil {
 					return err
-				}
-				if owner != userID {
-					return ErrNotThePerson
 				}
 			}
 			if _, err := tx.NewUpdate().Table("aauth_ps_pending").Set("person_user_id = ?", userID).

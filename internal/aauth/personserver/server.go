@@ -135,9 +135,9 @@ type Server struct {
 }
 
 // New builds the Person Server. It refuses to start without a usable key,
-// with an issuer that is not an AAuth server identifier, without a subject
-// secret, or with a key the Agent Provider also publishes: each role signs
-// with its own.
+// with an issuer that is not an AAuth server identifier, or without a
+// subject secret. Its key may be the Agent Provider's: verifiers tell the
+// roles' tokens apart by typ and dwk, not by key.
 func New(cfg Config, ap AgentProvider, deps Deps) (*Server, error) {
 	host, err := domain.ValidateServerIdentifier(cfg.Issuer)
 	if err != nil {

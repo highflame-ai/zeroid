@@ -130,7 +130,7 @@ func VerifyRequest(r *http.Request, body []byte, opt VerifyOptions) (*Verified, 
 	if err != nil {
 		return nil, SigErr(ErrCodeInvalidSignature, "Signature-Input is not a structured dictionary")
 	}
-	label, ok := selectLabel(inputs)
+	label, ok := SelectLabel(inputs)
 	if !ok {
 		return nil, SigErr(ErrCodeInvalidSignature, "Signature-Input has no %q signature", SignatureLabel)
 	}
@@ -288,9 +288,9 @@ func VerifyRequest(r *http.Request, body []byte, opt VerifyOptions) (*Verified, 
 	return &Verified{Key: jwk, Scheme: string(schemeTok), Params: params, Created: createdAt}, nil
 }
 
-// selectLabel picks the signature to verify: the AAuth label "sig", or the
-// only signature present.
-func selectLabel(inputs *httpsfv.Dictionary) (string, bool) {
+// SelectLabel picks the signature to verify from a Signature-Input
+// dictionary: the AAuth label "sig", or the only signature present.
+func SelectLabel(inputs *httpsfv.Dictionary) (string, bool) {
 	names := inputs.Names()
 	if slices.Contains(names, SignatureLabel) {
 		return SignatureLabel, true
