@@ -141,13 +141,17 @@ func IsValidGrantType(gt string) bool {
 type IssuedCredential struct {
 	bun.BaseModel `bun:"table:issued_credentials,alias:ic"`
 
-	ID              string     `bun:"id,pk,type:uuid"              json:"id"`
-	IdentityID      *string    `bun:"identity_id,type:uuid"        json:"identity_id,omitempty"`
-	AccountID       string     `bun:"account_id,type:varchar(255)" json:"account_id"`
-	ProjectID       string     `bun:"project_id,type:varchar(255)" json:"project_id"`
-	JTI             string     `bun:"jti,type:varchar(255),unique"  json:"jti"`
-	Subject         string     `bun:"subject,type:text"             json:"subject"`
-	IssuedAt        time.Time  `bun:"issued_at,nullzero,notnull,default:current_timestamp" json:"issued_at"`
+	ID         string    `bun:"id,pk,type:uuid"              json:"id"`
+	IdentityID *string   `bun:"identity_id,type:uuid"        json:"identity_id,omitempty"`
+	AccountID  string    `bun:"account_id,type:varchar(255)" json:"account_id"`
+	ProjectID  string    `bun:"project_id,type:varchar(255)" json:"project_id"`
+	JTI        string    `bun:"jti,type:varchar(255),unique"  json:"jti"`
+	Subject    string    `bun:"subject,type:text"             json:"subject"`
+	IssuedAt   time.Time `bun:"issued_at,nullzero,notnull,default:current_timestamp" json:"issued_at"`
+	// InsertedAt is when the row was written, by the database's clock
+	// (migration 081's default); never written from here. Mapped so that
+	// raw "ic.*" scans (the delegation graph) find the column.
+	InsertedAt      time.Time  `bun:"inserted_at,scanonly" json:"-"`
 	ExpiresAt       time.Time  `bun:"expires_at,nullzero,notnull"   json:"expires_at"`
 	TTLSeconds      int        `bun:"ttl_seconds"                   json:"ttl_seconds"`
 	Scopes          []string   `bun:"scopes,array"                  json:"scopes"`

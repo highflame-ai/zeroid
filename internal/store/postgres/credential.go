@@ -2,6 +2,8 @@ package postgres
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 
@@ -23,13 +25,40 @@ func NewCredentialRepository(db *bun.DB) *CredentialRepository {
 // Create inserts a new issued credential. Participates in a caller-provided
 // transaction via postgres.WithTx(ctx, tx); falls through to a single
 // auto-commit insert otherwise.
+//
+// A child (parent_jti set) is inserted under a FOR SHARE lock on its
+// parent's row, and refused with domain.ErrParentRevoked if the parent is
+// revoked. A revocation of the parent then either commits first (the child
+// is refused) or waits on the lock until the child commits, and its cascade
+// sweeps the child up (revoke_credential_cascade, migration 081). A parent
+// with no row is not locked, as before.
 func (r *CredentialRepository) Create(ctx context.Context, cred *domain.IssuedCredential) error {
-	db := dbOrTx(ctx, r.db)
-	_, err := db.NewInsert().Model(cred).Exec(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to create credential: %w", err)
+	insert := func(ctx context.Context, db bun.IDB) error {
+		if cred.ParentJTI != "" {
+			var revoked bool
+			err := db.NewSelect().Table("issued_credentials").Column("is_revoked").
+				Where("jti = ?", cred.ParentJTI).For("SHARE").Scan(ctx, &revoked)
+			switch {
+			case errors.Is(err, sql.ErrNoRows):
+			case err != nil:
+				return fmt.Errorf("failed to lock the parent credential: %w", err)
+			case revoked:
+				return domain.ErrParentRevoked
+			}
+		}
+		if _, err := db.NewInsert().Model(cred).Exec(ctx); err != nil {
+			return fmt.Errorf("failed to create credential: %w", err)
+		}
+		return nil
 	}
-	return nil
+	if tx, ok := txFromContext(ctx); ok {
+		return insert(ctx, tx)
+	}
+	if cred.ParentJTI == "" {
+		return insert(ctx, r.db)
+	}
+	// The lock lasts only as long as its transaction: one for the insert.
+	return r.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error { return insert(ctx, tx) })
 }
 
 // GetByID retrieves a credential by its UUID.
@@ -305,4 +334,59 @@ func (r *CredentialRepository) Revoke(ctx context.Context, id, accountID, projec
 		rows[i].RevokedAt = now
 	}
 	return rows, nil
+}
+
+// CredentialRef names a credential to revoke.
+type CredentialRef struct {
+	ID        string `bun:"id"`
+	AccountID string `bun:"account_id"`
+	ProjectID string `bun:"project_id"`
+}
+
+// LiveForIdentityInsertedBefore, LiveForOwnerInsertedBefore and
+// LiveForPrincipalInsertedBefore return the credentials a bulk revocation
+// selects (revoke_credentials_cascade, _by_owner, _by_principal) that are
+// still live and were inserted (inserted_at, the database's clock) at or
+// before t: what an issuance in flight when the revocation ran inserted
+// after its walk. t is the database's time once the revocation ended (Now).
+//
+// An identity's also include those inserted after t while the identity is
+// no longer active: an issuance that checked its status just before the
+// revocation deactivated it, and inserted just after.
+func (r *CredentialRepository) LiveForIdentityInsertedBefore(ctx context.Context, identityID string, t time.Time) ([]CredentialRef, error) {
+	return r.liveInsertedBefore(ctx, t, "EXISTS (SELECT 1 FROM identities i WHERE i.id = ic.identity_id AND i.status <> 'active')",
+		"ic.identity_id = ?", identityID)
+}
+
+func (r *CredentialRepository) LiveForOwnerInsertedBefore(ctx context.Context, ownerUserID, accountID string, t time.Time) ([]CredentialRef, error) {
+	return r.liveInsertedBefore(ctx, t, "FALSE",
+		"ic.identity_id IN (SELECT i.id FROM identities i WHERE i.owner_user_id = ? AND i.account_id = ?)", ownerUserID, accountID)
+}
+
+func (r *CredentialRepository) LiveForPrincipalInsertedBefore(ctx context.Context, accountID, principalIss, principalSub string, t time.Time) ([]CredentialRef, error) {
+	return r.liveInsertedBefore(ctx, t, "FALSE", "ic.account_id = ? AND ic.principal_iss = ? AND ic.principal_sub = ?", accountID, principalIss, principalSub)
+}
+
+// Now is the database's clock, the one inserted_at is written by.
+func (r *CredentialRepository) Now(ctx context.Context) (time.Time, error) {
+	var t time.Time
+	err := dbOrTx(ctx, r.db).NewRaw("SELECT clock_timestamp()").Scan(ctx, &t)
+	return t, err
+}
+
+// liveInsertedBefore selects the live credentials where matches (with
+// args) that were inserted at or before t, or for which orAlso (constant
+// SQL) holds.
+func (r *CredentialRepository) liveInsertedBefore(ctx context.Context, t time.Time, orAlso, where string, args ...any) ([]CredentialRef, error) {
+	var refs []CredentialRef
+	err := dbOrTx(ctx, r.db).NewSelect().TableExpr("issued_credentials AS ic").
+		Column("ic.id", "ic.account_id", "ic.project_id").
+		Where(where, args...).
+		Where("NOT ic.is_revoked AND ic.expires_at > now()").
+		Where("(ic.inserted_at <= ? OR "+orAlso+")", t).
+		Scan(ctx, &refs)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list live credentials inserted before a revocation: %w", err)
+	}
+	return refs, nil
 }
