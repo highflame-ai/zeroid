@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 
 	"github.com/uptrace/bun"
@@ -18,6 +19,47 @@ type OAuthClientRepository struct {
 // NewOAuthClientRepository creates a new OAuthClientRepository.
 func NewOAuthClientRepository(db *bun.DB) *OAuthClientRepository {
 	return &OAuthClientRepository{db: db}
+}
+
+// ErrLinkedIdentityNotInTenant: the identity an OAuth client links to is no
+// longer in the account and project its link was checked in (it moved, or
+// is gone).
+var ErrLinkedIdentityNotInTenant = errors.New("the linked identity is not in this account and project")
+
+// CreateLinked inserts client, which links to identity client.IdentityID,
+// in one transaction with a FOR SHARE lock on that identity scoped to
+// (accountID, projectID). A concurrent move of the identity to another
+// project (which locks it FOR UPDATE) either commits first, and the identity
+// is no longer found here (ErrLinkedIdentityNotInTenant, nothing inserted),
+// or waits for this insert, and the move then refuses an identity that holds
+// a credential. client_credentials resolves a linked identity by id alone,
+// so the link must never outlive a move.
+func (r *OAuthClientRepository) CreateLinked(ctx context.Context, client *domain.OAuthClient, accountID, projectID string) error {
+	if client.IdentityID == nil || *client.IdentityID == "" {
+		return errors.New("failed to create oauth client: no linked identity")
+	}
+	insert := func(ctx context.Context) error {
+		var id string
+		err := dbOrTx(ctx, r.db).NewSelect().TableExpr("identities").Column("id").
+			Where("id = ?", *client.IdentityID).
+			Where("account_id = ?", accountID).
+			Where("project_id = ?", projectID).
+			For("SHARE").
+			Scan(ctx, &id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrLinkedIdentityNotInTenant
+		}
+		if err != nil {
+			return fmt.Errorf("failed to lock the linked identity: %w", err)
+		}
+		return r.Create(ctx, client)
+	}
+	if hasTx(ctx) {
+		return insert(ctx)
+	}
+	return r.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		return insert(WithTx(ctx, tx))
+	})
 }
 
 // Create inserts a new OAuth2 client.

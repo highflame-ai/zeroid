@@ -141,6 +141,51 @@ func TestIDJAG_EndToEnd(t *testing.T) {
 		require.Equal(t, client.ClientID, claims["client_id"])
 	})
 
+	// scopedIDJAG is the happy-path ID-JAG, granting tools:read and tools:exec.
+	scopedIDJAG := func(t *testing.T) string {
+		t.Helper()
+		now := time.Now()
+
+		return signIDJAG(t, map[string]any{
+			"iss":      upstreamIss,
+			"aud":      federationAud,
+			"sub":      "00uMCPAGENT01",
+			"email":    "agent@corp.example.com",
+			"resource": mcpResource,
+			"scope":    "tools:read tools:exec",
+			"iat":      now.Unix(),
+			"exp":      now.Add(5 * time.Minute).Unix(),
+		})
+	}
+
+	t.Run("a named scope inside the ID-JAG's scope narrows the token", func(t *testing.T) {
+		body := idJAGBody(scopedIDJAG(t))
+		body["scope"] = "tools:read"
+
+		resp := postFederation(t, fedHTTPSrv.URL, body)
+		require.Equal(t, http.StatusOK, resp.StatusCode, "body=%s", resp.RawBody)
+
+		claims := decodeIssuedTokenClaims(t, resp.AccessToken)
+		require.ElementsMatch(t, []any{"tools:read"}, claims["scopes"],
+			"the token must carry exactly the scope the redemption named")
+	})
+
+	t.Run("a named scope the ID-JAG does not grant is refused, not dropped", func(t *testing.T) {
+		idjag := scopedIDJAG(t)
+		body := idJAGBody(idjag)
+		body["scope"] = "tools:read tools:admin"
+
+		resp := postFederation(t, fedHTTPSrv.URL, body)
+		require.Equal(t, http.StatusBadRequest, resp.StatusCode, "body=%s", resp.RawBody)
+		require.Equal(t, "invalid_scope", resp.Error)
+
+		// Refused before the single-use jti was spent: the same ID-JAG still
+		// redeems without the bad scope.
+		resp = postFederation(t, fedHTTPSrv.URL, idJAGBody(idjag))
+		require.Equal(t, http.StatusOK, resp.StatusCode,
+			"a scope refusal must not burn the ID-JAG; body=%s", resp.RawBody)
+	})
+
 	t.Run("resource as RFC 8707 array → aud is the full authorized set", func(t *testing.T) {
 		now := time.Now()
 		const mcpResource2 = "https://mcp-server-2.idjag.test"

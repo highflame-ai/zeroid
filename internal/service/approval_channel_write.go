@@ -8,12 +8,13 @@ import (
 )
 
 // ErrApprovalChannelWriteNotTrusted is returned when a write would set the
-// approval_channel sub-type on an identity, or would issue a credential (API
+// approval_channel sub-type on an identity or change it on an approval
+// channel, or would issue a credential (API
 // key, public key, OAuth client or client secret) for an approval channel,
 // and the request was not marked with WithTrustedApprovalChannelWrite.
 // Handlers map it to 403.
 var ErrApprovalChannelWriteNotTrusted = errors.New(
-	"setting sub_type approval_channel, or issuing a credential for an approval channel, requires a trusted approval-channel write")
+	"setting or changing sub_type approval_channel, or issuing a credential for an approval channel, requires a trusted approval-channel write")
 
 type trustedApprovalChannelWriteKey struct{}
 

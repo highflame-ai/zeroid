@@ -1003,6 +1003,8 @@ func (s *ExternalIssuerService) ensurePresentingClient(ctx context.Context, iden
 		JWKS:                    jwks,
 		GrantTypes:              []string{grantTypeTokenExchangeURN, grantTypeJWTBearerURN},
 		IdentityID:              identity.ID,
+		IdentityAccountID:       identity.AccountID,
+		IdentityProjectID:       identity.ProjectID,
 	})
 	if err != nil {
 		if errors.Is(err, ErrOAuthClientAlreadyExists) {
