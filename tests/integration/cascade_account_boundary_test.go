@@ -1,7 +1,7 @@
-// The account boundary in every recursive revocation cascade (migration 080).
+// The account boundary in every recursive revocation cascade (migration 081).
 //
 // Each cascade seeds inside one account and then descends on parent_jti. Until
-// 080, only the per-principal cascade (fixed in 079) checked the account on the
+// 081, only the per-principal cascade (fixed in 079) checked the account on the
 // way down: the identity cascade, the single-token cascade and the owner
 // cascade followed a parent_jti link into ANY account. A credential in another
 // account whose parent named a revoked root died with it.
