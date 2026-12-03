@@ -184,7 +184,7 @@ func TestVerifyHWKEnrollment(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want, _ := Ed25519JWK(priv.Public().(ed25519.PublicKey)).Thumbprint()
+		want, _ := NewJWK(priv.Public().(ed25519.PublicKey), AlgEd25519).Thumbprint()
 		if got, _ := v.Key.Thumbprint(); got != want || v.Scheme != "hwk" {
 			t.Fatalf("verified key %+v, scheme %s", v.Key, v.Scheme)
 		}
@@ -272,7 +272,7 @@ func TestWriteSigError(t *testing.T) {
 
 func TestThumbprintIgnoresAlgAndKid(t *testing.T) {
 	_, priv, _ := ed25519.GenerateKey(rand.Reader)
-	k := Ed25519JWK(priv.Public().(ed25519.PublicKey))
+	k := NewJWK(priv.Public().(ed25519.PublicKey), AlgEd25519)
 	a, _ := k.Thumbprint()
 	k = k.WithID("kid-1", "sig")
 	k.alg = ""

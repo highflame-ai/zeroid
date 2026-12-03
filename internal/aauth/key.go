@@ -23,9 +23,9 @@ import (
 // once.
 type SigningKey struct {
 	priv    crypto.Signer
-	alg     string
-	JWK     JWK   // public, with kid, use and alg
-	retired []JWK // public, with kid, use and alg
+	alg     jwa.SignatureAlgorithm // the current key's, from its JWK
+	JWK     JWK                    // public, with kid, use and alg
+	retired []JWK                  // public, with kid, use and alg
 }
 
 // LoadSigningKeys loads a role's signing key and its retired keys, paired
@@ -83,9 +83,13 @@ func signingKeyOf(key jwk.Key, kid string) (*SigningKey, error) {
 	if err != nil {
 		return nil, fmt.Errorf("not a private key: %w", err)
 	}
-	pub, alg, err := publishedJWK(key, kid)
+	pub, err := publishedJWK(key, kid)
 	if err != nil {
 		return nil, err
+	}
+	alg, ok := jwa.LookupSignatureAlgorithm(pub.Alg())
+	if !ok {
+		return nil, fmt.Errorf("%w: %q", errUnsupportedAlg, pub.Alg())
 	}
 	return &SigningKey{priv: priv, alg: alg, JWK: pub}, nil
 }
@@ -99,7 +103,7 @@ func (k *SigningKey) AddRetired(path, kid string) error {
 	if err != nil {
 		return err
 	}
-	pub, _, err := publishedJWK(key, kid)
+	pub, err := publishedJWK(key, kid)
 	if err != nil {
 		return fmt.Errorf("the retired AAuth signing key %s: %w", path, err)
 	}
@@ -107,7 +111,7 @@ func (k *SigningKey) AddRetired(path, kid string) error {
 	if err != nil {
 		return err
 	}
-	for _, have := range k.Published() {
+	for _, have := range k.published() {
 		if hj, _ := have.Thumbprint(); have.Kid() == pub.Kid() || hj == jkt {
 			return fmt.Errorf("the retired AAuth signing key %s repeats a published key or kid %q", path, pub.Kid())
 		}
@@ -132,14 +136,14 @@ func readKey(path, what string) (jwk.Key, error) {
 // publishedJWK is key's public half as published: with its algorithm (the
 // key's alg member, else the supported one for its type) and kid (kid, else
 // the key's, else its thumbprint).
-func publishedJWK(key jwk.Key, kid string) (JWK, string, error) {
+func publishedJWK(key jwk.Key, kid string) (JWK, error) {
 	pubKey, err := jwk.PublicKeyOf(key)
 	if err != nil {
-		return JWK{}, "", err
+		return JWK{}, err
 	}
 	pub, err := jwk.Export[crypto.PublicKey](pubKey)
 	if err != nil {
-		return JWK{}, "", err
+		return JWK{}, err
 	}
 	alg := ""
 	if a, ok := key.Algorithm(); ok {
@@ -150,47 +154,46 @@ func publishedJWK(key jwk.Key, kid string) (JWK, string, error) {
 	}
 	j := NewJWK(pub, alg)
 	if _, err := j.PublicKey(); err != nil {
-		return JWK{}, "", err
+		return JWK{}, err
 	}
 	if kid == "" {
 		kid, _ = key.KeyID()
 	}
 	if kid == "" {
 		if kid, err = j.Thumbprint(); err != nil {
-			return JWK{}, "", err
+			return JWK{}, err
 		}
 	}
-	return j.WithID(kid, "sig"), alg, nil
+	return j.WithID(kid, "sig"), nil
 }
 
 // JWKS is the document served at the role's jwks_uri: the current key, then
 // the retired ones. Every key carries alg, as the profile requires of a JWKS
 // AAuth reads.
 func (k *SigningKey) JWKS() map[string]any {
-	return map[string]any{"keys": k.Published()}
+	return map[string]any{"keys": k.published()}
 }
 
-// Published is the current key, then the retired ones.
-func (k *SigningKey) Published() []JWK { return append([]JWK{k.JWK}, k.retired...) }
+// published is the current key, then the retired ones.
+func (k *SigningKey) published() []JWK { return append([]JWK{k.JWK}, k.retired...) }
 
-// PublicKeyFor returns the published key a token's kid names.
-func (k *SigningKey) PublicKeyFor(kid string) (crypto.PublicKey, bool) {
-	for _, j := range k.Published() {
+// KeyFor returns the published key a token's kid names, nil for one it
+// doesn't publish: ParseJWT's key lookup.
+func (k *SigningKey) KeyFor(kid string) (crypto.PublicKey, error) {
+	for _, j := range k.published() {
 		if j.Kid() == kid {
-			pub, err := j.PublicKey()
-			return pub, err == nil
+			if pub, err := j.PublicKey(); err == nil {
+				return pub, nil
+			}
 		}
 	}
-	return nil, false
+	return nil, nil
 }
-
-// Alg is the current key's algorithm.
-func (k *SigningKey) Alg() string { return k.alg }
 
 // Sign signs payload with the current key under its algorithm (jwx's JWS
 // signers; a JWS signature is the HTTP message signature's form too).
 func (k *SigningKey) Sign(payload []byte) ([]byte, error) {
-	return jwsbb.Sign(k.priv, k.alg, payload, nil)
+	return jwsbb.Sign(k.priv, k.alg.String(), payload, nil)
 }
 
 // SignJWT signs claims as a JWT of type typ with the current key, under its
@@ -202,14 +205,10 @@ func (k *SigningKey) SignJWT(typ string, claims map[string]any) (string, error) 
 			return "", fmt.Errorf("%s claim %s: %w", typ, name, err)
 		}
 	}
-	alg, ok := jwa.LookupSignatureAlgorithm(k.alg)
-	if !ok {
-		return "", fmt.Errorf("signing the %s: unknown algorithm %q", typ, k.alg)
-	}
 	hdrs := jws.NewHeaders()
 	_ = hdrs.Set(jws.KeyIDKey, k.JWK.Kid())
 	_ = hdrs.Set(jws.TypeKey, typ)
-	signed, err := jwt.Sign(tok, jwt.WithKey(alg, k.priv, jws.WithProtectedHeaders(hdrs)))
+	signed, err := jwt.Sign(tok, jwt.WithKey(k.alg, k.priv, jws.WithProtectedHeaders(hdrs)))
 	if err != nil {
 		return "", fmt.Errorf("signing the %s: %w", typ, err)
 	}

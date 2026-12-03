@@ -1,7 +1,6 @@
 package aauth
 
 import (
-	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
@@ -63,23 +62,20 @@ func TestLoadSigningKey(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if k.Alg() != tc.alg || k.JWK.Alg() != tc.alg {
-				t.Fatalf("alg %s, published %s, want %s", k.Alg(), k.JWK.Alg(), tc.alg)
+			if k.JWK.Alg() != tc.alg {
+				t.Fatalf("alg %s, want %s", k.JWK.Alg(), tc.alg)
 			}
 			if tc.kid != "" && k.JWK.Kid() != tc.kid {
 				t.Fatalf("kid %q, want the JWK's %q", k.JWK.Kid(), tc.kid)
 			}
-			if len(k.Published()) != 2 || k.Published()[1].Kid() != "old" {
-				t.Fatalf("published %v", k.Published())
+			if len(k.published()) != 2 || k.published()[1].Kid() != "old" {
+				t.Fatalf("published %v", k.published())
 			}
 			tok, err := k.SignJWT("x+jwt", map[string]any{"iss": "https://x.example"})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := ParseJWT(tok, "x+jwt", func(kid string) (crypto.PublicKey, error) {
-				pub, _ := k.PublicKeyFor(kid)
-				return pub, nil
-			}); err != nil {
+			if _, err := ParseJWT(tok, "x+jwt", k.KeyFor); err != nil {
 				t.Fatalf("its own token: %v", err)
 			}
 		})

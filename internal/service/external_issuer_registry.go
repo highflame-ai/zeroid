@@ -174,20 +174,26 @@ func (r *ExternalIssuerRegistry) AgentProviderRows(ctx context.Context, iss stri
 // failure to read the issuer rows, not an untrusted issuer.
 func IsIssuerLookupFailure(err error) bool { return errors.Is(err, errIssuerLookupFailed) }
 
-// PublicKey returns the entry's published key with kid, fetching the key
-// set once more when kid is unknown (rate-limited by the client): nil and no
-// error for a kid it doesn't have, an error for a failure to fetch the key
-// set at all (aauth.VerifyAgentToken's keyFor contract). Whether its
-// algorithm is one AAuth supports is the verifier's to check.
+// PublicKey returns the entry's published key with kid (JWKSPublicKey).
 func (e *ExternalIssuerEntry) PublicKey(ctx context.Context, kid string) (crypto.PublicKey, error) {
+	return JWKSPublicKey(ctx, e.JWKS, kid)
+}
+
+// JWKSPublicKey returns the key with kid that c's key set publishes,
+// fetching the set once more when kid is unknown (rate-limited by the
+// client): nil and no error for a kid it doesn't have, an error for a
+// failure to fetch the key set at all (aauth.ParseJWT's key lookup
+// contract). Whether its algorithm is one the caller accepts is the
+// verifier's to check.
+func JWKSPublicKey(ctx context.Context, c *jwks.Client, kid string) (crypto.PublicKey, error) {
 	if kid == "" {
 		return nil, nil
 	}
-	if err := e.JWKS.EnsureLoaded(ctx); err != nil {
+	if err := c.EnsureLoaded(ctx); err != nil {
 		return nil, err
 	}
-	e.JWKS.RefreshIfMissing(ctx, kid)
-	key, ok := e.JWKS.KeySet().LookupKeyID(kid)
+	c.RefreshIfMissing(ctx, kid)
+	key, ok := c.KeySet().LookupKeyID(kid)
 	if !ok {
 		return nil, nil
 	}

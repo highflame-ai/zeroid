@@ -19,13 +19,13 @@ func TestVerifyAgentToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pub, _ := k.PublicKeyFor("k1")
+	pub, _ := k.KeyFor("k1")
 	agentPub, _, _ := ed25519.GenerateKey(rand.Reader)
 	now := time.Now()
 	good := func() map[string]any {
 		return map[string]any{
 			"iss": iss, "dwk": AgentMetadataDWK, "sub": "aauth:a@ap.example", "jti": "j1",
-			"iat": now, "exp": now.Add(time.Hour), "cnf": map[string]any{"jwk": Ed25519JWK(agentPub).PublicJWK()},
+			"iat": now, "exp": now.Add(time.Hour), "cnf": map[string]any{"jwk": NewJWK(agentPub, AlgEd25519).PublicJWK()},
 			"ps": "https://ps.example",
 		}
 	}
@@ -94,8 +94,8 @@ func TestVerifyAgentToken(t *testing.T) {
 	// and not under a key of another type with the same kid.
 	ecPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	ec, err := NewSigningKey(ecPriv, "k1")
-	if err != nil || ec.Alg() != AlgES256 {
-		t.Fatalf("an ES256 key: %v, alg %s", err, ec.Alg())
+	if err != nil || ec.JWK.Alg() != AlgES256 {
+		t.Fatalf("an ES256 key: %v, alg %s", err, ec.JWK.Alg())
 	}
 	esTok, err := ec.SignJWT(AgentTokenType, good())
 	if err != nil {

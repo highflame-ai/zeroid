@@ -173,7 +173,7 @@ func TestMetadataAndKeys(t *testing.T) {
 // that read it (revoked, unknown, inactive) are integration tests.
 func TestAuthenticate(t *testing.T) {
 	_, agentPriv := writeKey(t)
-	agentKey := aauth.Ed25519JWK(agentPriv.Public().(ed25519.PublicKey))
+	agentKey := aauth.NewJWK(agentPriv.Public().(ed25519.PublicKey), aauth.AlgEd25519)
 	ap := fakeAP{key: agentKey}
 	now := time.Now()
 	jwt := func(tok string) string { return `sig=jwt;jwt="` + tok + `"` }
