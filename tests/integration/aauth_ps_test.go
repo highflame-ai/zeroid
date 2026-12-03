@@ -8,14 +8,11 @@ package integration_test
 import (
 	"context"
 	"crypto/ed25519"
-	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
-	"encoding/pem"
 	"fmt"
 	"maps"
 	"net/http"
-	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -612,12 +609,10 @@ func resign(t *testing.T, token string, priv ed25519.PrivateKey) string {
 // not by key. Both publish it, the Person Server takes the agent's request,
 // and a token that key signs as a person token is still no agent token.
 func TestAAuthPersonServerSharedKey(t *testing.T) {
-	mutate, _ := withPersonServer(t, "")
-	var keyPath string
+	mutate, priv := withPersonServer(t, "")
 	a := newAAuthFedWith(t, func(c *zeroid.Config) {
 		mutate(c)
-		keyPath = c.AAuth.AgentProvider.SigningKeyPath
-		c.AAuth.PersonServer.SigningKeyPath = keyPath
+		c.AAuth.AgentProvider.SigningKeyPath = c.AAuth.PersonServer.SigningKeyPath
 	}, "aauth_agent", "aauth_person")
 
 	var apKeys, psKeys struct{ Keys []map[string]any }
@@ -629,25 +624,14 @@ func TestAAuthPersonServerSharedKey(t *testing.T) {
 	res := a.personToken(t, k, token, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`)
 	assert.Equal(t, http.StatusAccepted, res.status, "body=%v", res.body)
 
-	raw, err := os.ReadFile(keyPath)
+	h := decodeJWTHeader(t, token)
+	h["typ"] = "aa-person+jwt"
+	hb, err := json.Marshal(h)
 	require.NoError(t, err)
-	block, _ := pem.Decode(raw)
-	parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
-	require.NoError(t, err)
-	parts := strings.Split(token, ".")
-	header := base64.RawURLEncoding.EncodeToString([]byte(strings.Replace(
-		string(must(base64.RawURLEncoding.DecodeString(parts[0]))), `"aa-agent+jwt"`, `"aa-person+jwt"`, 1)))
-	retyped := resign(t, header+"."+parts[1]+".x", parsed.(ed25519.PrivateKey))
+	retyped := resign(t, base64.RawURLEncoding.EncodeToString(hb)+"."+strings.Split(token, ".")[1]+".x", priv)
 	res = a.personToken(t, k, retyped, "https://"+uid("res")+".example")
 	assert.Equal(t, http.StatusUnauthorized, res.status, "a person-typed token is no agent token, whichever key signed it: %v", res.body)
 	assert.Contains(t, res.headers.Get("Signature-Error"), "invalid_jwt")
-}
-
-func must[T any](v T, err error) T {
-	if err != nil {
-		panic(err)
-	}
-	return v
 }
 
 // TestAAuthPersonServerOwnIssuer: with aauth.person_server.issuer, requests

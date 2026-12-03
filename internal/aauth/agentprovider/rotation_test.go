@@ -51,7 +51,7 @@ func TestSigningKeyRotation(t *testing.T) {
 	strangerPath, _ := writeKey(t, dir, "stranger.pem", false)
 
 	_, agentPriv, _ := ed25519.GenerateKey(rand.Reader)
-	cnf := aauth.Ed25519JWK(agentPriv.Public().(ed25519.PublicKey))
+	cnf := aauth.NewJWK(agentPriv.Public().(ed25519.PublicKey), aauth.AlgEd25519)
 	now := time.Now()
 	mint := func(k *signingKey) string {
 		t.Helper()

@@ -210,9 +210,6 @@ func NewJWK(pub crypto.PublicKey, alg string) JWK {
 	return JWK{key: key, err: err, alg: alg}
 }
 
-// Ed25519JWK returns the JWK of an Ed25519 public key.
-func Ed25519JWK(pub ed25519.PublicKey) JWK { return NewJWK(pub, AlgEd25519) }
-
 // AlgFor is the supported algorithm for pub's key type, or "".
 func AlgFor(pub crypto.PublicKey) string {
 	for _, alg := range SupportedAlgs {
