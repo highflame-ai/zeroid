@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -54,6 +55,9 @@ type CredentialService struct {
 	// personGrant is the deployer's person-grant ceiling,
 	// consulted for every person root. Nil-safe: unset, nothing changes.
 	personGrant personGrantState
+	// sweeps are the revocation sweeps not yet run (sweepLater), stopped by
+	// StopSweeps.
+	sweeps sweepSet
 	// tree reads registration-tree ancestors and credential lineages for
 	// the issuance and introspection guards (SetIdentityTree). Unset, every
 	// check that needs it refuses: the guards fail closed.
@@ -1753,7 +1757,7 @@ const revocationSweepSlack = 2 * time.Second
 // snapshot, so a credential whose insert was in flight when it ran is
 // missed; by then the insert has committed and this finds it.
 func (s *CredentialService) sweepLater(reason string, find func(context.Context) ([]postgres.CredentialRef, error)) {
-	time.AfterFunc(RevocationSweepDelay, func() {
+	s.sweeps.after(RevocationSweepDelay, func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		refs, err := find(ctx)
@@ -1775,6 +1779,55 @@ func (s *CredentialService) sweepLater(reason string, find func(context.Context)
 			log.Info().Int("count", n).Str("reason", reason).Msg("revocation sweep: revoked credentials issued while the revocation ran")
 		}
 	})
+}
+
+// StopSweeps stops the revocation sweeps not yet run, waits for those
+// running, and refuses new ones: a server shutting down revokes nothing
+// after its database closes. As with a restart, a sweep stopped here is
+// lost.
+func (s *CredentialService) StopSweeps() { s.sweeps.stop() }
+
+// sweepSet runs functions after a delay until stopped.
+type sweepSet struct {
+	mu      sync.Mutex
+	pending map[*time.Timer]struct{}
+	stopped bool
+	running sync.WaitGroup
+}
+
+func (w *sweepSet) after(d time.Duration, fn func()) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.stopped {
+		return
+	}
+	if w.pending == nil {
+		w.pending = map[*time.Timer]struct{}{}
+	}
+	w.running.Add(1)
+	var t *time.Timer
+	// Held until t is recorded, so a timer that fires at once finds it.
+	t = time.AfterFunc(d, func() {
+		defer w.running.Done()
+		w.mu.Lock()
+		delete(w.pending, t)
+		w.mu.Unlock()
+		fn()
+	})
+	w.pending[t] = struct{}{}
+}
+
+func (w *sweepSet) stop() {
+	w.mu.Lock()
+	w.stopped = true
+	for t := range w.pending {
+		if t.Stop() {
+			w.running.Done()
+		}
+	}
+	clear(w.pending)
+	w.mu.Unlock()
+	w.running.Wait()
 }
 
 func (s *CredentialService) dispatchRevocations(ctx context.Context, revoked []postgres.RevokedCredential, reason string) {

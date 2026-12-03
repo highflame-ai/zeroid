@@ -991,6 +991,11 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if s.clientJWKSCache != nil {
 		s.clientJWKSCache.Close()
 	}
+	// Once no request can start a revocation: the delayed revocation sweeps
+	// must not run against a closed database.
+	if s.credentialSvc != nil {
+		s.credentialSvc.StopSweeps()
+	}
 	if err := s.db.Close(); err != nil && firstErr == nil {
 		firstErr = err
 	}
