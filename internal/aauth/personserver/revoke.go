@@ -105,11 +105,19 @@ func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
 // signerID is the id of the jwks_uri Signature-Key member, unverified: only
 // to find which Agent Provider's keys verify the request.
 func signerID(r *http.Request) string {
+	// The label the verifier will pick; "sig" when there is no input to
+	// pick from, which the verifier then refuses.
+	label := aauth.SignatureLabel
+	if inputs, err := httpsfv.UnmarshalDictionary(r.Header.Values(aauth.HeaderSignatureInput)); err == nil && len(inputs.Names()) > 0 {
+		if label, _ = aauth.SelectLabel(inputs); label == "" {
+			return ""
+		}
+	}
 	dict, err := httpsfv.UnmarshalDictionary(r.Header.Values(aauth.HeaderSignatureKey))
 	if err != nil {
 		return ""
 	}
-	m, ok := dict.Get(aauth.SignatureLabel)
+	m, ok := dict.Get(label)
 	item, isItem := m.(httpsfv.Item)
 	if !ok || !isItem || item.Params == nil {
 		return ""

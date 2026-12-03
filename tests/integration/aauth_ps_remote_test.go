@@ -193,6 +193,17 @@ func TestAAuthPersonServerRemoteAgentProvider(t *testing.T) {
 		}
 	})
 
+	t.Run("once bound, nobody else may deny the agent's other open requests", func(t *testing.T) {
+		k4, token4 := r.ap.otherAgent(t)
+		first := pendingID(t, r.person(t, k4, token4, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`))
+		second := pendingID(t, r.person(t, k4, token4, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`))
+		r.call(t, http.MethodPost, "/aauth/person-server/pending/"+first+"/decision",
+			map[string]any{"user_id": "its-person", "approve": true}, http.StatusOK)
+		r.call(t, http.MethodPost, "/aauth/person-server/pending/"+second+"/decision",
+			map[string]any{"user_id": "someone-else", "approve": false}, http.StatusForbidden)
+		assert.Equal(t, http.StatusAccepted, r.poll(t, k4, token4, second).status, "still waiting on its person")
+	})
+
 	t.Run("its Agent Provider revokes an agent token: refused, and its person tokens revoked", func(t *testing.T) {
 		k4, token4 := r.ap.enroll(t) // the agent bound above: no prompt once approved
 		resource := "https://" + uid("res") + ".example"
