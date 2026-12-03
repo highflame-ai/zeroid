@@ -11,7 +11,7 @@ package personserver
 
 import (
 	"context"
-	"crypto/ed25519"
+	"crypto"
 	"errors"
 	"fmt"
 	"net/http"
@@ -91,8 +91,6 @@ type AgentProvider interface {
 	Issuer() string
 	// VerifyAgentToken verifies an agent token the Agent Provider issued.
 	VerifyAgentToken(raw string, now time.Time) (*aauth.AgentClaims, error)
-	// PublishedKeys are its signing keys, current and retired.
-	PublishedKeys() []aauth.JWK
 	// LiveAgent returns a verified agent token's credential row and its
 	// identity: a *aauth.SigError when the token is revoked, unknown or not
 	// an agent token, or its agent no longer active; any other error is a
@@ -152,11 +150,6 @@ func New(cfg Config, ap AgentProvider, deps Deps) (*Server, error) {
 	if len(cfg.SubjectSecret) < 32 {
 		return nil, errors.New("aauth: person server: subject_secret must be at least 32 bytes")
 	}
-	if ap != nil {
-		if err := distinctKeys(key.Published(), ap.PublishedKeys()); err != nil {
-			return nil, err
-		}
-	}
 	if cfg.ConsentTTL <= 0 {
 		cfg.ConsentTTL = DefaultConsentTTL
 	}
@@ -184,29 +177,6 @@ func (s *Server) notifier() Notifier {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.notify
-}
-
-// distinctKeys refuses a Person Server key the Agent Provider also
-// publishes, current or retired.
-func distinctKeys(ours, theirs []aauth.JWK) error {
-	taken := map[string]bool{}
-	for _, k := range theirs {
-		jkt, err := k.Thumbprint()
-		if err != nil {
-			return err
-		}
-		taken[jkt] = true
-	}
-	for _, k := range ours {
-		jkt, err := k.Thumbprint()
-		if err != nil {
-			return err
-		}
-		if taken[jkt] {
-			return errors.New("aauth: the Person Server's signing keys must not be the Agent Provider's: each AAuth role signs with its own")
-		}
-	}
-	return nil
 }
 
 // Mount registers the Person Server's routes.
@@ -360,8 +330,8 @@ func (s *Server) verifyAgentToken(ctx context.Context, raw string, now time.Time
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: %w", aauth.ErrUnavailable, err)
 	}
-	c, err := aauth.VerifyAgentToken(raw, iss, func(kid string) (ed25519.PublicKey, error) {
-		return entry.Ed25519Key(ctx, kid)
+	c, err := aauth.VerifyAgentToken(raw, iss, func(kid string) (crypto.PublicKey, error) {
+		return rowKey(ctx, entry, kid)
 	}, now)
 	if err != nil {
 		return nil, nil, err

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"crypto"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,7 @@ import (
 	"github.com/uptrace/bun"
 
 	"github.com/highflame-ai/zeroid/domain"
+	"github.com/highflame-ai/zeroid/internal/aauth"
 	"github.com/highflame-ai/zeroid/internal/attestation"
 	"github.com/highflame-ai/zeroid/internal/store/postgres"
 )
@@ -909,14 +911,16 @@ func (s *ExternalIssuerService) probeJWKS(ctx context.Context, jwksURI string, k
 	return out
 }
 
-// signingKey reports whether a JWK can verify a token of a row of kind: an
-// Ed25519 (OKP) key for an AAuth Agent Provider, else an RSA or EC key.
+// signingKey reports whether a JWK can verify a token of a row of kind: a
+// key of an algorithm AAuth supports (aauth.SupportedAlgs) for an AAuth
+// Agent Provider, else an RSA or EC key.
 func signingKey(key jwk.Key, kind domain.IssuerKind) bool {
 	if use, ok := key.KeyUsage(); ok && use != "" && use != string(jwk.ForSignature) {
 		return false
 	}
 	if kind == domain.IssuerKindAAuthAgentProvider {
-		return key.KeyType() == jwa.OKP()
+		pub, err := jwk.Export[crypto.PublicKey](key)
+		return err == nil && aauth.AlgFor(pub) != ""
 	}
 	switch key.KeyType() {
 	case jwa.RSA(), jwa.EC():

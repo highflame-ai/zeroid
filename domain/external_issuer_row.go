@@ -35,9 +35,10 @@ func (k IssuerKind) Valid() bool {
 	return k == IssuerKindPerson || k == IssuerKindWorkload || k == IssuerKindAAuthAgentProvider
 }
 
-// AAuthAgentProviderAlgorithm is the one algorithm an AAuth Agent Provider
-// row accepts: AAuth agent tokens are Ed25519.
-const AAuthAgentProviderAlgorithm = "Ed25519"
+// AAuthAgentProviderAlgorithms are the algorithms an AAuth Agent Provider
+// row may accept, its default: AAuth's (internal/aauth.SupportedAlgs, which
+// a test keeps equal). A row may narrow them.
+var AAuthAgentProviderAlgorithms = []string{"Ed25519", "ES256"}
 
 // IssuerSource says who created an external issuer.
 type IssuerSource string
@@ -241,7 +242,7 @@ func (e *ExternalIssuer) Normalize() {
 	switch {
 	case len(e.Algorithms) > 0:
 	case e.Kind == IssuerKindAAuthAgentProvider:
-		e.Algorithms = []string{AAuthAgentProviderAlgorithm}
+		e.Algorithms = slices.Clone(AAuthAgentProviderAlgorithms)
 	default:
 		// ES384 for AWS STS, which signs with RS256 or ES384 as the caller asks.
 		e.Algorithms = []string{"RS256", "ES256", "ES384", "PS256"}
@@ -334,8 +335,8 @@ func (e *ExternalIssuer) Validate(v IssuerValidation) error {
 		// An agent token carries nothing these would apply to: no aud, and
 		// a provider names only its own agents, so it is one account's.
 		switch {
-		case len(e.Algorithms) != 1 || e.Algorithms[0] != AAuthAgentProviderAlgorithm:
-			return issuerInvalid("invalid_algorithms", "an AAuth Agent Provider signs with %s only", AAuthAgentProviderAlgorithm)
+		case len(e.Algorithms) == 0 || slices.ContainsFunc(e.Algorithms, func(a string) bool { return !slices.Contains(AAuthAgentProviderAlgorithms, a) }):
+			return issuerInvalid("invalid_algorithms", "an AAuth Agent Provider's algorithms are some of %s", strings.Join(AAuthAgentProviderAlgorithms, ", "))
 		case len(e.Audiences) > 0:
 			return issuerInvalid("invalid_audiences", "an AAuth Agent Provider row takes no audiences")
 		case len(e.ClaimMapping) > 0 || len(e.ClaimConstraints) > 0 || len(e.PropagateClaims) > 0:

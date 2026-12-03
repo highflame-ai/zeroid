@@ -2,7 +2,7 @@ package service
 
 import (
 	"context"
-	"crypto/ed25519"
+	"crypto"
 	"errors"
 	"fmt"
 	"sync"
@@ -11,7 +11,6 @@ import (
 	"github.com/highflame-ai/zeroid/domain"
 	"github.com/highflame-ai/zeroid/internal/attestation"
 	"github.com/highflame-ai/zeroid/pkg/jwks"
-	"github.com/lestrrat-go/jwx/v4/jwa"
 	"github.com/lestrrat-go/jwx/v4/jwk"
 )
 
@@ -175,11 +174,12 @@ func (r *ExternalIssuerRegistry) AgentProviderRows(ctx context.Context, iss stri
 // failure to read the issuer rows, not an untrusted issuer.
 func IsIssuerLookupFailure(err error) bool { return errors.Is(err, errIssuerLookupFailed) }
 
-// Ed25519Key returns the entry's published Ed25519 key with kid, fetching
-// the key set once more when kid is unknown (rate-limited by the client):
-// nil and no error for a kid it doesn't have, an error for a failure to
-// fetch the key set at all (aauth.VerifyAgentToken's keyFor contract).
-func (e *ExternalIssuerEntry) Ed25519Key(ctx context.Context, kid string) (ed25519.PublicKey, error) {
+// PublicKey returns the entry's published key with kid, fetching the key
+// set once more when kid is unknown (rate-limited by the client): nil and no
+// error for a kid it doesn't have, an error for a failure to fetch the key
+// set at all (aauth.VerifyAgentToken's keyFor contract). Whether its
+// algorithm is one AAuth supports is the verifier's to check.
+func (e *ExternalIssuerEntry) PublicKey(ctx context.Context, kid string) (crypto.PublicKey, error) {
 	if kid == "" {
 		return nil, nil
 	}
@@ -188,10 +188,10 @@ func (e *ExternalIssuerEntry) Ed25519Key(ctx context.Context, kid string) (ed255
 	}
 	e.JWKS.RefreshIfMissing(ctx, kid)
 	key, ok := e.JWKS.KeySet().LookupKeyID(kid)
-	if !ok || key.KeyType() != jwa.OKP() {
+	if !ok {
 		return nil, nil
 	}
-	pub, err := jwk.Export[ed25519.PublicKey](key)
+	pub, err := jwk.Export[crypto.PublicKey](key)
 	if err != nil {
 		return nil, nil
 	}

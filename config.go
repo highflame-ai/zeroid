@@ -125,8 +125,9 @@ type AAuthPersonServerConfig struct {
 	// both roles share one host and are told apart by their metadata
 	// documents.
 	Issuer string `koanf:"issuer"`
-	// SigningKeyPath is a PKCS#8 PEM Ed25519 private key for the Person
-	// Server alone: never the Agent Provider's. Required when enabled.
+	// SigningKeyPath is the Person Server's private key, a JWK or PKCS#8
+	// PEM (Ed25519 or ES256): its own, or the Agent Provider's. Required
+	// when enabled.
 	SigningKeyPath string `koanf:"signing_key_path"`
 	// SigningKeyID is the key's kid in /ps/jwks.json. Empty means its RFC 7638
 	// thumbprint.
@@ -186,7 +187,7 @@ type AAuthAgentProviderConfig struct {
 	// SigningKeyID is the key's kid in /ap/jwks.json. Empty means its RFC 7638
 	// thumbprint.
 	SigningKeyID string `koanf:"signing_key_id"`
-	// RetiredSigningKeyPaths are keys (PKCS#8 private or PKIX public PEM)
+	// RetiredSigningKeyPaths are keys (private or public, JWK or PEM)
 	// published at /ap/jwks.json and accepted, never used to sign. To rotate
 	// with no token refused: list the new key here first, and once every
 	// replica serves it and five minutes (the JWKS cache lifetime) have

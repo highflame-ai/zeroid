@@ -1,7 +1,10 @@
 package aauth
 
 import (
+	"crypto"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"errors"
 	"strings"
@@ -11,8 +14,12 @@ import (
 
 func TestVerifyAgentToken(t *testing.T) {
 	const iss = "https://ap.example"
-	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-	k := &SigningKey{Priv: priv, JWK: Ed25519JWK(pub).WithID("k1", "sig")}
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+	k, err := NewSigningKey(priv, "k1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, _ := k.PublicKeyFor("k1")
 	agentPub, _, _ := ed25519.GenerateKey(rand.Reader)
 	now := time.Now()
 	good := func() map[string]any {
@@ -22,7 +29,7 @@ func TestVerifyAgentToken(t *testing.T) {
 			"ps": "https://ps.example",
 		}
 	}
-	keyFor := func(kid string) (ed25519.PublicKey, error) {
+	keyFor := func(kid string) (crypto.PublicKey, error) {
 		if kid != "k1" {
 			return nil, nil
 		}
@@ -79,7 +86,25 @@ func TestVerifyAgentToken(t *testing.T) {
 	if _, err := VerifyAgentToken(sign(t, AgentTokenType, nil), iss, keyFor, now.Add(2*time.Hour)); !errors.Is(err, ErrAgentTokenExpired) {
 		t.Errorf("expired: %v", err)
 	}
-	if _, err := VerifyAgentToken(sign(t, AgentTokenType, nil), iss, func(string) (ed25519.PublicKey, error) { return nil, nil }, now); err == nil {
+	if _, err := VerifyAgentToken(sign(t, AgentTokenType, nil), iss, func(string) (crypto.PublicKey, error) { return nil, nil }, now); err == nil {
 		t.Error("an unknown kid")
+	}
+
+	// Crypto-agile: an ES256 Agent Provider's token verifies under its key,
+	// and not under a key of another type with the same kid.
+	ecPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	ec, err := NewSigningKey(ecPriv, "k1")
+	if err != nil || ec.Alg() != AlgES256 {
+		t.Fatalf("an ES256 key: %v, alg %s", err, ec.Alg())
+	}
+	esTok, err := ec.SignJWT(AgentTokenType, good())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyAgentToken(esTok, iss, func(string) (crypto.PublicKey, error) { return &ecPriv.PublicKey, nil }, now); err != nil {
+		t.Errorf("an ES256 agent token: %v", err)
+	}
+	if _, err := VerifyAgentToken(esTok, iss, keyFor, now); err == nil {
+		t.Error("an ES256 token verified under an Ed25519 key")
 	}
 }

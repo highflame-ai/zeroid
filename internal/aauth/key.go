@@ -1,25 +1,29 @@
 package aauth
 
 import (
-	"crypto/ed25519"
-	"crypto/x509"
-	"encoding/pem"
+	"bytes"
+	"crypto"
 	"errors"
 	"fmt"
 	"os"
 
 	"github.com/lestrrat-go/jwx/v4/jwa"
+	"github.com/lestrrat-go/jwx/v4/jwk"
 	"github.com/lestrrat-go/jwx/v4/jws"
+	"github.com/lestrrat-go/jwx/v4/jws/jwsbb"
 	"github.com/lestrrat-go/jwx/v4/jwt"
 )
 
-// SigningKey is one AAuth role's Ed25519 key: it signs that role's tokens
-// and requests, and is published only at that role's jwks_uri. Retired keys
-// are earlier ones, published and accepted until the tokens they signed have
-// expired, so a key can be replaced without invalidating every outstanding
-// token at once.
+// SigningKey is one AAuth role's signing key: it signs that role's tokens
+// and requests, and is published at that role's jwks_uri. Its algorithm is
+// the key's own (any of SupportedAlgs), so a new algorithm is an entry in
+// the algorithm table, not a code change here. Retired keys are earlier
+// ones, published and accepted until the tokens they signed have expired,
+// so a key can be replaced without invalidating every outstanding token at
+// once.
 type SigningKey struct {
-	Priv    ed25519.PrivateKey
+	priv    crypto.Signer
+	alg     string
 	JWK     JWK   // public, with kid, use and alg
 	retired []JWK // public, with kid, use and alg
 }
@@ -49,85 +53,114 @@ func LoadSigningKeys(path, kid string, retiredPaths, retiredIDs []string) (*Sign
 	return k, nil
 }
 
-// LoadSigningKey reads a PKCS#8 PEM Ed25519 private key. kid defaults to the
-// key's RFC 7638 thumbprint.
+// LoadSigningKey reads a private key: a JWK, or a PKCS#8 PEM. Its algorithm
+// is the JWK's alg, else the one SupportedAlgs names for its key type. kid
+// defaults to the JWK's kid, else the key's RFC 7638 thumbprint.
 func LoadSigningKey(path, kid string) (*SigningKey, error) {
-	priv, _, err := readEd25519PEM(path, "the AAuth signing key", false)
+	key, err := readKey(path, "the AAuth signing key")
 	if err != nil {
 		return nil, err
 	}
-	jwk, err := publishedJWK(priv.Public().(ed25519.PublicKey), kid)
+	k, err := signingKeyOf(key, kid)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("the AAuth signing key %s: %w", path, err)
 	}
-	return &SigningKey{Priv: priv, JWK: jwk}, nil
+	return k, nil
 }
 
-// AddRetired publishes and accepts a retired signing key: a PEM file holding
-// its PKCS#8 private key or its PKIX public key (only the public half is
-// kept). kid defaults to its RFC 7638 thumbprint, and must be the kid the
-// key signed with.
+// NewSigningKey is the signing key priv, of a key type SupportedAlgs
+// names. kid defaults to its RFC 7638 thumbprint.
+func NewSigningKey(priv crypto.Signer, kid string) (*SigningKey, error) {
+	key, err := jwk.Import[jwk.Key](priv)
+	if err != nil {
+		return nil, err
+	}
+	return signingKeyOf(key, kid)
+}
+
+func signingKeyOf(key jwk.Key, kid string) (*SigningKey, error) {
+	priv, err := jwk.Export[crypto.Signer](key)
+	if err != nil {
+		return nil, fmt.Errorf("not a private key: %w", err)
+	}
+	pub, alg, err := publishedJWK(key, kid)
+	if err != nil {
+		return nil, err
+	}
+	return &SigningKey{priv: priv, alg: alg, JWK: pub}, nil
+}
+
+// AddRetired publishes and accepts a retired signing key: a file holding
+// its private or public key, as a JWK or PEM (only the public half is
+// kept). kid defaults to the JWK's kid, else its RFC 7638 thumbprint, and
+// must be the kid the key signed with.
 func (k *SigningKey) AddRetired(path, kid string) error {
-	_, pub, err := readEd25519PEM(path, "the retired AAuth signing key "+path, true)
+	key, err := readKey(path, "the retired AAuth signing key "+path)
 	if err != nil {
 		return err
 	}
-	jwk, err := publishedJWK(pub, kid)
+	pub, _, err := publishedJWK(key, kid)
 	if err != nil {
-		return err
+		return fmt.Errorf("the retired AAuth signing key %s: %w", path, err)
 	}
-	jkt, err := jwk.Thumbprint()
+	jkt, err := pub.Thumbprint()
 	if err != nil {
 		return err
 	}
 	for _, have := range k.Published() {
-		if hj, _ := have.Thumbprint(); have.Kid() == jwk.Kid() || hj == jkt {
-			return fmt.Errorf("the retired AAuth signing key %s repeats a published key or kid %q", path, jwk.Kid())
+		if hj, _ := have.Thumbprint(); have.Kid() == pub.Kid() || hj == jkt {
+			return fmt.Errorf("the retired AAuth signing key %s repeats a published key or kid %q", path, pub.Kid())
 		}
 	}
-	k.retired = append(k.retired, jwk)
+	k.retired = append(k.retired, pub)
 	return nil
 }
 
-// readEd25519PEM reads an Ed25519 key from a PEM file: a PKCS#8 private key,
-// or with allowPublic a PKIX public key (priv is then nil). what names the
-// key in errors.
-func readEd25519PEM(path, what string, allowPublic bool) (ed25519.PrivateKey, ed25519.PublicKey, error) {
+// readKey parses the key in path, a JWK or PEM (jwx's parser for both).
+func readKey(path, what string) (jwk.Key, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil, nil, fmt.Errorf("reading %s: %w", what, err)
+		return nil, fmt.Errorf("reading %s: %w", what, err)
 	}
-	block, _ := pem.Decode(raw)
-	if block == nil {
-		return nil, nil, fmt.Errorf("%s is not PEM", what)
-	}
-	parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
-	if err != nil && allowPublic {
-		if pub, perr := x509.ParsePKIXPublicKey(block.Bytes); perr == nil {
-			parsed, err = pub, nil
-		}
-	}
+	key, err := jwk.ParseKey(raw, jwk.WithX509(!bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{"))))
 	if err != nil {
-		return nil, nil, fmt.Errorf("parsing %s: %w", what, err)
+		return nil, fmt.Errorf("parsing %s: %w", what, err)
 	}
-	switch key := parsed.(type) {
-	case ed25519.PrivateKey:
-		return key, key.Public().(ed25519.PublicKey), nil
-	case ed25519.PublicKey:
-		return nil, key, nil
-	}
-	return nil, nil, fmt.Errorf("%s is %T, not Ed25519", what, parsed)
+	return key, nil
 }
 
-func publishedJWK(pub ed25519.PublicKey, kid string) (JWK, error) {
-	jwk := Ed25519JWK(pub)
+// publishedJWK is key's public half as published: with its algorithm (the
+// key's alg member, else the supported one for its type) and kid (kid, else
+// the key's, else its thumbprint).
+func publishedJWK(key jwk.Key, kid string) (JWK, string, error) {
+	pubKey, err := jwk.PublicKeyOf(key)
+	if err != nil {
+		return JWK{}, "", err
+	}
+	pub, err := jwk.Export[crypto.PublicKey](pubKey)
+	if err != nil {
+		return JWK{}, "", err
+	}
+	alg := ""
+	if a, ok := key.Algorithm(); ok {
+		alg = a.String()
+	}
+	if alg == "" {
+		alg = AlgFor(pub)
+	}
+	j := NewJWK(pub, alg)
+	if _, err := j.PublicKey(); err != nil {
+		return JWK{}, "", err
+	}
 	if kid == "" {
-		var err error
-		if kid, err = jwk.Thumbprint(); err != nil {
-			return JWK{}, err
+		kid, _ = key.KeyID()
+	}
+	if kid == "" {
+		if kid, err = j.Thumbprint(); err != nil {
+			return JWK{}, "", err
 		}
 	}
-	return jwk.WithID(kid, "sig"), nil
+	return j.WithID(kid, "sig"), alg, nil
 }
 
 // JWKS is the document served at the role's jwks_uri: the current key, then
@@ -141,21 +174,27 @@ func (k *SigningKey) JWKS() map[string]any {
 func (k *SigningKey) Published() []JWK { return append([]JWK{k.JWK}, k.retired...) }
 
 // PublicKeyFor returns the published key a token's kid names.
-func (k *SigningKey) PublicKeyFor(kid string) (ed25519.PublicKey, bool) {
+func (k *SigningKey) PublicKeyFor(kid string) (crypto.PublicKey, bool) {
 	for _, j := range k.Published() {
 		if j.Kid() == kid {
 			pub, err := j.PublicKey()
-			if err != nil {
-				return nil, false
-			}
-			return pub.(ed25519.PublicKey), true
+			return pub, err == nil
 		}
 	}
 	return nil, false
 }
 
-// SignJWT signs claims as a JWT of type typ with the current key (alg
-// Ed25519, kid in the header).
+// Alg is the current key's algorithm.
+func (k *SigningKey) Alg() string { return k.alg }
+
+// Sign signs payload with the current key under its algorithm (jwx's JWS
+// signers; a JWS signature is the HTTP message signature's form too).
+func (k *SigningKey) Sign(payload []byte) ([]byte, error) {
+	return jwsbb.Sign(k.priv, k.alg, payload, nil)
+}
+
+// SignJWT signs claims as a JWT of type typ with the current key, under its
+// algorithm, with its kid in the header.
 func (k *SigningKey) SignJWT(typ string, claims map[string]any) (string, error) {
 	tok := jwt.New()
 	for name, v := range claims {
@@ -163,10 +202,14 @@ func (k *SigningKey) SignJWT(typ string, claims map[string]any) (string, error) 
 			return "", fmt.Errorf("%s claim %s: %w", typ, name, err)
 		}
 	}
+	alg, ok := jwa.LookupSignatureAlgorithm(k.alg)
+	if !ok {
+		return "", fmt.Errorf("signing the %s: unknown algorithm %q", typ, k.alg)
+	}
 	hdrs := jws.NewHeaders()
 	_ = hdrs.Set(jws.KeyIDKey, k.JWK.Kid())
 	_ = hdrs.Set(jws.TypeKey, typ)
-	signed, err := jwt.Sign(tok, jwt.WithKey(jwa.EdDSAEd25519(), k.Priv, jws.WithProtectedHeaders(hdrs)))
+	signed, err := jwt.Sign(tok, jwt.WithKey(alg, k.priv, jws.WithProtectedHeaders(hdrs)))
 	if err != nil {
 		return "", fmt.Errorf("signing the %s: %w", typ, err)
 	}

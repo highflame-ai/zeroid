@@ -267,9 +267,6 @@ func (p *Provider) LiveAgent(ctx context.Context, jti string) (*domain.IssuedCre
 	return row, identity, nil
 }
 
-// PublishedKeys are the Agent Provider's signing keys, current then retired.
-func (p *Provider) PublishedKeys() []aauth.JWK { return p.key.Published() }
-
 func (p *Provider) handleMetadata(w http.ResponseWriter, _ *http.Request) {
 	aauth.WriteCacheableJSON(w, struct {
 		Issuer  string   `json:"issuer"`

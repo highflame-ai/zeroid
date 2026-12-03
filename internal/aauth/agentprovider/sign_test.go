@@ -2,10 +2,14 @@ package agentprovider
 
 import (
 	"bytes"
+	"crypto"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -18,12 +22,20 @@ import (
 // verifies it with the package's own verifier, as a person server would
 // after discovering the key from id, dwk and kid.
 func TestSignAsServerVerifies(t *testing.T) {
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	_, edPriv, _ := ed25519.GenerateKey(rand.Reader)
+	ecPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	for _, priv := range []crypto.Signer{edPriv, ecPriv} {
+		t.Run(fmt.Sprintf("%T", priv), func(t *testing.T) { testSignAsServer(t, priv) })
+	}
+}
+
+func testSignAsServer(t *testing.T, priv crypto.Signer) {
+	key, err := aauth.NewSigningKey(priv, "ap-key-1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	jwk := aauth.Ed25519JWK(pub).WithID("ap-key-1", "sig")
-	k := &signingKey{&aauth.SigningKey{Priv: priv, JWK: jwk}}
+	jwk := key.JWK
+	k := &signingKey{key}
 
 	body := []byte(`{"jti":"abc","exp":1900000000}`)
 	req, _ := http.NewRequest(http.MethodPost, "https://ps.example/revoke", bytes.NewReader(body))
