@@ -343,23 +343,28 @@ type CredentialRef struct {
 	ProjectID string `bun:"project_id"`
 }
 
-// LiveForIdentityIssuedBefore, LiveForOwnerIssuedBefore and
-// LiveForPrincipalIssuedBefore return the credentials a bulk revocation
+// LiveForIdentityInsertedBefore, LiveForOwnerInsertedBefore and
+// LiveForPrincipalInsertedBefore return the credentials a bulk revocation
 // selects (revoke_credentials_cascade, _by_owner, _by_principal) that are
 // still live and were inserted (inserted_at, the database's clock) at or
 // before t: what an issuance in flight when the revocation ran inserted
 // after its walk. t is the database's time once the revocation ended (Now).
-func (r *CredentialRepository) LiveForIdentityIssuedBefore(ctx context.Context, identityID string, t time.Time) ([]CredentialRef, error) {
-	return r.liveIssuedBefore(ctx, t, "ic.identity_id = ?", identityID)
+//
+// An identity's also include those inserted after t while the identity is
+// no longer active: an issuance that checked its status just before the
+// revocation deactivated it, and inserted just after.
+func (r *CredentialRepository) LiveForIdentityInsertedBefore(ctx context.Context, identityID string, t time.Time) ([]CredentialRef, error) {
+	return r.liveInsertedBefore(ctx, t, "EXISTS (SELECT 1 FROM identities i WHERE i.id = ic.identity_id AND i.status <> 'active')",
+		"ic.identity_id = ?", identityID)
 }
 
-func (r *CredentialRepository) LiveForOwnerIssuedBefore(ctx context.Context, ownerUserID, accountID string, t time.Time) ([]CredentialRef, error) {
-	return r.liveIssuedBefore(ctx, t,
+func (r *CredentialRepository) LiveForOwnerInsertedBefore(ctx context.Context, ownerUserID, accountID string, t time.Time) ([]CredentialRef, error) {
+	return r.liveInsertedBefore(ctx, t, "FALSE",
 		"ic.identity_id IN (SELECT i.id FROM identities i WHERE i.owner_user_id = ? AND i.account_id = ?)", ownerUserID, accountID)
 }
 
-func (r *CredentialRepository) LiveForPrincipalIssuedBefore(ctx context.Context, accountID, principalIss, principalSub string, t time.Time) ([]CredentialRef, error) {
-	return r.liveIssuedBefore(ctx, t, "ic.account_id = ? AND ic.principal_iss = ? AND ic.principal_sub = ?", accountID, principalIss, principalSub)
+func (r *CredentialRepository) LiveForPrincipalInsertedBefore(ctx context.Context, accountID, principalIss, principalSub string, t time.Time) ([]CredentialRef, error) {
+	return r.liveInsertedBefore(ctx, t, "FALSE", "ic.account_id = ? AND ic.principal_iss = ? AND ic.principal_sub = ?", accountID, principalIss, principalSub)
 }
 
 // Now is the database's clock, the one inserted_at is written by.
@@ -369,15 +374,19 @@ func (r *CredentialRepository) Now(ctx context.Context) (time.Time, error) {
 	return t, err
 }
 
-func (r *CredentialRepository) liveIssuedBefore(ctx context.Context, t time.Time, where string, args ...any) ([]CredentialRef, error) {
+// liveInsertedBefore selects the live credentials where matches (with
+// args) that were inserted at or before t, or for which orAlso (constant
+// SQL) holds.
+func (r *CredentialRepository) liveInsertedBefore(ctx context.Context, t time.Time, orAlso, where string, args ...any) ([]CredentialRef, error) {
 	var refs []CredentialRef
 	err := dbOrTx(ctx, r.db).NewSelect().TableExpr("issued_credentials AS ic").
 		Column("ic.id", "ic.account_id", "ic.project_id").
 		Where(where, args...).
-		Where("NOT ic.is_revoked AND ic.expires_at > now() AND ic.inserted_at <= ?", t).
+		Where("NOT ic.is_revoked AND ic.expires_at > now()").
+		Where("(ic.inserted_at <= ? OR "+orAlso+")", t).
 		Scan(ctx, &refs)
 	if err != nil {
-		return nil, fmt.Errorf("failed to list live credentials issued before a revocation: %w", err)
+		return nil, fmt.Errorf("failed to list live credentials inserted before a revocation: %w", err)
 	}
 	return refs, nil
 }

@@ -128,6 +128,31 @@ func TestRevocationSweepsInFlightIssuance(t *testing.T) {
 		revokedSoon(t, repo, cred.JTI)
 	})
 
+	t.Run("an issuance that checked the identity just before it was deactivated", func(t *testing.T) {
+		repo, parent, late := raceParent(t)
+		late.ParentJTI = ""
+		_, err := testDB.NewRaw(`UPDATE identities SET status = 'deactivated' WHERE id = ?`, *parent.IdentityID).Exec(ctx)
+		require.NoError(t, err)
+		_, err = svc.RevokeAllActiveForIdentity(ctx, *parent.IdentityID, "deactivated")
+		require.NoError(t, err)
+		// It saw the identity active, and inserts only now: after the walk,
+		// and after the revocation ended.
+		require.NoError(t, repo.Create(ctx, late))
+		revokedSoon(t, repo, late.JTI)
+	})
+
+	t.Run("an identity revoked but left active keeps what it is issued afterwards", func(t *testing.T) {
+		repo, parent, later := raceParent(t)
+		later.ParentJTI = ""
+		_, err := svc.RevokeAllActiveForIdentity(ctx, *parent.IdentityID, "cae_signal")
+		require.NoError(t, err)
+		require.NoError(t, repo.Create(ctx, later))
+		time.Sleep(500 * time.Millisecond)
+		got, err := repo.GetByJTI(ctx, later.JTI)
+		require.NoError(t, err)
+		assert.False(t, got.IsRevoked, "issued after the revocation, to an active identity")
+	})
+
 	t.Run("a child under an expired token in a revoked chain", func(t *testing.T) {
 		repo, root, mid := raceParent(t)
 		mid.ExpiresAt = time.Now().Add(-time.Minute) // expired, never revoked: the walk does not lock it
@@ -155,10 +180,10 @@ func TestRevocationSweepsInFlightIssuance(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, tx.Commit())
 
-		// Issued at once after the revocation ended, as an agent
-		// re-authenticating does: left alone, whatever its clock says.
+		// Inserted at once after the revocation ended, as an agent
+		// re-authenticating does: left alone, whatever its issued_at says.
 		later := *inFlight
-		later.ID, later.JTI, later.IssuedAt = uuid.NewString(), uuid.NewString(), time.Now()
+		later.ID, later.JTI = uuid.NewString(), uuid.NewString()
 		require.NoError(t, repo.Create(ctx, &later))
 
 		revokedSoon(t, repo, inFlight.JTI)

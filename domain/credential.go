@@ -148,10 +148,10 @@ type IssuedCredential struct {
 	JTI        string    `bun:"jti,type:varchar(255),unique"  json:"jti"`
 	Subject    string    `bun:"subject,type:text"             json:"subject"`
 	IssuedAt   time.Time `bun:"issued_at,nullzero,notnull,default:current_timestamp" json:"issued_at"`
-	// InsertedAt is when the row was written, by the database's clock (its
-	// inserting transaction's start), never set here: a bulk revocation's
-	// delayed sweep compares it with the database's time at the revocation.
-	InsertedAt      time.Time  `bun:"inserted_at,nullzero,notnull,default:now(),scanonly" json:"-"`
+	// InsertedAt is when the row was written, by the database's clock
+	// (migration 081's default); never written from here. Mapped so that
+	// raw "ic.*" scans (the delegation graph) find the column.
+	InsertedAt      time.Time  `bun:"inserted_at,scanonly" json:"-"`
 	ExpiresAt       time.Time  `bun:"expires_at,nullzero,notnull"   json:"expires_at"`
 	TTLSeconds      int        `bun:"ttl_seconds"                   json:"ttl_seconds"`
 	Scopes          []string   `bun:"scopes,array"                  json:"scopes"`

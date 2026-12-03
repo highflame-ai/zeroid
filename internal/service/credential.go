@@ -1451,7 +1451,7 @@ func (s *CredentialService) RevokeAllActiveForIdentity(ctx context.Context, iden
 	}
 	s.dispatchRevocations(ctx, revoked, reason)
 	s.sweepInFlight(ctx, reason, func(ctx context.Context, t time.Time) ([]postgres.CredentialRef, error) {
-		return s.repo.LiveForIdentityIssuedBefore(ctx, identityID, t)
+		return s.repo.LiveForIdentityInsertedBefore(ctx, identityID, t)
 	})
 	return int64(len(revoked)), nil
 }
@@ -1530,7 +1530,7 @@ func (s *CredentialService) RevokeAllActiveForOwner(ctx context.Context, ownerUs
 	}
 	s.dispatchRevocations(ctx, revoked, reason)
 	s.sweepInFlight(ctx, reason, func(ctx context.Context, t time.Time) ([]postgres.CredentialRef, error) {
-		return s.repo.LiveForOwnerIssuedBefore(ctx, ownerUserID, accountID, t)
+		return s.repo.LiveForOwnerInsertedBefore(ctx, ownerUserID, accountID, t)
 	})
 	return int64(len(revoked)), nil
 }
@@ -1633,7 +1633,7 @@ func (s *CredentialService) RevokeAllActiveForPrincipal(
 
 	s.dispatchRevocations(ctx, revoked, reason)
 	s.sweepInFlight(ctx, reason, func(ctx context.Context, t time.Time) ([]postgres.CredentialRef, error) {
-		return s.repo.LiveForPrincipalIssuedBefore(ctx, accountID, principalIss, principalSub, t)
+		return s.repo.LiveForPrincipalInsertedBefore(ctx, accountID, principalIss, principalSub, t)
 	})
 
 	// Refresh families after the access tokens, not before: if this fails, the
@@ -1728,12 +1728,6 @@ func (s *CredentialService) RevokeAllActiveForPrincipalSubject(
 	return total, issuers, nil
 }
 
-// dispatchRevocations maps the repository's affected-row projection into
-// RevocationEvents and hands them to the shared dispatcher. The dispatcher
-// itself owns the async/sync decision, the notifier-installed check, and the
-// detached-goroutine lifecycle (mirroring the backchannel notifier). No-op when
-// no dispatcher is attached or no notifier is installed — the no-listener path
-// stays exactly as cheap as before this hook existed.
 // RevocationSweepDelay is how long after a revocation ZeroID looks again
 // for credentials an issuance in flight when it ran inserted after its
 // walk: longer than any request runs (server write timeout 15 s by
@@ -1836,6 +1830,12 @@ func (w *sweepSet) stop() {
 	w.running.Wait()
 }
 
+// dispatchRevocations maps the repository's affected-row projection into
+// RevocationEvents and hands them to the shared dispatcher. The dispatcher
+// itself owns the async/sync decision, the notifier-installed check, and the
+// detached-goroutine lifecycle (mirroring the backchannel notifier). No-op when
+// no dispatcher is attached or no notifier is installed — the no-listener path
+// stays exactly as cheap as before this hook existed.
 func (s *CredentialService) dispatchRevocations(ctx context.Context, revoked []postgres.RevokedCredential, reason string) {
 	// hasNotifier short-circuit keeps the default no-listener path allocation-free:
 	// skip building the events slice + mapping loop when nobody is subscribed.
