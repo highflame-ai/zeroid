@@ -125,10 +125,9 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 				}
 				return
 			}
-			req, ok := approvedRequest(w, r, a, p)
-			final := false
+			req, ok, final := s.approvedRequest(ctx, w, r, a, p)
 			if ok {
-				ok, final = s.issue(w, r, a, p.PersonUserID, req)
+				ok = s.issue(w, r, a, p.PersonUserID, req)
 			}
 			// Unless it can never succeed, the agent may poll again.
 			if !ok && !final {
@@ -144,19 +143,35 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// approvedRequest is the token approved pending request p issues. An auth
-// token is issued from the tokens its request verified, bound to the key
-// the resource named, so the agent must still sign with it.
-func approvedRequest(w http.ResponseWriter, r *http.Request, a *agent, p *Pending) (tokenRequest, bool) {
-	req := tokenRequest{resource: p.Resource, scope: p.Scope, auth: p.AuthRequest}
+// approvedRequest is the token approved pending request p issues, or why
+// not, written, and whether that is final. An auth token is issued from
+// the tokens its request verified, so the agent must still sign with the
+// key the resource named (it may poll again with it), and the token it
+// presented must still stand: one since expired or revoked, an auth token
+// as well as a person token, means it never can be.
+func (s *Server) approvedRequest(ctx context.Context, w http.ResponseWriter, r *http.Request, a *agent, p *Pending) (req tokenRequest, ok, final bool) {
+	req = tokenRequest{resource: p.Resource, scope: p.Scope, auth: p.AuthRequest}
 	if req.auth == nil {
-		return req, true
+		return req, true, false
 	}
 	if jkt, err := a.claims.Cnf.Thumbprint(); err != nil || jkt != req.auth.AgentJKT {
 		aauth.WriteError(w, r, http.StatusBadRequest, "invalid_resource_token", "the agent signs with another key than the resource token names")
-		return req, false
+		return req, false, false
 	}
-	return req, true
+	if !s.now().Before(req.auth.PresentedExp) {
+		aauth.WriteError(w, r, http.StatusBadRequest, "expired_presented_token", "the presented token has expired")
+		return req, false, true
+	}
+	row, err := s.creds.CredentialByJTI(ctx, req.auth.PresentedJTI)
+	switch {
+	case err != nil && !errors.Is(err, sql.ErrNoRows):
+		serverError(w, r, "reading the presented token", err)
+		return req, false, false
+	case err != nil || row.IsRevoked:
+		aauth.WriteError(w, r, http.StatusBadRequest, "revoked_presented_token", "the presented token was revoked")
+		return req, false, true
+	}
+	return req, true, false
 }
 
 // maxWait bounds a poll's Prefer: wait, inside the server's write timeout

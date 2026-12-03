@@ -108,7 +108,7 @@ func (p *psFed) decideAndPoll(t *testing.T, k agentKey, token string, res apResp
 // "Auth Token"). A resource asks the agent for an auth token with a
 // resource token; the agent's person approves the scope; the token carries
 // that scope, the resource token's sub, and the agent's key, and hangs from
-// the token the agent presented.
+// the person token behind the token the agent presented.
 func TestAAuthPersonServerAuthTokens(t *testing.T) {
 	p, _ := newPSFed(t)
 	res := newTestResource(t)
@@ -147,7 +147,7 @@ func TestAAuthPersonServerAuthTokens(t *testing.T) {
 
 		row := p.credential(t, c["jti"].(string))
 		assert.Equal(t, "aauth_auth", row["grant_type"])
-		assert.Equal(t, ptc["jti"], row["parent_jti"], "it hangs from the presented token")
+		assert.Equal(t, ptc["jti"], row["parent_jti"], "it hangs from the person token it was asked with")
 	})
 
 	t.Run("a scope the approval covers issues at once", func(t *testing.T) {
@@ -204,6 +204,20 @@ func TestAAuthPersonServerAuthTokens(t *testing.T) {
 		got := p.decideAndPoll(t, k, token, first, true)
 		assert.Equal(t, http.StatusBadRequest, got.status, "body=%v", got.body)
 		assert.Equal(t, "revoked_presented_token", got.body["error"])
+		again := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+pendingID(t, first), token)
+		assert.Equal(t, http.StatusGone, again.status, "final: not reopened, %v", again.body)
+	})
+
+	t.Run("a step-up whose presented auth token was revoked meanwhile is answered once", func(t *testing.T) {
+		got := p.authToken(t, k, token, res.token(t, k, pt, "read"), pt) // remembered: at once
+		require.Equal(t, http.StatusOK, got.status, "body=%v", got.body)
+		stepFrom := got.body["auth_token"].(string)
+		first := p.authToken(t, k, token, res.token(t, k, stepFrom, "audit"), stepFrom)
+		require.Equal(t, http.StatusAccepted, first.status, "body=%v", first.body)
+		p.revokeAgentToken(t, stepFrom) // by jti: that auth token's row alone
+		polled := p.decideAndPoll(t, k, token, first, true)
+		assert.Equal(t, http.StatusBadRequest, polled.status, "body=%v", polled.body)
+		assert.Equal(t, "revoked_presented_token", polled.body["error"])
 		again := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+pendingID(t, first), token)
 		assert.Equal(t, http.StatusGone, again.status, "final: not reopened, %v", again.body)
 	})
@@ -285,6 +299,27 @@ func TestAAuthPersonServerAuthTokens(t *testing.T) {
 		assert.Equal(t, http.StatusBadRequest, got.status, "body=%v", got.body)
 		assert.Equal(t, "revoked_presented_token", got.body["error"])
 	})
+}
+
+// TestAAuthPersonServerAuthTokenPresentedExpires: an approved auth request
+// whose presented token expired before the poll can never be issued: it is
+// answered once, then gone.
+func TestAAuthPersonServerAuthTokenPresentedExpires(t *testing.T) {
+	p, _ := newPSFed(t)
+	res := newTestResource(t)
+	k, token := p.enroll(t)
+	// Tokens from now on live 2 seconds.
+	status, body := p.f.call(t, http.MethodPatch, "/credential-policies/"+p.policy, map[string]any{"max_ttl_seconds": 2}, p.tn.headers)
+	require.Equal(t, http.StatusOK, status, "%v", body)
+	pt := p.approvedPersonToken(t, k, token, res.url)
+	first := p.authToken(t, k, token, res.token(t, k, pt, "write"), pt)
+	require.Equal(t, http.StatusAccepted, first.status, "body=%v", first.body)
+	time.Sleep(time.Until(time.Unix(int64(decodeJWTPayload(t, pt)["exp"].(float64)), 0).Add(100 * time.Millisecond)))
+	got := p.decideAndPoll(t, k, token, first, true)
+	assert.Equal(t, http.StatusBadRequest, got.status, "body=%v", got.body)
+	assert.Equal(t, "expired_presented_token", got.body["error"])
+	again := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+pendingID(t, first), token)
+	assert.Equal(t, http.StatusGone, again.status, "final: not reopened, %v", again.body)
 }
 
 // TestAAuthAuthTokensMigration applies migration 083's down and up scripts
