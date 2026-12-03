@@ -67,3 +67,10 @@ $$ LANGUAGE plpgsql;
 ALTER FUNCTION revoke_credential_cascade(uuid, text, text, timestamptz, text)
     SET enable_hashjoin = off
     SET enable_mergejoin = off;
+
+-- When a credential's row was written, by the database's clock: its
+-- inserting transaction's start. A bulk revocation sweeps, a little later,
+-- the live credentials inserted before it ended (in flight while it ran)
+-- and leaves those inserted after, with no clock comparison between
+-- replicas. Existing rows take the time of this migration.
+ALTER TABLE issued_credentials ADD COLUMN IF NOT EXISTS inserted_at TIMESTAMPTZ NOT NULL DEFAULT now();

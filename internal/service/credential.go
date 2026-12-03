@@ -1445,13 +1445,12 @@ func (s *CredentialService) RevokeAllActiveForIdentity(ctx context.Context, iden
 	if reason == "" {
 		reason = "identity_deactivated"
 	}
-	t := time.Now().Add(revocationSweepSlack)
 	revoked, err := s.repo.RevokeAllActiveForIdentity(ctx, identityID, reason)
 	if err != nil {
 		return 0, err
 	}
 	s.dispatchRevocations(ctx, revoked, reason)
-	s.sweepLater(reason, func(ctx context.Context) ([]postgres.CredentialRef, error) {
+	s.sweepInFlight(ctx, reason, func(ctx context.Context, t time.Time) ([]postgres.CredentialRef, error) {
 		return s.repo.LiveForIdentityIssuedBefore(ctx, identityID, t)
 	})
 	return int64(len(revoked)), nil
@@ -1525,13 +1524,12 @@ func (s *CredentialService) RevokeAllActiveForOwner(ctx context.Context, ownerUs
 	if reason == "" {
 		reason = "owner_deactivated"
 	}
-	t := time.Now().Add(revocationSweepSlack)
 	revoked, err := s.repo.RevokeAllActiveForOwner(ctx, ownerUserID, accountID, reason)
 	if err != nil {
 		return 0, err
 	}
 	s.dispatchRevocations(ctx, revoked, reason)
-	s.sweepLater(reason, func(ctx context.Context) ([]postgres.CredentialRef, error) {
+	s.sweepInFlight(ctx, reason, func(ctx context.Context, t time.Time) ([]postgres.CredentialRef, error) {
 		return s.repo.LiveForOwnerIssuedBefore(ctx, ownerUserID, accountID, t)
 	})
 	return int64(len(revoked)), nil
@@ -1628,14 +1626,13 @@ func (s *CredentialService) RevokeAllActiveForPrincipal(
 		reason = "principal_revoked"
 	}
 
-	t := time.Now().Add(revocationSweepSlack)
 	revoked, err := s.repo.RevokeAllActiveForPrincipal(ctx, accountID, principalIss, principalSub, reason)
 	if err != nil {
 		return 0, err
 	}
 
 	s.dispatchRevocations(ctx, revoked, reason)
-	s.sweepLater(reason, func(ctx context.Context) ([]postgres.CredentialRef, error) {
+	s.sweepInFlight(ctx, reason, func(ctx context.Context, t time.Time) ([]postgres.CredentialRef, error) {
 		return s.repo.LiveForPrincipalIssuedBefore(ctx, accountID, principalIss, principalSub, t)
 	})
 
@@ -1746,10 +1743,19 @@ func (s *CredentialService) RevokeAllActiveForPrincipalSubject(
 // sweep. A stored sweep the cleanup worker runs, if that window matters.
 var RevocationSweepDelay = 30 * time.Second
 
-// revocationSweepSlack widens "issued before the revocation" for clock
-// differences between replicas: a credential issued that soon after it is
-// revoked too, which errs on the safe side.
-const revocationSweepSlack = 2 * time.Second
+// sweepInFlight sweeps, after RevocationSweepDelay, what a bulk revocation
+// that has just ended missed: the live credentials find returns that were
+// inserted before now by the database's clock, so in flight while it ran.
+// One issued after it ended, even a second later, is left alone. If the
+// database's clock can't be read, the revocation stands without a sweep.
+func (s *CredentialService) sweepInFlight(ctx context.Context, reason string, find func(context.Context, time.Time) ([]postgres.CredentialRef, error)) {
+	t, err := s.repo.Now(ctx)
+	if err != nil {
+		log.Warn().Err(err).Str("reason", reason).Msg("revocation sweep: could not read the database's clock; no sweep")
+		return
+	}
+	s.sweepLater(reason, func(ctx context.Context) ([]postgres.CredentialRef, error) { return find(ctx, t) })
+}
 
 // sweepLater revokes, after RevocationSweepDelay, the live credentials find
 // returns (each with its subtree), with the revocation's reason, and
