@@ -33,11 +33,6 @@ var codeoidScopeProfile = []string{
 	"fleet:read",
 }
 
-// agentSandboxScopeProfile mirrors defaultAudienceScopeProfiles["agent-sandbox"]:
-// just nhi:manage — the one capability a broker's token needs to register a
-// per-sandbox identity on the user's behalf.
-var agentSandboxScopeProfile = []string{"nhi:manage"}
-
 // audienceOf normalizes a decoded JWT `aud` claim (which JSON-encodes as either
 // a bare string or an array of strings) into []string so assertions don't
 // depend on the single-vs-multi audience serialization.
@@ -175,24 +170,16 @@ func TestExternalPrincipalExchange_AudienceProfile(t *testing.T) {
 		assert.NotContains(t, got, "fs:write", "caller scope must not leak into a profiled token")
 	})
 
-	t.Run("agent-sandbox audience carries just nhi:manage for the per-sandbox mint", func(t *testing.T) {
+	t.Run("the retired agent-sandbox audience is no longer a profile", func(t *testing.T) {
 		b := baseExchange("codeoid-user-005")
 		b["audience"] = "agent-sandbox"
 
 		resp := post(t, "/oauth2/token", b, trusted)
-		require.Equal(t, http.StatusOK, resp.StatusCode)
-		claims := decodeJWTPayload(t, decode(t, resp)["access_token"].(string))
-		_ = resp.Body.Close()
+		require.Equal(t, http.StatusBadRequest, resp.StatusCode,
+			"agent-sandbox names no profile now, so it is refused like any unknown audience")
+		body := decode(t, resp)
 
-		assert.Equal(t, []string{"agent-sandbox"}, audienceOf(t, claims),
-			"aud must be stamped to agent-sandbox")
-		assert.Equal(t, "codeoid-user-005", claims["sub"],
-			"sub must remain the external user — the broker-minted token acts AS the user")
-		got := scopesOf(t, claims)
-		assert.ElementsMatch(t, agentSandboxScopeProfile, got,
-			"agent-sandbox carries exactly nhi:manage — the one mint capability")
-		assert.NotContains(t, got, "session:create",
-			"the mint token must NOT carry codeoid's web-operator session scopes")
+		assert.Equal(t, "invalid_target", body["error"])
 	})
 
 	t.Run("no audience leaves issuance unchanged (default aud, no codeoid scopes)", func(t *testing.T) {
