@@ -1,7 +1,7 @@
 package agentprovider
 
 import (
-	"crypto/ed25519"
+	"crypto"
 	"time"
 
 	"github.com/lestrrat-go/jwx/v4/jwt"
@@ -54,8 +54,10 @@ func (k *signingKey) sign(issuer, sub string, cnf aauth.JWK, jti string, iat, ex
 // verify parses an agent token this Agent Provider issued (see
 // aauth.VerifyAgentToken), signed with a key it publishes.
 func (k *signingKey) verify(raw, issuer string, now time.Time) (*aauth.AgentClaims, error) {
-	return aauth.VerifyAgentToken(raw, issuer, func(kid string) (ed25519.PublicKey, error) {
-		pub, _ := k.PublicKeyFor(kid)
-		return pub, nil
+	return aauth.VerifyAgentToken(raw, issuer, func(kid string) (crypto.PublicKey, error) {
+		if pub, ok := k.PublicKeyFor(kid); ok {
+			return pub, nil
+		}
+		return nil, nil
 	}, now)
 }

@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -187,8 +188,16 @@ func TestExternalIssuerCheckAgentProvider(t *testing.T) {
 	if err != nil || got.Error != "" || got.KeyCount != 1 || got.KIDs[0] != "ed" {
 		t.Fatalf("an Ed25519 key set: %+v, %v", got, err)
 	}
-	if got, _ := svc.Check(ctx, serve(t, testJWKS(t, "ec")).URL, kind); got.Error != "jwks_empty" {
-		t.Errorf("only an EC key: %+v", got)
+	if got, _ := svc.Check(ctx, serve(t, testJWKS(t, "ec")).URL, kind); got.Error != "" || got.KeyCount != 1 {
+		t.Errorf("a P-256 key, ES256's: %+v", got)
+	}
+	rsaPriv, _ := rsa.GenerateKey(rand.Reader, 2048)
+	rsaKey, _ := jwk.Import[jwk.Key](&rsaPriv.PublicKey)
+	rsaSet := jwk.NewSet()
+	_ = rsaSet.AddKey(rsaKey)
+	rsaJWKS, _ := json.Marshal(rsaSet)
+	if got, _ := svc.Check(ctx, serve(t, string(rsaJWKS)).URL, kind); got.Error != "jwks_empty" {
+		t.Errorf("only an RSA key, which AAuth does not support: %+v", got)
 	}
 	if got, _ := svc.Check(ctx, serve(t, string(okpJWKS)).URL, ""); got.Error == "" {
 		t.Errorf("a person row reads openid-configuration, which this server does not serve: %+v", got)

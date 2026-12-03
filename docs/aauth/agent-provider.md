@@ -68,7 +68,7 @@ Under `aauth.agent_provider` in `zeroid.yaml`, or the matching environment varia
 | --- | --- | --- | --- |
 | `enabled` | `ZEROID_AAUTH_AGENT_PROVIDER_ENABLED` | `false` | Mounts the endpoints below |
 | `issuer` | `ZEROID_AAUTH_AGENT_PROVIDER_ISSUER` | `token.issuer` | An AAuth server identifier: `https`, host only, lower case. Set it when `token.issuer` has a port or path, and route that host to ZeroID |
-| `signing_key_path` | `ZEROID_AAUTH_AGENT_PROVIDER_SIGNING_KEY_PATH` | required | PKCS#8 PEM Ed25519 private key. Signs agent tokens and the Agent Provider's own requests to person servers (revocations), nothing else |
+| `signing_key_path` | `ZEROID_AAUTH_AGENT_PROVIDER_SIGNING_KEY_PATH` | required | A private key, as a JWK or a PKCS#8 PEM, of an algorithm AAuth supports (Ed25519 or ES256): it signs under the key's own algorithm (a JWK's `alg`, else the one for its key type). Signs agent tokens and the Agent Provider's own requests to person servers (revocations), nothing else |
 | `signing_key_id` | `ZEROID_AAUTH_AGENT_PROVIDER_SIGNING_KEY_ID` | thumbprint | The key's `kid` |
 | `retired_signing_key_paths` | `ZEROID_AAUTH_AGENT_PROVIDER_RETIRED_SIGNING_KEY_PATHS` | none | Comma-separated. Published and accepted, never used to sign. See [Key rotation](#key-rotation) |
 | `retired_signing_key_ids` | `ZEROID_AAUTH_AGENT_PROVIDER_RETIRED_SIGNING_KEY_IDS` | thumbprints | Their `kid`s, in the same order |
@@ -157,7 +157,7 @@ A resource that answers `401` with a `WWW-Authenticate` challenge naming its RFC
 | Claim | Value |
 | --- | --- |
 | header `typ` | `aa-agent+jwt` |
-| header `alg`, `kid` | `Ed25519`, the signing key's `kid` |
+| header `alg`, `kid` | The signing key's algorithm and `kid` |
 | `iss` | The Agent Provider's issuer |
 | `dwk` | `aauth-agent.json` |
 | `sub` | `aauth:<identity id>@<issuer host>`, stable across refreshes; a sub-agent's ends in `+<discriminator>` |

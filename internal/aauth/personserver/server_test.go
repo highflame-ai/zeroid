@@ -52,8 +52,7 @@ func writeKey(t *testing.T) (string, ed25519.PrivateKey) {
 // "elsewhere" (naming another Person Server) for key, and refuses "expired"
 // and anything else.
 type fakeAP struct {
-	key  aauth.JWK
-	keys []aauth.JWK
+	key aauth.JWK
 }
 
 func (f fakeAP) VerifyAgentToken(raw string, now time.Time) (*aauth.AgentClaims, error) {
@@ -71,8 +70,6 @@ func (f fakeAP) VerifyAgentToken(raw string, now time.Time) (*aauth.AgentClaims,
 	}
 	return nil, errors.New("not signed by a key this Agent Provider publishes")
 }
-
-func (f fakeAP) PublishedKeys() []aauth.JWK { return f.keys }
 
 // Issuer is "": the fake's tokens are opaque strings with no iss, so they
 // take the co-hosted path.
@@ -130,7 +127,7 @@ func newServer(t *testing.T, ap AgentProvider) http.Handler {
 }
 
 func TestNewRefuses(t *testing.T) {
-	path, priv := writeKey(t)
+	path, _ := writeKey(t)
 	if _, err := New(Config{Issuer: "https://zeroid.example:8443", SigningKeyPath: path, SubjectSecret: secret}, nil, Deps{}); err == nil {
 		t.Error("an issuer with a port")
 	}
@@ -139,17 +136,6 @@ func TestNewRefuses(t *testing.T) {
 	}
 	if _, err := New(Config{Issuer: issuer, SigningKeyPath: path, SubjectSecret: "short"}, nil, Deps{}); err == nil || !strings.Contains(err.Error(), "subject_secret") {
 		t.Errorf("a short subject secret: %v", err)
-	}
-	shared := aauth.Ed25519JWK(priv.Public().(ed25519.PublicKey))
-	other := aauth.Ed25519JWK(ed25519.PublicKey(make([]byte, ed25519.PublicKeySize)))
-	for name, keys := range map[string][]aauth.JWK{"current": {shared}, "retired": {other, shared}} {
-		_, err := New(Config{Issuer: issuer, SigningKeyPath: path, SubjectSecret: secret}, fakeAP{keys: keys}, Deps{})
-		if err == nil || !strings.Contains(err.Error(), "must not be the Agent Provider's") {
-			t.Errorf("a key the Agent Provider publishes (%s): %v", name, err)
-		}
-	}
-	if _, err := New(Config{Issuer: issuer, SigningKeyPath: path, SubjectSecret: secret}, fakeAP{keys: []aauth.JWK{other}}, Deps{}); err != nil {
-		t.Errorf("distinct keys: %v", err)
 	}
 }
 

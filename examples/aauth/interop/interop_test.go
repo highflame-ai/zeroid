@@ -283,7 +283,9 @@ func TestAAuthInteropPersonServerRemoteAgentProvider(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()
 
-	_, apKey, err := ed25519.GenerateKey(rand.Reader)
+	// An ES256 Agent Provider: ZeroID verifies its agent tokens and its
+	// signed revocations by the algorithm its key set publishes.
+	apKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
 	remote, err := agentprovider.New(agentprovider.Config{Issuer: "https://" + remoteAPHost, Key: apKey, HTTPClient: e.client})
 	require.NoError(t, err)

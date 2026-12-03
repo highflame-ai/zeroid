@@ -3,6 +3,7 @@ package domain
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -653,5 +654,5 @@ func TestConstraintsMatchRequiresThePin(t *testing.T) {
 // agentProviderRow turns the test row into a valid AAuth Agent Provider row.
 func agentProviderRow(e *ExternalIssuer) {
 	e.Kind, e.Audiences, e.ClaimMapping = IssuerKindAAuthAgentProvider, nil, map[string]string{}
-	e.Algorithms = []string{AAuthAgentProviderAlgorithm}
+	e.Algorithms = slices.Clone(AAuthAgentProviderAlgorithms)
 }

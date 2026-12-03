@@ -2,11 +2,12 @@ package personserver
 
 import (
 	"context"
-	"crypto/ed25519"
+	"crypto"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/dunglas/httpsfv"
@@ -68,7 +69,7 @@ func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
 		if pub == nil {
 			return aauth.JWK{}, aauth.SigErr(aauth.ErrCodeInvalidKey, "not a key the Agent Provider publishes")
 		}
-		return aauth.Ed25519JWK(pub), nil
+		return aauth.NewJWK(pub, aauth.AlgFor(pub)), nil
 	})
 	if !ok {
 		return
@@ -166,13 +167,13 @@ func (s *Server) linkRemoteIssued(ctx context.Context, agentProvider, agentJTI, 
 // built only when reached. A failure to fetch a key set is returned only
 // when no row has the key, so the caller answers it as unavailable rather
 // than as a bad key.
-func (s *Server) agentProviderKey(ctx context.Context, rows []*domain.ExternalIssuer, kid string) (ed25519.PublicKey, error) {
+func (s *Server) agentProviderKey(ctx context.Context, rows []*domain.ExternalIssuer, kid string) (crypto.PublicKey, error) {
 	var fetchErr error
 	for _, row := range rows {
 		entry, err := s.issuers.EntryForRow(row)
-		var pub ed25519.PublicKey
+		var pub crypto.PublicKey
 		if err == nil {
-			pub, err = entry.Ed25519Key(ctx, kid)
+			pub, err = rowKey(ctx, entry, kid)
 		}
 		if pub != nil {
 			return pub, nil
@@ -182,4 +183,14 @@ func (s *Server) agentProviderKey(ctx context.Context, rows []*domain.ExternalIs
 		}
 	}
 	return nil, fetchErr
+}
+
+// rowKey is the key with kid that entry's Agent Provider publishes, if its
+// algorithm is one the row accepts (its algorithms, AAuth's by default).
+func rowKey(ctx context.Context, entry *service.ExternalIssuerEntry, kid string) (crypto.PublicKey, error) {
+	pub, err := entry.PublicKey(ctx, kid)
+	if pub == nil || !slices.Contains(entry.Row.Algorithms, aauth.AlgFor(pub)) {
+		return nil, err
+	}
+	return pub, nil
 }

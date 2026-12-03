@@ -203,8 +203,22 @@ func (k JWK) PublicJWK() JWK { return JWK{key: k.key, err: k.err, alg: k.alg} }
 // WithID is k published under kid for use.
 func (k JWK) WithID(kid, use string) JWK { k.kid, k.use = kid, use; return k }
 
-// Ed25519JWK returns the JWK of an Ed25519 public key.
-func Ed25519JWK(pub ed25519.PublicKey) JWK {
+// NewJWK returns the JWK of public key pub for alg; PublicKey checks that
+// the two fit.
+func NewJWK(pub crypto.PublicKey, alg string) JWK {
 	key, err := jwk.Import[jwk.Key](pub)
-	return JWK{key: key, err: err, alg: AlgEd25519}
+	return JWK{key: key, err: err, alg: alg}
+}
+
+// Ed25519JWK returns the JWK of an Ed25519 public key.
+func Ed25519JWK(pub ed25519.PublicKey) JWK { return NewJWK(pub, AlgEd25519) }
+
+// AlgFor is the supported algorithm for pub's key type, or "".
+func AlgFor(pub crypto.PublicKey) string {
+	for _, alg := range SupportedAlgs {
+		if algKeys[alg](pub) {
+			return alg
+		}
+	}
+	return ""
 }

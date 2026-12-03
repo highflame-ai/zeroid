@@ -1,7 +1,7 @@
 package aauth
 
 import (
-	"crypto/ed25519"
+	"crypto"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -9,10 +9,6 @@ import (
 	"net/url"
 	"strings"
 	"time"
-
-	"github.com/lestrrat-go/jwx/v4/jwa"
-	"github.com/lestrrat-go/jwx/v4/jws"
-	"github.com/lestrrat-go/jwx/v4/jwt"
 )
 
 // AgentTokenType is the agent token's JWT typ (protocol draft, "Agent Token").
@@ -46,31 +42,18 @@ type AgentClaims struct {
 // VerifyAgentToken parses an agent token issued by issuer and signed with
 // the key keyFor returns for its kid (nil for a kid it doesn't know; an
 // error, answered as ErrUnavailable, when it can't tell) (protocol draft, "Agent Token", and the
-// common JWT rules), as aauth-go verifies one: typ, a single Ed25519
-// signature, iss, dwk, iat and exp no more than MaxAgentTokenLifetime apart,
+// common JWT rules), as aauth-go verifies one: typ, a single signature
+// under one of SupportedAlgs that fits the key, iss, dwk, iat and exp no more than MaxAgentTokenLifetime apart,
 // an unexpired exp (no skew allowance), jti, a sub that is an agent
 // identifier on the issuer's host (a provider names only its own agents),
 // and cnf.jwk. ps and parent_agent are read when present.
-func VerifyAgentToken(raw, issuer string, keyFor func(kid string) (ed25519.PublicKey, error), now time.Time) (*AgentClaims, error) {
-	msg, err := jws.Parse([]byte(raw))
-	if err != nil || len(msg.Signatures()) != 1 {
-		return nil, errors.New("not a single-signature JWS")
-	}
-	hdr := msg.Signatures()[0].ProtectedHeaders()
-	if typ, _ := hdr.Type(); typ != AgentTokenType {
-		return nil, fmt.Errorf("typ is %q, not %s", typ, AgentTokenType)
-	}
-	kid, _ := hdr.KeyID()
-	pub, err := keyFor(kid)
-	if err != nil {
-		return nil, fmt.Errorf("%w: the Agent Provider's keys: %w", ErrUnavailable, err)
-	}
-	if pub == nil {
+func VerifyAgentToken(raw, issuer string, keyFor func(kid string) (crypto.PublicKey, error), now time.Time) (*AgentClaims, error) {
+	tok, err := ParseJWT(raw, AgentTokenType, keyFor)
+	if errors.Is(err, ErrUnknownKey) {
 		return nil, errors.New("not signed by a key the Agent Provider publishes")
 	}
-	tok, err := jwt.Parse([]byte(raw), jwt.WithKey(jwa.EdDSAEd25519(), pub), jwt.WithValidate(false))
 	if err != nil {
-		return nil, fmt.Errorf("signature: %w", err)
+		return nil, err
 	}
 	if iss, _ := tok.Issuer(); iss != issuer {
 		return nil, fmt.Errorf("iss is %q, not the Agent Provider %q", iss, issuer)
@@ -99,18 +82,9 @@ func VerifyAgentToken(raw, issuer string, keyFor func(kid string) (ed25519.Publi
 	if !strings.HasPrefix(sub, "aauth:") || !ok || local == "" || u == nil || !strings.EqualFold(domain, u.Hostname()) {
 		return nil, fmt.Errorf("sub %q is not an agent identifier of %s", sub, issuer)
 	}
-	cnf, ok := tok.Field("cnf")
-	cnfMap, isMap := cnf.(map[string]any)
-	if !ok || !isMap {
-		return nil, errors.New("no cnf")
-	}
-	b, err := json.Marshal(cnfMap["jwk"])
+	key, err := CnfJWK(tok)
 	if err != nil {
-		return nil, errors.New("cnf.jwk unreadable")
-	}
-	var key JWK
-	if err := json.Unmarshal(b, &key); err != nil || key.Absent() {
-		return nil, errors.New("no cnf.jwk")
+		return nil, err
 	}
 	out := &AgentClaims{Subject: sub, JTI: jti, ExpiresAt: exp, Cnf: key}
 	if v, ok := tok.Field("ps"); ok {

@@ -1,7 +1,6 @@
 package agentprovider
 
 import (
-	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
@@ -60,7 +59,11 @@ func (k *signingKey) signAsServer(req *http.Request, body []byte, issuer string,
 		return fmt.Errorf("serializing Signature-Input: %w", err)
 	}
 	sigs := httpsfv.NewDictionary()
-	sigs.Add(aauth.SignatureLabel, httpsfv.NewItem(ed25519.Sign(k.Priv, base)))
+	sig, err := k.Sign(base)
+	if err != nil {
+		return fmt.Errorf("signing the request: %w", err)
+	}
+	sigs.Add(aauth.SignatureLabel, httpsfv.NewItem(sig))
 	sv, err := httpsfv.Marshal(sigs)
 	if err != nil {
 		return fmt.Errorf("serializing Signature: %w", err)

@@ -26,7 +26,7 @@ aauth:
     signing_key_path: /keys/aauth-agent.pem
   person_server:
     enabled: true
-    signing_key_path: /keys/aauth-person.pem   # its own key, never the Agent Provider's
+    signing_key_path: /keys/aauth-person.jwk   # its own key, or the Agent Provider's: your choice
     # subject_secret: set ZEROID_AAUTH_PERSON_SERVER_SUBJECT_SECRET (32+ random bytes, set once)
     interaction_url: https://app.example.com/aauth/consent
 ```
@@ -37,7 +37,7 @@ Each tenant then opts in by listing `aauth_person` in a credential policy's `all
 |---|---|---|
 | `enabled` | `ZEROID_AAUTH_PERSON_SERVER_ENABLED` | Turns the Person Server on. |
 | `issuer` | `ZEROID_AAUTH_PERSON_SERVER_ISSUER` | Its issuer: an AAuth server identifier (https, host only, lower case). Empty means the Agent Provider's issuer, so both roles share one host. |
-| `signing_key_path` | `ZEROID_AAUTH_PERSON_SERVER_SIGNING_KEY_PATH` | A PKCS#8 PEM Ed25519 private key. Required. |
+| `signing_key_path` | `ZEROID_AAUTH_PERSON_SERVER_SIGNING_KEY_PATH` | A private key, as a JWK or a PKCS#8 PEM, of an algorithm AAuth supports (Ed25519 or ES256): it signs under the key's own algorithm (a JWK's `alg`, else the one for its key type). Required. |
 | `signing_key_id` | `ZEROID_AAUTH_PERSON_SERVER_SIGNING_KEY_ID` | The key's `kid`. Empty means its RFC 7638 thumbprint. |
 | `retired_signing_key_paths`, `retired_signing_key_ids` | `ZEROID_AAUTH_PERSON_SERVER_RETIRED_SIGNING_KEY_PATHS`, `..._IDS` | Earlier keys, still published but never used to sign. They work as the [Agent Provider's do](agent-provider.md#key-rotation). |
 | `subject_secret` | `ZEROID_AAUTH_PERSON_SERVER_SUBJECT_SECRET` | Keys the [directed `sub`](#person-tokens) of every token. At least 32 bytes; required. Changing it changes every person's `sub` at every resource. |
@@ -49,12 +49,11 @@ Each tenant then opts in by listing `aauth_person` in a credential policy's `all
 Startup fails when the Person Server is on and:
 
 - it has no key, or no subject secret of 32 bytes or more;
-- its issuer isn't an AAuth server identifier;
-- any of its keys, current or retired, is a key the Agent Provider publishes (compared by thumbprint, so a copy of the key at another path is caught too).
+- its issuer isn't an AAuth server identifier.
 
 ### One host, two roles
 
-The two roles share one issuer by default. They are told apart by their metadata documents: `/.well-known/aauth-agent.json` for the Agent Provider and `/.well-known/aauth-person.json` for the Person Server. Each role has its own key and its own `jwks_uri`, so a key published for one role is never accepted for the other. Set `issuer` to give the Person Server a host of its own. Agents must then sign their requests for that host, and route it to ZeroID.
+The two roles share one issuer by default. They are told apart by their metadata documents: `/.well-known/aauth-agent.json` for the Agent Provider and `/.well-known/aauth-person.json` for the Person Server. Each role publishes its keys at its own `jwks_uri`. The two roles may sign with separate keys or with one: the draft leaves that to the deployer, since a verifier tells their tokens apart by `typ` and `dwk`, not by key. Set `issuer` to give the Person Server a host of its own. Agents must then sign their requests for that host, and route it to ZeroID.
 
 While the Person Server is on, the Agent Provider names it as the `ps` of every agent whose credential policy and identity name no other person server.
 
@@ -150,7 +149,7 @@ A poll may send `Prefer: wait=N` to be held until the person decides, for up to 
 
 | Claim | Value |
 |---|---|
-| header `typ`, `alg`, `kid` | `aa-person+jwt`, `Ed25519`, the Person Server's `kid` |
+| header `typ`, `alg`, `kid` | `aa-person+jwt`, the signing key's algorithm and `kid` |
 | `iss` | The Person Server's issuer |
 | `dwk` | `aauth-person.json` |
 | `aud` | The resource, alone |
@@ -197,7 +196,7 @@ POST /external-issuers
  "first_contact": "adopt", "first_contact_project_id": "prod", "first_contact_credential_policy_id": "<a policy listing aauth_person>"}
 ```
 
-- ZeroID reads `{issuer}/.well-known/aauth-agent.json`, whose `issuer` must match exactly, and its `jwks_uri`; it accepts Ed25519 keys only. Such a row takes no audiences, claim mapping, claim constraints or propagated claims.
+- ZeroID reads `{issuer}/.well-known/aauth-agent.json`, whose `issuer` must match exactly, and its `jwks_uri`; it accepts keys of any algorithm AAuth supports (Ed25519, ES256). Such a row takes no audiences, claim mapping, claim constraints or propagated claims.
 - Several accounts may trust one Agent Provider, a row each, while none of their rows has first contact on. An agent then belongs to the account whose enabled binding names its agent identifier, and an agent is bound in one account at most: binding it in a second is refused (`409` `binding_held_elsewhere`). An agent no account has bound is refused (`403` `access_denied`). A row with first contact on registers or adopts the provider's unknown agents into its own account, so it holds the provider alone: another account's row, or turning first contact on while another account trusts it, is refused (`409` `issuer_already_trusted`).
 - Only the deployer writes these rows and their bindings: a calling identity is refused with `403`.
 - The agents' tokens must name this Person Server as their `ps`.
