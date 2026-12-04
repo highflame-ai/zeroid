@@ -8,8 +8,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/highflame-ai/zeroid/domain"
 )
 
 // TestJWKRefusals pins which keys an AAuth request may carry: the alg must be
@@ -81,5 +84,12 @@ func TestJWKRefusals(t *testing.T) {
 	}
 	if s := string(out); strings.Contains(s, `"d"`) || strings.Contains(s, "x-extra") || !strings.Contains(s, x) {
 		t.Fatalf("cnf form carries more than the public key: %s", s)
+	}
+}
+
+// An AAuth Agent Provider issuer row accepts AAuth's algorithms.
+func TestAgentProviderRowAlgorithmsAreAAuths(t *testing.T) {
+	if !slices.Equal(domain.AAuthAgentProviderAlgorithms, SupportedAlgs) {
+		t.Errorf("domain.AAuthAgentProviderAlgorithms %v, SupportedAlgs %v", domain.AAuthAgentProviderAlgorithms, SupportedAlgs)
 	}
 }

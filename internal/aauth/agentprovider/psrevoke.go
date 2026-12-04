@@ -1,4 +1,4 @@
-package aauth
+package agentprovider
 
 import (
 	"context"
@@ -27,9 +27,9 @@ import (
 // person server records the revocation, says it takes none, or the token
 // expires.
 
-// DefaultPSRevocationInterval is how often the worker looks for revoked
+// defaultPSRevocationInterval is how often the worker looks for revoked
 // tokens to send.
-const DefaultPSRevocationInterval = 15 * time.Second
+const defaultPSRevocationInterval = 15 * time.Second
 
 // Outcomes recorded in aauth_ps_revocations.outcome.
 const (
@@ -39,16 +39,18 @@ const (
 )
 
 // signTracked wraps an agent token signer so that a token with a ps claim is
-// recorded for revocation at its person server before it is signed. A
+// recorded for revocation at its person server before it is signed. The
+// co-hosted Person Server is left out: it reads the token's credential row on
+// every request, so a revocation reaches it with no request. A
 // record that fails fails the issuance, so no token is ever issued
 // untracked. A record whose issuance then fails is inert: the worker only
 // reads records joined to an issued credential, and the cleanup worker drops
 // it at its expiry.
-func (p *Provider) signTracked(ctx context.Context, ps string,
+func (p *Server) signTracked(ctx context.Context, ps string,
 	sign func(jti string, iat, exp time.Time) (string, error),
 ) func(jti string, iat, exp time.Time) (string, error) {
 	return func(jti string, iat, exp time.Time) (string, error) {
-		if ps != "" {
+		if ps != "" && ps != p.cfg.PersonServer {
 			if _, err := p.db.NewRaw(`INSERT INTO aauth_ps_revocations (jti, person_server, expires_at)
 				VALUES (?, ?, ?) ON CONFLICT (jti) DO NOTHING`, jti, ps, exp).Exec(ctx); err != nil {
 				return "", fmt.Errorf("recording the agent token for its person server: %w", err)
@@ -58,10 +60,10 @@ func (p *Provider) signTracked(ctx context.Context, ps string,
 	}
 }
 
-// RunPersonServerRevocations runs a pass every DefaultPSRevocationInterval
+// RunPersonServerRevocations runs a pass every defaultPSRevocationInterval
 // until ctx ends.
-func (p *Provider) RunPersonServerRevocations(ctx context.Context) {
-	t := time.NewTicker(DefaultPSRevocationInterval)
+func (p *Server) RunPersonServerRevocations(ctx context.Context) {
+	t := time.NewTicker(defaultPSRevocationInterval)
 	defer t.Stop()
 	for {
 		if _, err := p.SendPersonServerRevocations(ctx); err != nil && ctx.Err() == nil {
@@ -116,7 +118,7 @@ const (
 // unexpired token whose credential is revoked or whose identity is not
 // active, and which is due, and revokes each at its person server. It
 // returns how many reached a terminal outcome.
-func (p *Provider) SendPersonServerRevocations(ctx context.Context) (int, error) {
+func (p *Server) SendPersonServerRevocations(ctx context.Context) (int, error) {
 	if err := p.markDue(ctx); err != nil {
 		log.Warn().Err(err).Msg("aauth: could not check tracked agent tokens")
 	}
@@ -176,7 +178,7 @@ func (p *Provider) SendPersonServerRevocations(ctx context.Context) (int, error)
 //
 // ponytail: one introspection per live tracked token per interval; a
 // set-based tree walk in SQL if that gets heavy.
-func (p *Provider) markDue(ctx context.Context) error {
+func (p *Server) markDue(ctx context.Context) error {
 	now := p.now()
 	var jtis []string
 	err := p.db.NewRaw(`UPDATE aauth_ps_revocations SET next_check_at = ?
@@ -220,7 +222,7 @@ func (p *Provider) markDue(ctx context.Context) error {
 // an inactive token, which would revoke a live one at its person server,
 // permanently. An agent token whose identity is gone (its row deleted, the
 // link nulled) is inactive.
-func (p *Provider) tokenActive(ctx context.Context, jti string) (active, ok bool) {
+func (p *Server) tokenActive(ctx context.Context, jti string) (active, ok bool) {
 	cred, active, err := p.creds.IntrospectToken(ctx, jti)
 	if err != nil || cred == nil {
 		return false, false
@@ -231,7 +233,7 @@ func (p *Provider) tokenActive(ctx context.Context, jti string) (active, ok bool
 // sendToPersonServer revokes rows, all for ps, discovering its
 // revocation_endpoint once, within psServerBudget. Rows it does not reach are
 // released for the next pass.
-func (p *Provider) sendToPersonServer(ctx context.Context, ps string, rows []pendingPSRevocation) (int, error) {
+func (p *Server) sendToPersonServer(ctx context.Context, ps string, rows []pendingPSRevocation) (int, error) {
 	ctx, cancel := context.WithTimeout(ctx, psServerBudget)
 	defer cancel()
 	// Outcomes are recorded even when the budget ran out mid-request.
@@ -288,7 +290,7 @@ func (p *Provider) sendToPersonServer(ctx context.Context, ps string, rows []pen
 }
 
 // releasePS gives rows back for the next pass to claim at once.
-func (p *Provider) releasePS(ctx context.Context, rows []pendingPSRevocation) error {
+func (p *Server) releasePS(ctx context.Context, rows []pendingPSRevocation) error {
 	jtis := make([]string, len(rows))
 	for i, r := range rows {
 		jtis[i] = r.JTI
@@ -304,7 +306,7 @@ func (p *Provider) releasePS(ctx context.Context, rows []pendingPSRevocation) er
 // recordPSOutcome records one revocation attempt: a terminal outcome, or a
 // retry after the backoff (or the person server's Retry-After, if longer).
 // Each write applies only while the row is still pending.
-func (p *Provider) recordPSOutcome(ctx context.Context, r pendingPSRevocation, outcome string, err error) (bool, error) {
+func (p *Server) recordPSOutcome(ctx context.Context, r pendingPSRevocation, outcome string, err error) (bool, error) {
 	now := p.now()
 	var retry *errPSRetry
 	counted := outcome

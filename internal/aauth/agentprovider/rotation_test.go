@@ -1,14 +1,19 @@
-package aauth
+package agentprovider
 
 import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/lestrrat-go/jwx/v4/jwk"
+
+	"github.com/highflame-ai/zeroid/internal/aauth"
 )
 
 func writeKey(t *testing.T, dir, name string, public bool) (string, ed25519.PrivateKey) {
@@ -49,28 +54,30 @@ func TestSigningKeyRotation(t *testing.T) {
 	strangerPath, _ := writeKey(t, dir, "stranger.pem", false)
 
 	_, agentPriv, _ := ed25519.GenerateKey(rand.Reader)
-	cnf := Ed25519JWK(agentPriv.Public().(ed25519.PublicKey))
+	cnf := aauth.NewJWK(agentPriv.Public().(ed25519.PublicKey), aauth.AlgEd25519)
 	now := time.Now()
 	mint := func(k *signingKey) string {
 		t.Helper()
-		tok, err := k.sign(issuer, "aauth:a@ap.example", cnf, "jti-"+k.jwk.Kid(), now, now.Add(10*time.Minute), tokenExtras{})
+		tok, err := k.sign(issuer, "aauth:a@ap.example", cnf, "jti-"+k.JWK.Kid(), now, now.Add(10*time.Minute), tokenExtras{})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return tok
 	}
 
-	before, err := loadSigningKey(oldPath, "")
-	if err != nil {
-		t.Fatal(err)
+	load := func(path string) *signingKey {
+		t.Helper()
+		k, err := aauth.LoadSigningKey(path, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &signingKey{k}
 	}
+	before := load(oldPath)
 	oldToken := mint(before)
 
-	after, err := loadSigningKey(newPath, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := after.addRetired(oldPath, ""); err != nil {
+	after := load(newPath)
+	if err := after.AddRetired(oldPath); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := after.verify(oldToken, issuer, now); err != nil {
@@ -83,28 +90,44 @@ func TestSigningKeyRotation(t *testing.T) {
 	if _, err := before.verify(newToken, issuer, now); err == nil {
 		t.Fatal("the old key set accepted a token from a key it does not publish")
 	}
-	keys := after.jwks()["keys"].([]JWK)
-	if len(keys) != 2 || keys[0].Kid() != after.jwk.Kid() || keys[1].Kid() != before.jwk.Kid() || keys[1].Alg() != AlgEd25519 {
+	keys := after.JWKS()["keys"].([]aauth.JWK)
+	if len(keys) != 2 || keys[0].Kid() != after.JWK.Kid() || keys[1].Kid() != before.JWK.Kid() || keys[1].Alg() != aauth.AlgEd25519 {
 		t.Fatalf("published keys: %+v", keys)
 	}
 
-	stranger, err := loadSigningKey(strangerPath, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := after.verify(mint(stranger), issuer, now); err == nil {
+	if _, err := after.verify(mint(load(strangerPath)), issuer, now); err == nil {
 		t.Fatal("a token from an unpublished key verified")
 	}
 
-	// A retired key may be given as its public half, under the kid it signed with.
+	// A retired key may be given as its public half: a PEM publishes under its
+	// thumbprint, a JWK under its own kid (the kid it signed with).
 	pubPath, _ := writeKey(t, dir, "retired-public.pem", true)
-	if err := after.addRetired(pubPath, "key-2025"); err != nil {
+	if err := after.AddRetired(pubPath); err != nil {
 		t.Fatalf("PKIX public key: %v", err)
 	}
-	if err := after.addRetired(oldPath, ""); err == nil {
+	_, other, _ := ed25519.GenerateKey(rand.Reader)
+	pub, err := jwk.Import[jwk.Key](other.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pub.Set(jwk.KeyIDKey, "key-2025"); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(pub)
+	jwkPath := filepath.Join(dir, "retired.jwk")
+	if err := os.WriteFile(jwkPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := after.AddRetired(jwkPath); err != nil {
+		t.Fatalf("JWK public key: %v", err)
+	}
+	if keys := after.JWKS()["keys"].([]aauth.JWK); keys[len(keys)-1].Kid() != "key-2025" {
+		t.Fatalf("a retired JWK publishes under its own kid, got %q", keys[len(keys)-1].Kid())
+	}
+	if err := after.AddRetired(oldPath); err == nil {
 		t.Fatal("the same retired key was published twice")
 	}
-	if err := after.addRetired(newPath, "other-kid"); err == nil {
+	if err := after.AddRetired(newPath); err == nil {
 		t.Fatal("the current key was published again as retired")
 	}
 }

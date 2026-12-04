@@ -88,7 +88,7 @@ func NewCredentialPolicyService(repo *postgres.CredentialPolicyRepository) *Cred
 // EnsureDefaultPolicy returns the tenant's default credential policy, creating it if it doesn't exist.
 // This is called during agent registration to guarantee every agent has a policy from day one.
 func (s *CredentialPolicyService) EnsureDefaultPolicy(ctx context.Context, accountID, projectID string) (*domain.CredentialPolicy, error) {
-	// Within a token request (see withPolicyMemo) the default is read once,
+	// Within a token request (see WithPolicyMemo) the default is read once,
 	// and is then also a hit for GetPolicy by its ID.
 	existing, err := memoPolicy(ctx, defaultPolicyKey(accountID, projectID), func() (*domain.CredentialPolicy, error) {
 		p, err := s.repo.GetDefaultByTenant(ctx, accountID, projectID)
@@ -172,6 +172,9 @@ type CreatePolicyRequest struct {
 	// AAuthPersonServer is the AAuth person server of the agents the policy
 	// governs: an AAuth server identifier, or empty for none.
 	AAuthPersonServer string
+	// AAuthConsentTTL is how long the Person Server remembers a person's
+	// approval for these agents, in seconds; zero for its default.
+	AAuthConsentTTL int
 }
 
 // CreatePolicy creates a new credential policy.
@@ -207,29 +210,33 @@ func (s *CredentialPolicyService) CreatePolicy(ctx context.Context, req CreatePo
 	if err := validateAAuthPersonServer(req.AAuthPersonServer); err != nil {
 		return nil, err
 	}
+	if err := validateAAuthConsentTTL(req.AAuthConsentTTL); err != nil {
+		return nil, err
+	}
 
 	policy := &domain.CredentialPolicy{
-		ID:                    uuid.New().String(),
-		AccountID:             req.AccountID,
-		ProjectID:             req.ProjectID,
-		Name:                  req.Name,
-		Description:           req.Description,
-		MaxTTLSeconds:         req.MaxTTLSeconds,
-		AllowedGrantTypes:     req.AllowedGrantTypes,
-		AllowedScopes:         req.AllowedScopes,
-		RequiredTrustLevel:    req.RequiredTrustLevel,
-		RequiredAttestation:   req.RequiredAttestation,
-		MaxDelegationDepth:    req.MaxDelegationDepth,
-		Source:                req.Source,
-		SourceKey:             req.SourceKey,
-		IsActive:              true,
-		ExpiresAt:             req.ExpiresAt,
-		JWTTyp:                req.JWTTyp,
-		RequiredPrincipalType: req.RequiredPrincipalType,
-		UserGrantScopes:       req.UserGrantScopes,
-		AAuthPersonServer:     req.AAuthPersonServer,
-		CreatedAt:             time.Now(),
-		UpdatedAt:             time.Now(),
+		ID:                     uuid.New().String(),
+		AccountID:              req.AccountID,
+		ProjectID:              req.ProjectID,
+		Name:                   req.Name,
+		Description:            req.Description,
+		MaxTTLSeconds:          req.MaxTTLSeconds,
+		AllowedGrantTypes:      req.AllowedGrantTypes,
+		AllowedScopes:          req.AllowedScopes,
+		RequiredTrustLevel:     req.RequiredTrustLevel,
+		RequiredAttestation:    req.RequiredAttestation,
+		MaxDelegationDepth:     req.MaxDelegationDepth,
+		Source:                 req.Source,
+		SourceKey:              req.SourceKey,
+		IsActive:               true,
+		ExpiresAt:              req.ExpiresAt,
+		JWTTyp:                 req.JWTTyp,
+		RequiredPrincipalType:  req.RequiredPrincipalType,
+		UserGrantScopes:        req.UserGrantScopes,
+		AAuthPersonServer:      req.AAuthPersonServer,
+		AAuthConsentTTLSeconds: req.AAuthConsentTTL,
+		CreatedAt:              time.Now(),
+		UpdatedAt:              time.Now(),
 	}
 
 	if req.SourceKey != "" {
@@ -275,7 +282,7 @@ func (s *CredentialPolicyService) CreatePolicy(ctx context.Context, req CreatePo
 }
 
 // GetPolicy retrieves a credential policy by ID.
-// Within a token request (see withPolicyMemo) each policy is read once.
+// Within a token request (see WithPolicyMemo) each policy is read once.
 func (s *CredentialPolicyService) GetPolicy(ctx context.Context, id, accountID, projectID string) (*domain.CredentialPolicy, error) {
 	return memoPolicy(ctx, policyByIDKey(accountID, projectID, id), func() (*domain.CredentialPolicy, error) {
 		policy, err := s.repo.GetByID(ctx, id, accountID, projectID)
@@ -321,6 +328,8 @@ type UpdatePolicyRequest struct {
 	UserGrantScopes []string
 	// AAuthPersonServer: nil leaves it unchanged; "" clears it.
 	AAuthPersonServer *string
+	// AAuthConsentTTL: nil leaves it unchanged; 0 resets it to the default.
+	AAuthConsentTTL *int
 }
 
 // UpdatePolicy updates mutable fields of an existing credential policy.
@@ -387,6 +396,12 @@ func (s *CredentialPolicyService) UpdatePolicy(ctx context.Context, id, accountI
 			return nil, err
 		}
 		policy.AAuthPersonServer = *req.AAuthPersonServer
+	}
+	if req.AAuthConsentTTL != nil {
+		if err := validateAAuthConsentTTL(*req.AAuthConsentTTL); err != nil {
+			return nil, err
+		}
+		policy.AAuthConsentTTLSeconds = *req.AAuthConsentTTL
 	}
 	if req.UserGrantScopes != nil {
 		policy.UserGrantScopes = req.UserGrantScopes
@@ -658,6 +673,15 @@ func scopeCeiling(policy *domain.CredentialPolicy, req EnforcePolicyRequest) []s
 		return policy.UserGrantScopes
 	}
 	return policy.AllowedScopes
+}
+
+// validateAAuthConsentTTL accepts zero (the Person Server's default) or 60
+// seconds to 90 days.
+func validateAAuthConsentTTL(v int) error {
+	if v != 0 && (v < 60 || v > 90*24*3600) {
+		return fmt.Errorf("%w: aauth_consent_ttl_seconds must be 60 to 7776000 (90 days), or 0 for the default, got %d", ErrInvalidPolicyField, v)
+	}
+	return nil
 }
 
 // validateAAuthPersonServer accepts an AAuth server identifier or empty. The

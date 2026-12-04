@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"crypto"
 	"errors"
 	"fmt"
 	"sync"
@@ -10,6 +11,7 @@ import (
 	"github.com/highflame-ai/zeroid/domain"
 	"github.com/highflame-ai/zeroid/internal/attestation"
 	"github.com/highflame-ai/zeroid/pkg/jwks"
+	"github.com/lestrrat-go/jwx/v4/jwk"
 )
 
 // ExternalIssuerEntry pairs a trusted external IdP with its live JWKS client.
@@ -52,12 +54,13 @@ type ExternalIssuerRegistry struct {
 // errors: ErrUnknownExternalIssuer keeps each path's code, the rest are
 // invalid_grant.
 var (
-	errIssuerNotPerson    = errors.New("issuer is not trusted for person grants")
-	errIssuerNotWorkload  = errors.New("issuer is not trusted for workload client assertions")
-	errIssuerDisabled     = errors.New("issuer is disabled")
-	errIssuerConstraints  = errors.New("token does not satisfy the issuer's claim constraints")
-	errIssuerAmbiguous    = errors.New("token matches more than one trusted issuer row")
-	errIssuerLookupFailed = errors.New("issuer lookup failed")
+	errIssuerNotPerson        = errors.New("issuer is not trusted for person grants")
+	errIssuerNotWorkload      = errors.New("issuer is not trusted for workload client assertions")
+	errIssuerNotAgentProvider = errors.New("issuer is not trusted as an AAuth Agent Provider")
+	errIssuerDisabled         = errors.New("issuer is disabled")
+	errIssuerConstraints      = errors.New("token does not satisfy the issuer's claim constraints")
+	errIssuerAmbiguous        = errors.New("token matches more than one trusted issuer row")
+	errIssuerLookupFailed     = errors.New("issuer lookup failed")
 )
 
 // NewExternalIssuerRegistry builds a static registry from validated config.
@@ -154,6 +157,53 @@ func (r *ExternalIssuerRegistry) ResolveWorkload(ctx context.Context, iss string
 	return r.resolveKind(ctx, iss, claims, domain.IssuerKindWorkload, errIssuerNotWorkload)
 }
 
+// AgentProviderRows returns the enabled AAuth Agent Provider rows for iss,
+// the unverified iss of an agent token, one per account that trusts it:
+// decided before any key is fetched, so an untrusted issuer costs no
+// outbound request. Which of them an agent belongs to is its binding's to
+// say (OAuthService.SelectAAuthAgentRow); EntryForRow then gives that row's
+// keys. Database mode only.
+func (r *ExternalIssuerRegistry) AgentProviderRows(ctx context.Context, iss string) ([]*domain.ExternalIssuer, error) {
+	if r == nil || r.rows == nil {
+		return nil, fmt.Errorf("%w: %s", ErrUnknownExternalIssuer, iss)
+	}
+	return r.enabledRowsOfKind(ctx, iss, domain.IssuerKindAAuthAgentProvider, errIssuerNotAgentProvider)
+}
+
+// IsIssuerLookupFailure reports whether an AgentProviderRows error is a
+// failure to read the issuer rows, not an untrusted issuer.
+func IsIssuerLookupFailure(err error) bool { return errors.Is(err, errIssuerLookupFailed) }
+
+// PublicKey returns the entry's published key with kid (JWKSPublicKey).
+func (e *ExternalIssuerEntry) PublicKey(ctx context.Context, kid string) (crypto.PublicKey, error) {
+	return JWKSPublicKey(ctx, e.JWKS, kid)
+}
+
+// JWKSPublicKey returns the key with kid that c's key set publishes,
+// fetching the set once more when kid is unknown (rate-limited by the
+// client): nil and no error for a kid it doesn't have, an error for a
+// failure to fetch the key set at all (aauth.ParseJWT's key lookup
+// contract). Whether its algorithm is one the caller accepts is the
+// verifier's to check.
+func JWKSPublicKey(ctx context.Context, c *jwks.Client, kid string) (crypto.PublicKey, error) {
+	if kid == "" {
+		return nil, nil
+	}
+	if err := c.EnsureLoaded(ctx); err != nil {
+		return nil, err
+	}
+	c.RefreshIfMissing(ctx, kid)
+	key, ok := c.KeySet().LookupKeyID(kid)
+	if !ok {
+		return nil, nil
+	}
+	pub, err := jwk.Export[crypto.PublicKey](key)
+	if err != nil {
+		return nil, nil
+	}
+	return pub, nil
+}
+
 func (r *ExternalIssuerRegistry) resolveKind(ctx context.Context, iss string, claims map[string]any,
 	kind domain.IssuerKind, errWrongKind error,
 ) (*ExternalIssuerEntry, error) {
@@ -171,6 +221,31 @@ func (r *ExternalIssuerRegistry) resolveKind(ctx context.Context, iss string, cl
 		return entry, nil
 	}
 
+	enabled, err := r.enabledRowsOfKind(ctx, iss, kind, errWrongKind)
+	if err != nil {
+		return nil, err
+	}
+	var matched []*domain.ExternalIssuer
+	pin, _ := domain.SharedPin(r.shared, iss, kind)
+	for _, row := range enabled {
+		if row.ConstraintsMatch(claims, pin) {
+			matched = append(matched, row)
+		}
+	}
+	switch len(matched) {
+	case 0:
+		return nil, errIssuerConstraints
+	case 1:
+	default:
+		return nil, errIssuerAmbiguous
+	}
+	return r.EntryForRow(matched[0])
+}
+
+// enabledRowsOfKind returns iss's enabled rows of kind: unknown issuer,
+// errWrongKind, errIssuerDisabled or a lookup failure otherwise. Database
+// mode only.
+func (r *ExternalIssuerRegistry) enabledRowsOfKind(ctx context.Context, iss string, kind domain.IssuerKind, errWrongKind error) ([]*domain.ExternalIssuer, error) {
 	rows, err := r.rows.ListByIssuer(ctx, iss)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errIssuerLookupFailed, err)
@@ -178,7 +253,7 @@ func (r *ExternalIssuerRegistry) resolveKind(ctx context.Context, iss string, cl
 	if len(rows) == 0 {
 		return nil, fmt.Errorf("%w: %s", ErrUnknownExternalIssuer, iss)
 	}
-	var ofKind, enabled, matched []*domain.ExternalIssuer
+	var ofKind, enabled []*domain.ExternalIssuer
 	for _, row := range rows {
 		if row.Kind == kind {
 			ofKind = append(ofKind, row)
@@ -195,20 +270,7 @@ func (r *ExternalIssuerRegistry) resolveKind(ctx context.Context, iss string, cl
 	if len(enabled) == 0 {
 		return nil, errIssuerDisabled
 	}
-	pin, _ := domain.SharedPin(r.shared, iss, kind)
-	for _, row := range enabled {
-		if row.ConstraintsMatch(claims, pin) {
-			matched = append(matched, row)
-		}
-	}
-	switch len(matched) {
-	case 0:
-		return nil, errIssuerConstraints
-	case 1:
-	default:
-		return nil, errIssuerAmbiguous
-	}
-	return r.EntryForRow(matched[0])
+	return enabled, nil
 }
 
 // EntryForRow returns the entry a person token verifies against for an

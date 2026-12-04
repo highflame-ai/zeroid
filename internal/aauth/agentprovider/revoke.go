@@ -1,4 +1,4 @@
-package aauth
+package agentprovider
 
 import (
 	"context"
@@ -9,14 +9,9 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/highflame-ai/zeroid/domain"
+	"github.com/highflame-ai/zeroid/internal/aauth"
 	"github.com/highflame-ai/zeroid/internal/service"
 )
-
-// detached is a context that outlives the request (a client that
-// disconnects must not cut bookkeeping or issuance short), bounded by d.
-func detached(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithoutCancel(ctx), d)
-}
 
 // confirmParent re-checks, once a child token is issued but before it is
 // handed out, that what it hangs from is still live: a revoke's cascade may
@@ -28,10 +23,10 @@ func detached(ctx context.Context, d time.Duration) (context.Context, context.Ca
 // parent's cap). Except, with keepOnReadFailure, when check failed to read:
 // a refreshed token revoked then would cut off its enrollment's durable key
 // (rootLive counts it), for a passing database error.
-func (p *Provider) confirmParent(ctx context.Context, child *domain.IssuedCredential, reason string,
+func (p *Server) confirmParent(ctx context.Context, child *domain.IssuedCredential, reason string,
 	keepOnReadFailure bool, check func(context.Context) error,
 ) error {
-	bctx, cancel := detached(ctx, 5*time.Second)
+	bctx, cancel := aauth.Detached(ctx, 5*time.Second)
 	defer cancel()
 	err := check(bctx)
 	if err != nil && (parentDead(err) || !keepOnReadFailure) {
@@ -47,7 +42,7 @@ func parentDead(err error) bool {
 	if errors.As(err, &oe) {
 		return oe.HTTPStatus < http.StatusInternalServerError
 	}
-	var se *SigError
+	var se *aauth.SigError
 	var ref *refusal
 	return errors.As(err, &se) || errors.As(err, &ref)
 }
@@ -55,7 +50,7 @@ func parentDead(err error) bool {
 // revokeUndelivered revokes a token that was issued but never handed out,
 // retrying a few times; a failure is only logged, since no one holds it. Its
 // person-server record goes too: no person server ever saw it.
-func (p *Provider) revokeUndelivered(ctx context.Context, row *domain.IssuedCredential, reason string) {
+func (p *Server) revokeUndelivered(ctx context.Context, row *domain.IssuedCredential, reason string) {
 	if _, err := p.db.NewRaw(`DELETE FROM aauth_ps_revocations WHERE jti = ?`, row.JTI).Exec(ctx); err != nil {
 		log.Warn().Err(err).Str("jti", row.JTI).Msg("aauth: could not drop the person-server record of a token never handed out")
 	}

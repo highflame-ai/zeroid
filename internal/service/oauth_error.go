@@ -73,8 +73,9 @@ func oauthServerError(description string, cause error) *OAuthError {
 }
 
 // NewOAuthError is an OAuth error with an HTTP status, for grants registered
-// from outside this package (the AAuth bridge grant in internal/aauth). The
-// token endpoint answers it as code and description with status.
+// from outside this package (the AAuth bridge grant in
+// internal/aauth/agentprovider). The token endpoint answers it as code and
+// description with status.
 func NewOAuthError(code, description string, status int) *OAuthError {
 	return &OAuthError{Code: code, Description: description, HTTPStatus: status}
 }

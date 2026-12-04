@@ -183,6 +183,10 @@ type RegisterIdentityRequest struct {
 	// than discovered. First contact sets it under an issuer row whose
 	// standing mapping is the adoption; it needs an owner.
 	adopted bool
+	// ownerFromApproval, set only by first contact under an AAuth Agent
+	// Provider row that maps no owner, lets an adopted agent be registered
+	// without one: the Person Server binds it to its first approver.
+	ownerFromApproval bool
 	// RegisteredBy is the identity the registration request was authenticated
 	// as, acting as itself. Handlers set it from CallerIdentityFromContext and
 	// from nowhere else; it is nil when the caller is not an identity, and on
@@ -293,7 +297,7 @@ func (s *IdentityService) RegisterIdentity(ctx context.Context, req RegisterIden
 	// A missing owner is the caller's to fix: wrapped as ErrInvalidIdentityField
 	// so the handlers answer 400, not 500. A child whose parent has no owner
 	// is refused earlier, as ErrParentIdentityRefused (403).
-	if (!discovered || req.adopted) && req.OwnerUserID == "" {
+	if (!discovered || req.adopted) && req.OwnerUserID == "" && !req.ownerFromApproval {
 		return nil, fmt.Errorf("%w: owner_user_id is required", ErrInvalidIdentityField)
 	}
 
@@ -1135,6 +1139,11 @@ type UpdateIdentityRequest struct {
 	// child is still held to its parent's: AttestationService caps the level
 	// first (capTrustAtParent). Unexported, so only this package can set it.
 	trustEarnedByProof bool
+	// ownerFromApproval, set only by first contact's standing adoption
+	// under an AAuth Agent Provider row that maps no owner, lets a
+	// discovered agent be adopted without one: the Person Server binds it to
+	// its first approver.
+	ownerFromApproval bool
 }
 
 // UpdateIdentity updates mutable fields of an existing identity.
@@ -1274,7 +1283,7 @@ func (s *IdentityService) UpdateIdentity(ctx context.Context, id, accountID, pro
 		// check the resolved value, not the request field.
 		if priorStatus == domain.IdentityStatusDiscovered &&
 			(*req.Status == domain.IdentityStatusPending || *req.Status == domain.IdentityStatusActive) &&
-			identity.OwnerUserID == "" {
+			identity.OwnerUserID == "" && !req.ownerFromApproval {
 			return nil, fmt.Errorf("%w: adopting a discovered identity requires an owner_user_id", ErrInvalidIdentityField)
 		}
 		if priorStatus == domain.IdentityStatusDiscovered &&
