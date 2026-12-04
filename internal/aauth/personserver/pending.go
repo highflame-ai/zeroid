@@ -12,6 +12,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/rs/zerolog/log"
+	"github.com/uptrace/bun"
 
 	"github.com/highflame-ai/zeroid/internal/aauth"
 )
@@ -31,6 +32,16 @@ type Pending struct {
 	ExpiresAt     time.Time `bun:"expires_at" json:"expires_at"`
 }
 
+// pendingColumns are Pending's columns, named rather than SELECT *: a column
+// added to the table later is never scanned by accident.
+var pendingColumns = []string{"id", "account_id", "project_id", "identity_id", "person_user_id",
+	"resource", "justification", "status", "created_at", "expires_at"}
+
+// selectPending starts a query for pending requests, reading Pending's columns.
+func (s *Server) selectPending() *bun.SelectQuery {
+	return s.db.NewSelect().Table("aauth_ps_pending").Column(pendingColumns...)
+}
+
 // Pending request statuses. A request moves from pending to approved or
 // denied (by its person) or cancelled (by its agent), then to delivered once
 // its agent has the answer.
@@ -47,7 +58,7 @@ const (
 // ownership is the agent, not its token, so a refreshed token still polls.
 func (s *Server) ownPending(ctx context.Context, w http.ResponseWriter, r *http.Request, a *agent) (*Pending, bool) {
 	var p Pending
-	err := s.db.NewSelect().Table("aauth_ps_pending").Column("*").
+	err := s.selectPending().
 		Where("id = ? AND identity_id = ?", chi.URLParam(r, "id"), a.identity.ID).Scan(ctx, &p)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
@@ -155,7 +166,7 @@ func (s *Server) awaitDecision(ctx context.Context, p *Pending, wait time.Durati
 		case <-tick.C:
 		}
 		var again Pending
-		err := s.db.NewSelect().Table("aauth_ps_pending").Column("*").Where("id = ?", p.ID).Scan(ctx, &again)
+		err := s.selectPending().Where("id = ?", p.ID).Scan(ctx, &again)
 		if err != nil {
 			return p
 		}

@@ -1275,28 +1275,41 @@ func TestValidateAAuthMetadataURLs(t *testing.T) {
 	}
 }
 
-// TestLoadAAuthRetiredKeysFromEnv: rotation is configurable from env alone:
-// comma-separated retired key paths, and their kids in the same order.
+// TestLoadAAuthRetiredKeysFromEnv: rotation is configurable from env alone,
+// as comma-separated retired key paths.
 func TestLoadAAuthRetiredKeysFromEnv(t *testing.T) {
-	t.Setenv("ZEROID_AAUTH_AGENT_PROVIDER_RETIRED_SIGNING_KEY_PATHS", "/keys/a.pem, /keys/b.pem")
-	t.Setenv("ZEROID_AAUTH_AGENT_PROVIDER_RETIRED_SIGNING_KEY_IDS", "key-a,")
+	t.Setenv("ZEROID_AAUTH_AGENT_PROVIDER_RETIRED_SIGNING_KEY_PATHS", "/keys/a.pem, /keys/b.jwk")
 	cfg, err := LoadConfig("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := cfg.AAuth.AgentProvider.RetiredSigningKeyPaths; len(got) != 2 || got[0] != "/keys/a.pem" || got[1] != "/keys/b.pem" {
+	if got := cfg.AAuth.AgentProvider.RetiredSigningKeyPaths; len(got) != 2 || got[0] != "/keys/a.pem" || got[1] != "/keys/b.jwk" {
 		t.Fatalf("retired paths: %q", got)
-	}
-	if got := cfg.AAuth.AgentProvider.RetiredSigningKeyIDs; len(got) != 2 || got[0] != "key-a" || got[1] != "" {
-		t.Fatalf("retired kids: %q", got)
 	}
 }
 
-// TestAAuthRetiredKeysEmptyPathRefused: a stray comma in the paths must not
-// shift the kids paired with the paths after it.
+// TestAAuthRetiredKeyIDsRefused: retired_signing_key_ids is no longer read. A
+// deployment that set it fails at startup instead of publishing its retired
+// keys under different kids.
+func TestAAuthRetiredKeyIDsRefused(t *testing.T) {
+	t.Setenv("ZEROID_AAUTH_AGENT_PROVIDER_RETIRED_SIGNING_KEY_PATHS", "/keys/a.pem")
+	t.Setenv("ZEROID_AAUTH_AGENT_PROVIDER_RETIRED_SIGNING_KEY_IDS", "key-a")
+	cfg, err := LoadConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid := baseValidConfig(t)
+	valid.Federation.IssuerStore = "db"
+	valid.AAuth = cfg.AAuth
+	valid.AAuth.AgentProvider.Enabled, valid.AAuth.AgentProvider.SigningKeyPath = true, "/keys/current.pem"
+	if err := valid.Validate(); err == nil || !strings.Contains(err.Error(), "retired_signing_key_ids is no longer supported") {
+		t.Fatalf("want retired_signing_key_ids refused, got %v", err)
+	}
+}
+
+// TestAAuthRetiredKeysEmptyPathRefused: a stray comma in the paths is refused.
 func TestAAuthRetiredKeysEmptyPathRefused(t *testing.T) {
 	t.Setenv("ZEROID_AAUTH_AGENT_PROVIDER_RETIRED_SIGNING_KEY_PATHS", "/keys/a.pem,,/keys/b.pem")
-	t.Setenv("ZEROID_AAUTH_AGENT_PROVIDER_RETIRED_SIGNING_KEY_IDS", "key-a,key-b")
 	cfg, err := LoadConfig("")
 	if err != nil {
 		t.Fatal(err)
@@ -1399,7 +1412,6 @@ func TestValidateAAuthPersonServer(t *testing.T) {
 	}{
 		"no key":               {func(c *Config) { c.AAuth.PersonServer.SigningKeyPath = "" }, "aauth.person_server.signing_key_path is required"},
 		"issuer w/ port":       {func(c *Config) { c.AAuth.PersonServer.Issuer = "https://ps.example.com:8443" }, "set aauth.person_server.issuer"},
-		"retired kids":         {func(c *Config) { c.AAuth.PersonServer.RetiredSigningKeyIDs = []string{"k"} }, "aauth.person_server.retired_signing_key_ids has more entries"},
 		"empty retired":        {func(c *Config) { c.AAuth.PersonServer.RetiredSigningKeyPaths = []string{""} }, "aauth.person_server.retired_signing_key_paths has an empty entry"},
 		"short secret":         {func(c *Config) { c.AAuth.PersonServer.SubjectSecret = "short" }, "aauth.person_server.subject_secret must be at least 32 bytes"},
 		"long consent":         {func(c *Config) { c.AAuth.PersonServer.ConsentTTLSeconds = 91 * 24 * 3600 }, "aauth.person_server.consent_ttl_seconds must be"},

@@ -8,15 +8,6 @@ import (
 	"github.com/highflame-ai/zeroid/internal/aauth"
 )
 
-// AgentTokenType is the agent token's JWT typ (protocol draft, "Agent Token").
-const AgentTokenType = aauth.AgentTokenType
-
-// AgentProviderMetadataDWK is the Agent Provider's well-known metadata
-// document: the dwk of every agent token and the name under /.well-known/.
-// The protocol fixes it, and verifiers (aauth-go among them) refuse an agent
-// token with any other dwk, so it changes only if the protocol renames it.
-const AgentProviderMetadataDWK = aauth.AgentMetadataDWK
-
 // signingKey is the Agent Provider's key (aauth.SigningKey). It signs agent
 // tokens and the Agent Provider's own requests, and is published only at
 // /ap/jwks.json.
@@ -34,7 +25,7 @@ type tokenExtras struct {
 func (k *signingKey) sign(issuer, sub string, cnf aauth.JWK, jti string, iat, exp time.Time, extra tokenExtras) (string, error) {
 	claims := map[string]any{
 		jwt.IssuerKey:     issuer,
-		"dwk":             AgentProviderMetadataDWK,
+		"dwk":             aauth.AgentMetadataDWK,
 		jwt.SubjectKey:    sub,
 		jwt.JwtIDKey:      jti,
 		jwt.IssuedAtKey:   iat,
@@ -47,7 +38,7 @@ func (k *signingKey) sign(issuer, sub string, cnf aauth.JWK, jti string, iat, ex
 	if extra.ParentAgent != "" {
 		claims["parent_agent"] = extra.ParentAgent
 	}
-	return k.SignJWT(AgentTokenType, claims)
+	return k.SignJWT(aauth.AgentTokenType, claims)
 }
 
 // verify parses an agent token this Agent Provider issued (see

@@ -70,8 +70,7 @@ Under `aauth.agent_provider` in `zeroid.yaml`, or the matching environment varia
 | `issuer` | `ZEROID_AAUTH_AGENT_PROVIDER_ISSUER` | `token.issuer` | An AAuth server identifier: `https`, host only, lower case. Set it when `token.issuer` has a port or path, and route that host to ZeroID |
 | `signing_key_path` | `ZEROID_AAUTH_AGENT_PROVIDER_SIGNING_KEY_PATH` | required | A private key, as a JWK or a PKCS#8 PEM, of an algorithm AAuth supports (Ed25519 or ES256): it signs under the key's own algorithm (a JWK's `alg`, else the one for its key type). Signs agent tokens and the Agent Provider's own requests to person servers (revocations), nothing else |
 | `signing_key_id` | `ZEROID_AAUTH_AGENT_PROVIDER_SIGNING_KEY_ID` | thumbprint | The key's `kid` |
-| `retired_signing_key_paths` | `ZEROID_AAUTH_AGENT_PROVIDER_RETIRED_SIGNING_KEY_PATHS` | none | Comma-separated. Published and accepted, never used to sign. See [Key rotation](#key-rotation) |
-| `retired_signing_key_ids` | `ZEROID_AAUTH_AGENT_PROVIDER_RETIRED_SIGNING_KEY_IDS` | thumbprints | Their `kid`s, in the same order |
+| `retired_signing_key_paths` | `ZEROID_AAUTH_AGENT_PROVIDER_RETIRED_SIGNING_KEY_PATHS` | none | Comma-separated. Published and accepted, never used to sign. Each key's `kid` is its JWK's `kid`, else its thumbprint. See [Key rotation](#key-rotation) |
 | `agent_token_ttl_seconds` | `ZEROID_AAUTH_AGENT_PROVIDER_AGENT_TOKEN_TTL_SECONDS` | `900` | Over 300, at most 3600. A credential policy's `max_ttl_seconds` can only shorten it; a policy of 300 seconds or less makes enrollment, refresh and sub-agent issuance refuse, since an agent refreshes when fewer than five minutes remain |
 | `enrollment_ttl_seconds` | `ZEROID_AAUTH_AGENT_PROVIDER_ENROLLMENT_TTL_SECONDS` | `28800` | How long an enrolled key may refresh (600 to 604800). Must not exceed how long credential rows are kept |
 | `max_live_subagents` | `ZEROID_AAUTH_AGENT_PROVIDER_MAX_LIVE_SUBAGENTS` | `16` | Per parent agent token, at most 1000 |
@@ -110,7 +109,9 @@ Every signed request follows the AAuth signature profile: it covers `@method`, `
 
 ### `POST /ap/token` — enrollment
 
-Body: `{"attestation": "<platform token>"}`, signed under the `hwk` scheme with the key the agent token will be bound to. Success: `200 {"agent_token": "...", "expires_in": 900}`.
+Body: `{"evidence": ["<platform token>"]}`, signed under the `hwk` scheme with the key the agent token will be bound to. Success: `200 {"agent_token": "...", "expires_in": 900}`.
+
+The bootstrap draft does not name the body's members yet. `evidence` carries exactly one platform token today; `{"attestation": "<platform token>"}`, which aauth-go's client sends, is accepted in its place (not both). Any other member is kept as sent and its name logged, for when the draft defines it; nothing acts on it yet.
 
 - The platform token's audience must be the Agent Provider's issuer, or ZeroID's own issuer or token endpoint (the audiences the federated `client_credentials` grant accepts). It is verified exactly as at that grant: issuer row, signature, audience, age, the row's claim constraints, and the binding. The single-use store is shared, so a platform token spent at one is refused at the other.
 - **Single use, per key.** The first key to redeem a platform token holds it: the same key may redeem it again (pod restarts, several workers sharing one key), any other key is refused. A key that had any of its agent tokens revoked cannot redeem the same platform token again; it must enroll with a fresh one.
@@ -130,7 +131,7 @@ Every refresh re-checks what the platform token proved, without the platform tok
 
 ### Metadata and keys
 
-`/.well-known/aauth-agent.json` publishes `issuer`, `jwks_uri` and `accept_signature_algs`, plus the display members configured above. `/ap/jwks.json` publishes the current key and every retired one, each with `kid`, `use: sig` and `alg`. Both are cacheable for 5 minutes.
+`/.well-known/aauth-agent.json` publishes `issuer`, `jwks_uri` and `accept_signature_algs`, plus the display members configured above. `/ap/jwks.json` publishes the current key and every retired one, each with `kid`, `use: sig` and `alg`. A client may cache both for 5 minutes (`Cache-Control: private`, so shared caches never serve a JWKS older than a rotation).
 
 ### The bridge grant
 
@@ -180,10 +181,12 @@ ZeroID records every agent token issued with a `ps` claim naming another person 
 
 Rotate in two steps so that no agent token is ever signed under a key that a cached copy of `/ap/jwks.json` does not yet publish:
 
-1. Add the new key to `retired_signing_key_paths` (and its `kid` to `retired_signing_key_ids`). It is now published and accepted, but signs nothing.
+1. Add the new key to `retired_signing_key_paths`. It is now published and accepted, but signs nothing.
 2. Once every replica serves it and five minutes have passed, make it `signing_key_path` and move the old key into the retired list.
 
 Drop the old key once the longest agent token it signed has expired.
+
+A retired key is published under the `kid` in its JWK, else its RFC 7638 thumbprint, which must be the `kid` it signed with. A key that signed under a `signing_key_id` of your choosing is retired as a JWK carrying that `kid` (a PEM has nowhere to keep one). `retired_signing_key_ids`, which earlier releases read, is refused at startup.
 
 ---
 

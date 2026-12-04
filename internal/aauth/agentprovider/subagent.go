@@ -18,12 +18,12 @@ import (
 	"github.com/highflame-ai/zeroid/internal/service"
 )
 
-// PathSubagent is where a parent agent asks for a sub-agent token.
-const PathSubagent = "/ap/subagent"
+// pathSubagent is where a parent agent asks for a sub-agent token.
+const pathSubagent = "/ap/subagent"
 
-// DefaultMaxLiveSubagents bounds one parent agent token's unexpired,
+// defaultMaxLiveSubagents bounds one parent agent token's unexpired,
 // unrevoked sub-agent tokens when none is configured.
-const DefaultMaxLiveSubagents = 16
+const defaultMaxLiveSubagents = 16
 
 // maxSubagentBody bounds the /ap/subagent body: one public JWK and a short
 // discriminator.
@@ -51,7 +51,7 @@ type subagentRequest struct {
 // parent, cnf the sub-agent's own key, and an exp no later than the
 // parent's. It is the parent's child (parent_jti), so revoking the parent
 // revokes it. A sub-agent cannot have sub-agents.
-func (p *Provider) handleSubagent(w http.ResponseWriter, r *http.Request) {
+func (p *Server) handleSubagent(w http.ResponseWriter, r *http.Request) {
 	now := p.now()
 	body, parent, ok := aauth.VerifyAgentRequest(w, r, maxSubagentBody, p.authority, now, p.VerifyAgentToken)
 	if !ok {
@@ -63,7 +63,7 @@ func (p *Provider) handleSubagent(w http.ResponseWriter, r *http.Request) {
 }
 
 // subagent issues a sub-agent token to the verified parent.
-func (p *Provider) subagent(ctx context.Context, parent *aauth.AgentClaims, body []byte, now time.Time) (string, int, error) {
+func (p *Server) subagent(ctx context.Context, parent *aauth.AgentClaims, body []byte, now time.Time) (string, int, error) {
 	// The protocol's single level: an Agent Provider MUST NOT issue a
 	// sub-agent token whose parent is itself a sub-agent. parent_agent is the
 	// authoritative marker, not the row's lineage (a refreshed agent token
@@ -202,7 +202,7 @@ func (p *Provider) subagent(ctx context.Context, parent *aauth.AgentClaims, body
 }
 
 // liveSubagents counts parentJTI's unexpired, unrevoked sub-agent tokens.
-func (p *Provider) liveSubagents(ctx context.Context, parentJTI string, now time.Time) (int, error) {
+func (p *Server) liveSubagents(ctx context.Context, parentJTI string, now time.Time) (int, error) {
 	n, err := p.db.NewSelect().Table("issued_credentials").
 		Where("parent_jti = ?", parentJTI).
 		Where("grant_type = ?", string(domain.GrantTypeAAuthSubagent)).

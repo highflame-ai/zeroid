@@ -27,26 +27,22 @@ import (
 	"github.com/highflame-ai/zeroid/internal/service"
 )
 
-// MetadataDWK is the Person Server's well-known metadata document: the dwk
-// of the tokens it issues and the name under /.well-known/.
-const MetadataDWK = "aauth-person.json"
-
 // Paths the Person Server serves: aauth-go's personserver defaults, so
 // interop needs no mapping. Agents find them through the metadata.
 const (
-	PathMetadata    = "/.well-known/" + MetadataDWK
-	PathJWKS        = "/ps/jwks.json"
-	PathPersonToken = "/ps/person"
-	PathAuthToken   = "/ps/token"
-	PathPending     = "/ps/pending/"
+	pathMetadata    = "/.well-known/" + aauth.PersonMetadataDWK
+	pathJWKS        = "/ps/jwks.json"
+	pathPersonToken = "/ps/person"
+	pathAuthToken   = "/ps/token"
+	pathPending     = "/ps/pending/"
 )
 
 // maxRequestBody bounds a /ps/* request body: a few tokens and hints.
 const maxRequestBody = 64 << 10
 
-// DefaultConsentTTL is how long a person's approval is remembered when
+// defaultConsentTTL is how long a person's approval is remembered when
 // neither the server nor the agent's credential policy says.
-const DefaultConsentTTL = 7 * 24 * time.Hour
+const defaultConsentTTL = 7 * 24 * time.Hour
 
 // Config configures the Person Server, as aauth.person_server does.
 type Config struct {
@@ -54,11 +50,10 @@ type Config struct {
 	SigningKeyPath         string
 	SigningKeyID           string
 	RetiredSigningKeyPaths []string
-	RetiredSigningKeyIDs   []string
 	// SubjectSecret keys the directed sub of every token issued. Required.
 	SubjectSecret string
 	// ConsentTTL is how long an approval is remembered; zero means
-	// DefaultConsentTTL. A credential policy can set its own.
+	// defaultConsentTTL. A credential policy can set its own.
 	ConsentTTL time.Duration
 	// InteractionURL is the deployer's consent page, or empty.
 	InteractionURL string
@@ -117,18 +112,18 @@ type Notifier func(ctx context.Context, p Prompt) error
 
 // Server is ZeroID's AAuth Person Server.
 type Server struct {
-	cfg       Config
-	authority string // the issuer's host: what every request must be signed for
-	key       *aauth.SigningKey
-	ap        AgentProvider // nil trusts no agent
-	creds     *service.CredentialService
-	ids       *service.IdentityService
-	db        *bun.DB
-	issuers   *service.ExternalIssuerRegistry
-	oauth     *service.OAuthService
-	limits    *sharedLimiter
-	polls     *sharedLimiter
-	now       func() time.Time
+	cfg        Config
+	authority  string // the issuer's host: what every request must be signed for
+	key        *aauth.SigningKey
+	ap         AgentProvider // nil trusts no agent
+	creds      *service.CredentialService
+	identities *service.IdentityService
+	db         *bun.DB
+	issuers    *service.ExternalIssuerRegistry
+	oauth      *service.OAuthService
+	limits     *sharedLimiter
+	polls      *sharedLimiter
+	now        func() time.Time
 
 	mu     sync.RWMutex
 	notify Notifier
@@ -143,7 +138,7 @@ func New(cfg Config, ap AgentProvider, deps Deps) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("aauth: the Person Server issuer %q is not an AAuth server identifier: %w", cfg.Issuer, err)
 	}
-	key, err := aauth.LoadSigningKeys(cfg.SigningKeyPath, cfg.SigningKeyID, cfg.RetiredSigningKeyPaths, cfg.RetiredSigningKeyIDs)
+	key, err := aauth.LoadSigningKeys(cfg.SigningKeyPath, cfg.SigningKeyID, cfg.RetiredSigningKeyPaths)
 	if err != nil {
 		return nil, fmt.Errorf("aauth: person server: %w", err)
 	}
@@ -151,10 +146,10 @@ func New(cfg Config, ap AgentProvider, deps Deps) (*Server, error) {
 		return nil, errors.New("aauth: person server: subject_secret must be at least 32 bytes")
 	}
 	if cfg.ConsentTTL <= 0 {
-		cfg.ConsentTTL = DefaultConsentTTL
+		cfg.ConsentTTL = defaultConsentTTL
 	}
 	s := &Server{cfg: cfg, authority: host, key: key, ap: ap,
-		creds: deps.Credentials, ids: deps.Identities, db: deps.DB, issuers: deps.Issuers, oauth: deps.OAuth, now: time.Now}
+		creds: deps.Credentials, identities: deps.Identities, db: deps.DB, issuers: deps.Issuers, oauth: deps.OAuth, now: time.Now}
 	perMinute := cfg.RequestsPerMinute
 	if perMinute <= 0 {
 		perMinute = aauth.DefaultRequestsPerMinute
@@ -181,12 +176,12 @@ func (s *Server) notifier() Notifier {
 
 // Mount registers the Person Server's routes.
 func (s *Server) Mount(r chi.Router) {
-	r.Get(PathMetadata, s.handleMetadata)
-	r.Get(PathJWKS, s.handleJWKS)
-	r.Post(PathPersonToken, aauth.Observed("ps_person", s.handlePersonToken))
-	r.Post(PathAuthToken, aauth.Observed("ps_token", s.handleAuthToken))
-	r.Get(PathPending+"{id}", aauth.Observed("ps_pending", s.handlePoll))
-	r.Delete(PathPending+"{id}", aauth.Observed("ps_pending", s.handleCancel))
+	r.Get(pathMetadata, s.handleMetadata)
+	r.Get(pathJWKS, s.handleJWKS)
+	r.Post(pathPersonToken, aauth.Observed("ps_person", s.handlePersonToken))
+	r.Post(pathAuthToken, aauth.Observed("ps_token", s.handleAuthToken))
+	r.Get(pathPending+"{id}", aauth.Observed("ps_pending", s.handlePoll))
+	r.Delete(pathPending+"{id}", aauth.Observed("ps_pending", s.handleCancel))
 	r.Post(PathRevoke, aauth.Observed("ps_revoke", s.handleRevoke))
 }
 
@@ -200,7 +195,7 @@ func (s *Server) handleMetadata(w http.ResponseWriter, _ *http.Request) {
 		RevocationEndpoint  string   `json:"revocation_endpoint"`
 		Algs                []string `json:"accept_signature_algs"`
 		aauth.DisplayMetadata
-	}{iss, iss + PathJWKS, iss + PathPersonToken, iss + PathAuthToken, iss + PathRevoke, aauth.SupportedAlgs, s.cfg.Display})
+	}{iss, iss + pathJWKS, iss + pathPersonToken, iss + pathAuthToken, iss + PathRevoke, aauth.SupportedAlgs, s.cfg.Display})
 }
 
 func (s *Server) handleJWKS(w http.ResponseWriter, _ *http.Request) {

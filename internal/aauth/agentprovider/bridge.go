@@ -34,17 +34,17 @@ import (
 // bearer token: AAuth has no bearer credentials, and a resource that can't
 // check DPoP belongs behind a gateway that can.
 
-// AgentTokenTypeURN is the subject_token_type of an AAuth agent token. It is
+// agentTokenTypeURN is the subject_token_type of an AAuth agent token. It is
 // optional on the bridge grant, whose subject token is always one.
-const AgentTokenTypeURN = "urn:highflame:params:oauth:token-type:aauth-agent"
+const agentTokenTypeURN = "urn:highflame:params:oauth:token-type:aauth-agent"
 
-// AgentClaim names the agent on a bridged token: the aauth: identifier of the
+// agentClaim names the agent on a bridged token: the aauth: identifier of the
 // agent token it was exchanged for. Not `act`, which says another party
 // delegated; the agent is the identity's own instance.
-const AgentClaim = "aauth_agent"
+const agentClaim = "aauth_agent"
 
 // registerBridge registers the bridge grant on the token endpoint.
-func (p *Provider) registerBridge(oauth *service.OAuthService) {
+func (p *Server) registerBridge(oauth *service.OAuthService) {
 	oauth.RegisterGrantAcceptingResource(domain.GrantTypeAAuthBridgeURN, p.bridgeGrant)
 }
 
@@ -52,12 +52,12 @@ func bridgeRefusal(code, description string) error {
 	return service.NewOAuthError(code, description, http.StatusBadRequest)
 }
 
-func (p *Provider) bridgeGrant(ctx context.Context, req service.TokenRequest) (*domain.AccessToken, error) {
+func (p *Server) bridgeGrant(ctx context.Context, req service.TokenRequest) (*domain.AccessToken, error) {
 	if req.SubjectToken == "" {
 		return nil, bridgeRefusal(oautherror.InvalidRequest, "subject_token must be the AAuth agent token")
 	}
-	if req.SubjectTokenType != "" && req.SubjectTokenType != AgentTokenTypeURN {
-		return nil, bridgeRefusal(oautherror.InvalidRequest, "subject_token_type must be "+AgentTokenTypeURN)
+	if req.SubjectTokenType != "" && req.SubjectTokenType != agentTokenTypeURN {
+		return nil, bridgeRefusal(oautherror.InvalidRequest, "subject_token_type must be "+agentTokenTypeURN)
 	}
 	if len(req.Resource) != 1 {
 		return nil, bridgeRefusal(oautherror.InvalidTarget, "name exactly one resource the token is for")
@@ -129,7 +129,7 @@ func (p *Provider) bridgeGrant(ctx context.Context, req service.TokenRequest) (*
 		ParentJTI:         agent.JTI,     // revoking the agent token revokes this one
 		MissionID:         row.MissionID, // the agent token's delegation tree
 		DPoPKeyThumbprint: jkt,
-		CustomClaims:      map[string]any{AgentClaim: agent.Subject},
+		CustomClaims:      map[string]any{agentClaim: agent.Subject},
 	}
 	service.BindResourceOnIssue(&issue, req.Resource)
 	token, child, err := p.creds.IssueCredential(ctx, issue)
@@ -164,7 +164,7 @@ func (p *Provider) bridgeGrant(ctx context.Context, req service.TokenRequest) (*
 // liveAgentRow returns the agent token's row if it is an unrevoked,
 // unexpired aauth_agent credential with an identity. A storage failure is a
 // server error, never "revoked".
-func (p *Provider) liveAgentRow(ctx context.Context, jti string, now time.Time) (*domain.IssuedCredential, error) {
+func (p *Server) liveAgentRow(ctx context.Context, jti string, now time.Time) (*domain.IssuedCredential, error) {
 	row, err := p.creds.CredentialByJTI(ctx, jti)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, bridgeRefusal(oautherror.InvalidGrant, "the agent token is revoked, expired or unknown")

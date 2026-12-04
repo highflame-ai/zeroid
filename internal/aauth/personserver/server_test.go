@@ -15,6 +15,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -87,7 +89,7 @@ func (f fakeAP) LiveAgent(context.Context, string) (*domain.IssuedCredential, *d
 // bodiless GET for a pending URL, as an agent polls.
 func signed(t *testing.T, priv ed25519.PrivateKey, path, sigKey, authority string, created time.Time) *http.Request {
 	t.Helper()
-	if strings.HasPrefix(path, PathPending) {
+	if strings.HasPrefix(path, pathPending) {
 		req := httptest.NewRequest(http.MethodGet, "https://"+authority+path, nil)
 		req.Header.Set("Signature-Key", sigKey)
 		params := fmt.Sprintf(`("@method" "@authority" "@path" "signature-key");created=%d`, created.Unix())
@@ -213,7 +215,7 @@ func TestAuthenticate(t *testing.T) {
 				created = now
 			}
 			h := newServer(t, tap)
-			for _, path := range []string{PathPersonToken, PathAuthToken, PathPending + "p1"} {
+			for _, path := range []string{pathPersonToken, pathAuthToken, pathPending + "p1"} {
 				w := httptest.NewRecorder()
 				h.ServeHTTP(w, signed(t, agentPriv, path, tc.sigKey, authority, created))
 				var body struct{ Error string }
@@ -307,7 +309,7 @@ func TestMetadataDisplay(t *testing.T) {
 	r := chi.NewRouter()
 	s.Mount(r)
 	w := httptest.NewRecorder()
-	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, PathMetadata, nil))
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, pathMetadata, nil))
 	var md map[string]any
 	_ = json.Unmarshal(w.Body.Bytes(), &md)
 	if md["name"] != "Acme approvals" || md["logo_uri"] != "https://acme.example/logo.svg" || md["revocation_endpoint"] != issuer+PathRevoke {
@@ -315,5 +317,18 @@ func TestMetadataDisplay(t *testing.T) {
 	}
 	if _, set := md["tos_uri"]; set {
 		t.Error("an empty display member is left out")
+	}
+}
+
+// pendingColumns must name every Pending field, in order: a field it misses
+// would scan as its zero value.
+func TestPendingColumns(t *testing.T) {
+	typ := reflect.TypeOf(Pending{})
+	var tags []string
+	for i := 0; i < typ.NumField(); i++ {
+		tags = append(tags, typ.Field(i).Tag.Get("bun"))
+	}
+	if !slices.Equal(tags, pendingColumns) {
+		t.Fatalf("pendingColumns = %v, Pending's bun tags = %v", pendingColumns, tags)
 	}
 }

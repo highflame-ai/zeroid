@@ -220,7 +220,7 @@ const pollSeconds = "5"
 // writePending answers 202: still waiting, poll the pending URL.
 func writePending(w http.ResponseWriter, id string) {
 	h := w.Header()
-	h.Set("Location", PathPending+id)
+	h.Set("Location", pathPending+id)
 	h.Set("Retry-After", pollSeconds)
 	h.Set("Cache-Control", "no-store")
 	aauth.WriteJSON(w, http.StatusAccepted, map[string]string{"status": "pending"})
@@ -235,7 +235,7 @@ func (s *Server) issue(w http.ResponseWriter, r *http.Request, a *agent, resourc
 	defer cancel()
 	// One policy read for this resolve and the issuance's enforcement.
 	ctx = service.WithPolicyMemo(ctx)
-	policy, err := s.ids.ResolveCredentialPolicy(ctx, a.identity)
+	policy, err := s.identities.ResolveCredentialPolicy(ctx, a.identity)
 	if err != nil {
 		serverError(w, "resolving the agent's credential policy", err)
 		return false
@@ -274,7 +274,7 @@ func (s *Server) issue(w http.ResponseWriter, r *http.Request, a *agent, resourc
 		DPoPKeyThumbprint:   jkt, // recorded as the key the token is bound to
 		AAuthTokenSigner: func(jti string, iat, exp time.Time) (string, error) {
 			return s.key.SignJWT(PersonTokenType, map[string]any{
-				"iss": s.cfg.Issuer, "dwk": MetadataDWK, "aud": resource, "sub": sub,
+				"iss": s.cfg.Issuer, "dwk": aauth.PersonMetadataDWK, "aud": resource, "sub": sub,
 				"jti": jti, "iat": iat, "exp": exp, "cnf": map[string]any{"jwk": a.claims.Cnf.PublicJWK()},
 			})
 		},

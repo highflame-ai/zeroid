@@ -36,7 +36,7 @@ func (s *Server) PendingByCode(ctx context.Context, accountID, projectID, code s
 
 func (s *Server) tenantPending(ctx context.Context, accountID, projectID, where string, arg any) (*Pending, error) {
 	var p Pending
-	err := s.db.NewSelect().Table("aauth_ps_pending").Column("*").Where(where, arg).
+	err := s.selectPending().Where(where, arg).
 		Where("account_id = ? AND project_id = ?", accountID, projectID).Scan(ctx, &p)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrPendingNotFound
@@ -135,11 +135,11 @@ func (s *Server) Decide(ctx context.Context, accountID, projectID, id, userID st
 // consentTTL is how long an approval for p's agent is remembered: its
 // credential policy's aauth_consent_ttl_seconds, else the server's.
 func (s *Server) consentTTL(ctx context.Context, p *Pending) (time.Duration, error) {
-	identity, err := s.ids.GetIdentity(ctx, p.IdentityID, p.AccountID, p.ProjectID)
+	identity, err := s.identities.GetIdentity(ctx, p.IdentityID, p.AccountID, p.ProjectID)
 	if err != nil {
 		return 0, err
 	}
-	policy, err := s.ids.ResolveCredentialPolicy(ctx, identity)
+	policy, err := s.identities.ResolveCredentialPolicy(ctx, identity)
 	if err != nil {
 		return 0, err
 	}

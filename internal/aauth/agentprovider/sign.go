@@ -23,7 +23,7 @@ func (k *signingKey) signAsServer(req *http.Request, body []byte, issuer string,
 	sk := httpsfv.NewDictionary()
 	params := httpsfv.NewParams()
 	params.Add("id", issuer)
-	params.Add("dwk", AgentProviderMetadataDWK)
+	params.Add("dwk", aauth.AgentMetadataDWK)
 	params.Add("kid", k.JWK.Kid())
 	sk.Add(aauth.SignatureLabel, httpsfv.Item{Value: httpsfv.Token("jwks_uri"), Params: params})
 	skv, err := httpsfv.Marshal(sk)

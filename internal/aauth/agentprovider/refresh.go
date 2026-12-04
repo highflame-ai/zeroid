@@ -34,12 +34,12 @@ import (
 // A policy opts in by listing aauth_refresh. A workload can always enroll
 // again with a fresh platform token instead.
 
-// PathRefresh is the two-key refresh endpoint.
-const PathRefresh = "/ap/refresh"
+// pathRefresh is the two-key refresh endpoint.
+const pathRefresh = "/ap/refresh"
 
-// DefaultEnrollmentTTL is how long an enrollment may refresh before its key
+// defaultEnrollmentTTL is how long an enrollment may refresh before its key
 // must enroll again with a platform token, when none is configured.
-const DefaultEnrollmentTTL = 8 * time.Hour
+const defaultEnrollmentTTL = 8 * time.Hour
 
 // namingJWTType is the typ of a jkt-jwt naming JWT whose thumbprint is
 // SHA-256; its iss is jktURNPrefix and the thumbprint.
@@ -147,7 +147,7 @@ func verifyNamingJWT(raw string, now time.Time) (*delegation, error) {
 }
 
 // handleRefresh is POST /ap/refresh.
-func (p *Provider) handleRefresh(w http.ResponseWriter, r *http.Request) {
+func (p *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	now := p.now()
 	var d *delegation
 	_, _, ok := aauth.VerifySigned(w, r, maxBootstrapBody, p.authority, p.now(), "jkt-jwt", func(params map[string]any) (aauth.JWK, error) {
@@ -196,7 +196,7 @@ func notEnrolled(reason string) error {
 
 // refresh issues an agent token for d's ephemeral key on its durable key's
 // enrollment.
-func (p *Provider) refresh(ctx context.Context, d *delegation, now time.Time) (string, int, error) {
+func (p *Server) refresh(ctx context.Context, d *delegation, now time.Time) (string, int, error) {
 	var e enrollment
 	err := p.db.NewRaw(`SELECT durable_jkt, identity_id, account_id, project_id, issuer_id, subject, root_jti, claims, expires_at
 		FROM aauth_enrollments WHERE durable_jkt = ?`, d.durableJKT).Scan(ctx, &e)
@@ -313,7 +313,7 @@ func (p *Provider) refresh(ctx context.Context, d *delegation, now time.Time) (s
 // so the first token (which lives minutes) cannot be revoked for most of the
 // enrollment's life, but the agent's current token can. Revoking it cuts off
 // the durable key; the workload enrolls again with a platform token.
-func (p *Provider) rootLive(ctx context.Context, rootJTI string) (*domain.IssuedCredential, error) {
+func (p *Server) rootLive(ctx context.Context, rootJTI string) (*domain.IssuedCredential, error) {
 	root, err := p.creds.CredentialByJTI(ctx, rootJTI)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, notEnrolled("the enrollment's first agent token is gone")
@@ -340,7 +340,7 @@ func (p *Provider) rootLive(ctx context.Context, rootJTI string) (*domain.Issued
 // identity's policy lists aauth_refresh. The latest enrollment of a key
 // wins: a fresh platform token is the authoritative statement of whose key
 // it is. A failure leaves the token valid; the key just cannot refresh.
-func (p *Provider) enroll(ctx context.Context, jkt string, wa *service.WorkloadAssertion, identity *domain.Identity,
+func (p *Server) enroll(ctx context.Context, jkt string, wa *service.WorkloadAssertion, identity *domain.Identity,
 	policy *domain.CredentialPolicy, root *domain.IssuedCredential) {
 	if policy == nil || root == nil || !slices.Contains(policy.AllowedGrantTypes, string(domain.GrantTypeAAuthRefresh)) {
 		return
