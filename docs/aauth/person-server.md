@@ -1,17 +1,17 @@
 # AAuth Person Server — Reference
 
-ZeroID can act as an [AAuth](https://aauth.dev) **Person Server**. The Person Server acts for people toward agents: it binds each agent to one person, asks that person before an agent acts for them, remembers the answer, and issues person tokens.
+ZeroID can act as an [AAuth](https://aauth.dev) **Person Server**. The Person Server acts for people toward agents: it binds each agent to one person, asks that person before an agent acts for them, remembers the answer, and issues person tokens and auth tokens.
 
 The Person Server is being built in stages. Today it:
 
 - publishes its metadata and signing keys;
 - issues **person tokens** at `POST /ps/person` once the agent's person approves, and remembers the approval;
-- lets your product show the request to the person and post their decision (the [decision API](#the-decision-api));
-- issues no **auth tokens** yet: `POST /ps/token` authenticates the agent and answers `501`.
+- issues **auth tokens** at `POST /ps/token` for the scope a resource asks for, once the person approves that scope or the agent's credential policy pre-approves it ([three-party](#auth-tokens) only);
+- lets your product show the request to the person and post their decision (the [decision API](#the-decision-api)).
 
 It runs beside ZeroID's [Agent Provider](agent-provider.md) and trusts that Agent Provider's agents, and the agents of [remote Agent Providers](#remote-agent-providers) a tenant trusts. Each agent's person is its identity's owner (`owner_user_id`).
 
-The baseline is `draft-hardt-oauth-aauth-protocol-11`. Interop is tested against [aauth-go](https://github.com/aauth-dev/aauth-go), the reference implementation: its client gets a person token from ZeroID, and its resource guard accepts it.
+The baseline is `draft-hardt-oauth-aauth-protocol-11`. Interop is tested against [aauth-go](https://github.com/aauth-dev/aauth-go), the reference implementation: its client gets person and auth tokens from ZeroID, and its resource guard accepts them.
 
 ---
 
@@ -31,7 +31,7 @@ aauth:
     interaction_url: https://app.example.com/aauth/consent
 ```
 
-Each tenant then opts in by listing `aauth_person` in a credential policy's `allowed_grant_types`, beside `aauth_agent`. Person tokens are held to that policy like any token: its `max_ttl_seconds` caps them. The policy is checked when the token is issued, after the person approves: without `aauth_person` the agent's poll gets `403` `denied`, and the approved request stays open, so a poll after the policy is fixed gets the token.
+Each tenant then opts in by listing `aauth_person` in a credential policy's `allowed_grant_types`, beside `aauth_agent`, and `aauth_auth` for [auth tokens](#auth-tokens). Person tokens are held to that policy like any token: its `max_ttl_seconds` caps them. The policy is checked when the token is issued, after the person approves: without `aauth_person` the agent's poll gets `403` `denied`, and the approved request stays open, so a poll after the policy is fixed gets the token.
 
 | Setting | Env | Meaning |
 |---|---|---|
@@ -69,7 +69,7 @@ The paths are aauth-go's defaults. Agents find them through the metadata.
 | GET | `/ps/jwks.json` | The Person Server's signing keys: the current key, then retired ones, each with `alg`. |
 | POST | `/ps/person` | Person token request. |
 | GET, DELETE | `/ps/pending/{id}` | Poll, or cancel, a request waiting on the person. |
-| POST | `/ps/token` | Auth token request. Authenticates the agent, then answers `501`. |
+| POST | `/ps/token` | Auth token request ([below](#auth-tokens)). |
 | POST | `/ps/revoke` | A trusted remote Agent Provider revokes an agent token it issued ([below](#revocation-by-a-remote-agent-provider)). |
 
 ### How an agent request is authenticated
@@ -161,11 +161,67 @@ No `scope` or `account`. Each person token is a credential row with grant type `
 
 ---
 
+## Auth tokens
+
+A resource that needs more than the person's identity answers the agent with `requirement=auth-token` and a **resource token**: a JWT the resource signs, asking for a `scope` for the person behind the token the agent presented. The agent takes it to the Person Server. The tenant opts in by listing `aauth_auth` in the agent's credential policy.
+
+```http
+POST /ps/token
+Content-Type: application/json
+Signature-Key: sig=jwt;jwt="<agent token>"
+
+{"resource_token": "<aa-resource+jwt>", "presented_token": "<the person or auth token the agent showed the resource>", "justification": "to save your note"}
+```
+
+ZeroID checks, in this order, and answers `400` with the code shown:
+
+| Check | Refused with |
+|---|---|
+| The resource token is addressed (`aud`) to this Person Server, from an AAuth server identifier (`iss`) | `invalid_resource_token` |
+| The presented token is a person or auth token this Person Server issued to this agent, for that resource (`aud` = the resource token's `iss`), bound to the key that signed the request | `invalid_presented_token` |
+| …and unexpired, and its credential row not revoked | `expired_presented_token`, `revoked_presented_token` |
+| The resource token verifies under the resource's key, found at `{iss}/.well-known/aauth-resource.json` → `jwks_uri` (Ed25519 or ES256), with `typ` `aa-resource+jwt`, `dwk` `aauth-resource.json` and a lifetime of at most 5 minutes | `invalid_resource_token` |
+| …and is unexpired | `expired_resource_token` |
+| Its `ps` is this Person Server, `agent_jkt` the signing key, `presented_jti` and `sub` the presented token's, and no `mission_s256` or `tenant` (this Person Server issues neither) | `invalid_resource_token` |
+| No `interaction` claim (a resource's own interaction step is not supported yet) | `invalid_request` |
+| The agent's person is still the one the presented token named | `revoked_presented_token` |
+
+The presented token is checked first, against ZeroID's own keys and rows, so ZeroID only ever fetches keys from a resource the agent's person has approved it for. A failure to fetch them is a `500`, never a refusal. Resource keys are fetched through the SSRF-guarded client.
+
+Then, before anyone is asked:
+
+- **A denial wins.** A remembered denial of a scope that shares a value with the request refuses it at once (`403` `denied`), whatever the policy pre-approves.
+- **A remembered approval** of a scope covering the request issues at once.
+- **A pre-approved scope.** A credential policy's `aauth_preapproved_scopes` issues, with no prompt, an auth token for scopes all on that list. A resource is never new by then: the presented token is a person token the person approved there, or an auth token issued on one.
+- **Otherwise the person is asked**, exactly as for a person token: a `202`, the notifier's prompt (`Kind` `auth`, with the `Scope`) or the consent page, the decision API, and polling. The pending request keeps what the two tokens said, so the auth token is issued as the request was verified, even after the resource token expires; the agent must still sign with the key the resource named.
+
+Scopes are compared as sets: `write read write` is `read write`, the form shown to the person, remembered, and put in the token.
+
+### What an auth token holds
+
+| Claim | Value |
+|---|---|
+| header `typ`, `alg`, `kid` | `aa-auth+jwt`, the signing key's algorithm and `kid` |
+| `iss`, `ps` | The Person Server's issuer |
+| `dwk` | `aauth-person.json` |
+| `aud` | The resource |
+| `sub` | The resource token's `sub`: the person's directed identifier at that resource |
+| `scope` | The scope approved, as a set; never broader than the resource token's |
+| `account` | The resource token's, if it names one |
+| `jti`, `iat`, `exp` | At most an hour, never past the agent token, the presented token, or the policy's `max_ttl_seconds` |
+| `cnf.jwk` | The agent's key, with `alg` |
+
+Each auth token is a credential row with grant type `aauth_auth`, the child of the person token behind it: the one the agent presented, or the one the auth token it presented was issued on. Revoking that person token, or the agent token above it, revokes it, and a step-up never deepens the chain. An approved request whose presented token expired or was revoked before its poll is answered once (`expired_presented_token`, `revoked_presented_token`) and then gone (`410`). A remote agent's auth token is also linked to its agent token, as its person tokens are.
+
+**Step up.** An agent holding an auth token for `read` that meets a write needing `write` presents that auth token; the resource asks for `write`; the person approves `write`; the new token carries `write` alone.
+
+---
+
 ## Prompting the person
 
 ZeroID shows no consent page. Your product does, in one or both of two ways:
 
-- **The consent notifier.** Set one with `Server.SetAAuthConsentNotifier`. It is called, off the request and under a 30-second timeout, when a request starts waiting: `AAuthConsentPrompt` names the pending id, the tenant, the person (`PersonUserID`), the agent and its identity, the resource, the agent's justification and when the request expires. Prompt the person however you like (email, chat, push, your app). An error is logged; the request still waits.
+- **The consent notifier.** Set one with `Server.SetAAuthConsentNotifier`. It is called, off the request and under a 30-second timeout, when a request starts waiting: `AAuthConsentPrompt` names the pending id, the tenant, the person (`PersonUserID`), the agent and its identity, what it asks for (`Kind` `person` or `auth`, and an auth token's `Scope`), the resource, the agent's justification and when the request expires. Prompt the person however you like (email, chat, push, your app). An error is logged; the request still waits.
 - **The interaction URL.** When the agent shows its person your `interaction_url` and code, your page looks the request up by that code.
 
 Either way, your product authenticates the person (through your own sign-in, for example OpenID Connect against your IdP), shows them the request, and posts their decision.
@@ -176,13 +232,13 @@ These admin routes are tenant-scoped (`X-Account-ID`, `X-Project-ID`) and refuse
 
 | Method | Path | |
 |---|---|---|
-| GET | `/aauth/person-server/pending/{id}` | The request: `id`, `status`, `agent_identity_id`, `person_user_id`, `resource`, `justification`, `created_at`, `expires_at`. `404` outside the tenant. |
+| GET | `/aauth/person-server/pending/{id}` | The request: `id`, `status`, `agent_identity_id`, `person_user_id`, `kind` (`person` or `auth`), `resource`, `scope` (an auth token's), `justification`, `created_at`, `expires_at`. `404` outside the tenant. |
 | POST | `/aauth/person-server/pending/lookup` | The same, found by `{"code": "..."}`. Codes are matched case-insensitively, ignoring the dash; a code works until its request is decided or cancelled, or the agent asks again, which issues a new code. |
 | POST | `/aauth/person-server/pending/{id}/decision` | `{"user_id": "...", "approve": true}`. `403` unless `user_id` is the agent's person (the request stays pending); `409` once it isn't pending, including once it is past `expires_at` (a request past it still shows `status: "pending"` until a new one replaces it, so check `expires_at` before showing it). |
 
-Show the person the agent and resource from ZeroID's record, apart from the agent's `justification`, which is the agent's own claim.
+Show the person the agent, the resource and the scope from ZeroID's record (the scope is the resource's, from its signed resource token), apart from the agent's `justification`, which is the agent's own claim.
 
-An approval is remembered for that agent and person at that resource for `consent_ttl_seconds` (or the policy's `aauth_consent_ttl_seconds`), so the agent's next request gets a token at once. A denial refuses the agent's requests for that resource for 10 minutes (except for a remote agent with no person yet: nothing is remembered for it). Both are keyed by the person too: an agent with a new owner starts afresh.
+An approval is remembered for that agent and person at that resource, for that kind of token and scope, for `consent_ttl_seconds` (or the policy's `aauth_consent_ttl_seconds`), so the agent's next request gets a token at once. A denial refuses the agent's requests for that resource for 10 minutes (except for a remote agent with no person yet: nothing is remembered for it). Both are keyed by the person too: an agent with a new owner starts afresh.
 
 ---
 
@@ -224,6 +280,7 @@ ZeroID's own Agent Provider sends exactly this to a remote Person Server; the co
 
 ## Limits and what is not supported
 
-- **No auth tokens yet.** `POST /ps/token` answers `501`.
-- **No missions, sub-agent or upstream tokens** in a person token request.
-- **Revocation takes agent tokens only**, from remote Agent Providers; resource tokens come with auth tokens.
+- **Three-party auth tokens only.** A resource token addressed to an access server (four-party) is refused, as is a resource's own `interaction` step.
+- **No missions, sub-agent or upstream tokens** in a person or auth token request.
+- **Revocation takes agent tokens only**, from remote Agent Providers; a resource revoking its resource tokens, and revoking auth tokens at resources, come later.
+- **Scope is not checked against the identity's `allowed_scopes`:** an auth token's scope is the resource's vocabulary, not ZeroID's. Narrow it with the person's approval and `aauth_preapproved_scopes`.

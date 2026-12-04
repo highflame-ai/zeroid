@@ -326,7 +326,8 @@ func TestPendingColumns(t *testing.T) {
 	typ := reflect.TypeOf(Pending{})
 	var tags []string
 	for i := 0; i < typ.NumField(); i++ {
-		tags = append(tags, typ.Field(i).Tag.Get("bun"))
+		name, _, _ := strings.Cut(typ.Field(i).Tag.Get("bun"), ",")
+		tags = append(tags, name)
 	}
 	if !slices.Equal(tags, pendingColumns) {
 		t.Fatalf("pendingColumns = %v, Pending's bun tags = %v", pendingColumns, tags)

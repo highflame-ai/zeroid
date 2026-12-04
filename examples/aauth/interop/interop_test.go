@@ -273,6 +273,52 @@ func TestAAuthInteropPersonServer(t *testing.T) {
 	assert.Empty(t, prompts, "a remembered approval prompts no one")
 }
 
+// TestAAuthInteropAuthToken: aauth-go's resource guard asks for an auth
+// token granting notes:write (requirement=auth-token, with a resource token
+// for the person token the agent presented). aauth-go's Transport takes it
+// to ZeroID's Person Server, the agent's person approves that scope, and
+// the write goes through with the auth token, which aauth-go's guard
+// verifies: three-party auth tokens, end to end.
+func TestAAuthInteropAuthToken(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	prompts := make(chan zeroid.AAuthConsentPrompt, 4)
+	e.srv.SetAAuthConsentNotifier(func(_ context.Context, p zeroid.AAuthConsentPrompt) error {
+		prompts <- p
+		return nil
+	})
+	// The product approves whatever the agent's person is asked.
+	go func() {
+		for p := range prompts {
+			_ = e.decide(p.PendingID, p.PersonUserID)
+		}
+	}()
+	t.Cleanup(func() { close(prompts) })
+
+	key, err := demo.LoadOrCreateKey(filepath.Join(t.TempDir(), "pod", "agent.key"))
+	require.NoError(t, err)
+	agent, err := (&agentprovider.Client{BaseURL: issuer, HTTPClient: e.client}).Enroll(ctx, key, map[string]string{"attestation": e.platformToken(t)})
+	require.NoError(t, err)
+	ps := &aauth.PSClient{BaseURL: issuer, HTTPClient: e.client, Agent: agent}
+	_, err = ps.Discover(ctx)
+	require.NoError(t, err)
+	transport := aauth.NewTransport(agent, ps)
+	transport.Base = e.client.Transport
+	// The agent checks the resource's challenge against its keys, and the
+	// auth token against ZeroID's.
+	keys := aauth.TokenVerifyOptions{Resolver: aauth.NewJWKSResolver(e.client)}
+	transport.ResourceVerify, transport.AuthVerify = keys, keys
+	client := &http.Client{Transport: transport, Timeout: 30 * time.Second}
+
+	resp, err := client.Post(people+"/notes", "application/json", strings.NewReader(`{"note":"hi"}`))
+	require.NoError(t, err)
+	body := readJSON(t, resp)
+	require.Equal(t, http.StatusOK, resp.StatusCode, "body=%v", body)
+	assert.Equal(t, aauth.TypAuth, body["token_type"], "aauth-go's guard accepted ZeroID's auth token")
+	assert.Equal(t, issuer, body["issuer"])
+	assert.Equal(t, "notes:write", body["scope"])
+}
+
 // TestAAuthInteropPersonServerRemoteAgentProvider: ZeroID's Person Server
 // acts for the agents of aauth-go's own Agent Provider, which the tenant
 // trusts through an aauth_agent_provider issuer row. ZeroID discovers its
@@ -522,16 +568,26 @@ func newEnv(t *testing.T) *env {
 	addrs.Store(psHost+":443", psSrv.Listener.Addr().String())
 
 	// An aauth-go resource that requires the person (a person token from
-	// ZeroID's Person Server).
+	// ZeroID's Person Server) to read, and an auth token granting
+	// notes:write to write: it issues resource tokens with an ES256 key,
+	// published at its aauth-resource.json.
+	peopleKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
 	guard, err := aauth.NewResourceGuard(aauth.ResourceGuardConfig{
-		Resource: people, TrustIssuer: aauth.TrustIssuers(issuer),
+		Resource: people, Key: peopleKey, KeyID: "people-1", TrustIssuer: aauth.TrustIssuers(issuer),
 		Verify: aauth.TokenVerifyOptions{Resolver: aauth.NewJWKSResolver(client)},
 	})
 	require.NoError(t, err)
-	peopleSrv := ca.serve(t, peopleHost, guard.Require(aauth.Access{Level: aauth.AccessPerson}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	caller := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, _ := aauth.CallerFromContext(r.Context())
-		_ = json.NewEncoder(w).Encode(map[string]string{"token_type": c.TokenType, "issuer": c.Issuer, "subject": c.Subject})
-	})))
+		_ = json.NewEncoder(w).Encode(map[string]string{"token_type": c.TokenType, "issuer": c.Issuer, "subject": c.Subject, "scope": c.Scope})
+	})
+	peopleMux := http.NewServeMux()
+	peopleMux.Handle("/.well-known/", guard.WellKnown())
+	peopleMux.Handle("/jwks.json", guard.WellKnown())
+	peopleMux.Handle("/notes", guard.Require(aauth.Access{Level: aauth.AccessAuth, Scope: "notes:write"}, caller))
+	peopleMux.Handle("/", guard.Require(aauth.Access{Level: aauth.AccessPerson}, caller))
+	peopleSrv := ca.serve(t, peopleHost, peopleMux)
 	addrs.Store(peopleHost+":443", peopleSrv.Listener.Addr().String())
 
 	res, err := demo.NewResource(demo.ResourceConfig{Resource: resource, AgentProviders: []string{issuer}, ZeroIDIssuer: issuer, HTTPClient: client})
@@ -551,7 +607,7 @@ func newEnv(t *testing.T) *env {
 func (e *env) seed(t *testing.T) {
 	t.Helper()
 	policy := e.admin(t, http.MethodPost, "/credential-policies", map[string]any{
-		"name": "aauth", "allowed_grant_types": []string{"aauth_agent", "aauth_bridge", "aauth_subagent", "aauth_refresh", "aauth_person"},
+		"name": "aauth", "allowed_grant_types": []string{"aauth_agent", "aauth_bridge", "aauth_subagent", "aauth_refresh", "aauth_person", "aauth_auth"},
 		"allowed_scopes": []string{"tools:read"}, "max_ttl_seconds": 3600,
 	}, http.StatusCreated)
 	e.policyID = policy["id"].(string)

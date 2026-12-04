@@ -68,8 +68,12 @@ services:
       ZEROID_AAUTH_PERSON_SERVER_SIGNING_KEY_PATH: /keys/aauth_person_ed25519.pem
       ZEROID_AAUTH_PERSON_SERVER_SUBJECT_SECRET: demo-only-subject-secret-0123456789abcdef
       ZEROID_AAUTH_PERSON_SERVER_INTERACTION_URL: https://app.zeroid.test/consent
+      # The Person Server reads a resource's keys over TLS (auth tokens):
+      # trust the demo's local CA, as the other services do.
+      SSL_CERT_FILE: /caddy/caddy/pki/authorities/local/root.crt
     volumes:
       - keys:/keys:ro
+      - caddy-data:/caddy:ro
     healthcheck:
       test: ["CMD", "curl", "-fs", "http://localhost:8899/health"]
       interval: 2s

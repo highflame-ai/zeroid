@@ -777,40 +777,67 @@ func (s *ExternalIssuerService) Refresh(ctx context.Context, accountID, id, acto
 // maxDiscoveryBytes bounds a discovery document.
 const maxDiscoveryBytes = 256 << 10
 
-// openIDConfiguration is the part of an issuer's discovery document ZeroID
+// DiscoveryDocument is the part of an issuer's discovery document ZeroID
 // reads.
-type openIDConfiguration struct {
+type DiscoveryDocument struct {
 	Issuer                string `json:"issuer"`
 	JWKSURI               string `json:"jwks_uri"`
 	AuthorizationEndpoint string `json:"authorization_endpoint"`
 	TokenEndpoint         string `json:"token_endpoint"`
 }
 
-// discover fetches iss's discovery document through the SSRF-guarded client,
-// refusing redirects and bodies over maxDiscoveryBytes: its OpenID
+// discover fetches iss's discovery document (FetchDiscovery): its OpenID
 // configuration, or for an AAuth Agent Provider its
 // /.well-known/aauth-agent.json (protocol draft, "Agent Provider
-// Metadata"). The document's issuer must equal iss exactly (OpenID Connect
-// Discovery §4.3; the AAuth draft says the same), so a document served
-// elsewhere cannot vouch for it, and its jwks_uri must be usable. The other
-// endpoints are returned unchecked; a caller that uses one validates it.
-func (s *ExternalIssuerService) discover(ctx context.Context, iss string, kind domain.IssuerKind) (*openIDConfiguration, error) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	unreachable := issuerErr(http.StatusUnprocessableEntity, "discovery_unreachable",
-		"the issuer's OpenID discovery document could not be fetched")
+// Metadata"). A failure is answered as a 422 naming what was wrong.
+func (s *ExternalIssuerService) discover(ctx context.Context, iss string, kind domain.IssuerKind) (*DiscoveryDocument, error) {
 	document := "openid-configuration"
 	if kind == domain.IssuerKindAAuthAgentProvider {
 		document = "aauth-agent.json"
 	}
+	doc, err := FetchDiscovery(ctx, s.httpClient, iss, document, s.cfg.AllowPrivateEndpoints)
+	switch {
+	case errors.Is(err, errDiscoveryUnreachable):
+		return nil, issuerErr(http.StatusUnprocessableEntity, "discovery_unreachable",
+			"the issuer's OpenID discovery document could not be fetched")
+	case errors.Is(err, errDiscoveryIssuerMismatch):
+		return nil, issuerErr(http.StatusUnprocessableEntity, "discovery_issuer_mismatch",
+			"the discovery document at the issuer names a different issuer")
+	case errors.Is(err, errDiscoveryNoJWKS):
+		return nil, issuerErr(http.StatusUnprocessableEntity, "discovery_invalid",
+			"the issuer's discovery document names no jwks_uri")
+	case err != nil:
+		return nil, issuerErr(http.StatusUnprocessableEntity, "discovery_invalid",
+			"the issuer's discovery document names an unusable jwks_uri")
+	}
+	return doc, nil
+}
+
+// Errors of FetchDiscovery.
+var (
+	errDiscoveryUnreachable    = errors.New("the discovery document could not be fetched")
+	errDiscoveryNoJWKS         = errors.New("the discovery document names no jwks_uri")
+	errDiscoveryIssuerMismatch = errors.New("the discovery document names a different issuer")
+)
+
+// FetchDiscovery fetches iss's discovery document {iss}/.well-known/{document}
+// (openid-configuration, or an AAuth role's metadata) through client,
+// refusing redirects and bodies over maxDiscoveryBytes. The document's
+// issuer must equal iss exactly (OpenID Connect Discovery §4.3; the AAuth
+// draft says the same), so a document served elsewhere cannot vouch for it,
+// and its jwks_uri must be usable. The other endpoints are returned
+// unchecked; a caller that uses one validates it.
+func FetchDiscovery(ctx context.Context, client *http.Client, iss, document string, allowHTTP bool) (*DiscoveryDocument, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(iss, "/")+"/.well-known/"+document, nil)
 	if err != nil {
-		return nil, unreachable
+		return nil, errDiscoveryUnreachable
 	}
 	req.Header.Set("Accept", "application/json")
 	// Discovery is served at the issuer itself (Entra and Okta do not
 	// redirect), so a redirect is refused rather than followed.
-	noRedirect := *s.httpClient
+	noRedirect := *client
 	noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := noRedirect.Do(req)
 	if err != nil {
@@ -821,29 +848,26 @@ func (s *ExternalIssuerService) discover(ctx context.Context, iss string, kind d
 			reason = "private_address"
 		}
 		log.Info().Err(err).Str("issuer", iss).Str("reason", reason).Msg("issuer discovery failed")
-		return nil, unreachable
+		return nil, errDiscoveryUnreachable
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		log.Info().Str("issuer", iss).Int("status", resp.StatusCode).Msg("issuer discovery failed")
-		return nil, unreachable
+		return nil, errDiscoveryUnreachable
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDiscoveryBytes+1))
 	if err != nil || len(body) > maxDiscoveryBytes {
-		return nil, unreachable
+		return nil, errDiscoveryUnreachable
 	}
-	var doc openIDConfiguration
+	var doc DiscoveryDocument
 	if err := json.Unmarshal(body, &doc); err != nil || doc.JWKSURI == "" {
-		return nil, issuerErr(http.StatusUnprocessableEntity, "discovery_invalid",
-			"the issuer's discovery document names no jwks_uri")
+		return nil, errDiscoveryNoJWKS
 	}
 	if doc.Issuer != iss {
-		return nil, issuerErr(http.StatusUnprocessableEntity, "discovery_issuer_mismatch",
-			"the discovery document at the issuer names a different issuer")
+		return nil, errDiscoveryIssuerMismatch
 	}
-	if err := domain.ValidateIssuerURL(doc.JWKSURI, s.cfg.AllowPrivateEndpoints); err != nil {
-		return nil, issuerErr(http.StatusUnprocessableEntity, "discovery_invalid",
-			"the issuer's discovery document names an unusable jwks_uri")
+	if err := domain.ValidateIssuerURL(doc.JWKSURI, allowHTTP); err != nil {
+		return nil, fmt.Errorf("the discovery document names an unusable jwks_uri: %w", err)
 	}
 	return &doc, nil
 }
