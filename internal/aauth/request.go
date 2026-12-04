@@ -14,11 +14,13 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
-// WriteCacheableJSON writes v as JSON that may be cached for five minutes:
-// metadata and JWKS documents.
+// WriteCacheableJSON writes v as JSON that a client may cache for five
+// minutes: metadata and JWKS documents. Only the client: a shared cache could
+// keep serving a JWKS without the new key after a rotation, while a verifier
+// that sees an unknown kid refetches.
 func WriteCacheableJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "public, max-age=300")
+	w.Header().Set("Cache-Control", "private, max-age=300")
 	_ = json.NewEncoder(w).Encode(v)
 }
 

@@ -58,7 +58,7 @@ func TestLoadSigningKey(t *testing.T) {
 		"ES256 JWK":   {path: write("ec.jwk", asJWK(ecPriv, "ec-1")), kid: "ec-1", alg: AlgES256},
 	} {
 		t.Run(name, func(t *testing.T) {
-			k, err := LoadSigningKeys(tc.path, "", []string{write("old.jwk", asJWK(oldPriv.Public(), "old"))}, nil)
+			k, err := LoadSigningKeys(tc.path, "", []string{write("old.jwk", asJWK(oldPriv.Public(), "old"))})
 			if err != nil {
 				t.Fatal(err)
 			}

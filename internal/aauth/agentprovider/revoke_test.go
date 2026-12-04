@@ -31,10 +31,10 @@ func TestParentDead(t *testing.T) {
 
 // TestConfirmParentKeepsOnReadFailure: with keepOnReadFailure (a refresh), a
 // parent check that failed to read revokes nothing, and its error is
-// returned for a server error. The Provider has no services here, so a
+// returned for a server error. The Server has no services here, so a
 // revoke would panic.
 func TestConfirmParentKeepsOnReadFailure(t *testing.T) {
-	p := &Provider{}
+	p := &Server{}
 	readFailure := errors.New("connection reset")
 	err := p.confirmParent(context.Background(), &domain.IssuedCredential{JTI: "child"}, "test", true,
 		func(context.Context) error { return readFailure })

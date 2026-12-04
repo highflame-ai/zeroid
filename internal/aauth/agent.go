@@ -19,6 +19,10 @@ const AgentTokenType = "aa-agent+jwt"
 // among them) refuse an agent token with any other dwk.
 const AgentMetadataDWK = "aauth-agent.json"
 
+// PersonMetadataDWK is a Person Server's well-known metadata document: the
+// dwk of the person and auth tokens it issues.
+const PersonMetadataDWK = "aauth-person.json"
+
 // MaxAgentTokenLifetime is the longest agent token the protocol allows
 // (protocol draft, "Agent Token": it SHOULD NOT exceed 24 hours).
 const MaxAgentTokenLifetime = 24 * time.Hour

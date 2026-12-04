@@ -166,7 +166,7 @@ type Server struct {
 	workerCancel  context.CancelFunc
 	// aauthProvider is the AAuth Agent Provider when aauth.agent_provider.enabled; Start
 	// runs its person-server revocation worker.
-	aauthProvider *agentprovider.Provider
+	aauthProvider *agentprovider.Server
 	personServer  *personserver.Server
 
 	// Extensibility
@@ -726,14 +726,13 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	// AAuth Agent Provider (internal/aauth/agentprovider), on the public
 	// router behind RequestURLMiddleware, which records the authority a
 	// signature covers.
-	var aauthProvider *agentprovider.Provider
+	var aauthProvider *agentprovider.Server
 	if cfg.AAuth.AgentProvider.Enabled {
 		provider, err := agentprovider.New(agentprovider.Config{
 			Issuer:                 cfg.AAuthAgentProviderIssuer(),
 			SigningKeyPath:         cfg.AAuth.AgentProvider.SigningKeyPath,
 			SigningKeyID:           cfg.AAuth.AgentProvider.SigningKeyID,
 			RetiredSigningKeyPaths: cfg.AAuth.AgentProvider.RetiredSigningKeyPaths,
-			RetiredSigningKeyIDs:   cfg.AAuth.AgentProvider.RetiredSigningKeyIDs,
 			AgentTokenTTL:          time.Duration(cfg.AAuth.AgentProvider.AgentTokenTTLSeconds) * time.Second,
 			MaxLiveSubagents:       cfg.AAuth.AgentProvider.MaxLiveSubagents,
 			RequestsPerMinute:      cfg.AAuth.AgentProvider.RequestsPerMinute,
@@ -767,7 +766,6 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 			SigningKeyPath:         cfg.AAuth.PersonServer.SigningKeyPath,
 			SigningKeyID:           cfg.AAuth.PersonServer.SigningKeyID,
 			RetiredSigningKeyPaths: cfg.AAuth.PersonServer.RetiredSigningKeyPaths,
-			RetiredSigningKeyIDs:   cfg.AAuth.PersonServer.RetiredSigningKeyIDs,
 			SubjectSecret:          cfg.AAuth.PersonServer.SubjectSecret,
 			ConsentTTL:             time.Duration(cfg.AAuth.PersonServer.ConsentTTLSeconds) * time.Second,
 			InteractionURL:         cfg.AAuth.PersonServer.InteractionURL,

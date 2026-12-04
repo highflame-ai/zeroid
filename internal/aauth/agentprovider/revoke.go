@@ -23,7 +23,7 @@ import (
 // parent's cap). Except, with keepOnReadFailure, when check failed to read:
 // a refreshed token revoked then would cut off its enrollment's durable key
 // (rootLive counts it), for a passing database error.
-func (p *Provider) confirmParent(ctx context.Context, child *domain.IssuedCredential, reason string,
+func (p *Server) confirmParent(ctx context.Context, child *domain.IssuedCredential, reason string,
 	keepOnReadFailure bool, check func(context.Context) error,
 ) error {
 	bctx, cancel := aauth.Detached(ctx, 5*time.Second)
@@ -50,7 +50,7 @@ func parentDead(err error) bool {
 // revokeUndelivered revokes a token that was issued but never handed out,
 // retrying a few times; a failure is only logged, since no one holds it. Its
 // person-server record goes too: no person server ever saw it.
-func (p *Provider) revokeUndelivered(ctx context.Context, row *domain.IssuedCredential, reason string) {
+func (p *Server) revokeUndelivered(ctx context.Context, row *domain.IssuedCredential, reason string) {
 	if _, err := p.db.NewRaw(`DELETE FROM aauth_ps_revocations WHERE jti = ?`, row.JTI).Exec(ctx); err != nil {
 		log.Warn().Err(err).Str("jti", row.JTI).Msg("aauth: could not drop the person-server record of a token never handed out")
 	}

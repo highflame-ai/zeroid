@@ -28,25 +28,17 @@ type SigningKey struct {
 	retired []JWK                  // public, with kid, use and alg
 }
 
-// LoadSigningKeys loads a role's signing key and its retired keys, paired
-// with retiredIDs by position.
-func LoadSigningKeys(path, kid string, retiredPaths, retiredIDs []string) (*SigningKey, error) {
+// LoadSigningKeys loads a role's signing key and its retired keys.
+func LoadSigningKeys(path, kid string, retiredPaths []string) (*SigningKey, error) {
 	if path == "" {
 		return nil, errors.New("signing_key_path is required")
-	}
-	if len(retiredIDs) > len(retiredPaths) {
-		return nil, errors.New("more retired_signing_key_ids than retired_signing_key_paths")
 	}
 	k, err := LoadSigningKey(path, kid)
 	if err != nil {
 		return nil, err
 	}
-	for i, p := range retiredPaths {
-		kid := ""
-		if i < len(retiredIDs) {
-			kid = retiredIDs[i]
-		}
-		if err := k.AddRetired(p, kid); err != nil {
+	for _, p := range retiredPaths {
+		if err := k.AddRetired(p); err != nil {
 			return nil, err
 		}
 	}
@@ -96,14 +88,15 @@ func signingKeyOf(key jwk.Key, kid string) (*SigningKey, error) {
 
 // AddRetired publishes and accepts a retired signing key: a file holding
 // its private or public key, as a JWK or PEM (only the public half is
-// kept). kid defaults to the JWK's kid, else its RFC 7638 thumbprint, and
-// must be the kid the key signed with.
-func (k *SigningKey) AddRetired(path, kid string) error {
+// kept). Its kid is the JWK's kid, else its RFC 7638 thumbprint, and must be
+// the kid the key signed with: a key that signed under another kid (a PEM
+// given signing_key_id) is retired as a JWK carrying that kid.
+func (k *SigningKey) AddRetired(path string) error {
 	key, err := readKey(path, "the retired AAuth signing key "+path)
 	if err != nil {
 		return err
 	}
-	pub, err := publishedJWK(key, kid)
+	pub, err := publishedJWK(key, "")
 	if err != nil {
 		return fmt.Errorf("the retired AAuth signing key %s: %w", path, err)
 	}

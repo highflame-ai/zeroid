@@ -132,10 +132,9 @@ type AAuthPersonServerConfig struct {
 	// SigningKeyID is the key's kid in /ps/jwks.json. Empty means its RFC 7638
 	// thumbprint.
 	SigningKeyID string `koanf:"signing_key_id"`
-	// RetiredSigningKeyPaths and RetiredSigningKeyIDs rotate the key as the
-	// Agent Provider's do: published at /ps/jwks.json, never used to sign.
+	// RetiredSigningKeyPaths rotate the key as the Agent Provider's do:
+	// published at /ps/jwks.json, never used to sign.
 	RetiredSigningKeyPaths []string `koanf:"retired_signing_key_paths"`
-	RetiredSigningKeyIDs   []string `koanf:"retired_signing_key_ids"`
 	// SubjectSecret keys the directed sub of the tokens the Person Server
 	// issues: each resource sees its own stable identifier for a person.
 	// At least 32 bytes; required when enabled. Changing it changes every
@@ -192,11 +191,13 @@ type AAuthAgentProviderConfig struct {
 	// with no token refused: list the new key here first, and once every
 	// replica serves it and five minutes (the JWKS cache lifetime) have
 	// passed, make it signing_key_path and move the old key here; drop the
-	// old key once the longest agent token it signed has expired.
-	// RetiredSigningKeyIDs are their kids in the same order (empty: the key's
-	// thumbprint), and must be the kids they sign or signed with.
+	// old key once the longest agent token it signed has expired. Each
+	// key's kid is its JWK's kid, else its RFC 7638 thumbprint.
 	RetiredSigningKeyPaths []string `koanf:"retired_signing_key_paths"`
-	RetiredSigningKeyIDs   []string `koanf:"retired_signing_key_ids"`
+	// RetiredSigningKeyIDs is no longer read, and refused when set: a
+	// retired key's kid is the one in its JWK. Kept only so a deployment that
+	// set it fails at startup rather than publishing its keys under new kids.
+	RetiredSigningKeyIDs []string `koanf:"retired_signing_key_ids"`
 	// AgentTokenTTLSeconds is the agent token's lifetime, held to the
 	// identity's credential policy. 0 means 900 (15 minutes). It must be over
 	// 300: an agent refreshes when fewer than five minutes remain.
@@ -1168,8 +1169,11 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("aauth.agent_provider.enabled needs an AAuth server identifier (https, host only, lower case) as its issuer: token.issuer %q is not one (%v); set aauth.agent_provider.issuer", c.Token.Issuer, err)
 		}
 		ap := c.AAuth.AgentProvider
-		if err := validateAAuthKeys("aauth.agent_provider", ap.SigningKeyPath, ap.RetiredSigningKeyPaths, ap.RetiredSigningKeyIDs); err != nil {
+		if err := validateAAuthKeys("aauth.agent_provider", ap.SigningKeyPath, ap.RetiredSigningKeyPaths); err != nil {
 			return err
+		}
+		if len(ap.RetiredSigningKeyIDs) > 0 {
+			return fmt.Errorf("aauth.agent_provider.retired_signing_key_ids is no longer supported: a retired key's kid is its JWK's kid (else its thumbprint); give a key that signed under another kid as a JWK carrying that kid")
 		}
 		if c.Federation.IssuerStore != "db" {
 			return fmt.Errorf("aauth.agent_provider.enabled needs federation.issuer_store=db: agents bootstrap from workload issuer rows and bindings")
@@ -1209,7 +1213,7 @@ func (c *Config) Validate() error {
 		if _, err := domain.ValidateServerIdentifier(c.AAuthPersonServerIssuer()); err != nil {
 			return fmt.Errorf("the Person Server's issuer %q (aauth.person_server.issuer, else the Agent Provider's) must be an AAuth server identifier (https, host only, lower case): %v; set aauth.person_server.issuer", c.AAuthPersonServerIssuer(), err)
 		}
-		if err := validateAAuthKeys("aauth.person_server", ps.SigningKeyPath, ps.RetiredSigningKeyPaths, ps.RetiredSigningKeyIDs); err != nil {
+		if err := validateAAuthKeys("aauth.person_server", ps.SigningKeyPath, ps.RetiredSigningKeyPaths); err != nil {
 			return err
 		}
 		if len(ps.SubjectSecret) < 32 {
@@ -1738,7 +1742,6 @@ var envMapping = map[string]string{
 	"ZEROID_AAUTH_PERSON_SERVER_SIGNING_KEY_PATH":          "aauth.person_server.signing_key_path",
 	"ZEROID_AAUTH_PERSON_SERVER_SIGNING_KEY_ID":            "aauth.person_server.signing_key_id",
 	"ZEROID_AAUTH_PERSON_SERVER_RETIRED_SIGNING_KEY_PATHS": "aauth.person_server.retired_signing_key_paths",
-	"ZEROID_AAUTH_PERSON_SERVER_RETIRED_SIGNING_KEY_IDS":   "aauth.person_server.retired_signing_key_ids",
 	"ZEROID_AAUTH_PERSON_SERVER_SUBJECT_SECRET":            "aauth.person_server.subject_secret",
 	"ZEROID_AAUTH_PERSON_SERVER_CONSENT_TTL_SECONDS":       "aauth.person_server.consent_ttl_seconds",
 	"ZEROID_AAUTH_PERSON_SERVER_INTERACTION_URL":           "aauth.person_server.interaction_url",
@@ -1816,9 +1819,10 @@ func loadEnvVars(k *koanf.Koanf) error {
 			}
 		case strings.HasSuffix(configPath, ".retired_signing_key_paths") ||
 			strings.HasSuffix(configPath, ".retired_signing_key_ids"):
-			// Comma-separated, paired by position: an empty kid (a,,c) means
-			// that key's thumbprint. Empty entries are kept so the pairing
-			// holds; Validate refuses an empty path. An empty value is no list.
+			// Comma-separated. Empty entries are kept so Validate refuses a
+			// stray comma in the paths. An empty value is no list. (The
+			// Agent Provider's retired_signing_key_ids is read only to be
+			// refused.)
 			var parts []string
 			if strings.TrimSpace(value) != "" {
 				for _, part := range strings.Split(value, ",") {
@@ -1860,16 +1864,11 @@ func buildDatabaseURL(db *DatabaseConfig) string {
 
 // validateAAuthKeys checks an AAuth role's signing key settings; section
 // names the role in errors.
-func validateAAuthKeys(section, path string, retiredPaths, retiredIDs []string) error {
+func validateAAuthKeys(section, path string, retiredPaths []string) error {
 	if path == "" {
 		return fmt.Errorf("%s.signing_key_path is required when %s.enabled is true", section, section)
 	}
-	if len(retiredIDs) > len(retiredPaths) {
-		return fmt.Errorf("%s.retired_signing_key_ids has more entries than %s.retired_signing_key_paths", section, section)
-	}
 	if slices.Contains(retiredPaths, "") {
-		// Kids pair with paths by position, so a dropped entry would
-		// publish the keys after it under the wrong kids.
 		return fmt.Errorf("%s.retired_signing_key_paths has an empty entry", section)
 	}
 	return nil

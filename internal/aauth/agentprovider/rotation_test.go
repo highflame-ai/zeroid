@@ -4,11 +4,14 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/lestrrat-go/jwx/v4/jwk"
 
 	"github.com/highflame-ai/zeroid/internal/aauth"
 )
@@ -74,7 +77,7 @@ func TestSigningKeyRotation(t *testing.T) {
 	oldToken := mint(before)
 
 	after := load(newPath)
-	if err := after.AddRetired(oldPath, ""); err != nil {
+	if err := after.AddRetired(oldPath); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := after.verify(oldToken, issuer, now); err != nil {
@@ -96,15 +99,35 @@ func TestSigningKeyRotation(t *testing.T) {
 		t.Fatal("a token from an unpublished key verified")
 	}
 
-	// A retired key may be given as its public half, under the kid it signed with.
+	// A retired key may be given as its public half: a PEM publishes under its
+	// thumbprint, a JWK under its own kid (the kid it signed with).
 	pubPath, _ := writeKey(t, dir, "retired-public.pem", true)
-	if err := after.AddRetired(pubPath, "key-2025"); err != nil {
+	if err := after.AddRetired(pubPath); err != nil {
 		t.Fatalf("PKIX public key: %v", err)
 	}
-	if err := after.AddRetired(oldPath, ""); err == nil {
+	_, other, _ := ed25519.GenerateKey(rand.Reader)
+	pub, err := jwk.Import[jwk.Key](other.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pub.Set(jwk.KeyIDKey, "key-2025"); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(pub)
+	jwkPath := filepath.Join(dir, "retired.jwk")
+	if err := os.WriteFile(jwkPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := after.AddRetired(jwkPath); err != nil {
+		t.Fatalf("JWK public key: %v", err)
+	}
+	if keys := after.JWKS()["keys"].([]aauth.JWK); keys[len(keys)-1].Kid() != "key-2025" {
+		t.Fatalf("a retired JWK publishes under its own kid, got %q", keys[len(keys)-1].Kid())
+	}
+	if err := after.AddRetired(oldPath); err == nil {
 		t.Fatal("the same retired key was published twice")
 	}
-	if err := after.AddRetired(newPath, "other-kid"); err == nil {
+	if err := after.AddRetired(newPath); err == nil {
 		t.Fatal("the current key was published again as retired")
 	}
 }
