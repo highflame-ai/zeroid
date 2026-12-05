@@ -1,0 +1,245 @@
+// Any-of / none-of metadata filters (metadata_any=key:value and
+// metadata_none=key:value, each repeated) on /identities and /agents/registry,
+// against a real Postgres: OR within a group, AND with the other filters,
+// array vs scalar values, totals, the caps, and the project pin.
+
+package integration_test
+
+import (
+	"fmt"
+	"net/http"
+	"net/url"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type metadataAnyFixture struct {
+	p, q map[string]string // headers of two projects of the test account
+	ext  map[string]string // fixture name → external_id
+}
+
+func ingestDiscoveredIn(t *testing.T, headers map[string]string, body map[string]any) map[string]any {
+	t.Helper()
+	resp := post(t, adminPath("/identities/discovered"), body, headers)
+	require.Equal(t, http.StatusOK, resp.StatusCode, "ingest discovered: expected 200")
+	return decode(t, resp)
+}
+
+func newMetadataAnyFixture(t *testing.T) metadataAnyFixture {
+	t.Helper()
+	f := metadataAnyFixture{
+		p:   map[string]string{"X-Account-ID": testAccountID, "X-Project-ID": uid("mdany-p")},
+		q:   map[string]string{"X-Account-ID": testAccountID, "X-Project-ID": uid("mdany-q")},
+		ext: map[string]string{},
+	}
+	add := func(name string, headers map[string]string, origin string, metadata map[string]any) {
+		f.ext[name] = uid("mdany-" + name)
+		ingestDiscoveredIn(t, headers, map[string]any{
+			"external_id": f.ext[name],
+			"origin":      origin,
+			"name":        name,
+			"metadata":    metadata,
+		})
+	}
+	add("array", f.p, "okta", map[string]any{"enabled": true, "tier": "gold", "idp_group_ids": []string{"g1", "g2"}})
+	add("other-group", f.p, "okta", map[string]any{"idp_group_ids": []string{"g3"}})
+	add("scalar", f.p, "okta", map[string]any{"idp_group_ids": "g1"})
+	add("by-name", f.p, "okta", map[string]any{"idp_group_names": []string{"eng"}})
+	add("wrong-key", f.p, "okta", map[string]any{"other": []string{"g1"}})
+	add("entra", f.p, "entra", map[string]any{"idp_group_ids": []string{"g1"}})
+	add("in-q", f.q, "okta", map[string]any{"idp_group_ids": []string{"g1"}})
+	return f
+}
+
+func metadataTermQuery(param string, terms ...string) string {
+	parts := make([]string, 0, len(terms))
+	for _, term := range terms {
+		parts = append(parts, param+"="+url.QueryEscape(term))
+	}
+	return strings.Join(parts, "&")
+}
+
+func metadataAnyQuery(terms ...string) string { return metadataTermQuery("metadata_any", terms...) }
+
+func metadataNoneQuery(terms ...string) string { return metadataTermQuery("metadata_none", terms...) }
+
+// listedNames returns the sorted fixture names of the identities a list
+// returned, read from the given body key (identities or agents).
+func listedNames(t *testing.T, f metadataAnyFixture, path string, headers map[string]string, key string) []string {
+	t.Helper()
+	names, _ := listedNamesAndTotal(t, f, path, headers, key)
+	return names
+}
+
+// listedNamesAndTotal also returns the list's total.
+func listedNamesAndTotal(t *testing.T, f metadataAnyFixture, path string, headers map[string]string, key string) ([]string, int) {
+	t.Helper()
+	resp := get(t, adminPath(path), headers)
+	require.Equal(t, http.StatusOK, resp.StatusCode, path)
+	body := decode(t, resp)
+	byExt := map[string]string{}
+	for name, ext := range f.ext {
+		byExt[ext] = name
+	}
+	names := []string{}
+	items, _ := body[key].([]any)
+	for _, it := range items {
+		ext, _ := it.(map[string]any)["external_id"].(string)
+		if name, ok := byExt[ext]; ok {
+			names = append(names, name)
+		} else {
+			t.Errorf("%s returned an identity outside the fixture: %q", path, ext)
+		}
+	}
+	sort.Strings(names)
+	total, ok := body["total"].(float64)
+	require.True(t, ok, "%s: total missing", path)
+	return names, int(total)
+}
+
+func TestMetadataTerms_Identities(t *testing.T) {
+	f := newMetadataAnyFixture(t)
+	list := func(q string) []string {
+		return listedNames(t, f, "/identities?status=discovered&limit=100&"+q, f.p, "identities")
+	}
+
+	t.Run("matches an array element or an equal scalar", func(t *testing.T) {
+		assert.Equal(t, []string{"array", "entra", "scalar"}, list(metadataAnyQuery("idp_group_ids:g1")))
+	})
+	t.Run("terms are OR'ed, across keys too", func(t *testing.T) {
+		assert.Equal(t, []string{"by-name", "other-group"}, list(metadataAnyQuery("idp_group_ids:g3", "idp_group_names:eng")))
+		assert.Equal(t, []string{"array", "by-name", "entra", "other-group", "scalar"},
+			list(metadataAnyQuery("idp_group_ids:g1", "idp_group_ids:g3", "idp_group_names:eng")))
+	})
+	t.Run("the group is AND'ed with other filters", func(t *testing.T) {
+		assert.Equal(t, []string{"array", "scalar"}, list("origin=okta&"+metadataAnyQuery("idp_group_ids:g1")))
+		assert.Equal(t, []string{"array"}, list("search=array&"+metadataAnyQuery("idp_group_ids:g1", "idp_group_names:eng")))
+		assert.Equal(t, []string{"array"}, list("metadata=tier:gold&"+metadataAnyQuery("idp_group_ids:g1")))
+	})
+	t.Run("the default status filter still applies", func(t *testing.T) {
+		names := listedNames(t, f, "/identities?limit=100&"+metadataAnyQuery("idp_group_ids:g1"), f.p, "identities")
+		assert.Empty(t, names, "without status=discovered the list excludes discovered rows")
+	})
+	t.Run("no match is an empty list", func(t *testing.T) {
+		assert.Empty(t, list(metadataAnyQuery("idp_group_ids:nope", "idp_group_names:G1")))
+	})
+	t.Run("pinned to the request's project", func(t *testing.T) {
+		names := listedNames(t, f, "/identities?status=discovered&"+metadataAnyQuery("idp_group_ids:g1"), f.q, "identities")
+		assert.Equal(t, []string{"in-q"}, names)
+		names = listedNames(t, f, "/identities?status=discovered&"+metadataNoneQuery("idp_group_ids:nope"), f.q, "identities")
+		assert.Equal(t, []string{"in-q"}, names)
+	})
+	t.Run("metadata_none drops array and scalar matches", func(t *testing.T) {
+		assert.Equal(t, []string{"by-name", "other-group", "wrong-key"}, list(metadataNoneQuery("idp_group_ids:g1")))
+		assert.Equal(t, []string{"other-group", "wrong-key"}, list(metadataNoneQuery("idp_group_ids:g1", "idp_group_names:eng")))
+		assert.Equal(t, []string{"array", "by-name", "entra", "other-group", "scalar", "wrong-key"}, list(metadataNoneQuery("idp_group_ids:nope")))
+	})
+	t.Run("metadata_any AND metadata_none", func(t *testing.T) {
+		// Any of g1 / eng, but none that also carries g2: "array" holds g1 and g2.
+		assert.Equal(t, []string{"by-name", "entra", "scalar"},
+			list(metadataAnyQuery("idp_group_ids:g1", "idp_group_names:eng")+"&"+metadataNoneQuery("idp_group_ids:g2")))
+		// A term in both groups excludes: none wins.
+		assert.Empty(t, list(metadataAnyQuery("idp_group_ids:g3")+"&"+metadataNoneQuery("idp_group_ids:g3")))
+		// And AND'ed with origin.
+		assert.Equal(t, []string{"scalar"},
+			list("origin=okta&"+metadataAnyQuery("idp_group_ids:g1")+"&"+metadataNoneQuery("idp_group_ids:g2")))
+	})
+	t.Run("total counts the filtered set, not the page", func(t *testing.T) {
+		q := metadataAnyQuery("idp_group_ids:g1", "idp_group_names:eng") + "&" + metadataNoneQuery("idp_group_ids:g2")
+		names, total := listedNamesAndTotal(t, f, "/identities?status=discovered&limit=1&"+q, f.p, "identities")
+		assert.Len(t, names, 1)
+		assert.Equal(t, 3, total)
+		page2, total2 := listedNamesAndTotal(t, f, "/identities?status=discovered&limit=2&offset=2&"+q, f.p, "identities")
+		assert.Len(t, page2, 1)
+		assert.Equal(t, 3, total2)
+
+		_, total = listedNamesAndTotal(t, f, "/identities?status=discovered&limit=1&"+metadataNoneQuery("idp_group_ids:g1"), f.p, "identities")
+		assert.Equal(t, 3, total)
+	})
+}
+
+func TestMetadataTerms_AgentsRegistry(t *testing.T) {
+	f := newMetadataAnyFixture(t)
+	list := func(headers map[string]string, q string) []string {
+		return listedNames(t, f, "/agents/registry?status=discovered&limit=100&"+q, headers, "agents")
+	}
+	assert.Equal(t, []string{"array", "entra", "scalar"}, list(f.p, metadataAnyQuery("idp_group_ids:g1")))
+	assert.Equal(t, []string{"by-name", "other-group"}, list(f.p, metadataAnyQuery("idp_group_ids:g3", "idp_group_names:eng")))
+	assert.Equal(t, []string{"array", "scalar"}, list(f.p, "origin=okta&"+metadataAnyQuery("idp_group_ids:g1")))
+	assert.Equal(t, []string{"in-q"}, list(f.q, metadataAnyQuery("idp_group_ids:g1")))
+	assert.Equal(t, []string{"by-name", "other-group", "wrong-key"}, list(f.p, metadataNoneQuery("idp_group_ids:g1")))
+	assert.Equal(t, []string{"by-name", "entra", "scalar"},
+		list(f.p, metadataAnyQuery("idp_group_ids:g1", "idp_group_names:eng")+"&"+metadataNoneQuery("idp_group_ids:g2")))
+
+	q := metadataAnyQuery("idp_group_ids:g1", "idp_group_names:eng") + "&" + metadataNoneQuery("idp_group_ids:g2")
+	names, total := listedNamesAndTotal(t, f, "/agents/registry?status=discovered&limit=1&"+q, f.p, "agents")
+	assert.Len(t, names, 1)
+	assert.Equal(t, 3, total)
+}
+
+func TestMetadataTerms_Validation(t *testing.T) {
+	over := make([]string, 1001)
+	for i := range over {
+		over[i] = fmt.Sprintf("idp_group_ids:g%d", i)
+	}
+	for _, path := range []string{"/identities?", "/agents/registry?"} {
+		for _, param := range []string{"metadata_any", "metadata_none"} {
+			resp := get(t, adminPath(path+metadataTermQuery(param, over...)), adminHeaders())
+			require.Equal(t, http.StatusBadRequest, resp.StatusCode, path+param)
+			assert.Equal(t, "too_many_"+param+"_values", decode(t, resp)["code"], path+param)
+
+			for _, bad := range []string{"novalue", ":v", "k:"} {
+				resp = get(t, adminPath(path+metadataTermQuery(param, bad)), adminHeaders())
+				require.Equal(t, http.StatusBadRequest, resp.StatusCode, path+param+bad)
+				assert.Equal(t, "invalid_"+param, decode(t, resp)["code"], path+param+bad)
+			}
+		}
+		// The cap is per parameter: 1000 of each is accepted.
+		resp := get(t, adminPath(path+metadataAnyQuery(over[:1000]...)+"&"+metadataNoneQuery(over[:1000]...)), adminHeaders())
+		assert.Equal(t, http.StatusOK, resp.StatusCode, path+" at the cap")
+		_ = resp.Body.Close()
+	}
+}
+
+// A connector clears a metadata key (e.g. idp_group_ids when a group owner is
+// removed) by re-ingesting its current metadata without it: a non-empty
+// metadata on reconcile replaces the stored map wholesale, and omitting
+// metadata leaves the stored one unchanged.
+func TestMetadataTerms_ReconcileClearsDroppedKeys(t *testing.T) {
+	headers := map[string]string{"X-Account-ID": testAccountID, "X-Project-ID": uid("mdany-rc")}
+	ext := uid("mdany-rc")
+	ingest := func(metadata map[string]any) map[string]any {
+		body := map[string]any{"external_id": ext, "origin": "okta", "name": "rc"}
+		if metadata != nil {
+			body["metadata"] = metadata
+		}
+		return ingestDiscoveredIn(t, headers, body)["identity"].(map[string]any)
+	}
+	matches := func() bool {
+		resp := get(t, adminPath("/identities?status=discovered&"+metadataAnyQuery("idp_group_ids:g1")), headers)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		return len(decode(t, resp)["identities"].([]any)) == 1
+	}
+
+	ingest(map[string]any{"enabled": true, "idp_group_ids": []string{"g1"}})
+	require.True(t, matches())
+
+	got := ingest(nil)
+	assert.Equal(t, []any{"g1"}, got["metadata"].(map[string]any)["idp_group_ids"], "omitted metadata leaves it unchanged")
+	require.True(t, matches())
+
+	got = ingest(map[string]any{"enabled": true, "idp_group_ids": []string{}})
+	assert.Equal(t, []any{}, got["metadata"].(map[string]any)["idp_group_ids"], "an empty array replaces the old one")
+	assert.False(t, matches())
+
+	ingest(map[string]any{"enabled": true, "idp_group_ids": []string{"g1"}})
+	require.True(t, matches())
+	got = ingest(map[string]any{"enabled": true})
+	_, has := got["metadata"].(map[string]any)["idp_group_ids"]
+	assert.False(t, has, "a key absent from the incoming metadata is dropped")
+	assert.False(t, matches())
+}

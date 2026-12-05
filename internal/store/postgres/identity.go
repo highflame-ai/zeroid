@@ -197,6 +197,61 @@ func (r *IdentityRepository) GetByOriginAndMetadata(ctx context.Context, account
 	return identity, nil
 }
 
+// applyMetadataTerms ANDs onto q the metadata set filters: for Any, one
+// parenthesised group that ORs, per term, two containment checks —
+// {"key":["value"]} for an array-valued key and {"key":"value"} for a scalar
+// one; for None, the same group negated. metadata is NOT NULL, so the negation
+// has no NULL gap. Every document is a bound parameter.
+func applyMetadataTerms(q *bun.SelectQuery, f domain.MetadataTermFilter) (*bun.SelectQuery, error) {
+	anyDocs, err := metadataTermDocs(f.Any)
+	if err != nil {
+		return nil, err
+	}
+	noneDocs, err := metadataTermDocs(f.None)
+	if err != nil {
+		return nil, err
+	}
+	orGroup := func(docs []string) func(*bun.SelectQuery) *bun.SelectQuery {
+		return func(g *bun.SelectQuery) *bun.SelectQuery {
+			for _, d := range docs {
+				g = g.WhereOr("metadata @> ?::jsonb", d)
+			}
+			return g
+		}
+	}
+	if len(anyDocs) > 0 {
+		q = q.WhereGroup(" AND ", orGroup(anyDocs))
+	}
+	if len(noneDocs) > 0 {
+		q = q.WhereGroup(" AND NOT ", orGroup(noneDocs))
+	}
+	return q, nil
+}
+
+// metadataTermDocs encodes each term as its array and scalar containment
+// documents.
+func metadataTermDocs(terms []domain.MetadataMatch) ([]string, error) {
+	if len(terms) > domain.MaxMetadataTermValues {
+		return nil, fmt.Errorf("%w: at most %d allowed, got %d", domain.ErrTooManyMetadataTerms, domain.MaxMetadataTermValues, len(terms))
+	}
+	docs := make([]string, 0, 2*len(terms))
+	for _, t := range terms {
+		if t.Key == "" || t.Value == "" {
+			return nil, fmt.Errorf("invalid metadata filter term: empty key or value")
+		}
+		inArray, err := json.Marshal(map[string][]string{t.Key: {t.Value}})
+		if err != nil {
+			return nil, fmt.Errorf("failed to encode metadata filter: %w", err)
+		}
+		scalar, err := json.Marshal(map[string]string{t.Key: t.Value})
+		if err != nil {
+			return nil, fmt.Errorf("failed to encode metadata filter: %w", err)
+		}
+		docs = append(docs, string(inArray), string(scalar))
+	}
+	return docs, nil
+}
+
 // GetByWIMSEURI retrieves an identity by its WIMSE URI, scoped to tenant.
 func (r *IdentityRepository) GetByWIMSEURI(ctx context.Context, wimseURI, accountID, projectID string) (*domain.Identity, error) {
 	identity := &domain.Identity{}
@@ -222,13 +277,18 @@ func (r *IdentityRepository) GetByWIMSEURI(ctx context.Context, wimseURI, accoun
 // "key:value" — containment (metadata @> {"key": "value"}). Key-presence is used
 // e.g. to list identities that have a redteam_target object configured, whose
 // value is not a scalar and so can't be matched by containment.
+// metadataTerms holds the any-of and none-of filters: an identity is kept when,
+// for at least one Any term, metadata[key] is the string value or an array
+// containing it, and no None term matches that way. Each group is AND'ed with
+// every other filter. Each check is a jsonb containment (metadata @> …), so the
+// GIN index on metadata serves the Any group.
 // The origin filter accepts an exact ecosystem (e.g. "okta") or the sentinel
 // "external" — any non-native (discovered) provenance. The status filter is an
 // exact lifecycle match (e.g. "discovered") — the discovery adoption inbox is
 // status="discovered". Both are independent of the legacy is_active boolean.
 // parentIdentityID, when set, keeps only the identities that identity
 // registered (its direct children); the caller validates it as a UUID.
-func (r *IdentityRepository) List(ctx context.Context, accountID, projectID string, identityTypes []string, label string, trustLevels []string, isActive, search, metadata, identityClass, origin string, statuses []string, ownerUserID, ownerless, parentIdentityID string, limit, offset int) ([]*domain.Identity, int, error) {
+func (r *IdentityRepository) List(ctx context.Context, accountID, projectID string, identityTypes []string, label string, trustLevels []string, isActive, search, metadata string, metadataTerms domain.MetadataTermFilter, identityClass, origin string, statuses []string, ownerUserID, ownerless, parentIdentityID string, limit, offset int) ([]*domain.Identity, int, error) {
 	var identities []*domain.Identity
 	db := dbOrTx(ctx, r.db)
 	q := db.NewSelect().Model(&identities).
@@ -263,6 +323,12 @@ func (r *IdentityRepository) List(ctx context.Context, accountID, projectID stri
 		} else {
 			// key-presence: identities whose metadata has this top-level key.
 			q = q.Where("jsonb_exists(metadata, ?)", parts[0])
+		}
+	}
+	if len(metadataTerms.Any) > 0 || len(metadataTerms.None) > 0 {
+		var err error
+		if q, err = applyMetadataTerms(q, metadataTerms); err != nil {
+			return nil, 0, err
 		}
 	}
 	switch identityClass {

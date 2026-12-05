@@ -23,7 +23,7 @@ the same store as a native agent, distinguished by two orthogonal fields:
   ([standing adoption](external-issuers.md#standing-adoption)); such an identity keeps
   its own `origin`.
 - **`status`** — lifecycle state, extending the existing `IdentityStatus` machine with one
-  new state, `discovered`, that sits *below* the existing states.
+  new state, `discovered`, that sits _below_ the existing states.
 
 An external agent is one agent per **account**, keyed on `(account_id, origin,
 external_id)`: a re-sync reconciles every row the account holds for it, in any project,
@@ -79,7 +79,7 @@ row in the same registry as native ones, but deliberately constrained:
   observed in, `trust_level` defaults to `unverified`, and the row is credential-less. A
   discovered identity is never indistinguishable from a natively-registered, first-party one.
 - **It becomes a usable principal only through explicit human action.** To ever authenticate it
-  must be **adopted** (a human owner is assigned — mandatory at that step) *and* **activated** (a
+  must be **adopted** (a human owner is assigned — mandatory at that step) _and_ **activated** (a
   credential is enrolled, or it is reconciled through a federated mint). Both are gated lifecycle
   transitions; until then the identity is posture/inventory only. The one standing form of that
   action is a trusted issuer row set to `adopt` by a person in advance: it adopts the row's
@@ -112,8 +112,8 @@ The alternative — discovered identities in a separate table, merged with nativ
 time (an earlier design that kept discovered agents in their own `discovered_agents`
 table) — was rejected on **standards** and **production** grounds:
 
-- **Standards.** ISO/IEC 24760-1 §7.2 models *one identity that changes state*, not two
-  registries. ITIL/CMDB — the only framework with a discovered *staging* area —
+- **Standards.** ISO/IEC 24760-1 §7.2 models _one identity that changes state_, not two
+  registries. ITIL/CMDB — the only framework with a discovered _staging_ area —
   reconciles staging **into a single authoritative CMDB** (its Identification &
   Reconciliation Engine); it never keeps two authoritative stores. The standards endpoint
   is **one record + a lifecycle**, with staging permitted only as a transient ingestion
@@ -144,18 +144,18 @@ table) — was rejected on **standards** and **production** grounds:
 ## The state machine
 
 We **extend** the existing, tested `IdentityStatus` machine (`domain/identity.go`) rather
-than introduce a parallel field — the current enum already *is* an ISO-24760-shaped
+than introduce a parallel field — the current enum already _is_ an ISO-24760-shaped
 lifecycle. We add exactly one state and the transitions into it; we **keep the existing
 value names** and document the ISO mapping here (renaming the enum would break the Studio /
 SDK / Cedar / DB contract for no functional gain).
 
-| Our `status` | ISO/IEC 24760 | `IsUsable()` | Meaning |
-| --- | --- | --- | --- |
-| **`discovered`** *(new)* | *(below "Established" — no SDO models a pre-authoritative identity)* | **false** | Observed in an external IdP. `origin` external, `external_id` set, owner **optional**, no ZeroID credential. |
-| `pending` | **Established** | false | Registered & **owned**, governable, not yet granted rights. The "adopted" state. |
-| `active` | **Active** | **true** | Granted rights: credential enrolled or reconciled via EMA. The "managed" state. |
-| `suspended` | **Suspended** | false | Reversible halt. Live credentials, and every credential delegated from them, are cascade-revoked; API keys are kept, so a reactivated identity mints fresh credentials with the same key. |
-| `deactivated` / `expired` | **Archived** | false | Soft-deleted, audit-retained, reactivatable (`deactivated → active`). The offboarded state. |
+| Our `status`              | ISO/IEC 24760                                                        | `IsUsable()` | Meaning                                                                                                                                                                                   |
+| ------------------------- | -------------------------------------------------------------------- | ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **`discovered`** _(new)_  | _(below "Established" — no SDO models a pre-authoritative identity)_ | **false**    | Observed in an external IdP. `origin` external, `external_id` set, owner **optional**, no ZeroID credential.                                                                              |
+| `pending`                 | **Established**                                                      | false        | Registered & **owned**, governable, not yet granted rights. The "adopted" state.                                                                                                          |
+| `active`                  | **Active**                                                           | **true**     | Granted rights: credential enrolled or reconciled via EMA. The "managed" state.                                                                                                           |
+| `suspended`               | **Suspended**                                                        | false        | Reversible halt. Live credentials, and every credential delegated from them, are cascade-revoked; API keys are kept, so a reactivated identity mints fresh credentials with the same key. |
+| `deactivated` / `expired` | **Archived**                                                         | false        | Soft-deleted, audit-retained, reactivatable (`deactivated → active`). The offboarded state.                                                                                               |
 
 **Transitions** (extending `CanTransitionTo`):
 
@@ -166,7 +166,7 @@ SDK / Cedar / DB contract for no functional gain).
   project](#adopting-into-a-project)).
 - `discovered → deactivated` — **dismiss**: an operator marks a discovered agent
   out-of-scope (kept as an archived record for audit, never hard-deleted).
-- `discovered → active` — **direct activation**, permitted only when adoption *and*
+- `discovered → active` — **direct activation**, permitted only when adoption _and_
   activation happen together: the first EMA / ID-JAG mint for the agent both assigns the
   reconciled identity and grants it rights. A trusted issuer row's standing adoption takes
   this transition on the agent's first verified call, owned by the row's mapped owner
@@ -176,7 +176,7 @@ SDK / Cedar / DB contract for no functional gain).
   project's default policy. With `return_to_project_id` the identity also moves back to
   that project (the inbox) in the same transaction.
 - Both adoption transitions stamp `adopted_at`; reverting an adoption (`pending →
-  discovered`, via dismiss) clears it; `PATCH /identities/{id}` cannot set `discovered`
+discovered`, via dismiss) clears it; `PATCH /identities/{id}` cannot set `discovered`
   (422: its schema does not offer it), since only dismiss reverts an adoption fully. Connector syncs never touch it, unlike
   `updated_at`, so inventory lists order by `COALESCE(adopted_at, created_at)`:
   newest adoption first, with native identities keeping their creation time.
@@ -258,19 +258,19 @@ metadata and bindings are unchanged; bindings stay disabled until activation. Th
 checks that the target project belongs to the account: ZeroID does not know which
 projects an account owns, but never changes `account_id`.
 
-| Status | `code` | When |
-| --- | --- | --- |
-| 200 | | the identity, now in the target project |
-| 400 | `invalid_field` | `project_id` missing, the current project, longer than 255 bytes or not a WIMSE path segment; `owner_user_id` missing or longer than 255 bytes |
-| 400 | `credential_policy_not_found` | `credential_policy_id` is not an active policy of the target, or the policy was deleted while the request was applied |
-| 403 | `caller_identity_not_allowed` | the request is authenticated as an identity |
-| 404 | `identity_not_found` | the identity is not in the request's account and project |
-| 409 | `identity_not_discovered` | it is not `discovered` |
-| 409 | `identity_has_credentials` | it holds a credential |
-| 409 | `identity_has_relatives` | it has a parent or children |
-| 409 | `identity_is_approval_channel` | it is an approval channel and the write is not trusted |
-| 409 | `external_id_taken` | the target already holds its `external_id` |
-| 409 | `identity_changed` | a concurrent write moved it or changed its status first |
+| Status | `code`                         | When                                                                                                                                           |
+| ------ | ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| 200    |                                | the identity, now in the target project                                                                                                        |
+| 400    | `invalid_field`                | `project_id` missing, the current project, longer than 255 bytes or not a WIMSE path segment; `owner_user_id` missing or longer than 255 bytes |
+| 400    | `credential_policy_not_found`  | `credential_policy_id` is not an active policy of the target, or the policy was deleted while the request was applied                          |
+| 403    | `caller_identity_not_allowed`  | the request is authenticated as an identity                                                                                                    |
+| 404    | `identity_not_found`           | the identity is not in the request's account and project                                                                                       |
+| 409    | `identity_not_discovered`      | it is not `discovered`                                                                                                                         |
+| 409    | `identity_has_credentials`     | it holds a credential                                                                                                                          |
+| 409    | `identity_has_relatives`       | it has a parent or children                                                                                                                    |
+| 409    | `identity_is_approval_channel` | it is an approval channel and the write is not trusted                                                                                         |
+| 409    | `external_id_taken`            | the target already holds its `external_id`                                                                                                     |
+| 409    | `identity_changed`             | a concurrent write moved it or changed its status first                                                                                        |
 
 `POST /identities/{id}/adopt` still adopts in place.
 
@@ -313,7 +313,7 @@ value back. Only dismiss sets status `discovered`: an update naming it is 400
   `identity.moved` audit row naming both projects and, as `requested_by`, the caller. Only
   rows of one origin are merged: rows of different origins that share an `external_id`
   are different agents and are never folded together. The destination's `UNIQUE
-  (account_id, project_id, external_id)` ignores origin, so a group whose `discovered`
+(account_id, project_id, external_id)` ignores origin, so a group whose `discovered`
   rows (in or outside the destination) span origins cannot land there and is skipped
   whole (`external_id_taken`). Un-adopt likewise refuses (409 `external_id_taken`) when
   the destination holds a `discovered` row of another origin with the identity's
@@ -367,12 +367,43 @@ none. Migration 080 also adds `idx_identities_account_origin_source ON identitie
 (account_id, origin, source_id) WHERE source_id IS NOT NULL` for locate by source and
 the account-wide prune, release and purge.
 
+### Listing by any-of / none-of metadata
+
+`GET /identities` and `GET /agents/registry` take two repeated filters. A term
+`key:value` matches a row when `metadata[key]` is the string `value` or an array
+containing it.
+
+- `metadata_any=key:value`: keeps the rows that match at least one term (the terms are
+  OR'ed).
+- `metadata_none=key:value`: drops the rows that match any term.
+
+Both are AND'ed with each other and with every other filter, and the list stays pinned
+to `X-Project-ID`, so `total` and pagination count exactly the filtered set. A caller
+uses them to pick, out of the inbox, the agents whose connector wrote one of a set of
+values (for example IdP group ids) into an array key, and none of another set. The key is
+everything before the first `:`; the value is the rest, matched exactly (no trimming, no
+case folding, no comma splitting). Each term is a jsonb containment check, so the GIN
+index on `metadata` serves `metadata_any`.
+
+| Status | `code`                          | When                                               |
+| ------ | ------------------------------- | -------------------------------------------------- |
+| 400    | `too_many_metadata_any_values`  | more than 1000 `metadata_any` terms                |
+| 400    | `too_many_metadata_none_values` | more than 1000 `metadata_none` terms               |
+| 400    | `invalid_metadata_any`          | a term with no `:`, an empty key or an empty value |
+| 400    | `invalid_metadata_none`         | the same, for `metadata_none`                      |
+
+A discovered-identity reconcile replaces `metadata` wholesale whenever the ingest sends a
+non-empty `metadata` (even `{}`), keeping only the first-contact and standing-adoption
+records. A connector therefore removes a key, or empties an array, by sending its
+current metadata without it; omitting `metadata` from the ingest leaves the stored one
+unchanged.
+
 ## Ownership: relaxed for `discovered` only
 
 The platform invariant "every NHI must have a human owner accountable for its lifecycle"
 is **relaxed for `discovered` only**:
-ownerless is the *posture signal* discovery exists to surface, not a validation error.
-**Owner becomes mandatory at `pending` (adoption) onward** — adoption *is* the act of
+ownerless is the _posture signal_ discovery exists to surface, not a validation error.
+**Owner becomes mandatory at `pending` (adoption) onward** — adoption _is_ the act of
 making an external agent accountable. This matches CSA's explicit "Ownership Assignment"
 phase and Entra Agent ID's "there is always a human accountable" model (with
 auto-transfer-to-manager when an owner leaves).
@@ -390,20 +421,20 @@ that state.
 
 ## Standards basis (synthesis)
 
-| State / concept | Primary standard | Reinforced by |
-| --- | --- | --- |
-| `discovered` | ITIL/CMDB (discovered CI → reconcile) | CSA "Discovery", Okta "Discover unknown agents", CIEM "Account & Entitlements Discovery" |
-| adopt (`→pending`) | **ISO/IEC 24760-1** "Enrolment→Established" | CSA **"Ownership Assignment"**, Entra owner/sponsor |
-| `pending` / Established | **ISO/IEC 24760-1 "Established"** | "registered, not yet granted rights" |
-| `active` / Active | **ISO/IEC 24760-1 "Active"** = **SCIM `active=true`** | SPIFFE SVID-issued, NIST 800-63B "binding", key enrollment |
-| `suspended` | **ISO/IEC 24760-1 "Suspended"** = **SCIM `active=false`** | NIST SP 800-63B-4 authenticator suspension (reversible) |
-| `deactivated`/`expired` / Archived | **ISO/IEC 24760-1 "Archived"** | CSA "Decommissioning", **OWASP NHI1**, SCIM `DELETE SHALL`, NIST 800-63B "SHALL invalidate" |
-| `ownerless` (flag) | CSA / IGA "orphaned" | Entra auto-transfer-to-manager, OWASP NHI1 |
+| State / concept                    | Primary standard                                          | Reinforced by                                                                               |
+| ---------------------------------- | --------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| `discovered`                       | ITIL/CMDB (discovered CI → reconcile)                     | CSA "Discovery", Okta "Discover unknown agents", CIEM "Account & Entitlements Discovery"    |
+| adopt (`→pending`)                 | **ISO/IEC 24760-1** "Enrolment→Established"               | CSA **"Ownership Assignment"**, Entra owner/sponsor                                         |
+| `pending` / Established            | **ISO/IEC 24760-1 "Established"**                         | "registered, not yet granted rights"                                                        |
+| `active` / Active                  | **ISO/IEC 24760-1 "Active"** = **SCIM `active=true`**     | SPIFFE SVID-issued, NIST 800-63B "binding", key enrollment                                  |
+| `suspended`                        | **ISO/IEC 24760-1 "Suspended"** = **SCIM `active=false`** | NIST SP 800-63B-4 authenticator suspension (reversible)                                     |
+| `deactivated`/`expired` / Archived | **ISO/IEC 24760-1 "Archived"**                            | CSA "Decommissioning", **OWASP NHI1**, SCIM `DELETE SHALL`, NIST 800-63B "SHALL invalidate" |
+| `ownerless` (flag)                 | CSA / IGA "orphaned"                                      | Entra auto-transfer-to-manager, OWASP NHI1                                                  |
 
 **Why ISO/IEC 24760-1 is the backbone:** it is the only formal SDO with a true identity
-*state* lifecycle, and `Established` ("registered, not yet granted rights") vs `Active`
+_state_ lifecycle, and `Established` ("registered, not yet granted rights") vs `Active`
 ("granted rights") maps exactly onto our `pending`/`IsUsable=false` vs `active`/`IsUsable=true`
-split. NIST SP 800-63-4 defines proofing/authenticator *events*, not account states; SP
+split. NIST SP 800-63-4 defines proofing/authenticator _events_, not account states; SP
 800-207 is per-request and stateless; SCIM and SPIFFE/SPIRE assume the identity is already
 authoritative and so model no pre-authoritative "discovered" state — that state is genuine
 prior art from ITIL/CMDB and CSPM/CIEM, not ours to invent. CSA NHI Management contributes
@@ -416,11 +447,12 @@ the NHI-specific phase vocabulary, notably the explicit "Ownership Assignment" =
 - **In-path enforcement** of a discovered agent's traffic — the in-path enforcement
   gateway's domain, not the identity layer.
 - **Connector mechanics** (per-IdP adapters, credential custody) — the discovery service,
-  not ZeroID. ZeroID only owns the *inventory* and its lifecycle.
+  not ZeroID. ZeroID only owns the _inventory_ and its lifecycle.
 
 ## References
 
 Standards & frameworks:
+
 - ISO/IEC 24760-1:2025 — A framework for identity management (Clause 7.2, identity lifecycle): https://www.iso.org/standard/24760-1
 - NIST SP 800-63-4 (Digital Identity Guidelines): https://csrc.nist.gov/pubs/sp/800/63/4/final · 800-63B-4 Authenticator Event Management: https://pages.nist.gov/800-63-4/sp800-63b/events/
 - NIST/NCCoE — Accelerating the Adoption of Software and AI Agent Identity and Authorization (draft, Feb 2026): https://www.nccoe.nist.gov/projects/software-and-ai-agent-identity-and-authorization
