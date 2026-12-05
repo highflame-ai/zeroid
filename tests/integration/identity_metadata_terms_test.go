@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -65,6 +66,24 @@ func metadataTermQuery(param string, terms ...string) string {
 
 func metadataAnyQuery(terms ...string) string { return metadataTermQuery("metadata_any", terms...) }
 
+// metadataAnyPad is metadata_any terms that match no fixture row. Appended to
+// a metadata_any, they push it past the store's containment threshold (32
+// terms), so the same assertions run against the set-lookup form too.
+func metadataAnyPad() string {
+	pad := make([]string, 40)
+	for i := range pad {
+		pad[i] = fmt.Sprintf("zz_pad:p%d", i)
+	}
+	return metadataAnyQuery(pad...)
+}
+
+// bothAnyForms runs fn once as is and once with metadataAnyPad appended to
+// every list query, so a small and a large metadata_any must agree.
+func bothAnyForms(t *testing.T, fn func(t *testing.T, pad string)) {
+	t.Run("containment", func(t *testing.T) { fn(t, "") })
+	t.Run("set lookup", func(t *testing.T) { fn(t, "&"+metadataAnyPad()) })
+}
+
 func metadataNoneQuery(terms ...string) string { return metadataTermQuery("metadata_none", terms...) }
 
 // listedNames returns the sorted fixture names of the identities a list
@@ -103,7 +122,16 @@ func listedNamesAndTotal(t *testing.T, f metadataAnyFixture, path string, header
 
 func TestMetadataTerms_Identities(t *testing.T) {
 	f := newMetadataAnyFixture(t)
+	bothAnyForms(t, func(t *testing.T, pad string) { metadataTermsIdentities(t, f, pad) })
+}
+
+// metadataTermsIdentities is TestMetadataTerms_Identities for one metadata_any
+// form: pad is appended to each query that carries metadata_any.
+func metadataTermsIdentities(t *testing.T, f metadataAnyFixture, pad string) {
 	list := func(q string) []string {
+		if strings.Contains(q, "metadata_any=") {
+			q += pad
+		}
 		return listedNames(t, f, "/identities?status=discovered&limit=100&"+q, f.p, "identities")
 	}
 
@@ -121,14 +149,14 @@ func TestMetadataTerms_Identities(t *testing.T) {
 		assert.Equal(t, []string{"array"}, list("metadata=tier:gold&"+metadataAnyQuery("idp_group_ids:g1")))
 	})
 	t.Run("the default status filter still applies", func(t *testing.T) {
-		names := listedNames(t, f, "/identities?limit=100&"+metadataAnyQuery("idp_group_ids:g1"), f.p, "identities")
+		names := listedNames(t, f, "/identities?limit=100&"+metadataAnyQuery("idp_group_ids:g1")+pad, f.p, "identities")
 		assert.Empty(t, names, "without status=discovered the list excludes discovered rows")
 	})
 	t.Run("no match is an empty list", func(t *testing.T) {
 		assert.Empty(t, list(metadataAnyQuery("idp_group_ids:nope", "idp_group_names:G1")))
 	})
 	t.Run("pinned to the request's project", func(t *testing.T) {
-		names := listedNames(t, f, "/identities?status=discovered&"+metadataAnyQuery("idp_group_ids:g1"), f.q, "identities")
+		names := listedNames(t, f, "/identities?status=discovered&"+metadataAnyQuery("idp_group_ids:g1")+pad, f.q, "identities")
 		assert.Equal(t, []string{"in-q"}, names)
 		names = listedNames(t, f, "/identities?status=discovered&"+metadataNoneQuery("idp_group_ids:nope"), f.q, "identities")
 		assert.Equal(t, []string{"in-q"}, names)
@@ -149,7 +177,7 @@ func TestMetadataTerms_Identities(t *testing.T) {
 			list("origin=okta&"+metadataAnyQuery("idp_group_ids:g1")+"&"+metadataNoneQuery("idp_group_ids:g2")))
 	})
 	t.Run("total counts the filtered set, not the page", func(t *testing.T) {
-		q := metadataAnyQuery("idp_group_ids:g1", "idp_group_names:eng") + "&" + metadataNoneQuery("idp_group_ids:g2")
+		q := metadataAnyQuery("idp_group_ids:g1", "idp_group_names:eng") + pad + "&" + metadataNoneQuery("idp_group_ids:g2")
 		names, total := listedNamesAndTotal(t, f, "/identities?status=discovered&limit=1&"+q, f.p, "identities")
 		assert.Len(t, names, 1)
 		assert.Equal(t, 3, total)
@@ -272,15 +300,115 @@ func TestMetadataTerms_ValuesAndTypes(t *testing.T) {
 	list := func(q string) []string {
 		return listedNames(t, f, "/identities?status=discovered&limit=100&"+q, headers, "identities")
 	}
-	assert.Equal(t, []string{"tricky-array", "tricky-scalar"}, list(metadataAnyQuery("k:"+tricky)))
-	assert.Equal(t, []string{"tricky-key"}, list(metadataAnyQuery(`we'ird"key\\:v`)))
-	assert.Equal(t, []string{"string-v"}, list(metadataAnyQuery("k:v", "k:1", "k:true")))
 	assert.Equal(t, []string{"bool", "nested", "no-key", "null", "number", "number-elem", "object", "tricky-array", "tricky-key", "tricky-scalar"},
 		list(metadataNoneQuery("k:v", "k:1", "k:true")))
 	assert.Equal(t, []string{"bool", "nested", "no-key", "null", "number", "number-elem", "object", "string-v", "tricky-key"},
 		list(metadataNoneQuery("k:"+tricky)))
+	bothAnyForms(t, func(t *testing.T, pad string) {
+		assert.Equal(t, []string{"tricky-array", "tricky-scalar"}, list(metadataAnyQuery("k:"+tricky)+pad))
+		assert.Equal(t, []string{"tricky-key"}, list(metadataAnyQuery(`we'ird"key\\:v`)+pad))
+		assert.Equal(t, []string{"string-v"}, list(metadataAnyQuery("k:v", "k:1", "k:true")+pad))
+	})
 	// A long value is matched exactly too.
 	long := strings.Repeat("ab:c,", 2000)
 	add("long", map[string]any{"k": []any{long}})
-	assert.Equal(t, []string{"long"}, list(metadataAnyQuery("k:"+long)))
+	bothAnyForms(t, func(t *testing.T, pad string) {
+		assert.Equal(t, []string{"long"}, list(metadataAnyQuery("k:"+long)+pad))
+	})
+}
+
+// A value cannot break out of its element of the text[] literal (the set
+// lookup) or of its JSON document (the containments): each value below is
+// one element, matched whole, and an element that looks like SQL NULL, an
+// empty element, a separator, a brace or a quote is that literal text. A key
+// with a dot is one literal top-level key, not a path.
+func TestMetadataTerms_ArrayLiteralCannotBeBrokenOutOf(t *testing.T) {
+	headers := map[string]string{"X-Account-ID": testAccountID, "X-Project-ID": uid("mdany-lit")}
+	f := metadataAnyFixture{ext: map[string]string{}}
+	add := func(name string, metadata map[string]any) {
+		f.ext[name] = uid("mdany-" + name)
+		ingestDiscoveredIn(t, headers, map[string]any{"external_id": f.ext[name], "origin": "okta", "name": name, "metadata": metadata})
+	}
+	values := map[string]string{
+		"a-quote-b":  `a","b`,
+		"null-text":  "NULL",
+		"two-quotes": `""`,
+		"open":       "{",
+		"close":      "}",
+		"comma":      ",",
+		"quote":      `"`,
+		"backslash":  `\`,
+		"bs-quote":   `\"`,
+		"spaced":     " v ",
+		"elems":      `{"x","y"}`,
+		"sql":        `'::text[]) OR true OR ARRAY['x`,
+	}
+	for name, v := range values {
+		add(name, map[string]any{"k": []any{v}})
+	}
+	add("a-and-b", map[string]any{"k": []any{"a", "b"}})
+	add("x-and-y", map[string]any{"k": []any{"x", "y"}})
+	add("empty", map[string]any{"k": []any{""}})
+	add("v", map[string]any{"k": "v"})
+	add("null", map[string]any{"k": nil})
+	add("dotted", map[string]any{"a.b": "v"})
+	add("nested-path", map[string]any{"a": map[string]any{"b": "v"}})
+
+	list := func(q string) []string {
+		return listedNames(t, f, "/identities?status=discovered&limit=100&"+q, headers, "identities")
+	}
+	all := make([]string, 0, len(f.ext))
+	for name := range f.ext {
+		all = append(all, name)
+	}
+	without := func(drop ...string) []string {
+		out := []string{}
+		for _, n := range all {
+			if !slices.Contains(drop, n) {
+				out = append(out, n)
+			}
+		}
+		sort.Strings(out)
+		return out
+	}
+
+	bothAnyForms(t, func(t *testing.T, pad string) {
+		for name, v := range values {
+			assert.Equal(t, []string{name}, list(metadataAnyQuery("k:"+v)+pad), "metadata_any k:%s", v)
+		}
+		assert.Equal(t, []string{"dotted"}, list(metadataAnyQuery("a.b:v")+pad))
+
+		// Every value in one term list: in the set-lookup form, one text[]
+		// literal holding all of them.
+		terms := []string{}
+		names := []string{}
+		for name, v := range values {
+			terms = append(terms, "k:"+v)
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		assert.Equal(t, names, list(metadataAnyQuery(terms...)+pad))
+	})
+
+	for name, v := range values {
+		assert.Equal(t, without(name), list(metadataNoneQuery("k:"+v)), "metadata_none k:%s", v)
+	}
+	terms := []string{}
+	names := []string{}
+	for name, v := range values {
+		terms = append(terms, "k:"+v)
+		names = append(names, name)
+	}
+	assert.Equal(t, without(names...), list(metadataNoneQuery(terms...)))
+	assert.Equal(t, without("dotted"), list(metadataNoneQuery("a.b:v")))
+
+	// The longest list a request may carry, every element built to break a
+	// literal, still matches only what it names.
+	long := make([]string, 1000)
+	for i := range long {
+		long[i] = fmt.Sprintf(`k:x%d","}{\'NULL,`, i)
+	}
+	long[999] = "k:v"
+	assert.Equal(t, []string{"v"}, list(metadataAnyQuery(long...)))
+	assert.Equal(t, without("v"), list(metadataNoneQuery(long...)))
 }

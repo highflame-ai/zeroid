@@ -206,16 +206,34 @@ func (r *IdentityRepository) GetByOriginAndMetadata(ctx context.Context, account
 // It is one hashed `= ANY(text[])` per key rather than one `metadata @>`
 // containment per term: with ~2000 terms over a 20k-row inbox, per-term
 // containment ran ~15s per statement (every row against every term), this
-// ~0.1s. The tenant (account_id, project_id, status) btree index drives the
-// scan either way; this filter does not use the GIN index on metadata.
+// ~0.1s. It does not use the GIN index on metadata, so it costs a pass over
+// the tenant's rows (~50ms for a 20k-row inbox) however few terms there are;
+// a small metadata_any uses metadataContainmentSQL instead.
 const metadataKeyMatchSQL = `EXISTS (SELECT 1 FROM jsonb_array_elements(` +
 	`CASE jsonb_typeof(metadata -> ?) WHEN 'array' THEN metadata -> ? WHEN 'string' THEN jsonb_build_array(metadata -> ?) END` +
 	`) AS mt(v) WHERE jsonb_typeof(mt.v) = 'string' AND mt.v #>> '{}' = ANY(?::text[]))`
 
+// metadataContainmentSQL is one term of a small metadata_any, checked as two
+// GIN-indexable containments: metadata[key] is the string value, or an array
+// with that string element. It matches exactly the rows metadataKeyMatchSQL
+// does for the term ({"k":["v"]} contains neither {"k":"v"} nor a nested
+// ["v"], and a number, bool, object or null never contains a string).
+const metadataContainmentSQL = `metadata @> ?::jsonb OR metadata @> ?::jsonb`
+
+// metadataAnyContainmentMaxTerms is the largest metadata_any rendered as
+// per-term containments, which a BitmapOr over the GIN index on metadata
+// serves: over a 20k-row inbox, 1 term takes ~1ms there against ~50ms as a
+// set lookup, and the two forms cost the same around 64 terms; beyond that
+// the containments grow without bound (~2s at 256). metadata_none always uses
+// the set lookup: a negation cannot use the index.
+const metadataAnyContainmentMaxTerms = 32
+
 // applyMetadataTerms ANDs onto q the metadata set filters: for Any, one
-// parenthesised group that ORs one check per distinct key (see
-// metadataKeyMatchSQL); for None, the same group negated. Keys and values are
-// bound arguments that bun renders as escaped literals, never SQL text.
+// parenthesised OR group, of two containments per term when there are at most
+// metadataAnyContainmentMaxTerms terms (see metadataContainmentSQL), else of
+// one set lookup per distinct key (see metadataKeyMatchSQL); for None, the
+// set-lookup group negated. Keys and values are bound arguments that bun
+// renders as escaped literals, never SQL text.
 func applyMetadataTerms(q *bun.SelectQuery, f domain.MetadataTermFilter) (*bun.SelectQuery, error) {
 	anyKeys, err := metadataTermsByKey(f.Any)
 	if err != nil {
@@ -233,7 +251,17 @@ func applyMetadataTerms(q *bun.SelectQuery, f domain.MetadataTermFilter) (*bun.S
 			return g
 		}
 	}
-	if len(anyKeys) > 0 {
+	switch {
+	case len(f.Any) > 0 && len(f.Any) <= metadataAnyContainmentMaxTerms:
+		q = q.WhereGroup(" AND ", func(g *bun.SelectQuery) *bun.SelectQuery {
+			for _, t := range f.Any {
+				scalar, _ := json.Marshal(map[string]string{t.Key: t.Value})
+				array, _ := json.Marshal(map[string][]string{t.Key: {t.Value}})
+				g = g.WhereOr(metadataContainmentSQL, string(scalar), string(array))
+			}
+			return g
+		})
+	case len(anyKeys) > 0:
 		q = q.WhereGroup(" AND ", orGroup(anyKeys))
 	}
 	if len(noneKeys) > 0 {
@@ -299,8 +327,8 @@ func (r *IdentityRepository) GetByWIMSEURI(ctx context.Context, wimseURI, accoun
 // metadataTerms holds the any-of and none-of filters: an identity is kept when,
 // for at least one Any term, metadata[key] is the string value or an array
 // containing it, and no None term matches that way. Each group is AND'ed with
-// every other filter. Each group is one hashed text-set check per distinct key
-// (see metadataKeyMatchSQL), evaluated within the tenant index scan.
+// every other filter. A small Any group is GIN-indexed containments, anything
+// else one hashed text-set check per distinct key (see applyMetadataTerms).
 // The origin filter accepts an exact ecosystem (e.g. "okta") or the sentinel
 // "external" — any non-native (discovered) provenance. The status filter is an
 // exact lifecycle match (e.g. "discovered") — the discovery adoption inbox is

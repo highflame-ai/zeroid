@@ -383,9 +383,13 @@ to `X-Project-ID`, so `total` and pagination count exactly the filtered set. A c
 uses them to pick, out of the inbox, the agents whose connector wrote one of a set of
 values (for example IdP group ids) into an array key, and none of another set. The key is
 everything before the first `:`; the value is the rest, matched exactly (no trimming, no
-case folding, no comma splitting). The terms are grouped by key and each key is one
-hashed set lookup over that key's string values, run inside the project's index scan, so
-2×1000 terms over a 20,000-row inbox take about 0.1 s per statement.
+case folding, no comma splitting). A `metadata_any` of at most 32 terms is two
+containments per term (`metadata @> {"key":"value"}` or `{"key":["value"]}`), which the
+GIN index on `metadata` serves: about 1 ms for one term over a 20,000-row inbox. Past 32
+terms, and always for `metadata_none` (a negation cannot use the index), the terms are
+grouped by key and each key is one hashed set lookup over that key's string values, run
+inside the project's index scan: about 50 ms over that inbox, and 2×1000 terms about
+0.1 s per statement. Both forms match the same rows.
 
 | Status | `code`                          | When                                                                                                         |
 | ------ | ------------------------------- | ------------------------------------------------------------------------------------------------------------ |
