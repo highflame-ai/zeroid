@@ -4,11 +4,12 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 // MaxMetadataTermValues caps how many terms one list request may carry in
 // EACH of metadata_any and metadata_none (the same cap as the locate route's
-// id lists). Each term becomes two jsonb containment checks.
+// id lists). The store groups the terms by key into one set lookup per key.
 const MaxMetadataTermValues = 1000
 
 // ErrTooManyMetadataTerms is returned when a metadata_any or metadata_none
@@ -47,10 +48,13 @@ func ParseMetadataTerms(param string, raw []string) ([]MetadataMatch, error) {
 	seen := make(map[MetadataMatch]struct{}, len(raw))
 	for _, term := range raw {
 		key, value, ok := strings.Cut(term, ":")
-		if !ok || key == "" || value == "" {
+		if !ok {
 			return nil, fmt.Errorf("invalid %s filter: expected non-empty key:value, got %q", param, term)
 		}
 		m := MetadataMatch{Key: key, Value: value}
+		if err := ValidateMetadataMatch(m); err != nil {
+			return nil, fmt.Errorf("invalid %s filter: %w, got %q", param, err, term)
+		}
 		if _, dup := seen[m]; dup {
 			continue
 		}
@@ -58,4 +62,20 @@ func ParseMetadataTerms(param string, raw []string) ([]MetadataMatch, error) {
 		out = append(out, m)
 	}
 	return out, nil
+}
+
+// ValidateMetadataMatch rejects a term the store cannot match as sent: an
+// empty key or value, invalid UTF-8 (Postgres text would refuse it, and JSON
+// encoding would silently replace it), or a NUL byte (Postgres text and jsonb
+// cannot hold U+0000). Each would otherwise surface as a 500.
+func ValidateMetadataMatch(m MetadataMatch) error {
+	switch {
+	case m.Key == "" || m.Value == "":
+		return errors.New("expected non-empty key:value")
+	case !utf8.ValidString(m.Key) || !utf8.ValidString(m.Value):
+		return errors.New("key and value must be valid UTF-8")
+	case strings.ContainsRune(m.Key, 0) || strings.ContainsRune(m.Value, 0):
+		return errors.New("key and value must not contain a NUL byte")
+	}
+	return nil
 }

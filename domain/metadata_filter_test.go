@@ -37,7 +37,7 @@ func TestParseMetadataTerms(t *testing.T) {
 		assert.Equal(t, []MetadataMatch{{Key: "k", Value: "a"}, {Key: "k", Value: "b"}}, got)
 	})
 
-	for _, bad := range []string{"", "novalue", ":v", "k:", ":"} {
+	for _, bad := range []string{"", "novalue", ":v", "k:", ":", "k:a\x00b", "k\x00:v", "k:\xff", "\xfe:v"} {
 		t.Run(fmt.Sprintf("rejects %q", bad), func(t *testing.T) {
 			_, err := ParseMetadataTerms("metadata_any", []string{"k:ok", bad})
 			require.Error(t, err)

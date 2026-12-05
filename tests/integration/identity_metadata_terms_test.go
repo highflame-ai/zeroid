@@ -192,7 +192,7 @@ func TestMetadataTerms_Validation(t *testing.T) {
 			require.Equal(t, http.StatusBadRequest, resp.StatusCode, path+param)
 			assert.Equal(t, "too_many_"+param+"_values", decode(t, resp)["code"], path+param)
 
-			for _, bad := range []string{"novalue", ":v", "k:"} {
+			for _, bad := range []string{"novalue", ":v", "k:", "k:a\x00b", "k:\xff"} {
 				resp = get(t, adminPath(path+metadataTermQuery(param, bad)), adminHeaders())
 				require.Equal(t, http.StatusBadRequest, resp.StatusCode, path+param+bad)
 				assert.Equal(t, "invalid_"+param, decode(t, resp)["code"], path+param+bad)
@@ -242,4 +242,45 @@ func TestMetadataTerms_ReconcileClearsDroppedKeys(t *testing.T) {
 	_, has := got["metadata"].(map[string]any)["idp_group_ids"]
 	assert.False(t, has, "a key absent from the incoming metadata is dropped")
 	assert.False(t, matches())
+}
+
+// Values travel as data, not SQL: quotes, backslashes, braces, commas, '?',
+// ':' and non-ASCII match exactly. Only a string, or a string element of an
+// array, matches: a number, bool, object, nested array or null under the key
+// never does, and metadata_none keeps every row a term does not match,
+// including rows without the key.
+func TestMetadataTerms_ValuesAndTypes(t *testing.T) {
+	headers := map[string]string{"X-Account-ID": testAccountID, "X-Project-ID": uid("mdany-vt")}
+	f := metadataAnyFixture{ext: map[string]string{}}
+	tricky := `it's "eng\\ops" {a,b} ? $1 : é 😀`
+	add := func(name string, metadata map[string]any) {
+		f.ext[name] = uid("mdany-" + name)
+		ingestDiscoveredIn(t, headers, map[string]any{"external_id": f.ext[name], "origin": "okta", "name": name, "metadata": metadata})
+	}
+	add("tricky-array", map[string]any{"k": []any{"x", tricky}})
+	add("tricky-scalar", map[string]any{"k": tricky})
+	add("tricky-key", map[string]any{`we'ird"key\\`: []any{"v"}})
+	add("number", map[string]any{"k": 1})
+	add("number-elem", map[string]any{"k": []any{1, true}})
+	add("bool", map[string]any{"k": true})
+	add("object", map[string]any{"k": map[string]any{"v": "v"}})
+	add("nested", map[string]any{"k": []any{[]any{"v"}}})
+	add("null", map[string]any{"k": nil})
+	add("string-v", map[string]any{"k": "v", "other": 1})
+	add("no-key", map[string]any{"other": "v"})
+
+	list := func(q string) []string {
+		return listedNames(t, f, "/identities?status=discovered&limit=100&"+q, headers, "identities")
+	}
+	assert.Equal(t, []string{"tricky-array", "tricky-scalar"}, list(metadataAnyQuery("k:"+tricky)))
+	assert.Equal(t, []string{"tricky-key"}, list(metadataAnyQuery(`we'ird"key\\:v`)))
+	assert.Equal(t, []string{"string-v"}, list(metadataAnyQuery("k:v", "k:1", "k:true")))
+	assert.Equal(t, []string{"bool", "nested", "no-key", "null", "number", "number-elem", "object", "tricky-array", "tricky-key", "tricky-scalar"},
+		list(metadataNoneQuery("k:v", "k:1", "k:true")))
+	assert.Equal(t, []string{"bool", "nested", "no-key", "null", "number", "number-elem", "object", "string-v", "tricky-key"},
+		list(metadataNoneQuery("k:"+tricky)))
+	// A long value is matched exactly too.
+	long := strings.Repeat("ab:c,", 2000)
+	add("long", map[string]any{"k": []any{long}})
+	assert.Equal(t, []string{"long"}, list(metadataAnyQuery("k:"+long)))
 }

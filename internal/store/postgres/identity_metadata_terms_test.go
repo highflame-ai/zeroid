@@ -34,26 +34,35 @@ func renderMetadataTerms(t *testing.T, f domain.MetadataTermFilter) string {
 	return q.String()
 }
 
+// keyMatch renders metadataKeyMatchSQL for one key and its array literal.
+func keyMatch(key, arrayLiteral string) string {
+	k := "'" + key + "'"
+	return `EXISTS (SELECT 1 FROM jsonb_array_elements(CASE jsonb_typeof(metadata -> ` + k + `) WHEN 'array' THEN metadata -> ` + k +
+		` WHEN 'string' THEN jsonb_build_array(metadata -> ` + k + `) END) AS mt(v) WHERE jsonb_typeof(mt.v) = 'string' AND mt.v #>> '{}' = ANY('` +
+		arrayLiteral + `'::text[]))`
+}
+
 // The terms form ONE parenthesised OR group between the tenant pin and the
-// next filter: an unparenthesised OR would let a match escape project_id.
+// next filter (an unparenthesised OR would let a match escape project_id), with
+// one check per distinct key carrying all of that key's values.
 func TestApplyMetadataTerms_OneORGroupANDedWithTheRest(t *testing.T) {
 	sql := renderMetadataTerms(t, domain.MetadataTermFilter{Any: []domain.MetadataMatch{
 		{Key: "idp_group_ids", Value: "g1"},
 		{Key: "idp_group_names", Value: "eng"},
+		{Key: "idp_group_ids", Value: "g2"},
 	}})
 	want := `WHERE (account_id = 'acct') AND (project_id = 'proj') AND (` +
-		`(metadata @> '{"idp_group_ids":["g1"]}'::jsonb) OR (metadata @> '{"idp_group_ids":"g1"}'::jsonb) OR ` +
-		`(metadata @> '{"idp_group_names":["eng"]}'::jsonb) OR (metadata @> '{"idp_group_names":"eng"}'::jsonb)` +
+		`(` + keyMatch("idp_group_ids", `{"g1","g2"}`) + `) OR (` + keyMatch("idp_group_names", `{"eng"}`) + `)` +
 		`) AND (status = 'discovered')`
 	assert.Contains(t, sql, want)
 }
 
-// A value is bound as a JSON document, never spliced into the SQL text.
+// Keys and values are rendered as escaped literals, never spliced into the
+// SQL text; a '?' in a value is not taken for a placeholder.
 func TestApplyMetadataTerms_ValueIsEscaped(t *testing.T) {
-	sql := renderMetadataTerms(t, domain.MetadataTermFilter{Any: []domain.MetadataMatch{{Key: "k", Value: `x'); DROP TABLE identities; --"`}}})
-	assert.Contains(t, sql, `metadata @> '{"k":["x''); DROP TABLE identities; --\""]}'::jsonb`)
-	assert.Contains(t, sql, `metadata @> '{"k":"x''); DROP TABLE identities; --\""}'::jsonb`)
-	assert.Equal(t, 2, strings.Count(sql, "DROP TABLE"), "only the two docs carry the value, each inside one quoted literal")
+	sql := renderMetadataTerms(t, domain.MetadataTermFilter{Any: []domain.MetadataMatch{{Key: `k'"`, Value: `x'); DROP TABLE identities; --"\{},? é`}}})
+	assert.Contains(t, sql, keyMatch(`k''"`, `{"x''); DROP TABLE identities; --\"\\{},? é"}`))
+	assert.Equal(t, 1, strings.Count(sql, "DROP TABLE"), "the value appears once, inside the quoted array literal")
 }
 
 // metadata_none is the same OR group, negated as a whole, and AND'ed after
@@ -64,15 +73,14 @@ func TestApplyMetadataTerms_NoneIsANegatedORGroup(t *testing.T) {
 		None: []domain.MetadataMatch{{Key: "idp_group_ids", Value: "g2"}, {Key: "idp_group_names", Value: "ops"}},
 	})
 	want := `WHERE (account_id = 'acct') AND (project_id = 'proj') AND (` +
-		`(metadata @> '{"idp_group_ids":["g1"]}'::jsonb) OR (metadata @> '{"idp_group_ids":"g1"}'::jsonb)` +
+		`(` + keyMatch("idp_group_ids", `{"g1"}`) + `)` +
 		`) AND NOT (` +
-		`(metadata @> '{"idp_group_ids":["g2"]}'::jsonb) OR (metadata @> '{"idp_group_ids":"g2"}'::jsonb) OR ` +
-		`(metadata @> '{"idp_group_names":["ops"]}'::jsonb) OR (metadata @> '{"idp_group_names":"ops"}'::jsonb)` +
+		`(` + keyMatch("idp_group_ids", `{"g2"}`) + `) OR (` + keyMatch("idp_group_names", `{"ops"}`) + `)` +
 		`) AND (status = 'discovered')`
 	assert.Contains(t, sql, want)
 
 	noneOnly := renderMetadataTerms(t, domain.MetadataTermFilter{None: []domain.MetadataMatch{{Key: "k", Value: "v"}}})
-	assert.Contains(t, noneOnly, `AND (project_id = 'proj') AND NOT ((metadata @> '{"k":["v"]}'::jsonb) OR (metadata @> '{"k":"v"}'::jsonb)) AND (status = 'discovered')`)
+	assert.Contains(t, noneOnly, `AND (project_id = 'proj') AND NOT ((`+keyMatch("k", `{"v"}`)+`)) AND (status = 'discovered')`)
 }
 
 func TestApplyMetadataTerms_Rejects(t *testing.T) {
@@ -82,6 +90,9 @@ func TestApplyMetadataTerms_Rejects(t *testing.T) {
 		{Any: []domain.MetadataMatch{{Key: "k", Value: ""}}},
 		{None: []domain.MetadataMatch{{Key: "", Value: "v"}}},
 		{None: []domain.MetadataMatch{{Key: "k", Value: ""}}},
+		{Any: []domain.MetadataMatch{{Key: "k", Value: "a\x00b"}}},
+		{None: []domain.MetadataMatch{{Key: "k\x00", Value: "v"}}},
+		{Any: []domain.MetadataMatch{{Key: "k", Value: "\xff"}}},
 	} {
 		_, err := applyMetadataTerms(db.NewSelect(), f)
 		require.Error(t, err)

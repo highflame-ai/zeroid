@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/uptrace/bun"
+	"github.com/uptrace/bun/dialect/pgdialect"
 
 	"github.com/highflame-ai/zeroid/domain"
 	"github.com/highflame-ai/zeroid/internal/middleware"
@@ -197,59 +198,77 @@ func (r *IdentityRepository) GetByOriginAndMetadata(ctx context.Context, account
 	return identity, nil
 }
 
+// metadataKeyMatchSQL is one key's check of the metadata set filters: true
+// when metadata[key] is a string in the value list, or an array with a string
+// element in it. A number, bool, object or null under the key, or an absent
+// key, never matches, so the check is never NULL and NOT of it is safe.
+//
+// It is one hashed `= ANY(text[])` per key rather than one `metadata @>`
+// containment per term: with ~2000 terms over a 20k-row inbox, per-term
+// containment ran ~15s per statement (every row against every term), this
+// ~0.1s. The tenant (account_id, project_id, status) btree index drives the
+// scan either way; this filter does not use the GIN index on metadata.
+const metadataKeyMatchSQL = `EXISTS (SELECT 1 FROM jsonb_array_elements(` +
+	`CASE jsonb_typeof(metadata -> ?) WHEN 'array' THEN metadata -> ? WHEN 'string' THEN jsonb_build_array(metadata -> ?) END` +
+	`) AS mt(v) WHERE jsonb_typeof(mt.v) = 'string' AND mt.v #>> '{}' = ANY(?::text[]))`
+
 // applyMetadataTerms ANDs onto q the metadata set filters: for Any, one
-// parenthesised group that ORs, per term, two containment checks —
-// {"key":["value"]} for an array-valued key and {"key":"value"} for a scalar
-// one; for None, the same group negated. metadata is NOT NULL, so the negation
-// has no NULL gap. Every document is a bound parameter.
+// parenthesised group that ORs one check per distinct key (see
+// metadataKeyMatchSQL); for None, the same group negated. Keys and values are
+// bound arguments that bun renders as escaped literals, never SQL text.
 func applyMetadataTerms(q *bun.SelectQuery, f domain.MetadataTermFilter) (*bun.SelectQuery, error) {
-	anyDocs, err := metadataTermDocs(f.Any)
+	anyKeys, err := metadataTermsByKey(f.Any)
 	if err != nil {
 		return nil, err
 	}
-	noneDocs, err := metadataTermDocs(f.None)
+	noneKeys, err := metadataTermsByKey(f.None)
 	if err != nil {
 		return nil, err
 	}
-	orGroup := func(docs []string) func(*bun.SelectQuery) *bun.SelectQuery {
+	orGroup := func(byKey []metadataKeyValues) func(*bun.SelectQuery) *bun.SelectQuery {
 		return func(g *bun.SelectQuery) *bun.SelectQuery {
-			for _, d := range docs {
-				g = g.WhereOr("metadata @> ?::jsonb", d)
+			for _, kv := range byKey {
+				g = g.WhereOr(metadataKeyMatchSQL, kv.key, kv.key, kv.key, pgdialect.Array(kv.values))
 			}
 			return g
 		}
 	}
-	if len(anyDocs) > 0 {
-		q = q.WhereGroup(" AND ", orGroup(anyDocs))
+	if len(anyKeys) > 0 {
+		q = q.WhereGroup(" AND ", orGroup(anyKeys))
 	}
-	if len(noneDocs) > 0 {
-		q = q.WhereGroup(" AND NOT ", orGroup(noneDocs))
+	if len(noneKeys) > 0 {
+		q = q.WhereGroup(" AND NOT ", orGroup(noneKeys))
 	}
 	return q, nil
 }
 
-// metadataTermDocs encodes each term as its array and scalar containment
-// documents.
-func metadataTermDocs(terms []domain.MetadataMatch) ([]string, error) {
+// metadataKeyValues is the values one metadata key is matched against.
+type metadataKeyValues struct {
+	key    string
+	values []string
+}
+
+// metadataTermsByKey validates the terms and groups them by key, in
+// first-seen order so the rendered SQL is deterministic.
+func metadataTermsByKey(terms []domain.MetadataMatch) ([]metadataKeyValues, error) {
 	if len(terms) > domain.MaxMetadataTermValues {
 		return nil, fmt.Errorf("%w: at most %d allowed, got %d", domain.ErrTooManyMetadataTerms, domain.MaxMetadataTermValues, len(terms))
 	}
-	docs := make([]string, 0, 2*len(terms))
+	var out []metadataKeyValues
+	idx := map[string]int{}
 	for _, t := range terms {
-		if t.Key == "" || t.Value == "" {
-			return nil, fmt.Errorf("invalid metadata filter term: empty key or value")
+		if err := domain.ValidateMetadataMatch(t); err != nil {
+			return nil, err
 		}
-		inArray, err := json.Marshal(map[string][]string{t.Key: {t.Value}})
-		if err != nil {
-			return nil, fmt.Errorf("failed to encode metadata filter: %w", err)
+		i, ok := idx[t.Key]
+		if !ok {
+			i = len(out)
+			idx[t.Key] = i
+			out = append(out, metadataKeyValues{key: t.Key})
 		}
-		scalar, err := json.Marshal(map[string]string{t.Key: t.Value})
-		if err != nil {
-			return nil, fmt.Errorf("failed to encode metadata filter: %w", err)
-		}
-		docs = append(docs, string(inArray), string(scalar))
+		out[i].values = append(out[i].values, t.Value)
 	}
-	return docs, nil
+	return out, nil
 }
 
 // GetByWIMSEURI retrieves an identity by its WIMSE URI, scoped to tenant.
@@ -280,8 +299,8 @@ func (r *IdentityRepository) GetByWIMSEURI(ctx context.Context, wimseURI, accoun
 // metadataTerms holds the any-of and none-of filters: an identity is kept when,
 // for at least one Any term, metadata[key] is the string value or an array
 // containing it, and no None term matches that way. Each group is AND'ed with
-// every other filter. Each check is a jsonb containment (metadata @> …), so the
-// GIN index on metadata serves the Any group.
+// every other filter. Each group is one hashed text-set check per distinct key
+// (see metadataKeyMatchSQL), evaluated within the tenant index scan.
 // The origin filter accepts an exact ecosystem (e.g. "okta") or the sentinel
 // "external" — any non-native (discovered) provenance. The status filter is an
 // exact lifecycle match (e.g. "discovered") — the discovery adoption inbox is

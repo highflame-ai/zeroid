@@ -87,7 +87,7 @@ func TestMetadataTermFilter_Errors(t *testing.T) {
 			assert.Less(t, code, 300)
 		})
 
-		for _, bad := range []string{"novalue", ":v", "k:"} {
+		for _, bad := range []string{"novalue", ":v", "k:", "k:a\x00b", "k:\xff"} {
 			t.Run(fmt.Sprintf("%s %q is 400 invalid_%s", param, bad, param), func(t *testing.T) {
 				code, body := metadataTermErrorBody(t, param+"="+url.QueryEscape(bad))
 				assert.Equal(t, http.StatusBadRequest, code)

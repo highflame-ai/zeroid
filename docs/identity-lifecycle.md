@@ -371,7 +371,8 @@ the account-wide prune, release and purge.
 
 `GET /identities` and `GET /agents/registry` take two repeated filters. A term
 `key:value` matches a row when `metadata[key]` is the string `value` or an array
-containing it.
+containing it. A number, boolean, object or null under the key never matches, and a row
+without the key matches no term, so `metadata_none` keeps it.
 
 - `metadata_any=key:value`: keeps the rows that match at least one term (the terms are
   OR'ed).
@@ -382,15 +383,22 @@ to `X-Project-ID`, so `total` and pagination count exactly the filtered set. A c
 uses them to pick, out of the inbox, the agents whose connector wrote one of a set of
 values (for example IdP group ids) into an array key, and none of another set. The key is
 everything before the first `:`; the value is the rest, matched exactly (no trimming, no
-case folding, no comma splitting). Each term is a jsonb containment check, so the GIN
-index on `metadata` serves `metadata_any`.
+case folding, no comma splitting). The terms are grouped by key and each key is one
+hashed set lookup over that key's string values, run inside the project's index scan, so
+2×1000 terms over a 20,000-row inbox take about 0.1 s per statement.
 
-| Status | `code`                          | When                                               |
-| ------ | ------------------------------- | -------------------------------------------------- |
-| 400    | `too_many_metadata_any_values`  | more than 1000 `metadata_any` terms                |
-| 400    | `too_many_metadata_none_values` | more than 1000 `metadata_none` terms               |
-| 400    | `invalid_metadata_any`          | a term with no `:`, an empty key or an empty value |
-| 400    | `invalid_metadata_none`         | the same, for `metadata_none`                      |
+| Status | `code`                          | When                                                                                                         |
+| ------ | ------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| 400    | `too_many_metadata_any_values`  | more than 1000 `metadata_any` terms                                                                          |
+| 400    | `too_many_metadata_none_values` | more than 1000 `metadata_none` terms                                                                         |
+| 400    | `invalid_metadata_any`          | a term with no `:`, an empty key or an empty value, invalid UTF-8, or a NUL byte (Postgres cannot store one) |
+| 400    | `invalid_metadata_none`         | the same, for `metadata_none`                                                                                |
+
+The terms travel in the query string: 2×1000 group-id terms are roughly 100 KB of URL.
+Go's HTTP server (ZeroID standalone, or embedded in AuthN) accepts a request line and
+headers up to 1 MB, so an in-cluster caller is fine. A path through an nginx ingress
+(`large_client_header_buffers`, 8 KB by default) or an Envoy sidecar (60 KB by default)
+would refuse it with 414 or 431; call the service directly, or send fewer terms.
 
 A discovered-identity reconcile replaces `metadata` wholesale whenever the ingest sends a
 non-empty `metadata` (even `{}`), keeping only the first-contact and standing-adoption
