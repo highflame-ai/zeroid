@@ -422,13 +422,13 @@ func TestAuthorize_WhitespaceOnlyScopeDoesNotWiden(t *testing.T) {
 // row-level narrowing whenever the policy had scopes of its own, then
 // IssueCredential's legacy subset check rejected the policy's extra scope —
 // so every such key failed to exchange at all. A broker's per-sandbox inference
-// identity (tools:* on the row, tenant default policy carrying nhi:manage)
+// identity (tools:* on the row, tenant default policy also carrying orders:read)
 // hit exactly this, and the gateway answered 401 invalid_credential.
 func TestAPIKeyGrant_IdentityAllowedScopesNarrowPolicyCeiling(t *testing.T) {
 	policyID := createRichCredentialPolicy(t, map[string]any{
 		"name":                uid("apikey-wide-policy"),
 		"allowed_grant_types": []string{"api_key"},
-		"allowed_scopes":      []string{"nhi:manage", "tools:read", "tools:execute"},
+		"allowed_scopes":      []string{"orders:read", "tools:read", "tools:execute"},
 		"max_ttl_seconds":     3600,
 	}, adminHeaders())
 	externalID := uid("apikey-narrow-row")
@@ -452,7 +452,7 @@ func TestAPIKeyGrant_IdentityAllowedScopesNarrowPolicyCeiling(t *testing.T) {
 	scope, _ := decode(t, tokenResp)["scope"].(string)
 	assert.Contains(t, scope, "tools:read")
 	assert.Contains(t, scope, "tools:execute")
-	assert.NotContains(t, scope, "nhi:manage")
+	assert.NotContains(t, scope, "orders:read")
 }
 
 // TestAPIKeyGrant_DisjointRowAndPolicyRejected: when the identity row and its
@@ -463,7 +463,7 @@ func TestAPIKeyGrant_DisjointRowAndPolicyRejected(t *testing.T) {
 	policyID := createRichCredentialPolicy(t, map[string]any{
 		"name":                uid("apikey-disjoint-policy"),
 		"allowed_grant_types": []string{"api_key"},
-		"allowed_scopes":      []string{"nhi:manage"},
+		"allowed_scopes":      []string{"orders:read"},
 		"max_ttl_seconds":     3600,
 	}, adminHeaders())
 	externalID := uid("apikey-disjoint-row")
@@ -496,7 +496,7 @@ func TestAPIKeyGrant_EmptyRowDoesNotRestrictPolicyScopes(t *testing.T) {
 	policyID := createRichCredentialPolicy(t, map[string]any{
 		"name":                uid("apikey-emptyrow-policy"),
 		"allowed_grant_types": []string{"api_key"},
-		"allowed_scopes":      []string{"nhi:manage", "tools:read"},
+		"allowed_scopes":      []string{"orders:read", "tools:read"},
 		"max_ttl_seconds":     3600,
 	}, adminHeaders())
 	externalID := uid("apikey-emptyrow")
@@ -525,19 +525,19 @@ func TestAPIKeyGrant_EmptyRowDoesNotRestrictPolicyScopes(t *testing.T) {
 	}, nil)
 	require.Equal(t, http.StatusOK, omitted.StatusCode)
 	scope, _ := decode(t, omitted)["scope"].(string)
-	assert.ElementsMatch(t, []string{"nhi:manage", "tools:read"}, strings.Fields(scope),
+	assert.ElementsMatch(t, []string{"orders:read", "tools:read"}, strings.Fields(scope),
 		"an omitted request on an empty row gets the policy's full ceiling")
 }
 
 // TestJWTBearer_IdentityAllowedScopesNarrowPolicyCeiling: the row-narrower-
 // than-policy case on jwt_bearer. This grant used to read the row only when
-// the policy was open, so it computed nhi:manage as grantable and
+// the policy was open, so it computed orders:read as grantable and
 // IssueCredential's row check then refused the whole request.
 func TestJWTBearer_IdentityAllowedScopesNarrowPolicyCeiling(t *testing.T) {
 	policyID := createRichCredentialPolicy(t, map[string]any{
 		"name":                uid("jwtb-wide-policy"),
 		"allowed_grant_types": []string{"jwt_bearer"},
-		"allowed_scopes":      []string{"nhi:manage", "tools:read"},
+		"allowed_scopes":      []string{"orders:read", "tools:read"},
 		"max_ttl_seconds":     3600,
 	}, adminHeaders())
 	agentKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -560,12 +560,12 @@ func TestClientCredentials_IdentityAllowedScopesNarrowPolicyCeiling(t *testing.T
 	policyID := createRichCredentialPolicy(t, map[string]any{
 		"name":                uid("cc-wide-policy"),
 		"allowed_grant_types": []string{"client_credentials"},
-		"allowed_scopes":      []string{"nhi:manage", "tools:read"},
+		"allowed_scopes":      []string{"orders:read", "tools:read"},
 		"max_ttl_seconds":     3600,
 	}, adminHeaders())
 	clientID := uid("cc-narrow-row")
 	registerIdentityWithPolicy(t, clientID, policyID, "", []string{"tools:read"}, adminHeaders())
-	client := registerOAuthClient(t, clientID, []string{"nhi:manage", "tools:read"})
+	client := registerOAuthClient(t, clientID, []string{"orders:read", "tools:read"})
 
 	resp := post(t, "/oauth2/token", map[string]any{
 		"grant_type":    "client_credentials",

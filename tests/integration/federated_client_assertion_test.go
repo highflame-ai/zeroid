@@ -408,7 +408,7 @@ func TestFederatedClientAssertion_NoScopeLimitIsRefused(t *testing.T) {
 	status, body := w.f.bind(t, w.tn, w.rowID, sub, got["id"].(string), false)
 	require.Equal(t, http.StatusCreated, status, "%v", body)
 
-	for _, scope := range []string{"nhi:manage credentials:manage anything", ""} {
+	for _, scope := range []string{"orders:read orders:write anything", ""} {
 		tr := w.clientCredentials(t, w.assertion(t, map[string]any{"sub": sub}), map[string]any{"scope": scope})
 		assert.Equal(t, http.StatusBadRequest, tr.StatusCode, "scope %q: %s", scope, tr.RawBody)
 		assert.Equal(t, "invalid_scope", tr.Error, "scope %q", scope)
@@ -478,7 +478,7 @@ func TestFederatedClientAssertion_NoScopeLimitUnderScopeRules(t *testing.T) {
 	})
 
 	t.Run("a named scope stays refused in every mode", func(t *testing.T) {
-		run := runModes(t, w.f.srv, request("nhi:manage"))
+		run := runModes(t, w.f.srv, request("orders:read"))
 		require.Equal(t, http.StatusBadRequest, run.today["status"])
 		assert.Equal(t, "invalid_scope", run.today["error"])
 		require.Equal(t, http.StatusBadRequest, run.enforced["status"], "outcome=%v", run.enforced)

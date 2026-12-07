@@ -613,7 +613,7 @@ func TestAAuthBridge(t *testing.T) {
 
 	t.Run("a scope outside the ceiling is invalid_scope, not a bad agent token", func(t *testing.T) {
 		k, agentToken := newAgentToken(t)
-		res := a.bridge(t, agentToken, &k, map[string]any{"scope": "nhi:manage"})
+		res := a.bridge(t, agentToken, &k, map[string]any{"scope": "orders:read"})
 		assert.Equal(t, http.StatusBadRequest, res.status, "body=%v", res.body)
 		assert.Equal(t, "invalid_scope", res.body["error"])
 	})
