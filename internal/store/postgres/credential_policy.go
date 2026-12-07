@@ -17,9 +17,9 @@ import (
 // indistinguishable from a truly-absent policy by design).
 var ErrCredentialPolicyNotFound = errors.New("credential policy not found")
 
-// ErrCredentialPolicyInUse is returned by Delete when one or more service keys,
-// the first-contact mapping of a live issuer row, or one or more identities
-// still reference the policy. The policy is left intact.
+// ErrCredentialPolicyInUse is returned by Delete when one or more active
+// service keys, the first-contact mapping of a live issuer row, or one or more
+// identities still reference the policy. The policy is left intact.
 var ErrCredentialPolicyInUse = errors.New("credential policy is still referenced")
 
 // ErrCredentialPolicyIdentityReference is returned by Delete, wrapped with
@@ -179,12 +179,14 @@ func (r *CredentialPolicyRepository) GetDefaultByTenant(ctx context.Context, acc
 
 // Delete removes a credential policy, scoped to tenant. It refuses to delete a
 // policy that is still referenced (returns ErrCredentialPolicyInUse): by any
-// service key, or as the first_contact_credential_policy_id of a live adopt
-// issuer row in the policy's tenant, the row's account and
+// active service key, or as the first_contact_credential_policy_id of a live
+// adopt issuer row in the policy's tenant, the row's account and
 // first_contact_project_id (wrapped with
 // ErrCredentialPolicyFirstContactReference too), or as the credential_policy_id
 // of any identity in the tenant, whatever its status (wrapped with
-// ErrCredentialPolicyIdentityReference too). It reports
+// ErrCredentialPolicyIdentityReference too). A revoked key does not hold the
+// policy: the delete sets its credential_policy_id to NULL (ON DELETE SET
+// NULL, migration 084) and keeps the key. It reports
 // ErrCredentialPolicyNotFound when no policy matches the id within the tenant.
 //
 // The policy is locked before the references are counted, in a transaction
@@ -216,23 +218,43 @@ func (r *CredentialPolicyRepository) Delete(ctx context.Context, id, accountID, 
 		return fmt.Errorf("failed to lock credential policy: %w", err)
 	}
 
-	// Check whether any service key still references this policy. Use the
-	// strongly-typed Bun model (domain.APIKey is bun:"table:service_keys",
+	// Check whether any active service key still references this policy. Use
+	// the strongly-typed Bun model (domain.APIKey is bun:"table:service_keys",
 	// migration 006) rather than a string literal: the original bug was a
 	// hardcoded table-name typo, and Model() makes that class of error
-	// impossible. credential_policy_id plus the account_id/project_id tenant
-	// scope all live on service_keys.
+	// impossible.
+	//
+	// Only an active key holds the policy. A revoked key never authenticates
+	// again (nothing un-revokes one), so the delete may clear its
+	// credential_policy_id: the foreign key is ON DELETE SET NULL (084), the
+	// key's row stays, and its audit trail records the policy it had. An
+	// expired key still counts. Its row says active until it is revoked, and
+	// whether it has expired is a clock reading: key validation compares
+	// expires_at with the clock of the server that validates the key, which
+	// need not agree with the clock here. A key with no policy is bounded by
+	// its identity's policy alone, so clearing the policy of a key that can
+	// still authenticate would widen it. Revoking the key frees the policy.
+	//
+	// The count is not narrowed to the policy's tenant. Every key names a
+	// policy of its own tenant (CreateKey resolves it there), but the foreign
+	// key no longer refuses this delete, so this count is all that stands
+	// between the delete and an active key's policy, and it counts them all. A
+	// policy id belongs to the caller's tenant (locked above), and only
+	// whether some key holds it is reported, never which.
+	//
+	// A key inserted concurrently that names the policy holds a key-share lock
+	// on the policy row (the foreign key's check), which the FOR UPDATE above
+	// waits for, so this count sees that key once its writer commits.
 	count, err := db.NewSelect().
 		Model((*domain.APIKey)(nil)).
 		Where("credential_policy_id = ?", id).
-		Where("account_id = ?", accountID).
-		Where("project_id = ?", projectID).
+		Where("state = ?", domain.APIKeyStateActive).
 		Count(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to check policy references: %w", err)
 	}
 	if count > 0 {
-		return fmt.Errorf("%w: referenced by %d service key(s)", ErrCredentialPolicyInUse, count)
+		return fmt.Errorf("%w: referenced by %d active service key(s)", ErrCredentialPolicyInUse, count)
 	}
 
 	// An adopt issuer row assigns its first-contact policy to every agent it
@@ -258,9 +280,9 @@ func (r *CredentialPolicyRepository) Delete(ctx context.Context, id, accountID, 
 	// identity with no policy is governed by the tenant default policy. A
 	// delete would so move every identity that names this policy onto the
 	// default, which is permissive unless the tenant narrowed it: a silent
-	// widening of their authority. Refuse it, as for a service key. Every
-	// status counts: a deactivated identity can be activated again, and it
-	// would come back on the default. The foreign key also makes this safe
+	// widening of their authority. Refuse it, as for an active service key.
+	// Every status counts: a deactivated identity can be activated again, and
+	// it would come back on the default. The foreign key also makes this safe
 	// against a concurrent writer: an insert or update that names the policy
 	// holds a key-share lock on the policy row, which the FOR UPDATE above
 	// waits for, so this count sees that writer's row once it commits.
