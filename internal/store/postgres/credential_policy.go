@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -179,15 +180,22 @@ func (r *CredentialPolicyRepository) GetDefaultByTenant(ctx context.Context, acc
 
 // Delete removes a credential policy, scoped to tenant. It refuses to delete a
 // policy that is still referenced (returns ErrCredentialPolicyInUse): by any
-// active service key, or as the first_contact_credential_policy_id of a live
-// adopt issuer row in the policy's tenant, the row's account and
-// first_contact_project_id (wrapped with
-// ErrCredentialPolicyFirstContactReference too), or as the credential_policy_id
-// of any identity in the tenant, whatever its status (wrapped with
-// ErrCredentialPolicyIdentityReference too). A revoked key does not hold the
-// policy: the delete sets its credential_policy_id to NULL (ON DELETE SET
-// NULL, migration 084) and keeps the key. It reports
-// ErrCredentialPolicyNotFound when no policy matches the id within the tenant.
+// active service key, in any tenant, or as the
+// first_contact_credential_policy_id of a live adopt issuer row in the
+// policy's tenant, the row's account and first_contact_project_id (wrapped
+// with ErrCredentialPolicyFirstContactReference too), or as the
+// credential_policy_id of any identity in the tenant, whatever its status
+// (wrapped with ErrCredentialPolicyIdentityReference too). A revoked key does
+// not hold the policy: before the policy goes, the delete clears the
+// credential_policy_id of every revoked key that names it, keeps the keys,
+// and writes an UPDATE_KEY_POLICY audit row for each that names the policy
+// it had (clearRevokedKeyPolicies). It reports ErrCredentialPolicyNotFound
+// when no policy matches the id within the tenant.
+//
+// The foreign key from service_keys.credential_policy_id (migration 006, no
+// ON DELETE action) stays as the backstop: if any key still names the policy
+// when its row goes, PostgreSQL refuses the delete, and Delete returns that
+// error rather than succeeding.
 //
 // The policy is locked before the references are counted, in a transaction
 // of its own when the caller has none. An issuer row's first-contact mapping
@@ -226,21 +234,23 @@ func (r *CredentialPolicyRepository) Delete(ctx context.Context, id, accountID, 
 	//
 	// Only an active key holds the policy. A revoked key never authenticates
 	// again (nothing un-revokes one), so the delete may clear its
-	// credential_policy_id: the foreign key is ON DELETE SET NULL (084), the
-	// key's row stays, and its audit trail records the policy it had. An
-	// expired key still counts. Its row says active until it is revoked, and
-	// whether it has expired is a clock reading: key validation compares
-	// expires_at with the clock of the server that validates the key, which
-	// need not agree with the clock here. A key with no policy is bounded by
-	// its identity's policy alone, so clearing the policy of a key that can
-	// still authenticate would widen it. Revoking the key frees the policy.
+	// credential_policy_id below: the key's row stays, and its audit trail
+	// records the policy it had. An expired key still counts. Its row says
+	// active until it is revoked, and whether it has expired is a clock
+	// reading: key validation compares expires_at with the clock of the server
+	// that validates the key, which need not agree with the clock here. A key
+	// with no policy is bounded by its identity's policy alone, so clearing
+	// the policy of a key that can still authenticate would widen it. Revoking
+	// the key frees the policy.
 	//
-	// The count is not narrowed to the policy's tenant. Every key names a
-	// policy of its own tenant (CreateKey resolves it there), but the foreign
-	// key no longer refuses this delete, so this count is all that stands
-	// between the delete and an active key's policy, and it counts them all. A
-	// policy id belongs to the caller's tenant (locked above), and only
-	// whether some key holds it is reported, never which.
+	// The count is not narrowed to the policy's tenant, and neither is the
+	// clear below. Every key names a policy of its own tenant (CreateKey
+	// resolves it there), but the foreign key refuses the delete while any
+	// key names the policy, in whatever tenant: an active key elsewhere is
+	// reported here as a 409 rather than reaching the foreign key as a
+	// failure, and a revoked one is cleared rather than holding the policy
+	// for good. A policy id belongs to the caller's tenant (locked above), and
+	// only whether some key holds it is reported, never which.
 	//
 	// A key inserted concurrently that names the policy holds a key-share lock
 	// on the policy row (the foreign key's check), which the FOR UPDATE above
@@ -300,6 +310,17 @@ func (r *CredentialPolicyRepository) Delete(ctx context.Context, id, accountID, 
 			ErrCredentialPolicyInUse, ErrCredentialPolicyIdentityReference, held)
 	}
 
+	if err := clearRevokedKeyPolicies(ctx, db, id); err != nil {
+		return err
+	}
+
+	// The foreign key from service_keys (006) is the backstop. After the count
+	// and the clear above no key names the policy, and none can start to while
+	// the FOR UPDATE lock is held. A revoke racing this delete cannot leave
+	// one either: a key the count saw active was refused there, and a revoked
+	// key never becomes active again. Were a key to name the policy all the
+	// same, PostgreSQL refuses this delete, and the error is returned: the
+	// policy is never removed from under a key.
 	res, err := db.NewDelete().
 		Model((*domain.CredentialPolicy)(nil)).
 		Where("id = ?", id).
@@ -315,6 +336,85 @@ func (r *CredentialPolicyRepository) Delete(ctx context.Context, id, accountID, 
 	}
 	if n == 0 {
 		return ErrCredentialPolicyNotFound
+	}
+	return nil
+}
+
+// auditActionUpdateKeyPolicy is the audit action of a key whose
+// credential_policy_id changed. Only a policy delete changes it, by clearing
+// it on a revoked key.
+const auditActionUpdateKeyPolicy = "UPDATE_KEY_POLICY"
+
+// clearRevokedKeyPolicies sets credential_policy_id to NULL on every key that
+// names policyID and is not active, in every tenant, and writes one
+// UPDATE_KEY_POLICY audit row for each, in the key's tenant: old_data names
+// the policy the key had, new_data the key as it is now, never its hash.
+// Rows only ever hold 'active' or 'revoked' (expiry is not stored), so once
+// Delete has counted no active key, this clears every key that names the
+// policy. The rows name the transaction's audit actor (zeroid.audit_actor,
+// set by Audited), as the trigger that records the policy's own delete does
+// (migration 066). The caller holds the policy row FOR UPDATE.
+func clearRevokedKeyPolicies(ctx context.Context, db bun.IDB, policyID string) error {
+	var cleared []domain.APIKey
+	if err := db.NewUpdate().
+		Model(&cleared).
+		Set("credential_policy_id = NULL").
+		Set("updated_at = current_timestamp").
+		Where("credential_policy_id = ?", policyID).
+		Where("state <> ?", domain.APIKeyStateActive).
+		Returning("id, account_id, project_id, identity_id, name, key_prefix, product, state").
+		Scan(ctx); err != nil {
+		return fmt.Errorf("failed to clear the policy of revoked keys: %w", err)
+	}
+	if len(cleared) == 0 {
+		return nil
+	}
+
+	var actor string
+	if err := db.NewSelect().
+		ColumnExpr("LEFT(COALESCE(current_setting('zeroid.audit_actor', true), ''), 255)").
+		Scan(ctx, &actor); err != nil {
+		return fmt.Errorf("failed to read the audit actor: %w", err)
+	}
+	entries := make([]AuditLogEntry, 0, len(cleared))
+	for _, key := range cleared {
+		oldData, err := json.Marshal(map[string]any{
+			"key_id":               key.ID,
+			"credential_policy_id": policyID,
+		})
+		if err != nil {
+			return fmt.Errorf("encode key policy audit data: %w", err)
+		}
+		newData, err := json.Marshal(map[string]any{
+			"key_id":               key.ID,
+			"name":                 key.Name,
+			"key_prefix":           key.KeyPrefix,
+			"product":              key.Product,
+			"state":                key.State,
+			"credential_policy_id": nil,
+		})
+		if err != nil {
+			return fmt.Errorf("encode key policy audit data: %w", err)
+		}
+		entries = append(entries, AuditLogEntry{
+			AccountID:  key.AccountID,
+			ProjectID:  key.ProjectID,
+			IdentityID: key.IdentityID,
+			TableName:  "service_keys",
+			Action:     auditActionUpdateKeyPolicy,
+			Status:     "SUCCESS",
+			UserID:     actor,
+			OldData:    oldData,
+			NewData:    newData,
+		})
+	}
+	// id and created_at take the table's defaults: a new id, and the
+	// transaction's start time, which the trigger-written rows record too.
+	if _, err := db.NewInsert().
+		Model(&entries).
+		ExcludeColumn("id", "created_at").
+		Exec(ctx); err != nil {
+		return fmt.Errorf("failed to write the key policy audit rows: %w", err)
 	}
 	return nil
 }

@@ -2,15 +2,19 @@ package integration_test
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"maps"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/uptrace/bun"
+	"github.com/uptrace/bun/driver/pgdriver"
 
+	"github.com/highflame-ai/zeroid"
 	"github.com/highflame-ai/zeroid/domain"
 )
 
@@ -58,6 +62,58 @@ func keyPolicyOf(t *testing.T, keyID string) string {
 		Where("id = ?", keyID).
 		Scan(context.Background(), &got))
 	return got
+}
+
+// keyPolicyAudits is the UPDATE_KEY_POLICY audit rows of one key, in any
+// tenant, in feed order.
+func keyPolicyAudits(t *testing.T, keyID string) []zeroid.AuditFeedEntry {
+	t.Helper()
+	var rows []zeroid.AuditFeedEntry
+	require.NoError(t, testDB.NewSelect().Model(&rows).
+		Where("table_name = 'service_keys'").
+		Where("action = 'UPDATE_KEY_POLICY'").
+		Where("new_data ->> 'key_id' = ?", keyID).
+		OrderExpr("ial.txid, ial.seq").
+		Scan(context.Background()))
+	return rows
+}
+
+// assertKeyPolicyCleared checks what deleting policyID did to a revoked key
+// that named it. The key keeps its row, with no policy, and has exactly one
+// UPDATE_KEY_POLICY audit row: in the key's own tenant and identity, written
+// in the delete's transaction, naming caller, as the policy's own DELETE row
+// does, and the policy the key had, and never the key hash.
+func assertKeyPolicyCleared(t *testing.T, keyID, policyID, accountID, projectID, identityID, caller string) {
+	t.Helper()
+	assert.Empty(t, keyPolicyOf(t, keyID), "the key keeps its row, with no policy")
+
+	var policyDelete zeroid.AuditFeedEntry
+	for _, r := range policyAuditRows(t, policyID) {
+		if r.Action == "DELETE" {
+			policyDelete = r
+		}
+	}
+	require.Equal(t, "DELETE", policyDelete.Action, "the policy's own DELETE audit row")
+	assert.Equal(t, caller, policyDelete.UserID)
+
+	rows := keyPolicyAudits(t, keyID)
+	require.Len(t, rows, 1, "one UPDATE_KEY_POLICY row per cleared key: %+v", rows)
+	row := rows[0]
+	assert.Equal(t, accountID, row.AccountID, "the row lands in the key's tenant")
+	assert.Equal(t, projectID, row.ProjectID)
+	assert.Equal(t, identityID, row.IdentityID)
+	assert.Equal(t, caller, row.UserID, "the row names who deleted the policy")
+	assert.Equal(t, policyDelete.TxID, row.TxID, "the row is written in the delete's transaction")
+	assert.JSONEq(t, fmt.Sprintf(`{"key_id": %q, "credential_policy_id": %q}`, keyID, policyID), string(row.OldData),
+		"the key's history keeps the policy it had")
+	var newData map[string]any
+	require.NoError(t, json.Unmarshal(row.NewData, &newData))
+	assert.Equal(t, keyID, newData["key_id"])
+	assert.Equal(t, "revoked", newData["state"])
+	policy, named := newData["credential_policy_id"]
+	assert.True(t, named, "new_data names the key's policy: %s", row.NewData)
+	assert.Nil(t, policy, "and it is none")
+	assert.NotContains(t, string(row.OldData)+string(row.NewData), "key_hash", "the audit row must never carry the key hash")
 }
 
 // deleteCredentialPolicy issues DELETE /credential-policies/{id} and returns
@@ -262,46 +318,43 @@ func TestDeleteCredentialPolicy_IdentityHolds_Returns409(t *testing.T) {
 // policy that could never be deleted once a key had named it (#536): revoked
 // keys counted as references, and the foreign key refused the delete too. A
 // revoked key can never authenticate again, so it no longer holds its policy.
-// The delete goes through, and the key keeps its row, readable through the
-// API, with no policy. Its audit history keeps the policy it had, and names
-// who deleted it.
+// The delete clears the policy of each revoked key that names it, here a
+// product key and an identity's key, and goes through. Both keys keep their
+// rows, readable through the API, with no policy, and each key's audit
+// history keeps the policy it had and names who deleted it.
 func TestDeleteCredentialPolicy_RevokedKeyDoesNotHold(t *testing.T) {
-	headers := tenantHeaders(uid("acct-del-revoked"), uid("proj-del-revoked"))
+	acct, proj := uid("acct-del-revoked"), uid("proj-del-revoked")
+	headers := tenantHeaders(acct, proj)
 	policyID := createCredentialPolicy(t, uid("del-revoked-cp"), headers)
-	keyID := createPolicyKey(t, policyID, "", headers)
-	revokeAPIKey(t, keyID, headers)
+	productKey := createPolicyKey(t, policyID, "", headers)
+	identityID := registerIdentityWithPolicy(t, uid("del-revoked"), "", "", nil, headers)
+	identityKey := createPolicyKey(t, policyID, identityID, headers)
+	revokeAPIKey(t, productKey, headers)
+	revokeAPIKey(t, identityKey, headers)
 
 	deleter := maps.Clone(headers)
 	deleter["X-User-ID"] = "user-del-revoked"
 	status, body := deletePolicy(t, policyID, deleter)
-	require.Equal(t, http.StatusNoContent, status, "a policy only a revoked key names must delete: %v", body)
+	require.Equal(t, http.StatusNoContent, status, "a policy only revoked keys name must delete: %v", body)
 	assert.False(t, policyExists(t, policyID))
-	assert.Empty(t, keyPolicyOf(t, keyID), "the revoked key keeps its row, with no policy")
 
-	resp := get(t, adminPath("/api-keys/"+keyID), headers)
+	listed := map[string]bool{}
+	resp := get(t, adminPath("/api-keys?state=revoked"), headers)
 	require.Equal(t, http.StatusOK, resp.StatusCode)
-	key := decode(t, resp)
-	assert.Equal(t, "revoked", key["state"])
-	assert.Equal(t, "", key["credential_policy_id"])
-
-	resp = get(t, adminPath("/api-keys?state=revoked"), headers)
-	require.Equal(t, http.StatusOK, resp.StatusCode)
-	var listed []string
 	for _, k := range decode(t, resp)["keys"].([]any) {
-		listed = append(listed, k.(map[string]any)["id"].(string))
+		listed[k.(map[string]any)["id"].(string)] = true
 	}
-	assert.Contains(t, listed, keyID, "the list still returns the key")
-
-	rows := keyAuditRows(t, key["identity_id"].(string))
-	require.Equal(t, 1, countAction(rows, "UPDATE_KEY_POLICY"), "%+v", rows)
-	for _, r := range rows {
-		if r.Action == "UPDATE_KEY_POLICY" {
-			assert.Equal(t, "user-del-revoked", r.CallerUserID, "the row names who deleted the policy")
-			assert.Contains(t, r.OldData, policyID, "the key's history keeps the policy it had")
-			assert.Contains(t, r.NewData, keyID)
-			assert.Contains(t, r.NewData, `"credential_policy_id": null`)
+	for _, keyID := range []string{productKey, identityKey} {
+		resp := get(t, adminPath("/api-keys/"+keyID), headers)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		key := decode(t, resp)
+		assert.Equal(t, "revoked", key["state"])
+		assert.Equal(t, "", key["credential_policy_id"])
+		assert.True(t, listed[keyID], "the list still returns the key")
+		if keyID == identityKey {
+			assert.Equal(t, identityID, key["identity_id"])
 		}
-		assert.NotContains(t, r.OldData+r.NewData, "key_hash", "the audit row must never carry the key hash")
+		assertKeyPolicyCleared(t, keyID, policyID, acct, proj, key["identity_id"].(string), "user-del-revoked")
 	}
 }
 
@@ -312,7 +365,8 @@ func TestDeleteCredentialPolicy_RevokedKeyDoesNotHold(t *testing.T) {
 // identity is assigned another policy, P deletes and the key is left with no
 // policy.
 func TestDeleteCredentialPolicy_IdentityAndRevokedKey(t *testing.T) {
-	headers := tenantHeaders(uid("acct-del-ident-key"), uid("proj-del-ident-key"))
+	acct, proj := uid("acct-del-ident-key"), uid("proj-del-ident-key")
+	headers := tenantHeaders(acct, proj)
 	policyID := createCredentialPolicy(t, uid("del-ident-key-cp"), headers)
 	identityID := registerIdentityWithPolicy(t, uid("del-ident-key"), policyID, "", nil, headers)
 	keyID := createPolicyKey(t, policyID, identityID, headers)
@@ -333,6 +387,7 @@ func TestDeleteCredentialPolicy_IdentityAndRevokedKey(t *testing.T) {
 	assert.Equal(t, policyHeldByIdentitiesDetail, body["detail"],
 		"the revoked key no longer holds the policy; the deactivated identity still does")
 	assert.Equal(t, policyID, keyPolicyOf(t, keyID), "a refused delete leaves the key's policy")
+	assert.Empty(t, keyPolicyAudits(t, keyID), "a refused delete writes no key audit row")
 
 	resp = doRequest(t, http.MethodPatch, adminPath("/identities/"+identityID),
 		map[string]any{"credential_policy_id": ""}, headers)
@@ -341,7 +396,7 @@ func TestDeleteCredentialPolicy_IdentityAndRevokedKey(t *testing.T) {
 
 	status, body = deletePolicy(t, policyID, headers)
 	require.Equal(t, http.StatusNoContent, status, "%v", body)
-	assert.Empty(t, keyPolicyOf(t, keyID))
+	assertKeyPolicyCleared(t, keyID, policyID, acct, proj, identityID, headers["X-User-ID"])
 }
 
 // TestDeleteCredentialPolicy_ExpiredKeyHoldsUntilRevoked: a key past its
@@ -368,80 +423,199 @@ func TestDeleteCredentialPolicy_ExpiredKeyHoldsUntilRevoked(t *testing.T) {
 	assert.Empty(t, keyPolicyOf(t, keyID))
 }
 
-// TestDeleteCredentialPolicy_ActiveKeyInAnotherTenantHolds: the foreign key
-// no longer refuses the delete, so the guard is all that keeps a delete from
-// clearing an active key's policy, and it counts active keys in every
-// tenant. No API makes a key name another tenant's policy, but a row written
-// directly can.
-func TestDeleteCredentialPolicy_ActiveKeyInAnotherTenantHolds(t *testing.T) {
-	headers := tenantHeaders(uid("acct-del-xkey-a"), uid("proj-del-xkey-a"))
-	other := tenantHeaders(uid("acct-del-xkey-b"), uid("proj-del-xkey-b"))
-	policyID := createCredentialPolicy(t, uid("del-xkey-cp"), headers)
-	keyID := createAPIKeyIn(t, other, uid("del-xkey"), uid("del-xkey-product"))
+// nameOtherTenantsPolicy points a key at a policy of another tenant, straight
+// in the database. No API makes a key name another tenant's policy, but a row
+// written directly can, and the foreign key refuses the policy's delete while
+// any key names it, whatever the key's tenant.
+func nameOtherTenantsPolicy(t *testing.T, keyID, policyID string) {
+	t.Helper()
 	_, err := testDB.NewUpdate().Table("service_keys").
 		Set("credential_policy_id = ?", policyID).
 		Where("id = ?", keyID).
 		Exec(context.Background())
 	require.NoError(t, err)
+}
+
+// TestDeleteCredentialPolicy_ActiveKeyInAnotherTenantHolds: the count of
+// active keys covers every tenant, so an active key in another tenant that
+// names the policy is reported as holding it (409) and keeps it, rather than
+// failing the delete at the foreign key.
+func TestDeleteCredentialPolicy_ActiveKeyInAnotherTenantHolds(t *testing.T) {
+	headers := tenantHeaders(uid("acct-del-xkey-a"), uid("proj-del-xkey-a"))
+	other := tenantHeaders(uid("acct-del-xkey-b"), uid("proj-del-xkey-b"))
+	policyID := createCredentialPolicy(t, uid("del-xkey-cp"), headers)
+	keyID := createAPIKeyIn(t, other, uid("del-xkey"), uid("del-xkey-product"))
+	nameOtherTenantsPolicy(t, keyID, policyID)
 
 	status, body := deletePolicy(t, policyID, headers)
 	require.Equal(t, http.StatusConflict, status, "%v", body)
 	assert.Equal(t, policyHeldByActiveKeysDetail, body["detail"])
 	assert.Equal(t, policyID, keyPolicyOf(t, keyID), "the other tenant's active key keeps its policy")
+	assert.True(t, policyExists(t, policyID))
 }
 
-// TestMigration084_KeyPolicyForeignKey checks the foreign key 084 and 085
-// leave on service_keys.credential_policy_id, then replays the down
-// migrations and the up ones in a transaction that is rolled back. 084 finds
-// the key it replaces by its catalog entry, so the replay also renames it
-// first, as a database whose table predates 006 may have named it.
-func TestMigration084_KeyPolicyForeignKey(t *testing.T) {
+// TestDeleteCredentialPolicy_RevokedKeyInAnotherTenantIsCleared: the delete
+// clears revoked keys in every tenant, or one elsewhere would make the
+// foreign key refuse the delete for good. The key's audit row lands in the
+// key's own tenant, and names the caller who deleted the policy.
+func TestDeleteCredentialPolicy_RevokedKeyInAnotherTenantIsCleared(t *testing.T) {
+	headers := tenantHeaders(uid("acct-del-xrev-a"), uid("proj-del-xrev-a"))
+	otherAcct, otherProj := uid("acct-del-xrev-b"), uid("proj-del-xrev-b")
+	other := tenantHeaders(otherAcct, otherProj)
+	policyID := createCredentialPolicy(t, uid("del-xrev-cp"), headers)
+	keyID := createAPIKeyIn(t, other, uid("del-xrev"), uid("del-xrev-product"))
+	revokeAPIKey(t, keyID, other)
+	nameOtherTenantsPolicy(t, keyID, policyID)
+
+	status, body := deletePolicy(t, policyID, headers)
+	require.Equal(t, http.StatusNoContent, status, "%v", body)
+	assert.False(t, policyExists(t, policyID))
+
+	resp := get(t, adminPath("/api-keys/"+keyID), other)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	key := decode(t, resp)
+	assert.Equal(t, "", key["credential_policy_id"])
+	assertKeyPolicyCleared(t, keyID, policyID, otherAcct, otherProj, key["identity_id"].(string), headers["X-User-ID"])
+}
+
+// TestDeleteCredentialPolicy_ForeignKeyIsTheBackstop: the foreign key from
+// service_keys.credential_policy_id (migration 006) is unchanged and has no
+// ON DELETE action. A delete that skips the guard, straight in SQL, is
+// refused while any key names the policy, active or revoked: only the API's
+// delete clears a revoked key first.
+func TestDeleteCredentialPolicy_ForeignKeyIsTheBackstop(t *testing.T) {
+	headers := tenantHeaders(uid("acct-del-fk"), uid("proj-del-fk"))
+	policyID := createCredentialPolicy(t, uid("del-fk-cp"), headers)
+	keyID := createPolicyKey(t, policyID, "", headers)
+
+	refused := func(msg string) {
+		t.Helper()
+		_, err := testDB.ExecContext(context.Background(), "DELETE FROM credential_policies WHERE id = ?", policyID)
+		var pgErr pgdriver.Error
+		require.ErrorAs(t, err, &pgErr, msg)
+		assert.Equal(t, "23503", pgErr.Field('C'), "foreign_key_violation: %v", err)
+		assert.Equal(t, "service_keys_credential_policy_id_fkey", pgErr.Field('n'))
+		assert.True(t, policyExists(t, policyID), msg)
+	}
+	refused("an active key names the policy")
+	revokeAPIKey(t, keyID, headers)
+	refused("a revoked key names the policy, and the foreign key does not clear it")
+	assert.Equal(t, policyID, keyPolicyOf(t, keyID))
+
+	status, body := deletePolicy(t, policyID, headers)
+	require.Equal(t, http.StatusNoContent, status, "%v", body)
+	assert.Empty(t, keyPolicyOf(t, keyID))
+}
+
+// TestDeleteCredentialPolicy_LongCallerStillAudited: the key's audit row
+// names the caller as the policy's own DELETE row does, cut to the column's
+// 255 characters, so a long caller does not fail the delete.
+func TestDeleteCredentialPolicy_LongCallerStillAudited(t *testing.T) {
+	acct, proj := uid("acct-del-long"), uid("proj-del-long")
+	headers := tenantHeaders(acct, proj)
+	policyID := createCredentialPolicy(t, uid("del-long-cp"), headers)
+	keyID := createPolicyKey(t, policyID, "", headers)
+	revokeAPIKey(t, keyID, headers)
+
+	deleter := maps.Clone(headers)
+	deleter["X-User-ID"] = strings.Repeat("x", 300)
+	status, body := deletePolicy(t, policyID, deleter)
+	require.Equal(t, http.StatusNoContent, status, "%v", body)
+
+	resp := get(t, adminPath("/api-keys/"+keyID), headers)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	assertKeyPolicyCleared(t, keyID, policyID, acct, proj, decode(t, resp)["identity_id"].(string), strings.Repeat("x", 255))
+}
+
+// TestDeleteCredentialPolicy_RacingWriters: writers on the keys that a delete
+// races. A revoke that has not committed leaves its key active, so the delete
+// is refused (409) rather than failing at the foreign key, and goes through
+// once the revoke commits. A writer that holds a revoked key's row makes the
+// clear wait for it, and the clear then takes the key as the writer left it.
+func TestDeleteCredentialPolicy_RacingWriters(t *testing.T) {
 	ctx := context.Background()
-	type foreignKey struct {
-		Name      string `bun:"conname"`
-		OnDelete  string `bun:"on_delete"`
-		Validated bool   `bun:"convalidated"`
-	}
-	keys := func(db bun.IDB) []foreignKey {
-		var out []foreignKey
-		require.NoError(t, db.NewRaw(`SELECT c.conname, c.confdeltype::text AS on_delete, c.convalidated
-			FROM pg_constraint c
-			JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[1]
-			WHERE c.conrelid = 'service_keys'::regclass AND c.contype = 'f'
-			  AND c.confrelid = 'credential_policies'::regclass
-			  AND a.attname = 'credential_policy_id'
-			ORDER BY c.conname`).Scan(ctx, &out))
-		return out
-	}
-	hasAuditTrigger := func(db bun.IDB) bool {
-		var n int
-		require.NoError(t, db.NewRaw(`SELECT count(*) FROM pg_trigger
-			WHERE tgrelid = 'service_keys'::regclass AND tgname = 'service_key_audit_policy_trigger'`).Scan(ctx, &n))
-		return n == 1
-	}
-	const name = "service_keys_credential_policy_id_fkey"
-	// confdeltype: 'n' is SET NULL, 'a' NO ACTION.
-	require.Equal(t, []foreignKey{{name, "n", true}}, keys(testDB))
-	require.True(t, hasAuditTrigger(testDB))
+	acct, proj := uid("acct-del-race"), uid("proj-del-race")
+	headers := tenantHeaders(acct, proj)
 
-	tx, err := testDB.BeginTx(ctx, nil)
-	require.NoError(t, err)
-	defer func() { _ = tx.Rollback() }()
+	t.Run("a revoke that has not committed", func(t *testing.T) {
+		policyID := createCredentialPolicy(t, uid("del-race-cp"), headers)
+		keyID := createPolicyKey(t, policyID, "", headers)
+		tx, err := testDB.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		defer func() { _ = tx.Rollback() }()
+		_, err = tx.NewUpdate().Table("service_keys").
+			Set("state = ?", domain.APIKeyStateRevoked).
+			Set("revoked_by = ?", "racing-revoke").
+			Where("id = ?", keyID).
+			Exec(ctx)
+		require.NoError(t, err)
 
-	_, err = tx.ExecContext(ctx, readMigration(t, "085_service_keys_policy_fk_validate.down.sql"))
-	require.NoError(t, err)
-	_, err = tx.ExecContext(ctx, readMigration(t, "084_service_keys_policy_fk_set_null.down.sql"))
-	require.NoError(t, err)
-	assert.Equal(t, []foreignKey{{name, "a", false}}, keys(tx), "the down restores 006's action")
-	assert.False(t, hasAuditTrigger(tx))
+		status, body := deletePolicy(t, policyID, headers)
+		require.Equal(t, http.StatusConflict, status, "%v", body)
+		assert.Equal(t, policyHeldByActiveKeysDetail, body["detail"])
 
-	_, err = tx.ExecContext(ctx, "ALTER TABLE service_keys RENAME CONSTRAINT "+name+" TO service_keys_policy_fk_legacy")
-	require.NoError(t, err)
-	_, err = tx.ExecContext(ctx, readMigration(t, "084_service_keys_policy_fk_set_null.up.sql"))
-	require.NoError(t, err)
-	assert.Equal(t, []foreignKey{{name, "n", false}}, keys(tx), "the up replaces the key whatever its name, NOT VALID")
-	assert.True(t, hasAuditTrigger(tx))
-	_, err = tx.ExecContext(ctx, readMigration(t, "085_service_keys_policy_fk_validate.up.sql"))
-	require.NoError(t, err)
-	assert.Equal(t, []foreignKey{{name, "n", true}}, keys(tx))
+		require.NoError(t, tx.Commit())
+		status, body = deletePolicy(t, policyID, headers)
+		require.Equal(t, http.StatusNoContent, status, "%v", body)
+		assert.Empty(t, keyPolicyOf(t, keyID))
+	})
+
+	t.Run("a writer holding a revoked key's row", func(t *testing.T) {
+		policyID := createCredentialPolicy(t, uid("del-race-cp"), headers)
+		keyID := createPolicyKey(t, policyID, "", headers)
+		revokeAPIKey(t, keyID, headers)
+		tx, err := testDB.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		defer func() { _ = tx.Rollback() }()
+		_, err = tx.NewUpdate().Table("service_keys").
+			Set("revoke_reason = ?", "racing-writer").
+			Where("id = ?", keyID).
+			Exec(ctx)
+		require.NoError(t, err)
+
+		// The delete runs on its own goroutine, so it reports without t.
+		type outcome struct {
+			status int
+			err    error
+		}
+		done := make(chan outcome, 1)
+		go func() {
+			req, err := http.NewRequest(http.MethodDelete, testServer.URL+adminPath("/credential-policies/"+policyID), nil)
+			if err != nil {
+				done <- outcome{err: err}
+				return
+			}
+			for k, v := range headers {
+				req.Header.Set(k, v)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				done <- outcome{err: err}
+				return
+			}
+			_ = resp.Body.Close()
+			done <- outcome{status: resp.StatusCode}
+		}()
+
+		require.Eventually(t, func() bool {
+			var waiting int
+			err := testDB.NewRaw(`SELECT count(*) FROM pg_stat_activity
+				WHERE wait_event_type = 'Lock' AND query LIKE '%SET credential_policy_id = NULL%'`).Scan(ctx, &waiting)
+			return err == nil && waiting == 1
+		}, 10*time.Second, 10*time.Millisecond, "the clear waits for the writer's row")
+		require.NoError(t, tx.Commit())
+
+		select {
+		case out := <-done:
+			require.NoError(t, out.err)
+			require.Equal(t, http.StatusNoContent, out.status)
+		case <-time.After(10 * time.Second):
+			t.Fatal("the delete did not finish once the writer committed")
+		}
+		resp := get(t, adminPath("/api-keys/"+keyID), headers)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		key := decode(t, resp)
+		assert.Equal(t, "racing-writer", key["revoke_reason"], "the writer's change stays")
+		assertKeyPolicyCleared(t, keyID, policyID, acct, proj, key["identity_id"].(string), headers["X-User-ID"])
+	})
 }
