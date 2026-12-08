@@ -192,6 +192,7 @@ The presented token is checked first, against ZeroID's own keys and rows, so Zer
 
 Then, before anyone is asked:
 
+- **The policy's resources come first.** A resource the agent's credential policy no longer lists in `aauth_allowed_resources` is refused (`403` `access_denied`), even for a pre-approved scope, as for person tokens.
 - **A denial wins.** A remembered denial of a scope that shares a value with the request refuses it at once (`403` `denied`), whatever the policy pre-approves.
 - **A remembered approval** of a scope covering the request issues at once.
 - **A pre-approved scope.** A credential policy's `aauth_preapproved_scopes` issues, with no prompt, an auth token for scopes all on that list. A resource is never new by then: the presented token is a person token the person approved there, or an auth token issued on one.

@@ -195,6 +195,16 @@ func TestAAuthPersonServerAuthTokens(t *testing.T) {
 		assert.Equal(t, http.StatusAccepted, asks.status, "body=%v", asks.body)
 	})
 
+	t.Run("refused before anything else: a resource the policy no longer lists, even a pre-approved scope", func(t *testing.T) {
+		p.setAllowedResources(t, "https://"+uid("elsewhere")+".example")
+		defer p.setAllowedResources(t)
+		before := p.promptCount()
+		got := p.authToken(t, k, token, res.token(t, k, pt, "export"), pt)
+		assert.Equal(t, http.StatusForbidden, got.status, "body=%v", got.body)
+		assert.Equal(t, "access_denied", got.body["error"])
+		assert.Equal(t, before, p.promptCount(), "nobody was asked")
+	})
+
 	t.Run("an approved request whose presented token was revoked meanwhile is answered once", func(t *testing.T) {
 		res4 := newTestResource(t)
 		pt4 := p.approvedPersonToken(t, k, token, res4.url)
