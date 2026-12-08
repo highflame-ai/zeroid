@@ -134,7 +134,7 @@ func (s *Server) handlePersonToken(w http.ResponseWriter, r *http.Request) {
 
 // checkResource reports whether the agent's credential policy lets the
 // Person Server ask about resource (its aauth_allowed_resources lists it, or
-// lists nothing), answering when it does not: 403 access_denied, or a
+// lists nothing), answering when it does not: 403 denied (a refusal on policy), or a
 // failure to read the policy (err set).
 func (s *Server) checkResource(w http.ResponseWriter, r *http.Request, a *agent, resource string) (ok bool, err error) {
 	policy, err := s.identities.ResolveCredentialPolicy(r.Context(), a.identity)
@@ -143,7 +143,7 @@ func (s *Server) checkResource(w http.ResponseWriter, r *http.Request, a *agent,
 		serverError(w, r, "resolving the agent's credential policy", err)
 		return false, err
 	case policy != nil && len(policy.AAuthAllowedResources) > 0 && !slices.Contains(policy.AAuthAllowedResources, resource):
-		aauth.WriteError(w, r, http.StatusForbidden, "access_denied", "the agent's credential policy does not let it ask for this resource")
+		aauth.WriteError(w, r, http.StatusForbidden, "denied", "the agent's credential policy does not let it ask for this resource")
 		return false, nil
 	}
 	return true, nil

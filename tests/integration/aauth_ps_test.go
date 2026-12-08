@@ -566,12 +566,12 @@ func TestAAuthPersonServerCoHosted(t *testing.T) {
 		before := p.promptCount()
 		res := p.personToken(t, k, token, "https://"+uid("docs")+".example", `,"capabilities":["interaction"]`)
 		assert.Equal(t, http.StatusForbidden, res.status, "body=%v", res.body)
-		assert.Equal(t, "access_denied", res.body["error"])
+		assert.Equal(t, "denied", res.body["error"])
 		assert.Equal(t, before, p.promptCount(), "nobody was asked")
 
 		got := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+approved, token)
 		assert.Equal(t, http.StatusForbidden, got.status, "an approval from before the policy narrowed issues nothing: %v", got.body)
-		assert.Equal(t, "access_denied", got.body["error"])
+		assert.Equal(t, "denied", got.body["error"])
 		assert.Equal(t, http.StatusGone, p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+approved, token).status, "answered once")
 
 		assert.Equal(t, http.StatusAccepted, p.personToken(t, k, token, allowed).status, "a listed resource still asks")
