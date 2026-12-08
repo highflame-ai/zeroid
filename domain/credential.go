@@ -149,7 +149,7 @@ type IssuedCredential struct {
 	Subject    string    `bun:"subject,type:text"             json:"subject"`
 	IssuedAt   time.Time `bun:"issued_at,nullzero,notnull,default:current_timestamp" json:"issued_at"`
 	// InsertedAt is when the row was written, by the database's clock
-	// (migration 081's default); never written from here. Mapped so that
+	// (migration 082's default); never written from here. Mapped so that
 	// raw "ic.*" scans (the delegation graph) find the column.
 	InsertedAt      time.Time  `bun:"inserted_at,scanonly" json:"-"`
 	ExpiresAt       time.Time  `bun:"expires_at,nullzero,notnull"   json:"expires_at"`

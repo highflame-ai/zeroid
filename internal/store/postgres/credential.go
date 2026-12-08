@@ -30,7 +30,7 @@ func NewCredentialRepository(db *bun.DB) *CredentialRepository {
 // parent's row, and refused with domain.ErrParentRevoked if the parent is
 // revoked. A revocation of the parent then either commits first (the child
 // is refused) or waits on the lock until the child commits, and its cascade
-// sweeps the child up (revoke_credential_cascade, migration 081). A parent
+// sweeps the child up (revoke_credential_cascade, migration 082). A parent
 // with no row is not locked, as before.
 func (r *CredentialRepository) Create(ctx context.Context, cred *domain.IssuedCredential) error {
 	insert := func(ctx context.Context, db bun.IDB) error {

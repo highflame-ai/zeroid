@@ -1,11 +1,12 @@
--- 081_revoke_cascade_children_in_flight.up.sql
+-- 082_revoke_cascade_children_in_flight.up.sql
 -- A child token issued while its parent is being revoked must not outlive
 -- it. Issuance locks the parent row FOR SHARE while it inserts the child and
 -- refuses a revoked parent (CredentialRepository.Create); this redefinition
 -- runs the subtree walk a second time, which revokes children committed
 -- while the first walk waited on that lock. The walk itself is unchanged
--- (migration 031), and the index-walk pin of migration 060 is reapplied,
--- since CREATE OR REPLACE drops it.
+-- (migration 081's, which holds the account boundary on every step), and the
+-- index-walk pin of migration 060 is reapplied, since CREATE OR REPLACE
+-- drops it.
 --
 -- What neither pass catches (a child of an expired, unrevoked token in the
 -- subtree, which the walk does not lock; a credential issued during an
@@ -46,6 +47,7 @@ BEGIN
             FROM issued_credentials ic
             JOIN chain ON ic.parent_jti = chain.jti
             WHERE chain.depth < 50
+              AND ic.account_id = p_account_id
         )
         CYCLE jti SET is_cycle TO TRUE DEFAULT FALSE USING cycle_path
         , revoked AS (

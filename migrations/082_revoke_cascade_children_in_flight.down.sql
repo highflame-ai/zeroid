@@ -1,5 +1,6 @@
--- 081_revoke_cascade_children_in_flight.down.sql
--- The revoke cascade without the sweep: migration 031's, with 060's pin.
+-- 082_revoke_cascade_children_in_flight.down.sql
+-- The revoke cascade without the second pass: migration 081's, account
+-- boundary included, with 060's pin.
 CREATE OR REPLACE FUNCTION revoke_credential_cascade(
     p_id         UUID,
     p_account_id TEXT,
@@ -26,6 +27,7 @@ BEGIN
         FROM issued_credentials ic
         JOIN chain ON ic.parent_jti = chain.jti
         WHERE chain.depth < 50
+          AND ic.account_id = p_account_id
     )
     CYCLE jti SET is_cycle TO TRUE DEFAULT FALSE USING cycle_path
     , revoked AS (
