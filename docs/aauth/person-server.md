@@ -86,7 +86,7 @@ Every request to `/ps/*` but the metadata and keys passes these checks. A body o
 | For the co-hosted Agent Provider's agent: the agent token's credential is neither revoked nor unknown, and its identity is active. | `401` `revoked_jwt` |
 | For a remote agent: an enabled binding under the row maps its agent identifier to an active identity, or the row's first contact registers or adopts one. | `403` `access_denied` |
 
-Errors use the AAuth problem format, `application/problem+json` with `error` and `detail`, plus `error_trace_id`: the request's id, logged with the error and, for a `500`, its cause. Signature failures carry the code in `Signature-Error`.
+Errors use the AAuth problem format, `application/problem+json` with `error` and `detail`, plus `error_trace_id`: the request's id, which ZeroID's logs record as `request_id`, with the cause of a `500`. Signature failures carry the code in `Signature-Error`.
 
 ---
 

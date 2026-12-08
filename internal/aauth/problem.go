@@ -4,7 +4,9 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json/v2"
+	"maps"
 	"net/http"
+	"slices"
 
 	chimiddleware "github.com/go-chi/chi/v5/middleware"
 	"github.com/rs/zerolog/log"
@@ -25,28 +27,28 @@ func WriteJSON(w http.ResponseWriter, status int, v any) {
 // bridge grant is an OAuth token endpoint and keeps RFC 6749 errors.)
 //
 // Every error also carries error_trace_id, an RFC 9457 extension member: the
-// request's id, the one ZeroID's request log records, logged here with the
-// status and code. A caller quoting it finds the request and why it failed.
+// request's id, which ZeroID's request log records as request_id. A refusal
+// is logged here at debug only, since the request log already records its
+// status; a failure is logged with its cause (WriteFailure).
 func WriteError(w http.ResponseWriter, r *http.Request, status int, code, detail string) {
-	id := TraceID(r)
-	log.Info().Str("error_trace_id", id).Int("status", status).Str("error", code).Str("detail", detail).
+	id := traceID(r)
+	log.Debug().Str("request_id", id).Int("status", status).Str("error", code).Str("detail", detail).
 		Msg("aauth: error response")
 	writeProblem(w, id, status, code, detail)
 }
 
-// WriteServerError logs err under what and answers 500 server_error, its
-// error_trace_id on both, so the caller's id leads to the cause. The cause is
-// never sent.
+// WriteServerError is WriteFailure answering 500 server_error.
 func WriteServerError(w http.ResponseWriter, r *http.Request, what string, err error) {
-	id := TraceID(r)
-	log.Error().Err(err).Str("error_trace_id", id).Msg("aauth: " + what)
-	writeProblem(w, id, http.StatusInternalServerError, "server_error", "")
+	WriteFailure(w, r, http.StatusInternalServerError, "server_error", "", what, err)
 }
 
-// WriteErrorWithTrace writes an error response under a trace id the caller
-// has already logged with the cause.
-func WriteErrorWithTrace(w http.ResponseWriter, traceID string, status int, code, detail string) {
-	writeProblem(w, traceID, status, code, detail)
+// WriteFailure logs err under what and answers status and code, the request's
+// id on both, so the caller's error_trace_id leads to the cause. The cause is
+// never sent.
+func WriteFailure(w http.ResponseWriter, r *http.Request, status int, code, detail, what string, err error) {
+	id := traceID(r)
+	log.Error().Err(err).Str("request_id", id).Msg("aauth: " + what)
+	writeProblem(w, id, status, code, detail)
 }
 
 func writeProblem(w http.ResponseWriter, traceID string, status int, code, detail string) {
@@ -60,8 +62,8 @@ func writeProblem(w http.ResponseWriter, traceID string, status int, code, detai
 	_ = json.MarshalWrite(w, body)
 }
 
-// TraceID is r's request id (chi's RequestID middleware), else a fresh one.
-func TraceID(r *http.Request) string {
+// traceID is r's request id (chi's RequestID middleware), else a fresh one.
+func traceID(r *http.Request) string {
 	if r != nil {
 		if id := chimiddleware.GetReqID(r.Context()); id != "" {
 			return id
@@ -70,6 +72,15 @@ func TraceID(r *http.Request) string {
 	b := make([]byte, 16)
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
+}
+
+// LogUnreadMembers logs the names of the request members endpoint does not
+// read yet. Names only: a value may carry a credential.
+func LogUnreadMembers[V any](endpoint string, members map[string]V) {
+	if len(members) > 0 {
+		log.Info().Strs("members", slices.Sorted(maps.Keys(members))).
+			Msg("aauth: a " + endpoint + " request carried members ZeroID does not read yet")
+	}
 }
 
 // DisplayMetadata are the optional display members of an AAuth role's

@@ -16,9 +16,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"maps"
 	"net/http"
-	"slices"
 	"strconv"
 	"time"
 
@@ -329,11 +327,7 @@ func (p *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 		aauth.WriteError(w, r, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	if len(req.extra) > 0 {
-		// Names only: a value may carry a credential.
-		log.Info().Strs("members", slices.Sorted(maps.Keys(req.extra))).
-			Msg("aauth: an /ap/token request carried members ZeroID does not read yet")
-	}
+	aauth.LogUnreadMembers("/ap/token", req.extra)
 	token, ttl, err := p.bootstrap(r.Context(), req.evidence, key)
 	respondIssued(w, r, token, ttl, err, failure{http.StatusServiceUnavailable, "temporarily_unavailable",
 		"agent token issuance is temporarily unavailable", "bootstrap"})

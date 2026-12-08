@@ -15,6 +15,7 @@ import (
 	"github.com/uptrace/bun"
 
 	"github.com/highflame-ai/zeroid/internal/aauth"
+	"github.com/highflame-ai/zeroid/internal/service"
 )
 
 // Pending is a request waiting on a person, as stored. Justification is
@@ -76,6 +77,8 @@ func (s *Server) ownPending(ctx context.Context, w http.ResponseWriter, r *http.
 // (403) or expired (408), and 410 Gone once the answer was delivered or the
 // agent cancelled.
 func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
+	// One policy read for the whole request: the resource check and issuance.
+	r = r.WithContext(service.WithPolicyMemo(r.Context()))
 	a, _, ok := s.authenticate(w, r)
 	if !ok {
 		return
@@ -110,13 +113,10 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			// And the policy: one narrowed since no longer lets it ask.
-			switch allowed, err := s.resourceAllowed(ctx, a, p.Resource); {
-			case err != nil:
-				serverError(w, r, "resolving the agent's credential policy", err)
-				s.reopen(ctx, p.ID)
-				return
-			case !allowed:
-				writeResourceNotAllowed(w, r)
+			if ok, err := s.checkResource(w, r, a, p.Resource); !ok {
+				if err != nil {
+					s.reopen(ctx, p.ID)
+				}
 				return
 			}
 			if !s.issue(w, r, a, p.Resource, p.PersonUserID) {

@@ -135,17 +135,16 @@ func TestAAuthPersonServerRemoteAgentProvider(t *testing.T) {
 	k, token := r.ap.enroll(t)
 	require.Equal(t, "https://"+remotePSHost, decodeJWTPayload(t, token)["ps"])
 
-	owner := remoteOwner
 	t.Run("the row's person approves, and the agent gets a person token", func(t *testing.T) {
 		resource := "https://" + uid("res") + ".example"
 		res := r.person(t, k, token, resource, `,"capabilities":["interaction"]`)
 		id := pendingID(t, res)
 		code := strings.TrimSuffix(strings.SplitN(res.headers.Get("AAuth-Requirement"), `code="`, 2)[1], `"`)
 		view := r.call(t, http.MethodPost, "/aauth/person-server/pending/lookup", map[string]any{"code": code}, http.StatusOK)
-		assert.Equal(t, owner, view["person_user_id"])
+		assert.Equal(t, remoteOwner, view["person_user_id"])
 
 		r.call(t, http.MethodPost, "/aauth/person-server/pending/"+id+"/decision",
-			map[string]any{"user_id": owner, "approve": true}, http.StatusOK)
+			map[string]any{"user_id": remoteOwner, "approve": true}, http.StatusOK)
 
 		got := r.poll(t, k, token, id)
 		require.Equal(t, http.StatusOK, got.status, "body=%v", got.body)
@@ -157,7 +156,7 @@ func TestAAuthPersonServerRemoteAgentProvider(t *testing.T) {
 		var gotOwner string
 		require.NoError(t, testDB.NewRaw(`SELECT i.owner_user_id FROM identities i JOIN external_issuer_bindings b ON b.identity_id = i.id
 			WHERE b.issuer_id = ? AND b.subject_key = ?`, r.rowID, decodeJWTPayload(t, token)["sub"]).Scan(ctx, &gotOwner))
-		assert.Equal(t, owner, gotOwner, "first contact adopted the agent for the row's person")
+		assert.Equal(t, remoteOwner, gotOwner, "first contact adopted the agent for the row's person")
 	})
 
 	t.Run("refused: anyone else approving or denying", func(t *testing.T) {
@@ -180,7 +179,7 @@ func TestAAuthPersonServerRemoteAgentProvider(t *testing.T) {
 		k4, token4 := r.ap.enroll(t)
 		resource := "https://" + uid("res") + ".example"
 		id := pendingID(t, r.person(t, k4, token4, resource, `,"capabilities":["interaction"]`))
-		r.call(t, http.MethodPost, "/aauth/person-server/pending/"+id+"/decision", map[string]any{"user_id": owner, "approve": true}, http.StatusOK)
+		r.call(t, http.MethodPost, "/aauth/person-server/pending/"+id+"/decision", map[string]any{"user_id": remoteOwner, "approve": true}, http.StatusOK)
 		got := r.poll(t, k4, token4, id)
 		require.Equal(t, http.StatusOK, got.status, "body=%v", got.body)
 		personJTI := decodeJWTPayload(t, got.body["person_token"].(string))["jti"].(string)
@@ -247,13 +246,13 @@ func TestAAuthPersonServerRemoteAgentProvider(t *testing.T) {
 
 		id := pendingID(t, r.person(t, k5, token5, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`))
 		r.call(t, http.MethodPost, "/aauth/person-server/pending/"+id+"/decision",
-			map[string]any{"user_id": owner, "approve": true}, http.StatusOK)
+			map[string]any{"user_id": remoteOwner, "approve": true}, http.StatusOK)
 		assert.Equal(t, http.StatusOK, r.poll(t, k5, token5, id).status)
 
-		var status, owner string
-		require.NoError(t, testDB.NewRaw(`SELECT status, owner_user_id FROM identities WHERE id = ?`, ingested["id"]).Scan(ctx, &status, &owner))
+		var status, gotOwner string
+		require.NoError(t, testDB.NewRaw(`SELECT status, owner_user_id FROM identities WHERE id = ?`, ingested["id"]).Scan(ctx, &status, &gotOwner))
 		assert.Equal(t, "active", status, "adopted on its first call")
-		assert.Equal(t, remoteOwner, owner, "owned by the row's person")
+		assert.Equal(t, remoteOwner, gotOwner, "owned by the row's person")
 	})
 
 	t.Run("a disabled row is refused at once, whatever keys are cached", func(t *testing.T) {

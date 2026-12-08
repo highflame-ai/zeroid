@@ -699,8 +699,6 @@ func validateAAuthConsentTTL(v int) error {
 	return nil
 }
 
-// validateAAuthPersonServer accepts an AAuth server identifier or empty. The
-// value becomes the ps claim and the host ZeroID sends revocations to.
 // maxAAuthAllowedResources bounds a policy's aauth_allowed_resources.
 const maxAAuthAllowedResources = 100
 
@@ -723,6 +721,8 @@ func validateAAuthAllowedResources(v []string) error {
 	return nil
 }
 
+// validateAAuthPersonServer accepts an AAuth server identifier or empty. The
+// value becomes the ps claim and the host ZeroID sends revocations to.
 func validateAAuthPersonServer(v string) error {
 	if v == "" {
 		return nil

@@ -13,7 +13,6 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -65,6 +64,8 @@ type personRequest struct {
 // is remembered; otherwise the request waits on the person (202) and the
 // agent polls its pending URL.
 func (s *Server) handlePersonToken(w http.ResponseWriter, r *http.Request) {
+	// One policy read for the whole request: the resource check and issuance.
+	r = r.WithContext(service.WithPolicyMemo(r.Context()))
 	a, body, ok := s.authenticate(w, r)
 	if !ok {
 		return
@@ -78,11 +79,7 @@ func (s *Server) handlePersonToken(w http.ResponseWriter, r *http.Request) {
 		aauth.WriteError(w, r, http.StatusBadRequest, "invalid_request", "the body is not a JSON object")
 		return
 	}
-	if len(req.Extra) > 0 {
-		// Names only: a value may carry a credential.
-		log.Info().Strs("members", slices.Sorted(maps.Keys(req.Extra))).
-			Msg("aauth: a /ps/person request carried members ZeroID does not read yet")
-	}
+	aauth.LogUnreadMembers("/ps/person", req.Extra)
 	switch _, err := domain.ValidateServerIdentifier(req.Resource); {
 	case err != nil:
 		aauth.WriteError(w, r, http.StatusBadRequest, "invalid_request", "resource must be an AAuth server identifier")
@@ -97,12 +94,7 @@ func (s *Server) handlePersonToken(w http.ResponseWriter, r *http.Request) {
 	}
 	// Decided before anyone is asked: a resource the agent's policy does not
 	// list is refused, so an agent never bothers its person about it.
-	switch allowed, err := s.resourceAllowed(r.Context(), a, req.Resource); {
-	case err != nil:
-		serverError(w, r, "resolving the agent's credential policy", err)
-		return
-	case !allowed:
-		writeResourceNotAllowed(w, r)
+	if ok, _ := s.checkResource(w, r, a, req.Resource); !ok {
 		return
 	}
 	// Each agent is bound to one person: its identity's owner. An agent
@@ -140,19 +132,21 @@ func (s *Server) handlePersonToken(w http.ResponseWriter, r *http.Request) {
 	writeAccepted(w, id, s.cfg.InteractionURL, code)
 }
 
-// resourceAllowed reports whether the agent's credential policy lets the
-// Person Server ask about resource: its aauth_allowed_resources lists it, or
-// lists nothing.
-func (s *Server) resourceAllowed(ctx context.Context, a *agent, resource string) (bool, error) {
-	policy, err := s.identities.ResolveCredentialPolicy(service.WithPolicyMemo(ctx), a.identity)
-	if err != nil {
+// checkResource reports whether the agent's credential policy lets the
+// Person Server ask about resource (its aauth_allowed_resources lists it, or
+// lists nothing), answering when it does not: 403 access_denied, or a
+// failure to read the policy (err set).
+func (s *Server) checkResource(w http.ResponseWriter, r *http.Request, a *agent, resource string) (ok bool, err error) {
+	policy, err := s.identities.ResolveCredentialPolicy(r.Context(), a.identity)
+	switch {
+	case err != nil:
+		serverError(w, r, "resolving the agent's credential policy", err)
 		return false, err
+	case policy != nil && len(policy.AAuthAllowedResources) > 0 && !slices.Contains(policy.AAuthAllowedResources, resource):
+		aauth.WriteError(w, r, http.StatusForbidden, "access_denied", "the agent's credential policy does not let it ask for this resource")
+		return false, nil
 	}
-	return policy == nil || len(policy.AAuthAllowedResources) == 0 || slices.Contains(policy.AAuthAllowedResources, resource), nil
-}
-
-func writeResourceNotAllowed(w http.ResponseWriter, r *http.Request) {
-	aauth.WriteError(w, r, http.StatusForbidden, "access_denied", "the agent's credential policy does not let it ask for this resource")
+	return true, nil
 }
 
 // consent reports the person's remembered decision about the agent at

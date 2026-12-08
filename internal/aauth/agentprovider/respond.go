@@ -5,8 +5,6 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/rs/zerolog/log"
-
 	"github.com/highflame-ai/zeroid/internal/aauth"
 )
 
@@ -31,9 +29,7 @@ func respondIssued(w http.ResponseWriter, r *http.Request, token string, ttl int
 	case errors.As(err, &ref):
 		ref.write(w, r)
 	default:
-		id := aauth.TraceID(r)
-		log.Error().Err(err).Str("error_trace_id", id).Msg("aauth: " + f.what + " failed")
-		aauth.WriteErrorWithTrace(w, id, f.status, f.code, f.message)
+		aauth.WriteFailure(w, r, f.status, f.code, f.message, f.what+" failed", err)
 	}
 }
 

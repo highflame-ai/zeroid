@@ -83,6 +83,18 @@ func (p *psFed) prompted(t *testing.T, id string) (zeroid.AAuthConsentPrompt, bo
 	return zeroid.AAuthConsentPrompt{}, false
 }
 
+// setAllowedResources sets the policy's aauth_allowed_resources; none
+// clears it.
+func (p *psFed) setAllowedResources(t *testing.T, resources ...string) {
+	t.Helper()
+	if resources == nil {
+		resources = []string{} // an empty list clears it; null leaves it
+	}
+	status, body := p.f.call(t, http.MethodPatch, "/credential-policies/"+p.policy,
+		map[string]any{"aauth_allowed_resources": resources}, p.tn.headers)
+	require.Equal(t, http.StatusOK, status, "%v", body)
+}
+
 func (p *psFed) promptCount() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -538,22 +550,14 @@ func TestAAuthPersonServerCoHosted(t *testing.T) {
 
 	t.Run("a resource the policy does not list is refused before anyone is asked", func(t *testing.T) {
 		allowed := "https://" + uid("ci") + ".example"
-		setAllowed := func(resources ...string) {
-			if resources == nil {
-				resources = []string{} // an empty list clears it; null leaves it
-			}
-			status, body := p.f.call(t, http.MethodPatch, "/credential-policies/"+p.policy,
-				map[string]any{"aauth_allowed_resources": resources}, p.tn.headers)
-			require.Equal(t, http.StatusOK, status, "%v", body)
-		}
 		k, token := p.enroll(t)
 		// Approved for a resource while the policy allowed any.
 		approved := pendingID(t, p.personToken(t, k, token, "https://"+uid("docs")+".example"))
 		status, _ := p.decide(t, approved, psOwner, true, p.tn.headers)
 		require.Equal(t, http.StatusOK, status)
 
-		setAllowed(allowed)
-		defer setAllowed()
+		p.setAllowedResources(t, allowed)
+		defer p.setAllowedResources(t)
 		before := p.promptCount()
 		res := p.personToken(t, k, token, "https://"+uid("docs")+".example", `,"capabilities":["interaction"]`)
 		assert.Equal(t, http.StatusForbidden, res.status, "body=%v", res.body)
