@@ -195,6 +195,24 @@ func TestAAuthPersonServerAuthTokens(t *testing.T) {
 		assert.Equal(t, http.StatusAccepted, asks.status, "body=%v", asks.body)
 	})
 
+	t.Run("the person denying the agent at the resource refuses its auth tokens there, even pre-approved", func(t *testing.T) {
+		res5 := newTestResource(t)
+		pt5 := p.approvedPersonToken(t, k, token, res5.url)
+		// The approval lapses (a short aauth_consent_ttl_seconds), the agent
+		// asks again, and this time the person says no. pt5 still lives.
+		_, err := testDB.NewRaw(`UPDATE aauth_ps_consents SET expires_at = now() - interval '1 second'
+			WHERE resource = ? AND kind = 'person'`, res5.url).Exec(context.Background())
+		require.NoError(t, err)
+		denied := p.decideAndPoll(t, k, token, p.personToken(t, k, token, res5.url), false)
+		require.Equal(t, http.StatusForbidden, denied.status, "body=%v", denied.body)
+
+		before := p.promptCount()
+		got := p.authToken(t, k, token, res5.token(t, k, pt5, "export"), pt5)
+		assert.Equal(t, http.StatusForbidden, got.status, "body=%v", got.body)
+		assert.Equal(t, "denied", got.body["error"])
+		assert.Equal(t, before, p.promptCount(), "nobody was asked")
+	})
+
 	t.Run("refused before anything else: a resource the policy no longer lists, even a pre-approved scope", func(t *testing.T) {
 		p.setAllowedResources(t, "https://"+uid("elsewhere")+".example")
 		defer p.setAllowedResources(t)

@@ -305,8 +305,9 @@ const (
 	decisionDeny
 )
 
-// authDecision decides auth token request req: a
-// remembered denial that touches the scope refuses it, a remembered
+// authDecision decides auth token request req: the person's denial of a
+// person token at the resource, or a remembered auth denial that touches
+// the scope, refuses it, a remembered
 // approval of a scope covering it or the credential policy's pre-approved
 // scopes allow it, and otherwise the person is asked. The policy never
 // overrides a person's denial. A resource is never new here: the presented
@@ -315,18 +316,23 @@ const (
 func (s *Server) authDecision(ctx context.Context, a *agent, person string, req tokenRequest) (decision, error) {
 	scope := req.scope
 	var decided []struct {
+		Kind     string `bun:"kind"`
 		Approved bool   `bun:"approved"`
 		Scope    string `bun:"scope"`
 	}
-	if err := s.db.NewSelect().Table("aauth_ps_consents").Column("approved", "scope").
-		Where("identity_id = ? AND person_user_id = ? AND resource = ? AND kind = ? AND expires_at > ?",
-			a.identity.ID, person, req.resource, kindAuth, s.now()).
+	if err := s.db.NewSelect().Table("aauth_ps_consents").Column("kind", "approved", "scope").
+		Where("identity_id = ? AND person_user_id = ? AND resource = ? AND expires_at > ?", a.identity.ID, person, req.resource, s.now()).
+		Where("kind = ? OR (kind = ? AND NOT approved)", kindAuth, kindPerson).
 		Scan(ctx, &decided); err != nil {
 		return 0, err
 	}
 	approved := false
 	for _, d := range decided {
 		switch {
+		case !d.Approved && d.Kind == kindPerson:
+			// Denying the agent at the resource denies every scope there,
+			// whatever was approved or pre-approved before.
+			return decisionDeny, nil
 		case !d.Approved && (d.Scope == scope || scopesOverlap(d.Scope, scope)):
 			return decisionDeny, nil
 		case d.Approved && scopeWithin(scope, strings.Fields(d.Scope)):

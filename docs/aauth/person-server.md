@@ -193,7 +193,7 @@ The presented token is checked first, against ZeroID's own keys and rows, so Zer
 Then, before anyone is asked:
 
 - **The policy's resources come first.** A resource the agent's credential policy no longer lists in `aauth_allowed_resources` is refused (`403` `access_denied`), even for a pre-approved scope, as for person tokens.
-- **A denial wins.** A remembered denial of a scope that shares a value with the request refuses it at once (`403` `denied`), whatever the policy pre-approves.
+- **A denial wins.** The person denying the agent a person token at the resource refuses every auth token there while that denial lasts, and a remembered denial of a scope that shares a value with the request refuses it. Either is `403` `denied` at once, whatever was approved or the policy pre-approves. Tokens already issued are not revoked: a person token lives at most an hour.
 - **A remembered approval** of a scope covering the request issues at once.
 - **A pre-approved scope.** A credential policy's `aauth_preapproved_scopes` issues, with no prompt, an auth token for scopes all on that list. A resource is never new by then: the presented token is a person token the person approved there, or an auth token issued on one.
 - **Otherwise the person is asked**, exactly as for a person token: a `202`, the notifier's prompt (`Kind` `auth`, with the `Scope`) or the consent page, the decision API, and polling. The pending request keeps what the two tokens said, so the auth token is issued as the request was verified, even after the resource token expires; the agent must still sign with the key the resource named.
