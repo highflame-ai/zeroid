@@ -146,7 +146,7 @@ func TestCIBAStepUp_RequiredPrincipalTypeUsesTheChainsPrincipal(t *testing.T) {
 // policy user_grant_scopes, not its allowed_scopes.
 func TestCIBAStepUp_UserChainCappedByUserGrantScopes(t *testing.T) {
 	tn := newTenant(t, "rfc8693")
-	own := []string{"nhi:manage"}
+	own := []string{"orders:read"}
 	crm := []string{"crm:write"}
 
 	t.Run("allowed_scopes does not cap a person's chain", func(t *testing.T) {

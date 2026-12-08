@@ -355,7 +355,7 @@ zeroid agents list --json | jq '.[].wimse_uri'
 | Flag | Description | Default |
 |---|---|---|
 | `--type <type>` | Filter by identity type | all types |
-| `--limit <n>` | Max results | `50` |
+| `--limit <n>` | Max results, from 1 to 100 | `50` |
 | `--profile <name>` | Profile to use | active profile |
 | `--json` | Output raw JSON array | — |
 

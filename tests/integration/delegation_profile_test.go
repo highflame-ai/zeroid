@@ -814,16 +814,16 @@ func TestRequiredPrincipalType_PolicyValidation(t *testing.T) {
 }
 
 // TestUserGrantScopes_SplitCeiling is D10: an agent registered for its own
-// authority ([nhi:manage]) can still hold crm:write for Alice, because what it
+// authority ([orders:read]) can still hold crm:write for Alice, because what it
 // holds for a person is capped by user_grant_scopes, not allowed_scopes; when
 // user_grant_scopes is set it caps that. The agent's own authority is still
 // capped by allowed_scopes. Every tenant, whatever the profile.
 func TestUserGrantScopes_SplitCeiling(t *testing.T) {
 	tn := newTenant(t, "")
-	own := []string{"nhi:manage"}
+	own := []string{"orders:read"}
 	crm := []string{"crm:write"}
 
-	t.Run("an agent registered for nhi:manage holds crm:write for Alice", func(t *testing.T) {
+	t.Run("an agent registered for orders:read holds crm:write for Alice", func(t *testing.T) {
 		policyID := tn.policy(t, own)
 		alice, _ := tn.userRoot(t, crm)
 		body, _ := tn.exchange(t, policyID, uid("hrd-ugs"), crm, alice)
@@ -907,7 +907,7 @@ func TestIDJAG_ApplicationAllowedScopesDoNotRejectIdPScopes(t *testing.T) {
 		body := map[string]any{
 			"name":                 uid("d10-app-policy"),
 			"allowed_grant_types":  []string{"jwt_bearer"},
-			"allowed_scopes":       []string{"nhi:manage"}, // the app's own authority
+			"allowed_scopes":       []string{"orders:read"}, // the app's own authority
 			"max_delegation_depth": 5,
 			"max_ttl_seconds":      3600,
 		}
