@@ -188,11 +188,11 @@ ZeroID checks, in this order, and answers `400` with the code shown:
 | No `interaction` claim (a resource's own interaction step is not supported yet) | `invalid_request` |
 | The agent's person is still the one the presented token named | `revoked_presented_token` |
 
-The presented token is checked first, against ZeroID's own keys and rows, so ZeroID only ever fetches keys from a resource the agent's person has approved it for. A failure to fetch them is a `500`, never a refusal: it may be ZeroID's network. Metadata the resource serves but that can't be used (another `issuer`, no usable `jwks_uri`) is `400` `invalid_resource_token`, as is a resource token whose `iat` is more than a minute ahead of ZeroID's clock. Resource keys are fetched through the SSRF-guarded client.
+The presented token is checked first, against ZeroID's own keys and rows, so ZeroID only ever fetches keys from a resource the agent's person has approved it for. A failure to fetch them is a `500`, never a refusal: it may be ZeroID's network. Metadata the resource serves but that can't be used (another `issuer`, no usable `jwks_uri`) is `400` `invalid_resource_token`, and a resource token whose `iat` is more than 60 seconds (the signature validity window) ahead of ZeroID's clock is `400` `clock_skew`. Resource keys are fetched through the SSRF-guarded client.
 
 Then, before anyone is asked:
 
-- **The policy's resources come first.** A resource the agent's credential policy no longer lists in `aauth_allowed_resources` is refused (`403` `access_denied`), even for a pre-approved scope, as for person tokens.
+- **The policy's resources come first.** A resource the agent's credential policy no longer lists in `aauth_allowed_resources` is refused (`403` `denied`), even for a pre-approved scope, as for person tokens.
 - **A denial wins.** The person denying the agent a person token at the resource refuses every auth token there while that denial lasts, and a remembered denial of a scope that shares a value with the request refuses it. Either is `403` `denied` at once, whatever was approved or the policy pre-approves. Tokens already issued are not revoked: a person token lives at most an hour.
 - **A remembered approval** of a scope covering the request issues at once.
 - **A pre-approved scope.** A credential policy's `aauth_preapproved_scopes` issues, with no prompt, an auth token for scopes all on that list. A resource is never new by then: the presented token is a person token the person approved there, or an auth token issued on one.

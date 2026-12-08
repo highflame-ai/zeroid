@@ -27,10 +27,6 @@ const (
 	// maxResourceTokenLifetime is the longest resource token accepted: a
 	// resource SHOULD NOT issue one for longer.
 	maxResourceTokenLifetime = 5 * time.Minute
-	// maxResourceClockAhead is how far ahead of this Person Server a
-	// resource's clock may be: a later iat would stretch the token's life
-	// past maxResourceTokenLifetime.
-	maxResourceClockAhead = time.Minute
 )
 
 // The kinds of token a request asks for: a pending request's and a
@@ -195,8 +191,10 @@ func (s *Server) verifyAuthRequest(ctx context.Context, a *agent, req authReques
 		return tokenRequest{}, refuse("invalid_resource_token", "dwk is not %s", ResourceMetadataDWK)
 	case !okIat || !okExp || exp.Sub(iat) > maxResourceTokenLifetime:
 		return tokenRequest{}, refuse("invalid_resource_token", "no iat or exp, or a lifetime over %s", maxResourceTokenLifetime)
-	case iat.After(s.now().Add(maxResourceClockAhead)):
-		return tokenRequest{}, refuse("invalid_resource_token", "iat is in the future")
+	case iat.After(s.now().Add(aauth.DefaultSignatureWindow)):
+		// AAuth Protocol 1.0, "Common Verification": bounded by the
+		// signature validity window, else the token outlives its 5 minutes.
+		return tokenRequest{}, refuse(aauth.ErrCodeClockSkew, "iat is ahead of this server's clock by more than %s", aauth.DefaultSignatureWindow)
 	case !s.now().Before(exp):
 		return tokenRequest{}, refuse("expired_resource_token", "the resource token has expired")
 	case jti == "" || sub == "" || claim("ps") == "" || claim("presented_jti") == "" || claim("agent_jkt") == "":

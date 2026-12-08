@@ -219,7 +219,7 @@ func TestAAuthPersonServerAuthTokens(t *testing.T) {
 		before := p.promptCount()
 		got := p.authToken(t, k, token, res.token(t, k, pt, "export"), pt)
 		assert.Equal(t, http.StatusForbidden, got.status, "body=%v", got.body)
-		assert.Equal(t, "access_denied", got.body["error"])
+		assert.Equal(t, "denied", got.body["error"])
 		assert.Equal(t, before, p.promptCount(), "nobody was asked")
 	})
 
@@ -277,7 +277,7 @@ func TestAAuthPersonServerAuthTokens(t *testing.T) {
 		"a lifetime over five minutes":        {func(c map[string]any) { c["exp"] = time.Now().Add(10 * time.Minute) }, "invalid_resource_token"},
 		"issued in the future": {func(c map[string]any) {
 			c["iat"], c["exp"] = time.Now().Add(3*time.Minute), time.Now().Add(5*time.Minute)
-		}, "invalid_resource_token"},
+		}, "clock_skew"},
 		"expired": {func(c map[string]any) {
 			c["iat"], c["exp"] = time.Now().Add(-4*time.Minute), time.Now().Add(-time.Second)
 		}, "expired_resource_token"},
