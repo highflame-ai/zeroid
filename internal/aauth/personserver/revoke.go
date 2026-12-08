@@ -47,11 +47,11 @@ func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
 	// A failure to read the rows is ours, and retried: a 403 here would be
 	// taken as final and the revocation lost.
 	if service.IsIssuerLookupFailure(err) {
-		serverError(w, "reading the Agent Provider's issuer row", err)
+		serverError(w, r, "reading the Agent Provider's issuer row", err)
 		return
 	}
 	if len(rows) == 0 {
-		aauth.WriteError(w, http.StatusForbidden, "unsupported_iss", "this Person Server takes revocations only from Agent Providers it trusts")
+		aauth.WriteError(w, r, http.StatusForbidden, "unsupported_iss", "this Person Server takes revocations only from Agent Providers it trusts")
 		return
 	}
 	body, _, ok := aauth.VerifySigned(w, r, maxRevokeBody, s.authority, s.now(), "jwks_uri", func(params map[string]any) (aauth.JWK, error) {
@@ -77,7 +77,7 @@ func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
 	// Counted only once the caller is proven: an unsigned request naming a
 	// trusted provider must not spend its budget.
 	if ok, wait := s.limits.Allow(ctx, "revoke:"+caller); !ok {
-		aauth.WriteRateLimited(w, "rate_limited", wait)
+		aauth.WriteRateLimited(w, r, "rate_limited", wait)
 		return
 	}
 	var req struct {
@@ -85,17 +85,17 @@ func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
 		Exp int64  `json:"exp"`
 	}
 	if err := json.Unmarshal(body, &req); err != nil || req.JTI == "" || len(req.JTI) > 255 || req.Exp <= 0 {
-		aauth.WriteError(w, http.StatusBadRequest, "invalid_request", "the body must be {jti, exp}")
+		aauth.WriteError(w, r, http.StatusBadRequest, "invalid_request", "the body must be {jti, exp}")
 		return
 	}
 	exp := time.Unix(req.Exp, 0)
 	if _, err := s.db.NewRaw(`INSERT INTO aauth_ps_revocations_received (agent_provider, jti, expires_at)
 		VALUES (?, ?, ?) ON CONFLICT (agent_provider, jti) DO NOTHING`, caller, req.JTI, exp).Exec(ctx); err != nil {
-		serverError(w, "recording a revocation", err)
+		serverError(w, r, "recording a revocation", err)
 		return
 	}
 	if err := s.revokeIssuedUnder(ctx, caller, req.JTI); err != nil {
-		serverError(w, "revoking the tokens issued under a revoked agent token", err)
+		serverError(w, r, "revoking the tokens issued under a revoked agent token", err)
 		return
 	}
 	log.Info().Str("agent_provider", caller).Str("jti", req.JTI).Msg("aauth: person server: agent token revoked by its Agent Provider")

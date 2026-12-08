@@ -58,7 +58,7 @@ func (p *Server) handleSubagent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token, ttl, err := p.subagent(r.Context(), parent, body, now)
-	respondIssued(w, token, ttl, err, failure{http.StatusInternalServerError, "server_error",
+	respondIssued(w, r, token, ttl, err, failure{http.StatusInternalServerError, "server_error",
 		"sub-agent token issuance failed", "sub-agent issuance"})
 }
 

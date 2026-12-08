@@ -82,7 +82,7 @@ const RateLimitedDetail = "too many requests; retry later"
 
 // WriteRateLimited answers a request past its limit: 429 with code (the
 // protocol's rate_limited, or slow_down for a poll) and Retry-After.
-func WriteRateLimited(w http.ResponseWriter, code string, wait time.Duration) {
+func WriteRateLimited(w http.ResponseWriter, r *http.Request, code string, wait time.Duration) {
 	w.Header().Set("Retry-After", strconv.Itoa(RetrySeconds(wait)))
-	WriteError(w, http.StatusTooManyRequests, code, RateLimitedDetail)
+	WriteError(w, r, http.StatusTooManyRequests, code, RateLimitedDetail)
 }

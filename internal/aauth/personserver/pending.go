@@ -62,10 +62,10 @@ func (s *Server) ownPending(ctx context.Context, w http.ResponseWriter, r *http.
 		Where("id = ? AND identity_id = ?", chi.URLParam(r, "id"), a.identity.ID).Scan(ctx, &p)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
-		aauth.WriteError(w, http.StatusNotFound, "invalid_request", "no such pending request")
+		aauth.WriteError(w, r, http.StatusNotFound, "invalid_request", "no such pending request")
 		return nil, false
 	case err != nil:
-		serverError(w, "reading a pending request", err)
+		serverError(w, r, "reading a pending request", err)
 		return nil, false
 	}
 	return &p, true
@@ -81,7 +81,7 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if ok, wait := s.polls.Allow(r.Context(), "poll:"+chi.URLParam(r, "id")); !ok {
-		aauth.WriteRateLimited(w, "slow_down", wait)
+		aauth.WriteRateLimited(w, r, "slow_down", wait)
 		return
 	}
 	ctx := r.Context()
@@ -96,17 +96,17 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 	switch p.Status {
 	case statusPending, statusExpired:
 		if p.Status == statusExpired || !s.now().Before(p.ExpiresAt) {
-			aauth.WriteError(w, http.StatusRequestTimeout, "expired", "the person did not answer in time")
+			aauth.WriteError(w, r, http.StatusRequestTimeout, "expired", "the person did not answer in time")
 			return
 		}
 		// The requirement and its code were given once, in the first 202.
 		writePending(w, p.ID)
 	case statusApproved:
-		s.claim(ctx, w, p.ID, statusApproved, statusDelivered, func() {
+		s.claim(ctx, w, r, p.ID, statusApproved, statusDelivered, func() {
 			// The binding is checked again: an agent whose owner changed
 			// since the approval is no longer that person's to act for.
 			if a.identity.OwnerUserID != p.PersonUserID {
-				aauth.WriteError(w, http.StatusForbidden, "denied", "the agent's person changed since the approval")
+				aauth.WriteError(w, r, http.StatusForbidden, "denied", "the agent's person changed since the approval")
 				return
 			}
 			if !s.issue(w, r, a, p.Resource, p.PersonUserID) {
@@ -118,11 +118,11 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 			}
 		})
 	case statusDenied:
-		s.claim(ctx, w, p.ID, statusDenied, statusDelivered, func() {
-			aauth.WriteError(w, http.StatusForbidden, "denied", "the person denied the request")
+		s.claim(ctx, w, r, p.ID, statusDenied, statusDelivered, func() {
+			aauth.WriteError(w, r, http.StatusForbidden, "denied", "the person denied the request")
 		})
 	default:
-		writeGone(w)
+		writeGone(w, r)
 	}
 }
 
@@ -180,7 +180,7 @@ func (s *Server) awaitDecision(ctx context.Context, p *Pending, wait time.Durati
 // claim moves pending request id from status from to status to, then
 // answers with respond. Of two concurrent calls one wins; the other is told
 // 410.
-func (s *Server) claim(ctx context.Context, w http.ResponseWriter, id, from, to string, respond func()) {
+func (s *Server) claim(ctx context.Context, w http.ResponseWriter, r *http.Request, id, from, to string, respond func()) {
 	res, err := s.db.NewUpdate().Table("aauth_ps_pending").Set("status = ?", to).
 		Where("id = ? AND status = ?", id, from).Exec(ctx)
 	var n int64
@@ -189,9 +189,9 @@ func (s *Server) claim(ctx context.Context, w http.ResponseWriter, id, from, to 
 	}
 	switch {
 	case err != nil:
-		serverError(w, "updating a pending request", err)
+		serverError(w, r, "updating a pending request", err)
 	case n != 1:
-		writeGone(w)
+		writeGone(w, r)
 	default:
 		respond()
 	}
@@ -209,9 +209,9 @@ func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	s.claim(ctx, w, p.ID, statusPending, statusCancelled, func() { w.WriteHeader(http.StatusNoContent) })
+	s.claim(ctx, w, r, p.ID, statusPending, statusCancelled, func() { w.WriteHeader(http.StatusNoContent) })
 }
 
-func writeGone(w http.ResponseWriter) {
-	aauth.WriteError(w, http.StatusGone, "invalid_request", "the request is no longer pending, or its answer was already delivered")
+func writeGone(w http.ResponseWriter, r *http.Request) {
+	aauth.WriteError(w, r, http.StatusGone, "invalid_request", "the request is no longer pending, or its answer was already delivered")
 }

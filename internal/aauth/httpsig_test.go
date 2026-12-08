@@ -256,7 +256,7 @@ func TestVerifyHWKEnrollment(t *testing.T) {
 
 func TestWriteSigError(t *testing.T) {
 	rec := httptest.NewRecorder()
-	WriteSigError(rec, &SigError{Code: ErrCodeInvalidInput, RequiredInput: []string{"@method", "content-digest"}})
+	WriteSigError(rec, nil, &SigError{Code: ErrCodeInvalidInput, RequiredInput: []string{"@method", "content-digest"}})
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("status %d", rec.Code)
 	}
@@ -264,7 +264,7 @@ func TestWriteSigError(t *testing.T) {
 		t.Fatalf("Signature-Error %q", got)
 	}
 	rec = httptest.NewRecorder()
-	WriteSigError(rec, &SigError{Code: ErrCodeUnsupportedScheme, AcceptSchemes: []string{"hwk"}})
+	WriteSigError(rec, nil, &SigError{Code: ErrCodeUnsupportedScheme, AcceptSchemes: []string{"hwk"}})
 	if rec.Header().Get(HeaderAcceptSignatureScheme) != "hwk" {
 		t.Fatalf("Accept-Signature-Scheme %q", rec.Header().Get(HeaderAcceptSignatureScheme))
 	}

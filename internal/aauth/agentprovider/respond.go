@@ -20,19 +20,20 @@ type failure struct {
 // respondIssued answers an issuance: the agent token, or the error as a
 // signature failure (401, Signature-Error), a refusal (its status, 403 by
 // default, never with Signature-Error), or f.
-func respondIssued(w http.ResponseWriter, token string, ttl int, err error, f failure) {
+func respondIssued(w http.ResponseWriter, r *http.Request, token string, ttl int, err error, f failure) {
 	var se *aauth.SigError
 	var ref *refusal
 	switch {
 	case err == nil:
 		aauth.WriteJSON(w, http.StatusOK, map[string]any{"agent_token": token, "expires_in": ttl})
 	case errors.As(err, &se):
-		aauth.WriteSigError(w, se)
+		aauth.WriteSigError(w, r, se)
 	case errors.As(err, &ref):
-		ref.write(w)
+		ref.write(w, r)
 	default:
-		log.Error().Err(err).Msg("aauth: " + f.what + " failed")
-		aauth.WriteError(w, f.status, f.code, f.message)
+		id := aauth.TraceID(r)
+		log.Error().Err(err).Str("error_trace_id", id).Msg("aauth: " + f.what + " failed")
+		aauth.WriteErrorWithTrace(w, id, f.status, f.code, f.message)
 	}
 }
 

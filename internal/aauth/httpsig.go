@@ -445,7 +445,7 @@ func ResolveHWK(params map[string]any) (JWK, error) {
 // WriteSigError answers a signature failure: 401, the Signature-Error
 // header, the Accept-Signature-* header the code calls for, and the AAuth
 // error body.
-func WriteSigError(w http.ResponseWriter, e *SigError) {
+func WriteSigError(w http.ResponseWriter, r *http.Request, e *SigError) {
 	errDict := httpsfv.NewDictionary()
 	errDict.Add("error", httpsfv.NewItem(httpsfv.Token(e.Code)))
 	if len(e.RequiredInput) > 0 {
@@ -466,5 +466,5 @@ func WriteSigError(w http.ResponseWriter, e *SigError) {
 	}
 	// The Signature-Error header is what agents act on; the body only
 	// repeats it in the AAuth error format.
-	WriteError(w, http.StatusUnauthorized, e.Code, e.Detail)
+	WriteError(w, r, http.StatusUnauthorized, e.Code, e.Detail)
 }

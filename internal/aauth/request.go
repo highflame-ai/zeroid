@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/highflame-ai/zeroid/internal/middleware"
-	"github.com/rs/zerolog/log"
 )
 
 // WriteCacheableJSON writes v as JSON that a client may cache for five
@@ -61,11 +60,11 @@ func VerifySigned(w http.ResponseWriter, r *http.Request, maxBody int, authority
 ) (body []byte, key JWK, ok bool) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, int64(maxBody)+1))
 	if err != nil || len(body) > maxBody {
-		WriteError(w, http.StatusBadRequest, "invalid_request", "the request body is unreadable or too large")
+		WriteError(w, r, http.StatusBadRequest, "invalid_request", "the request body is unreadable or too large")
 		return nil, JWK{}, false
 	}
 	if got := RequestAuthority(r); got != authority {
-		WriteSigError(w, SigErr(ErrCodeInvalidSignature, "this server is %s", authority))
+		WriteSigError(w, r, SigErr(ErrCodeInvalidSignature, "this server is %s", authority))
 		return nil, JWK{}, false
 	}
 	verified, err := VerifyRequest(r, body, VerifyOptions{
@@ -77,15 +76,14 @@ func VerifySigned(w http.ResponseWriter, r *http.Request, maxBody int, authority
 	})
 	if err != nil {
 		if errors.Is(err, ErrUnavailable) {
-			log.Error().Err(err).Msg("aauth: a request's key could not be checked")
-			WriteError(w, http.StatusInternalServerError, "server_error", "")
+			WriteServerError(w, r, "a request's key could not be checked", err)
 			return nil, JWK{}, false
 		}
 		var se *SigError
 		if !errors.As(err, &se) {
 			se = SigErr(ErrCodeInvalidSignature, "%v", err)
 		}
-		WriteSigError(w, se)
+		WriteSigError(w, r, se)
 		return nil, JWK{}, false
 	}
 	return body, verified.Key, true

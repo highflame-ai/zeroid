@@ -325,7 +325,7 @@ func (p *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 	}
 	req, err := parseBootstrapRequest(body)
 	if err != nil {
-		aauth.WriteError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		aauth.WriteError(w, r, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
 	if len(req.extra) > 0 {
@@ -334,7 +334,7 @@ func (p *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 			Msg("aauth: an /ap/token request carried members ZeroID does not read yet")
 	}
 	token, ttl, err := p.bootstrap(r.Context(), req.evidence, key)
-	respondIssued(w, token, ttl, err, failure{http.StatusServiceUnavailable, "temporarily_unavailable",
+	respondIssued(w, r, token, ttl, err, failure{http.StatusServiceUnavailable, "temporarily_unavailable",
 		"agent token issuance is temporarily unavailable", "bootstrap"})
 }
 
@@ -352,7 +352,7 @@ func (e *refusal) Error() string { return e.code + ": " + e.description }
 
 // write answers the refusal: after the signature verified, so its status
 // (403 by default) and never Signature-Error, with Retry-After when set.
-func (e *refusal) write(w http.ResponseWriter) {
+func (e *refusal) write(w http.ResponseWriter, r *http.Request) {
 	status := http.StatusForbidden
 	if e.status != 0 {
 		status = e.status
@@ -360,7 +360,7 @@ func (e *refusal) write(w http.ResponseWriter) {
 	if e.retryAfter > 0 {
 		w.Header().Set("Retry-After", strconv.Itoa(e.retryAfter))
 	}
-	aauth.WriteError(w, status, e.code, e.description)
+	aauth.WriteError(w, r, status, e.code, e.description)
 }
 func (e *refusal) Unwrap() error { return e.cause }
 

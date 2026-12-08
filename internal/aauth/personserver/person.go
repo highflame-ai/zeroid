@@ -64,24 +64,24 @@ func (s *Server) handlePersonToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if ok, wait := s.limits.Allow(r.Context(), "person:"+a.identity.ID); !ok {
-		aauth.WriteRateLimited(w, "rate_limited", wait)
+		aauth.WriteRateLimited(w, r, "rate_limited", wait)
 		return
 	}
 	var req personRequest
 	if err := json.Unmarshal(body, &req); err != nil {
-		aauth.WriteError(w, http.StatusBadRequest, "invalid_request", "the body is not a JSON object")
+		aauth.WriteError(w, r, http.StatusBadRequest, "invalid_request", "the body is not a JSON object")
 		return
 	}
 	switch _, err := domain.ValidateServerIdentifier(req.Resource); {
 	case err != nil:
-		aauth.WriteError(w, http.StatusBadRequest, "invalid_request", "resource must be an AAuth server identifier")
+		aauth.WriteError(w, r, http.StatusBadRequest, "invalid_request", "resource must be an AAuth server identifier")
 		return
 	case req.MissionS256 != "" || req.SubagentToken != "" || req.UpstreamToken != "":
 		// ponytail: missions, sub-agent and upstream tokens come later.
-		aauth.WriteError(w, http.StatusBadRequest, "invalid_request", "mission_s256, subagent_token and upstream_token are not supported yet")
+		aauth.WriteError(w, r, http.StatusBadRequest, "invalid_request", "mission_s256, subagent_token and upstream_token are not supported yet")
 		return
 	case len(req.Justification) > maxJustification:
-		aauth.WriteError(w, http.StatusBadRequest, "invalid_request", fmt.Sprintf("justification is over %d bytes", maxJustification))
+		aauth.WriteError(w, r, http.StatusBadRequest, "invalid_request", fmt.Sprintf("justification is over %d bytes", maxJustification))
 		return
 	}
 	// Each agent is bound to one person: its identity's owner. An agent
@@ -89,31 +89,31 @@ func (s *Server) handlePersonToken(w http.ResponseWriter, r *http.Request) {
 	// that take its agent token alone.
 	person := a.identity.OwnerUserID
 	if person == "" {
-		aauth.WriteError(w, http.StatusForbidden, "user_unreachable", "the agent has no person to ask")
+		aauth.WriteError(w, r, http.StatusForbidden, "user_unreachable", "the agent has no person to ask")
 		return
 	}
 	ctx := r.Context()
 	approved, decided, err := s.consent(ctx, a.identity.ID, person, req.Resource)
 	switch {
 	case err != nil:
-		serverError(w, "reading consent", err)
+		serverError(w, r, "reading consent", err)
 		return
 	case decided && approved:
 		s.issue(w, r, a, req.Resource, person)
 		return
 	case decided:
-		aauth.WriteError(w, http.StatusForbidden, "denied", "the person denied this agent access to the resource")
+		aauth.WriteError(w, r, http.StatusForbidden, "denied", "the person denied this agent access to the resource")
 		return
 	}
 	interaction := s.cfg.InteractionURL != "" && slices.Contains(req.Capabilities, "interaction")
 	notify := s.notifier()
 	if !interaction && notify == nil {
-		aauth.WriteError(w, http.StatusForbidden, "user_unreachable", "this Person Server has no way to reach the agent's person")
+		aauth.WriteError(w, r, http.StatusForbidden, "user_unreachable", "this Person Server has no way to reach the agent's person")
 		return
 	}
 	id, code, err := s.openPending(ctx, a, person, req, interaction, notify)
 	if err != nil {
-		serverError(w, "opening a pending request", err)
+		serverError(w, r, "opening a pending request", err)
 		return
 	}
 	writeAccepted(w, id, s.cfg.InteractionURL, code)
@@ -231,7 +231,7 @@ func (s *Server) issue(w http.ResponseWriter, r *http.Request, a *agent, resourc
 	ctx = service.WithPolicyMemo(ctx)
 	policy, err := s.identities.ResolveCredentialPolicy(ctx, a.identity)
 	if err != nil {
-		serverError(w, "resolving the agent's credential policy", err)
+		serverError(w, r, "resolving the agent's credential policy", err)
 		return false
 	}
 	now := s.now()
@@ -240,12 +240,12 @@ func (s *Server) issue(w http.ResponseWriter, r *http.Request, a *agent, resourc
 		ttl = min(ttl, policy.MaxTTLSeconds)
 	}
 	if ttl <= 0 {
-		aauth.WriteSigError(w, aauth.SigErr(aauth.ErrCodeExpiredJWT, "the agent token has expired"))
+		aauth.WriteSigError(w, r, aauth.SigErr(aauth.ErrCodeExpiredJWT, "the agent token has expired"))
 		return false
 	}
 	jkt, err := a.claims.Cnf.Thumbprint()
 	if err != nil {
-		serverError(w, "thumbprinting the agent key", err)
+		serverError(w, r, "thumbprinting the agent key", err)
 		return false
 	}
 	sub := directedSubject([]byte(s.cfg.SubjectSecret), a.identity.AccountID+":"+person, resource)
@@ -278,13 +278,13 @@ func (s *Server) issue(w http.ResponseWriter, r *http.Request, a *agent, resourc
 	// (CredentialRepository.Create).
 	switch {
 	case errors.Is(err, domain.ErrParentRevoked):
-		aauth.WriteSigError(w, aauth.SigErr(aauth.ErrCodeRevokedJWT, "the agent token was revoked"))
+		aauth.WriteSigError(w, r, aauth.SigErr(aauth.ErrCodeRevokedJWT, "the agent token was revoked"))
 		return false
 	case service.IsIssuanceRefusal(err):
-		aauth.WriteError(w, http.StatusForbidden, "denied", err.Error())
+		aauth.WriteError(w, r, http.StatusForbidden, "denied", err.Error())
 		return false
 	case err != nil:
-		serverError(w, "issuing a person token", err)
+		serverError(w, r, "issuing a person token", err)
 		return false
 	}
 	if a.remote {
@@ -295,9 +295,9 @@ func (s *Server) issue(w http.ResponseWriter, r *http.Request, a *agent, resourc
 				log.Error().Err(rErr).Str("jti", cred.JTI).Msg("aauth: person server: could not revoke a person token never handed out")
 			}
 			if err != nil {
-				serverError(w, "linking a person token to its agent token", err)
+				serverError(w, r, "linking a person token to its agent token", err)
 			} else {
-				aauth.WriteSigError(w, aauth.SigErr(aauth.ErrCodeRevokedJWT, "the agent token was revoked by its Agent Provider"))
+				aauth.WriteSigError(w, r, aauth.SigErr(aauth.ErrCodeRevokedJWT, "the agent token was revoked by its Agent Provider"))
 			}
 			return false
 		}

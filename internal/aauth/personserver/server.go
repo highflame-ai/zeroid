@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/rs/zerolog/log"
 	"github.com/uptrace/bun"
 
 	"github.com/highflame-ai/zeroid/domain"
@@ -209,7 +208,7 @@ func (s *Server) handleAuthToken(w http.ResponseWriter, r *http.Request) {
 	if _, _, ok := s.authenticate(w, r); !ok {
 		return
 	}
-	aauth.WriteError(w, http.StatusNotImplemented, "server_error", "this Person Server does not issue auth tokens yet")
+	aauth.WriteError(w, r, http.StatusNotImplemented, "server_error", "this Person Server does not issue auth tokens yet")
 }
 
 // agent is an authenticated agent: its verified token, that token's
@@ -240,12 +239,12 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (*agent, [
 	}
 	// The agent asks the Person Server its token names, and no other.
 	if claims.PS != s.cfg.Issuer {
-		aauth.WriteError(w, http.StatusForbidden, "invalid_request", "the agent token names another Person Server ("+claims.PS+")")
+		aauth.WriteError(w, r, http.StatusForbidden, "invalid_request", "the agent token names another Person Server ("+claims.PS+")")
 		return nil, nil, false
 	}
 	// A sub-agent's parent requests for it (protocol draft, "Sub-Agents").
 	if claims.ParentAgent != "" {
-		aauth.WriteError(w, http.StatusBadRequest, "invalid_request", "a sub-agent may not call the Person Server; its parent requests for it")
+		aauth.WriteError(w, r, http.StatusBadRequest, "invalid_request", "a sub-agent may not call the Person Server; its parent requests for it")
 		return nil, nil, false
 	}
 	if remote != nil {
@@ -254,10 +253,10 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (*agent, [
 		provider := remote.Row.Issuer
 		switch revoked, err := s.remoteRevoked(ctx, provider, claims.JTI); {
 		case err != nil:
-			serverError(w, "reading revocations", err)
+			serverError(w, r, "reading revocations", err)
 			return nil, nil, false
 		case revoked:
-			aauth.WriteSigError(w, aauth.SigErr(aauth.ErrCodeRevokedJWT, "the agent token was revoked by its Agent Provider"))
+			aauth.WriteSigError(w, r, aauth.SigErr(aauth.ErrCodeRevokedJWT, "the agent token was revoked by its Agent Provider"))
 			return nil, nil, false
 		}
 		// The agent's identity, through its binding under the trusted row,
@@ -266,10 +265,10 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (*agent, [
 		var oe *service.OAuthError
 		switch {
 		case errors.As(err, &oe) && oe.HTTPStatus < http.StatusInternalServerError:
-			aauth.WriteError(w, http.StatusForbidden, "access_denied", oe.Description)
+			aauth.WriteError(w, r, http.StatusForbidden, "access_denied", oe.Description)
 			return nil, nil, false
 		case err != nil:
-			serverError(w, "resolving a remote agent", err)
+			serverError(w, r, "resolving a remote agent", err)
 			return nil, nil, false
 		}
 		return &agent{claims: claims, identity: identity, remote: true, provider: provider}, body, true
@@ -281,9 +280,9 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (*agent, [
 	if err != nil {
 		var se *aauth.SigError
 		if errors.As(err, &se) {
-			aauth.WriteSigError(w, se)
+			aauth.WriteSigError(w, r, se)
 		} else {
-			serverError(w, "reading the agent token", err)
+			serverError(w, r, "reading the agent token", err)
 		}
 		return nil, nil, false
 	}
@@ -335,7 +334,6 @@ func (s *Server) verifyAgentToken(ctx context.Context, raw string, now time.Time
 }
 
 // serverError answers a server-side failure with 500, logging its cause.
-func serverError(w http.ResponseWriter, what string, err error) {
-	log.Error().Err(err).Msg("aauth: person server: " + what)
-	aauth.WriteError(w, http.StatusInternalServerError, "server_error", "")
+func serverError(w http.ResponseWriter, r *http.Request, what string, err error) {
+	aauth.WriteServerError(w, r, "person server: "+what, err)
 }

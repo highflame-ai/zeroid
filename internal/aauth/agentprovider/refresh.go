@@ -169,7 +169,7 @@ func (p *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token, ttl, err := p.refresh(r.Context(), d, now)
-	respondIssued(w, token, ttl, err, failure{http.StatusInternalServerError, "server_error",
+	respondIssued(w, r, token, ttl, err, failure{http.StatusInternalServerError, "server_error",
 		"agent token refresh failed", "refresh"})
 }
 
