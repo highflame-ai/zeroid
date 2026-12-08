@@ -84,35 +84,29 @@ func (s *Server) handlePersonToken(w http.ResponseWriter, r *http.Request) {
 		aauth.WriteError(w, http.StatusBadRequest, "invalid_request", fmt.Sprintf("justification is over %d bytes", maxJustification))
 		return
 	}
-	// Each agent is bound to one person: its identity's owner. A remote
-	// agent adopted with no owner is bound to the first person who approves
-	// it; until then there is nobody to notify, only the consent page.
+	// Each agent is bound to one person: its identity's owner. An agent
+	// with none has nobody to ask; it can still act as itself at resources
+	// that take its agent token alone.
 	person := a.identity.OwnerUserID
-	unbound := person == "" && a.remote
-	if person == "" && !unbound {
+	if person == "" {
 		aauth.WriteError(w, http.StatusForbidden, "user_unreachable", "the agent has no person to ask")
 		return
 	}
 	ctx := r.Context()
-	if !unbound {
-		approved, decided, err := s.consent(ctx, a.identity.ID, person, req.Resource)
-		switch {
-		case err != nil:
-			serverError(w, "reading consent", err)
-			return
-		case decided && approved:
-			s.issue(w, r, a, req.Resource, person)
-			return
-		case decided:
-			aauth.WriteError(w, http.StatusForbidden, "denied", "the person denied this agent access to the resource")
-			return
-		}
+	approved, decided, err := s.consent(ctx, a.identity.ID, person, req.Resource)
+	switch {
+	case err != nil:
+		serverError(w, "reading consent", err)
+		return
+	case decided && approved:
+		s.issue(w, r, a, req.Resource, person)
+		return
+	case decided:
+		aauth.WriteError(w, http.StatusForbidden, "denied", "the person denied this agent access to the resource")
+		return
 	}
 	interaction := s.cfg.InteractionURL != "" && slices.Contains(req.Capabilities, "interaction")
 	notify := s.notifier()
-	if unbound {
-		notify = nil
-	}
 	if !interaction && notify == nil {
 		aauth.WriteError(w, http.StatusForbidden, "user_unreachable", "this Person Server has no way to reach the agent's person")
 		return

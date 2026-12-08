@@ -41,10 +41,10 @@ func TestExternalIssuerValidate(t *testing.T) {
 		{name: "ES512 unsupported", mutate: func(e *ExternalIssuer) { e.Algorithms = []string{"ES512"} }, want: "invalid_algorithms"},
 		{name: "bad kind", mutate: func(e *ExternalIssuer) { e.Kind = "robot" }, want: "invalid_kind"},
 		{name: "aauth agent provider", mutate: agentProviderRow},
-		{name: "aauth agent provider adopts with no owner", mutate: func(e *ExternalIssuer) {
+		{name: "aauth agent provider adopts only with an owner too", mutate: func(e *ExternalIssuer) {
 			agentProviderRow(e)
 			e.FirstContact, e.FirstContactProjectID = FirstContactAdopt, "proj"
-		}},
+		}, want: "first_contact_mapping_required"},
 		{name: "a workload row adopts only with an owner", mutate: func(e *ExternalIssuer) {
 			e.Kind, e.Audiences, e.ClaimMapping = IssuerKindWorkload, []string{"https://zeroid.example"}, map[string]string{}
 			e.FirstContact, e.FirstContactProjectID = FirstContactAdopt, "proj"

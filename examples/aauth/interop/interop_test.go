@@ -276,9 +276,9 @@ func TestAAuthInteropPersonServer(t *testing.T) {
 // TestAAuthInteropPersonServerRemoteAgentProvider: ZeroID's Person Server
 // acts for the agents of aauth-go's own Agent Provider, which the tenant
 // trusts through an aauth_agent_provider issuer row. ZeroID discovers its
-// keys from its aauth-agent.json, adopts the agent on first contact with no
-// person, and the agent's first approver, reached through the interaction
-// code aauth-go's client surfaces, becomes its person.
+// keys from its aauth-agent.json and adopts the agent on first contact,
+// owned by the row's person, who approves through the interaction code
+// aauth-go's client surfaces.
 func TestAAuthInteropPersonServerRemoteAgentProvider(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()
@@ -295,6 +295,7 @@ func TestAAuthInteropPersonServerRemoteAgentProvider(t *testing.T) {
 	e.admin(t, http.MethodPost, "/external-issuers", map[string]any{
 		"kind": "aauth_agent_provider", "issuer": "https://" + remoteAPHost, "enabled": true,
 		"first_contact": "adopt", "first_contact_project_id": e.headers["X-Project-ID"], "first_contact_credential_policy_id": e.policyID,
+		"first_contact_owner_user_id": "user-remote",
 	}, http.StatusCreated)
 
 	agentPub, agentKey, err := ed25519.GenerateKey(rand.Reader)
@@ -335,7 +336,7 @@ func TestAAuthInteropPersonServerRemoteAgentProvider(t *testing.T) {
 	require.NoError(t, err)
 	res, err := ps.RequestPersonToken(ctx, aauth.PersonTokenRequest{Resource: people,
 		TokenRequestHints: aauth.TokenRequestHints{Capabilities: []string{"interaction"}}})
-	require.NoError(t, err, "a person token for aauth-go's agent once its first approver approves")
+	require.NoError(t, err, "a person token for aauth-go's agent once its person approves")
 	require.NoError(t, <-approved)
 	pc, err := aauth.VerifyPersonToken(ctx, res.PersonToken, people, aauth.TokenVerifyOptions{Resolver: aauth.NewJWKSResolver(e.client)})
 	require.NoError(t, err)

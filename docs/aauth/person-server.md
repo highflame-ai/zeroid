@@ -112,7 +112,7 @@ What happens next depends on what the agent's person has said about this agent a
 | Denied it within the last 10 minutes | `403` `denied` at once |
 | Hasn't been asked, or the answer has lapsed | `202`, and the person is asked (below) |
 | Asked too often: over `requests_per_minute` for this agent | `429` `rate_limited`, with `Retry-After` |
-| Can't be asked: a local agent with no owner; or no consent notifier and the agent didn't declare the `interaction` capability (or no `interaction_url` is set); or a remote agent with no person yet that didn't declare `interaction` | `403` `user_unreachable` |
+| Can't be asked: an agent with no owner; or no consent notifier and the agent didn't declare the `interaction` capability (or no `interaction_url` is set) | `403` `user_unreachable` |
 
 A repeat request while one is waiting gets the same pending URL, and the person isn't asked again. With `interaction` it gets a fresh code, and the earlier one stops working.
 
@@ -206,7 +206,7 @@ Each remote agent maps to an identity in the tenant through a binding on its age
 
 - **`off`**: only agents the deployer binds are served.
 - **`discover`**: an unknown agent is registered `discovered` and refused until it is adopted.
-- **`adopt`**: an unknown agent is registered active in `first_contact_project_id`, governed by `first_contact_credential_policy_id`, with first contact's per-row rate and per-account caps. With `first_contact_owner_user_id` set, that user is every such agent's person. **Left empty, each agent's person is whoever first approves it**, whether first contact registers it or adopts a `discovered` identity already bound to it ([standing adoption](../external-issuers.md#standing-adoption)), unless that identity already has an owner: until then nobody can be notified, so the agent must send its person to the consent page (`requirement=interaction`), and the first approval through the decision API binds the agent to the approver, once. Any other approver is refused afterwards; requests opened before the binding are then decided by that person. A denial binds no one.
+- **`adopt`**: an unknown agent is registered active in `first_contact_project_id`, governed by `first_contact_credential_policy_id`, with first contact's per-row rate and per-account caps. `first_contact_owner_user_id` is required, as on every kind: that user is every such agent's person. To give each agent its own person, use `discover` and adopt each one with its owner. An agent with no owner has no person, and the Person Server refuses it (`403` `user_unreachable`); it can still act as itself at resources that accept its agent token alone (the draft's agent-identity and resource-managed access).
 
 Disabling or deleting the row refuses the provider's agents at the next request.
 

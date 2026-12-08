@@ -309,7 +309,7 @@ func (e *ExternalIssuer) ValidateFirstContact() error {
 				"first_contact discover needs first_contact_project_id, the project agents are registered into")
 		}
 	case FirstContactAdopt:
-		if e.FirstContactProjectID == "" || e.FirstContactOwnerUserID == "" && !e.AdoptsWithoutOwner() {
+		if e.FirstContactProjectID == "" || e.FirstContactOwnerUserID == "" {
 			return issuerInvalid("first_contact_mapping_required",
 				"first_contact adopt needs first_contact_project_id and first_contact_owner_user_id: the agents it registers are adopted into that project, owned by that user")
 		}
@@ -473,13 +473,6 @@ func (e *ExternalIssuer) Validate(v IssuerValidation) error {
 		return issuerInvalid("invalid_request", "display_name and source_ref are at most 255 characters")
 	}
 	return e.ValidateFirstContact()
-}
-
-// AdoptsWithoutOwner reports whether first contact adopts the row's agents
-// with no owner. Only an AAuth Agent Provider's may: the first person who
-// approves the agent at the Person Server becomes its owner.
-func (e *ExternalIssuer) AdoptsWithoutOwner() bool {
-	return e.Kind == IssuerKindAAuthAgentProvider && e.FirstContactOwnerUserID == ""
 }
 
 // UniquenessKey is the constraints_key column: empty for a customer-unique

@@ -36,7 +36,7 @@ type remotePS struct {
 }
 
 // newRemotePS builds the two instances; rowFields override the trusting
-// row's first-contact settings (adopt with no owner by default).
+// row's first-contact settings (adopt, owned by remoteOwner, by default).
 func newRemotePS(t *testing.T, rowFields ...map[string]any) *remotePS {
 	t.Helper()
 	ap := newAAuthFed(t, "aauth_agent")
@@ -65,7 +65,7 @@ func newRemotePS(t *testing.T, rowFields ...map[string]any) *remotePS {
 		c.AAuth.PersonServer = zeroid.AAuthPersonServerConfig{Enabled: true, Issuer: "https://" + remotePSHost, SigningKeyPath: path,
 			SubjectSecret: strings.Repeat("r", 32), InteractionURL: "https://consent.zeroid.test/aauth"}
 	})
-	// A notifier is set, yet an agent with no person must not reach it.
+	// A notifier that tells no one: the tests decide through the decision API.
 	srv.SetAAuthConsentNotifier(func(context.Context, zeroid.AAuthConsentPrompt) error { return nil })
 	srv.AdminAuth(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -88,6 +88,7 @@ func newRemotePS(t *testing.T, rowFields ...map[string]any) *remotePS {
 	rowBody := map[string]any{
 		"kind": "aauth_agent_provider", "issuer": federationIssuer, "display_name": "Remote AP", "enabled": true,
 		"first_contact": "adopt", "first_contact_project_id": r.tn.project, "first_contact_credential_policy_id": policy["id"],
+		"first_contact_owner_user_id": remoteOwner,
 	}
 	for _, f := range rowFields {
 		maps.Copy(rowBody, f)
@@ -103,6 +104,9 @@ func newRemotePS(t *testing.T, rowFields ...map[string]any) *remotePS {
 	})
 	return r
 }
+
+// remoteOwner is the person newRemotePS's row adopts its agents for.
+const remoteOwner = "remote-person-1"
 
 func (r *remotePS) call(t *testing.T, method, path string, body any, want int) map[string]any {
 	t.Helper()
@@ -131,20 +135,14 @@ func TestAAuthPersonServerRemoteAgentProvider(t *testing.T) {
 	k, token := r.ap.enroll(t)
 	require.Equal(t, "https://"+remotePSHost, decodeJWTPayload(t, token)["ps"])
 
-	t.Run("an agent with no person yet can only send one to the consent page", func(t *testing.T) {
-		res := r.person(t, k, token, "https://"+uid("res")+".example")
-		assert.Equal(t, http.StatusForbidden, res.status, "body=%v", res.body)
-		assert.Equal(t, "user_unreachable", res.body["error"])
-	})
-
-	var owner = "remote-person-1"
-	t.Run("the first approver becomes the agent's person", func(t *testing.T) {
+	owner := remoteOwner
+	t.Run("the row's person approves, and the agent gets a person token", func(t *testing.T) {
 		resource := "https://" + uid("res") + ".example"
 		res := r.person(t, k, token, resource, `,"capabilities":["interaction"]`)
 		id := pendingID(t, res)
 		code := strings.TrimSuffix(strings.SplitN(res.headers.Get("AAuth-Requirement"), `code="`, 2)[1], `"`)
 		view := r.call(t, http.MethodPost, "/aauth/person-server/pending/lookup", map[string]any{"code": code}, http.StatusOK)
-		assert.Equal(t, "", view["person_user_id"], "nobody yet")
+		assert.Equal(t, owner, view["person_user_id"])
 
 		r.call(t, http.MethodPost, "/aauth/person-server/pending/"+id+"/decision",
 			map[string]any{"user_id": owner, "approve": true}, http.StatusOK)
@@ -159,53 +157,27 @@ func TestAAuthPersonServerRemoteAgentProvider(t *testing.T) {
 		var gotOwner string
 		require.NoError(t, testDB.NewRaw(`SELECT i.owner_user_id FROM identities i JOIN external_issuer_bindings b ON b.identity_id = i.id
 			WHERE b.issuer_id = ? AND b.subject_key = ?`, r.rowID, decodeJWTPayload(t, token)["sub"]).Scan(ctx, &gotOwner))
-		assert.Equal(t, owner, gotOwner, "the agent's identity in the Person Server's tenant is bound to its approver")
+		assert.Equal(t, owner, gotOwner, "first contact adopted the agent for the row's person")
 	})
 
-	t.Run("then only that person decides", func(t *testing.T) {
+	t.Run("refused: anyone else approving or denying", func(t *testing.T) {
 		id := pendingID(t, r.person(t, k, token, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`))
-		r.call(t, http.MethodPost, "/aauth/person-server/pending/"+id+"/decision",
-			map[string]any{"user_id": "someone-else", "approve": true}, http.StatusForbidden)
-	})
-
-	t.Run("two approvers at once: only the first binds the agent", func(t *testing.T) {
-		k2, token2 := r.ap.otherAgent(t) // a new agent: first contact adopts it with no person
-		var ids []string
-		for range 2 {
-			ids = append(ids, pendingID(t, r.person(t, k2, token2, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`)))
-		}
-		r.call(t, http.MethodPost, "/aauth/person-server/pending/"+ids[0]+"/decision",
-			map[string]any{"user_id": "first-approver", "approve": true}, http.StatusOK)
-		r.call(t, http.MethodPost, "/aauth/person-server/pending/"+ids[1]+"/decision",
-			map[string]any{"user_id": "second-approver", "approve": true}, http.StatusForbidden)
-	})
-
-	t.Run("two requests opened before the first approval: the same approver decides both", func(t *testing.T) {
-		k3, token3 := r.ap.otherAgent(t)
-		var ids []string
-		for range 2 {
-			ids = append(ids, pendingID(t, r.person(t, k3, token3, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`)))
-		}
-		for _, id := range ids {
+		for _, approve := range []bool{true, false} {
 			r.call(t, http.MethodPost, "/aauth/person-server/pending/"+id+"/decision",
-				map[string]any{"user_id": "same-approver", "approve": true}, http.StatusOK)
-			assert.Equal(t, http.StatusOK, r.poll(t, k3, token3, id).status)
+				map[string]any{"user_id": "someone-else", "approve": approve}, http.StatusForbidden)
 		}
+		assert.Equal(t, http.StatusAccepted, r.poll(t, k, token, id).status, "still waiting on its person")
 	})
 
-	t.Run("once bound, nobody else may deny the agent's other open requests", func(t *testing.T) {
-		k4, token4 := r.ap.otherAgent(t)
-		first := pendingID(t, r.person(t, k4, token4, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`))
-		second := pendingID(t, r.person(t, k4, token4, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`))
-		r.call(t, http.MethodPost, "/aauth/person-server/pending/"+first+"/decision",
-			map[string]any{"user_id": "its-person", "approve": true}, http.StatusOK)
-		r.call(t, http.MethodPost, "/aauth/person-server/pending/"+second+"/decision",
-			map[string]any{"user_id": "someone-else", "approve": false}, http.StatusForbidden)
-		assert.Equal(t, http.StatusAccepted, r.poll(t, k4, token4, second).status, "still waiting on its person")
+	t.Run("refused: a row adopting with no owner", func(t *testing.T) {
+		status, out := callJSON(t, r.ps.URL, http.MethodPatch, "/external-issuers/"+r.rowID,
+			map[string]any{"first_contact_owner_user_id": ""}, r.tn.headers)
+		assert.Equal(t, http.StatusBadRequest, status, "%v", out)
+		assert.Equal(t, "first_contact_mapping_required", out["code"])
 	})
 
 	t.Run("its Agent Provider revokes an agent token: refused, and its person tokens revoked", func(t *testing.T) {
-		k4, token4 := r.ap.enroll(t) // the agent bound above: no prompt once approved
+		k4, token4 := r.ap.enroll(t)
 		resource := "https://" + uid("res") + ".example"
 		id := pendingID(t, r.person(t, k4, token4, resource, `,"capabilities":["interaction"]`))
 		r.call(t, http.MethodPost, "/aauth/person-server/pending/"+id+"/decision", map[string]any{"user_id": owner, "approve": true}, http.StatusOK)
@@ -259,7 +231,7 @@ func TestAAuthPersonServerRemoteAgentProvider(t *testing.T) {
 		assert.Equal(t, before, counted(), "nothing counted against the provider")
 	})
 
-	t.Run("an inventoried agent is adopted with no person, then bound to its first approver", func(t *testing.T) {
+	t.Run("an inventoried agent is adopted on its first call, for the row's person", func(t *testing.T) {
 		k5, token5 := r.ap.otherAgent(t)
 		sub := decodeJWTPayload(t, token5)["sub"].(string)
 		// An inventory sync found it first (discovered, no owner), and the
@@ -275,13 +247,13 @@ func TestAAuthPersonServerRemoteAgentProvider(t *testing.T) {
 
 		id := pendingID(t, r.person(t, k5, token5, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`))
 		r.call(t, http.MethodPost, "/aauth/person-server/pending/"+id+"/decision",
-			map[string]any{"user_id": "inventory-approver", "approve": true}, http.StatusOK)
+			map[string]any{"user_id": owner, "approve": true}, http.StatusOK)
 		assert.Equal(t, http.StatusOK, r.poll(t, k5, token5, id).status)
 
 		var status, owner string
 		require.NoError(t, testDB.NewRaw(`SELECT status, owner_user_id FROM identities WHERE id = ?`, ingested["id"]).Scan(ctx, &status, &owner))
 		assert.Equal(t, "active", status, "adopted on its first call")
-		assert.Equal(t, "inventory-approver", owner, "and bound to its first approver")
+		assert.Equal(t, remoteOwner, owner, "owned by the row's person")
 	})
 
 	t.Run("a disabled row is refused at once, whatever keys are cached", func(t *testing.T) {
@@ -349,7 +321,7 @@ func TestAAuthPersonServerMigration(t *testing.T) {
 // Agent Provider, both with first contact off; each agent belongs to the
 // tenant whose binding names it.
 func TestAAuthPersonServerSharedAgentProvider(t *testing.T) {
-	off := map[string]any{"first_contact": "off", "first_contact_project_id": "", "first_contact_credential_policy_id": ""}
+	off := map[string]any{"first_contact": "off", "first_contact_project_id": "", "first_contact_credential_policy_id": "", "first_contact_owner_user_id": ""}
 	r := newRemotePS(t, off) // tenant one
 	two := newTITenant(t)
 	callTwo := func(t *testing.T, method, path string, body any, want int) map[string]any {

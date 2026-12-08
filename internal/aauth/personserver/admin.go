@@ -48,19 +48,12 @@ func (s *Server) tenantPending(ctx context.Context, accountID, projectID, where 
 // person may decide, and only while it is pending. An approval is
 // remembered for the agent at that resource (consentTTL); a denial refuses
 // its repeat requests for denialCooldown.
-//
-// A request from a remote agent that has no person yet (adopted ownerless
-// under its Agent Provider's row) is decided by whoever the product
-// authenticated: an approval binds the agent to them, once and atomically,
-// and a later approver is refused. A denial binds no one; once bound, only
-// the bound person may deny as well as approve.
 func (s *Server) Decide(ctx context.Context, accountID, projectID, id, userID string, approve bool) (*Pending, error) {
 	p, err := s.Pending(ctx, accountID, projectID, id)
 	if err != nil {
 		return nil, err
 	}
-	bind := p.PersonUserID == ""
-	if !bind && userID != p.PersonUserID {
+	if userID != p.PersonUserID {
 		return nil, ErrNotThePerson
 	}
 	now := s.now()
@@ -77,35 +70,6 @@ func (s *Server) Decide(ctx context.Context, accountID, projectID, id, userID st
 		}
 		if n, _ := res.RowsAffected(); n != 1 {
 			return ErrNotPending
-		}
-		if bind {
-			// The agent may have been bound meanwhile, by this request's
-			// sibling (a second request opened before the first approval):
-			// then only its person decides, a denial as well as an approval.
-			// Locked against a concurrent decision, so two first approvals
-			// bind one person; NO KEY UPDATE lets credential inserts for the
-			// agent (their foreign-key check) go on meanwhile.
-			var owner string
-			if err := tx.NewSelect().Table("identities").Column("owner_user_id").
-				Where("id = ? AND account_id = ?", p.IdentityID, p.AccountID).For("NO KEY UPDATE").Scan(ctx, &owner); err != nil {
-				return err
-			}
-			switch {
-			case owner != "" && owner != userID:
-				return ErrNotThePerson
-			case owner == "" && !approve:
-				return nil // no person to remember a denial for
-			case owner == "":
-				if _, err := tx.NewUpdate().Table("identities").Set("owner_user_id = ?", userID).
-					Where("id = ? AND account_id = ?", p.IdentityID, p.AccountID).Exec(ctx); err != nil {
-					return err
-				}
-			}
-			if _, err := tx.NewUpdate().Table("aauth_ps_pending").Set("person_user_id = ?", userID).
-				Where("id = ?", p.ID).Exec(ctx); err != nil {
-				return err
-			}
-			p.PersonUserID = userID
 		}
 		until := now.Add(denialCooldown)
 		if approve {

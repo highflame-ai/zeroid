@@ -275,8 +275,7 @@ func (s *OAuthService) SelectAAuthAgentRow(ctx context.Context, rows []*domain.E
 // remote AAuth agent to under row (SelectAAuthAgentRow's choice): the
 // subject key is the verified agent token's agent identifier (sub). An
 // unbound agent is handled as the row's first_contact says, as a workload
-// is; under adopt with no owner its identity is registered ownerless, and
-// the first person who approves it at the Person Server becomes its owner.
+// is: under adopt, it is owned by the row's first_contact_owner_user_id.
 func (s *OAuthService) ResolveAAuthAgent(ctx context.Context, row *domain.ExternalIssuer, agentID string) (*domain.Identity, error) {
 	if row == nil || row.Kind != domain.IssuerKindAAuthAgentProvider {
 		return nil, oauthServerError("not an AAuth Agent Provider row", nil)
