@@ -253,18 +253,25 @@ func TestDirectedSubject(t *testing.T) {
 }
 
 func TestInteractionCode(t *testing.T) {
-	code, err := newCode()
-	if err != nil || len(code) != 9 || code[4] != '-' {
-		t.Fatalf("code %q: %v", code, err)
+	s := &Server{cfg: Config{SubjectSecret: "secret"}}
+	code := s.interactionCode("pending-1")
+	if len(code) != 9 || code[4] != '-' {
+		t.Fatalf("code %q", code)
+	}
+	if s.interactionCode("pending-1") != code {
+		t.Error("the same request gave another code")
+	}
+	if s.interactionCode("pending-2") == code {
+		t.Error("two requests, one code")
+	}
+	if (&Server{cfg: Config{SubjectSecret: "other"}}).interactionCode("pending-1") == code {
+		t.Error("the code does not depend on the secret")
 	}
 	if hashCode(code) != hashCode(strings.ToLower(strings.ReplaceAll(code, "-", " "))) {
 		t.Error("lower case and a space instead of the dash do not find it")
 	}
 	if hashCode("1100-0000") != hashCode("il0o-OOOO") {
 		t.Error("lookalikes do not fold")
-	}
-	if other, _ := newCode(); other == code {
-		t.Error("two codes alike")
 	}
 }
 

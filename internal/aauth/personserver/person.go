@@ -164,13 +164,6 @@ func (s *Server) consent(ctx context.Context, identityID, person, resource strin
 // openPending returns the agent's open request for the resource, or opens
 // one and prompts the person.
 func (s *Server) openPending(ctx context.Context, a *agent, person string, req personRequest, interaction bool, notify Notifier) (id, code string, err error) {
-	var codeHash any // NULL without interaction
-	if interaction {
-		if code, err = newCode(); err != nil {
-			return "", "", err
-		}
-		codeHash = hashCode(code)
-	}
 	now := s.now()
 	// One open request per agent and resource (a unique index); one past its
 	// expiry is closed first, so it no longer holds the place.
@@ -188,18 +181,36 @@ func (s *Server) openPending(ctx context.Context, a *agent, person string, req p
 		PersonUserID: person, Agent: a.claims.Subject, AgentIdentityID: a.identity.ID, Resource: req.Resource,
 		Justification: req.Justification, ExpiresAt: now.Add(pendingTTL),
 	}
+	var codeHash any // NULL without interaction
+	if interaction {
+		codeHash = hashCode(s.interactionCode(p.PendingID))
+	}
 	// A repeat request, or one racing it, gets the open one: no second
-	// prompt, and with interaction a fresh code (only its hash is kept).
+	// prompt, and with interaction the same code, so the one its person
+	// may already hold keeps working (an agent retrying after a timeout).
 	var inserted bool
 	if err := s.db.NewRaw(`INSERT INTO aauth_ps_pending
 		(id, account_id, project_id, identity_id, person_user_id, resource, justification, code_hash, created_at, expires_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (identity_id, resource) WHERE status = 'pending'
-		DO UPDATE SET code_hash = COALESCE(EXCLUDED.code_hash, aauth_ps_pending.code_hash)
+		DO UPDATE SET code_hash = aauth_ps_pending.code_hash
 		RETURNING id, (xmax = 0)`,
 		p.PendingID, p.AccountID, p.ProjectID, p.AgentIdentityID, person, p.Resource, p.Justification, codeHash, now, p.ExpiresAt).
 		Scan(ctx, &id, &inserted); err != nil {
 		return "", "", err
+	}
+	if interaction {
+		code = s.interactionCode(id)
+		// A repeat of a request made without interaction, or one whose code
+		// an earlier release drew at random, gets this code stored now (a
+		// race to this is harmless: both write the same hash).
+		if !inserted {
+			h := hashCode(code)
+			if _, err := s.db.NewUpdate().Table("aauth_ps_pending").Set("code_hash = ?", h).
+				Where("id = ? AND status = ? AND code_hash IS DISTINCT FROM ?", id, statusPending, h).Exec(ctx); err != nil {
+				return "", "", err
+			}
+		}
 	}
 	if !inserted {
 		return id, code, nil
@@ -355,21 +366,22 @@ func directedSubject(key []byte, person, resource string) string {
 // codeAlphabet is Crockford base32: no I, L, O or U to misread.
 const codeAlphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 
-// newCode is an interaction code, XXXX-XXXX (40 bits), the form aauth-go
-// uses.
-func newCode() (string, error) {
-	b := make([]byte, 8)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
-	}
+// interactionCode is pending request id's interaction code, XXXX-XXXX (40
+// bits), the form aauth-go uses: HMAC-SHA-256 under the subject secret, so
+// every answer for the request gives the same code and nothing but its hash
+// is stored. A code only finds the request; deciding it takes the person's
+// own session.
+func (s *Server) interactionCode(id string) string {
+	m := hmac.New(sha256.New, []byte(s.cfg.SubjectSecret))
+	m.Write([]byte("aauth-ps-interaction-code\x00" + id))
 	out := make([]byte, 0, 9)
-	for i, v := range b {
+	for i, v := range m.Sum(nil)[:8] {
 		if i == 4 {
 			out = append(out, '-')
 		}
 		out = append(out, codeAlphabet[int(v)%len(codeAlphabet)])
 	}
-	return string(out), nil
+	return string(out)
 }
 
 // hashCode is the stored form of an interaction code: SHA-256 of its

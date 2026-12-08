@@ -49,7 +49,8 @@ type Config struct {
 	SigningKeyPath         string
 	SigningKeyID           string
 	RetiredSigningKeyPaths []string
-	// SubjectSecret keys the directed sub of every token issued. Required.
+	// SubjectSecret keys the directed sub of every token issued, and the
+	// interaction codes. Required.
 	SubjectSecret string
 	// ConsentTTL is how long an approval is remembered; zero means
 	// defaultConsentTTL. A credential policy can set its own.

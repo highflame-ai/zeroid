@@ -116,7 +116,7 @@ Then it depends on what the agent's person has said about this agent at this res
 | Asked too often: over `requests_per_minute` for this agent | `429` `rate_limited`, with `Retry-After` |
 | Can't be asked: an agent with no owner; or no consent notifier and the agent didn't declare the `interaction` capability (or no `interaction_url` is set) | `403` `user_unreachable` |
 
-A repeat request while one is waiting gets the same pending URL, and the person isn't asked again. With `interaction` it gets a fresh code, and the earlier one stops working.
+A repeat request while one is waiting gets the same pending URL, and the person isn't asked again. With `interaction` it gets the same code, so one the person already holds keeps working.
 
 ### The 202 and polling
 
@@ -179,7 +179,7 @@ These admin routes are tenant-scoped (`X-Account-ID`, `X-Project-ID`) and refuse
 | Method | Path | |
 |---|---|---|
 | GET | `/aauth/person-server/pending/{id}` | The request: `id`, `status`, `agent_identity_id`, `person_user_id`, `resource`, `justification`, `created_at`, `expires_at`. `404` outside the tenant. |
-| POST | `/aauth/person-server/pending/lookup` | The same, found by `{"code": "..."}`. Codes are matched case-insensitively, ignoring the dash; a code works until its request is decided or cancelled, or the agent asks again, which issues a new code. |
+| POST | `/aauth/person-server/pending/lookup` | The same, found by `{"code": "..."}`. Codes are matched case-insensitively, ignoring the dash; a code works until its request is decided, cancelled or expired; the agent asking again gets the same code. |
 | POST | `/aauth/person-server/pending/{id}/decision` | `{"user_id": "...", "approve": true}`. `403` unless `user_id` is the agent's person (the request stays pending); `409` once it isn't pending, including once it is past `expires_at` (a request past it still shows `status: "pending"` until a new one replaces it, so check `expires_at` before showing it). |
 
 Show the person the agent and resource from ZeroID's record, apart from the agent's `justification`, which is the agent's own claim.

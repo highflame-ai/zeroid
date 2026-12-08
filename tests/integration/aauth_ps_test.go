@@ -389,6 +389,11 @@ func TestAAuthPersonServerCoHosted(t *testing.T) {
 		require.True(t, strings.HasPrefix(req, `requirement=interaction;url="https://consent.zeroid.test/aauth";code="`), req)
 		code := strings.TrimSuffix(strings.SplitN(req, `code="`, 2)[1], `"`)
 
+		// An agent retrying (a timeout, say) gets the same request and code.
+		again := p.personToken(t, k, token, resource, `,"capabilities":["interaction"]`)
+		assert.Equal(t, id, pendingID(t, again))
+		assert.Equal(t, req, again.headers.Get("AAuth-Requirement"))
+
 		status, view := p.f.call(t, http.MethodPost, "/aauth/person-server/pending/lookup", map[string]any{"code": strings.ToLower(code)}, p.tn.headers)
 		require.Equal(t, http.StatusOK, status, "%v", view)
 		assert.Equal(t, id, view["id"])
