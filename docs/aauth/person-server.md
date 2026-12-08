@@ -145,7 +145,7 @@ The agent polls the pending URL with a signed `GET` (no body). Only the agent th
 
 A poll may send `Prefer: wait=N` to be held until the person decides, for up to `N` seconds (at most 10, inside the server's write timeout) and never past the request's expiry; the answer carries `Preference-Applied: wait=N`. Without it a poll answers at once.
 
-`DELETE` on the pending URL cancels a waiting request (`204`); after that it is `410`.
+`DELETE` on the pending URL cancels a waiting request (`204`); after that it is `410`. Polls and cancels share one limit per pending URL, twice `requests_per_minute`, over which they get `429` `slow_down` with `Retry-After`.
 
 ### What a person token holds
 

@@ -397,6 +397,18 @@ func TestAAuthPersonServerSharedAgentProvider(t *testing.T) {
 		assert.Equal(t, before, r.apFetchs.Load())
 	})
 
+	t.Run("a binding the other tenant deleted no longer holds the agent", func(t *testing.T) {
+		otherSub := "aauth:" + uid("agent") + "@agents.example"
+		mine := r.call(t, http.MethodPost, "/identities", map[string]any{
+			"external_id": uid("remote-agent"), "identity_type": "agent", "trust_level": "unverified", "owner_user_id": "tenant-one-person",
+		}, http.StatusCreated)
+		b := r.call(t, http.MethodPost, "/external-issuers/"+r.rowID+"/bindings",
+			map[string]any{"subject_key": otherSub, "identity_id": mine["id"]}, http.StatusCreated)
+		r.call(t, http.MethodDelete, "/external-issuers/"+r.rowID+"/bindings/"+b["id"].(string), nil, http.StatusNoContent)
+		callTwo(t, http.MethodPost, "/external-issuers/"+rowTwo+"/bindings",
+			map[string]any{"subject_key": otherSub, "identity_id": twoIdentity(t)}, http.StatusCreated)
+	})
+
 	t.Run("disabling the tenant's row refuses its agents; they don't fall through", func(t *testing.T) {
 		r.call(t, http.MethodPatch, "/external-issuers/"+r.rowID, map[string]any{"enabled": false}, http.StatusOK)
 		res := ask(t, k, token)

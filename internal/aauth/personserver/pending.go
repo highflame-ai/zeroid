@@ -57,7 +57,12 @@ const (
 
 // ownPending loads pending request id, only for the agent that made it:
 // ownership is the agent, not its token, so a refreshed token still polls.
+// Polls and cancels count against one limit per pending URL.
 func (s *Server) ownPending(ctx context.Context, w http.ResponseWriter, r *http.Request, a *agent) (*Pending, bool) {
+	if ok, wait := s.polls.Allow(ctx, "poll:"+chi.URLParam(r, "id")); !ok {
+		aauth.WriteRateLimited(w, r, "slow_down", wait)
+		return nil, false
+	}
 	var p Pending
 	err := s.selectPending().
 		Where("id = ? AND identity_id = ?", chi.URLParam(r, "id"), a.identity.ID).Scan(ctx, &p)
@@ -81,10 +86,6 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 	r = r.WithContext(service.WithPolicyMemo(r.Context()))
 	a, _, ok := s.authenticate(w, r)
 	if !ok {
-		return
-	}
-	if ok, wait := s.polls.Allow(r.Context(), "poll:"+chi.URLParam(r, "id")); !ok {
-		aauth.WriteRateLimited(w, r, "slow_down", wait)
 		return
 	}
 	ctx := r.Context()

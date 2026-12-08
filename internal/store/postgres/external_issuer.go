@@ -404,7 +404,7 @@ func (r *ExternalIssuerRepository) AgentProviderBindingHeldElsewhere(ctx context
 	return dbOrTx(ctx, r.db).NewSelect().TableExpr("external_issuer_bindings AS b").
 		Join("JOIN external_issuers AS i ON i.id = b.issuer_id").
 		Where("i.kind = ? AND rtrim(i.issuer, '/') = ? AND i.deleted_at IS NULL", domain.IssuerKindAAuthAgentProvider, canonicalIssuer).
-		Where("b.enabled AND b.subject_key = ? AND b.account_id <> ?", subjectKey, accountID).
+		Where("b.enabled AND b.deleted_at IS NULL AND b.subject_key = ? AND b.account_id <> ?", subjectKey, accountID).
 		Exists(ctx)
 }
 
