@@ -62,6 +62,7 @@ func (tn treeTenant) asWith(id string, scopes ...string) map[string]string {
 // treeIdentity is the part of an identity these tests read back.
 type treeIdentity struct {
 	ID                 string   `json:"id"`
+	ExternalID         string   `json:"external_id"`
 	WIMSEURI           string   `json:"wimse_uri"`
 	Status             string   `json:"status"`
 	OwnerUserID        string   `json:"owner_user_id"`
@@ -155,7 +156,14 @@ func mustAPIKeyToken(t *testing.T, apiKey string) string {
 // list) and returns the ids it found.
 func treeList(t *testing.T, path, key string, tn treeTenant) (int, []string) {
 	t.Helper()
-	status, raw := treeRequest(t, http.MethodGet, path, nil, tn.headers())
+	return treeListAs(t, path, key, tn.headers())
+}
+
+// treeListAs is treeList with the request's headers given, so it can be made
+// as a calling identity.
+func treeListAs(t *testing.T, path, key string, headers map[string]string) (int, []string) {
+	t.Helper()
+	status, raw := treeRequest(t, http.MethodGet, path, nil, headers)
 	if status != http.StatusOK {
 		return status, nil
 	}
@@ -314,6 +322,32 @@ func TestIdentityTree_OwnerAndCreatedByInherited(t *testing.T) {
 	status, body := apiKeyToken(t, key, "")
 	require.Equal(t, http.StatusOK, status, "%v", body)
 	assert.Equal(t, "owner-alice", body["user_id"], "the bootstrap key's creator is the inherited owner")
+}
+
+// TestIdentityTree_OwnerlessParentRefused verifies that an active identity with
+// no owner_user_id cannot register a child: a child takes its parent's owner,
+// so there is none to inherit. Registration now requires an owner, so the row
+// is cleared directly, as an identity created before that rule could be.
+func TestIdentityTree_OwnerlessParentRefused(t *testing.T) {
+	tn := newTreeTenant()
+	parent := mustTreeIdentity(t, tn.headers(), map[string]any{"owner_user_id": "owner-alice"})
+
+	res, err := testDB.NewUpdate().
+		TableExpr("identities").
+		Set("owner_user_id = ''").
+		Where("id = ?", parent.ID).
+		Exec(context.Background())
+	require.NoError(t, err)
+	n, err := res.RowsAffected()
+	require.NoError(t, err)
+	require.EqualValues(t, 1, n)
+
+	status, raw := postTreeIdentity(t, tn.as(parent.ID), map[string]any{})
+	assert.Equal(t, http.StatusForbidden, status, "%s", raw)
+	assert.Contains(t, string(raw), "no owner_user_id")
+
+	_, raw = postTreeIdentity(t, tn.as(parent.ID), map[string]any{"owner_user_id": "owner-mallory"})
+	assert.Contains(t, string(raw), "no owner_user_id", "an owner in the body does not stand in for the parent's")
 }
 
 // TestIdentityTree_ScopeCeiling verifies that a child can hold no scope its
@@ -801,4 +835,17 @@ func TestIdentityTree_TrustLevelRaiseRefused(t *testing.T) {
 	status, raw = patch("/identities/"+kept.ID, "first_party")
 	assert.Equal(t, http.StatusBadRequest, status, "raising past the parent again: %s", raw)
 	assert.Contains(t, treeDetail(t, raw), "trust_level")
+}
+
+// TestRegisterAgent_WithoutOwnerIs400 verifies that registering a native agent
+// with no owner (no created_by, and no calling identity to inherit one from)
+// is refused as the caller's error, 400, not as a server error.
+func TestRegisterAgent_WithoutOwnerIs400(t *testing.T) {
+	ext := uid("no-owner")
+	resp := post(t, adminPath("/agents/register"), map[string]any{
+		"name": ext, "external_id": ext,
+	}, adminHeaders())
+	body := decode(t, resp)
+	require.Equal(t, http.StatusBadRequest, resp.StatusCode, "%v", body)
+	assert.Contains(t, body["detail"], "owner_user_id is required")
 }

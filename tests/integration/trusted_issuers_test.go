@@ -1,9 +1,8 @@
 package integration_test
 
-// Per-account trusted issuers (ADR 0042 D3a, D4, D5, D5a, D6, D7): the admin
+// Per-account trusted issuers: the admin
 // API, then both person paths end to end against the mock IdP, then every
-// INV-IDN-014 negative. CAP-IDN-028 and INV-IDN-014 in
-// highflame-architecture capabilities.yaml.
+// trusted-issuer negative.
 
 import (
 	"bytes"
@@ -433,13 +432,15 @@ func TestTrustedIssuers_AdminAPI(t *testing.T) {
 			"audiences": []string{"a"}, "claim_mapping": map[string]string{"user_id": "sub"}}, 422, "shared_issuer_requires_constraints"},
 		"unreachable discovery": {map[string]any{"kind": "person", "issuer": "https://127.0.0.1:1",
 			"audiences": []string{"a"}, "claim_mapping": map[string]string{"user_id": "sub"}}, 422, "discovery_unreachable"},
-		// ADR 0044 D16 (EC-D16-03): an IdP claim never sets a token's role or capabilities.
+		// An IdP claim never sets a token's role or capabilities.
 		"role in claim_mapping": {map[string]any{"kind": "person", "issuer": "https://rr.example",
 			"audiences": []string{"a"}, "claim_mapping": map[string]string{"user_id": "sub", "role": "groups"}}, 400, "claim_mapping_reserved"},
 		"privilege_scope in claim_mapping": {map[string]any{"kind": "person", "issuer": "https://rp.example",
 			"audiences": []string{"a"}, "claim_mapping": map[string]string{"user_id": "sub", "privilege_scope": "scp"}}, 400, "claim_mapping_reserved"},
 		"role in a preset's claim_mapping": {map[string]any{"kind": "person", "preset": "okta", "issuer": "https://rs.okta.com",
 			"claim_mapping": map[string]string{"role": "groups"}}, 400, "claim_mapping_reserved"},
+		// Reaches the preset (past the request's enum), which makes only workload rows.
+		"gcp preset on a person row": {map[string]any{"kind": "person", "preset": "gcp", "issuer": "https://accounts.google.com"}, 400, "invalid_preset"},
 	} {
 		t.Run("refused: "+name, func(t *testing.T) {
 			status, body := f.call(t, http.MethodPost, "/external-issuers", tc.body, a.headers)
@@ -624,7 +625,7 @@ func TestTrustedIssuers_UniquenessRace(t *testing.T) {
 		assert.ElementsMatch(t, []int{http.StatusCreated, http.StatusConflict}, statuses, "round %d", round)
 		n, err := testDB.NewSelect().Table("external_issuers").Where("issuer = ?", f.idp.EntraIssuer(tid)).Count(context.Background())
 		require.NoError(t, err)
-		assert.Equal(t, 1, n)
+		assert.Equal(t, int64(1), n)
 	}
 }
 
@@ -687,7 +688,7 @@ func TestTrustedIssuers_P1C_EntraIDTokenEndToEnd(t *testing.T) {
 	assert.Equal(t, p.appID, claims["client_id"])
 	assert.Equal(t, []string{p.agent.wimse}, actChain(t, claims), "the bound agent is the current actor")
 	assert.Equal(t, p.agent.extID, claims["act"].(map[string]any)["external_id"])
-	assert.ElementsMatch(t, []any{resource}, claims["aud"], "audience-restricted to resource (ADR 0041 D4)")
+	assert.ElementsMatch(t, []any{resource}, claims["aud"], "audience-restricted to resource")
 	assert.ElementsMatch(t, []any{"tools:read"}, claims["scopes"])
 
 	p.f.mu.Lock()
@@ -734,45 +735,6 @@ func TestTrustedIssuers_P1C_EntraIDTokenEndToEnd(t *testing.T) {
 		assert.Equal(t, p.f.idp.EntraIssuer(p.tid), child["user_idp_iss"])
 		assert.Equal(t, "user_hf_alice", child["sub"])
 	})
-}
-
-// TestTrustedIssuers_ReScopeLegacyProfile: the legacy profile is frozen
-// (ADR 0043 D1), so the same agent exchanging its person token delegates
-// exactly as before, and the IdP pair is not stamped on a token whose sub
-// is the agent.
-func TestTrustedIssuers_ReScopeLegacyProfile(t *testing.T) {
-	p := newP1B(t)
-	resp := doRequest(t, http.MethodPut, adminPath("/tenant-settings"), map[string]any{"token_profile": "legacy"}, p.tn.headers)
-	require.Equal(t, http.StatusOK, resp.StatusCode)
-	_ = resp.Body.Close()
-
-	person := p.redeem(t, p.idJAG(t, nil), nil)
-	require.Equal(t, http.StatusOK, person.StatusCode, "body=%s", person.RawBody)
-	root := decodeIssuedTokenClaims(t, person.AccessToken)
-	assert.Equal(t, "user_hf_alice", root["sub"])
-	assert.Equal(t, p.aliceSub, root["user_idp_sub"], "a legacy person root carries the pair: its sub is the person")
-	assert.NotContains(t, root, "principal_type")
-
-	exchange := func(key *ecdsa.PrivateKey, wimse string) map[string]any {
-		ex := postFederation(t, p.f.http.URL, map[string]any{
-			"grant_type":    "urn:ietf:params:oauth:grant-type:token-exchange",
-			"subject_token": person.AccessToken,
-			"actor_token":   actorAssertion(t, key, wimse),
-			"scope":         "tools:read",
-		})
-		require.Equal(t, http.StatusOK, ex.StatusCode, "body=%s", ex.RawBody)
-		return decodeIssuedTokenClaims(t, ex.AccessToken)
-	}
-	same := exchange(p.agent.key, p.agent.wimse)
-	assert.EqualValues(t, 1, same["delegation_depth"], "legacy is unchanged: every exchange adds a level")
-	assert.Equal(t, p.agent.wimse, same["sub"], "legacy puts the actor in sub")
-	assert.Equal(t, map[string]any{"sub": "user_hf_alice"}, same["act"], "legacy act names the delegating parent's sub, as before")
-	assert.NotContains(t, same, "user_idp_sub", "the IdP pair describes the person, not a legacy sub")
-	assert.NotContains(t, same, "user_idp_iss")
-
-	other := p.tn.agent(t)
-	child := exchange(other.key, other.wimse)
-	assert.EqualValues(t, 1, child["delegation_depth"], "a different agent is a delegation")
 }
 
 func TestTrustedIssuers_P1C_Refusals(t *testing.T) {
@@ -1069,7 +1031,7 @@ func TestTrustedIssuers_P1B_OktaIDJAGEndToEnd(t *testing.T) {
 }
 
 // TestTrustedIssuers_ReservedMappingOnStoredRow: a row stored before role and
-// privilege_scope were reserved may still map them (ADR 0044 D16). The ID-JAG
+// privilege_scope were reserved may still map them. The ID-JAG
 // grant ignores both (EC-D16-04); a rename or a disable still works, and any
 // other edit must drop them.
 func TestTrustedIssuers_ReservedMappingOnStoredRow(t *testing.T) {
@@ -1468,7 +1430,7 @@ func TestTrustedIssuers_AccountCapUnderConcurrency(t *testing.T) {
 	assert.Equal(t, 2, created, "statuses %v", statuses)
 	n, err := testDB.NewSelect().Table("external_issuers").Where("account_id = ?", tn.account).Count(context.Background())
 	require.NoError(t, err)
-	assert.Equal(t, 20, n)
+	assert.Equal(t, int64(20), n)
 }
 
 // TestTrustedIssuers_KeysComeFromDiscovery is the forge attack: an admin
@@ -1594,7 +1556,7 @@ func TestTrustedIssuers_DroppedFromSharedList(t *testing.T) {
 	status, body = call(map[string]any{"enabled": false})
 	assert.Equal(t, http.StatusOK, status, "%v", body)
 	status, body = call(map[string]any{"audiences": []string{"x"}})
-	assert.Equal(t, http.StatusConflict, status, "a substantive change re-checks uniqueness: %v", body)
+	assert.Equal(t, http.StatusConflict, status, "a row once enabled still holds its issuer, so a substantive change re-checks uniqueness: %v", body)
 	status, body = call(map[string]any{"enabled": true})
 	assert.Equal(t, http.StatusConflict, status, "re-enabling a stranded conflicting row is refused: %v", body)
 	assert.Equal(t, "issuer_already_trusted", body["code"])
@@ -1653,4 +1615,67 @@ func TestTrustedIssuers_ConditionalEnable(t *testing.T) {
 			assert.False(t, enabled, "round %d: an admin's disable must stand", round)
 		}
 	}
+}
+
+// TestTrustedIssuers_DisabledRowsHoldNothing: only an enabled row holds an
+// issuer. An account that writes a disabled row naming someone else's
+// issuer, and cannot prove control of it, blocks no one: the rightful
+// account enables its own, and the first one's enable is then refused.
+func TestTrustedIssuers_DisabledRowsHoldNothing(t *testing.T) {
+	f := newDBFederation(t)
+	squatter, owner := newTITenant(t), newTITenant(t)
+	body := func(enabled bool) map[string]any {
+		return map[string]any{"kind": "workload", "display_name": "cluster", "issuer": f.idp.K8sIssuer(),
+			"audiences": []string{federationIssuer}, "enabled": enabled}
+	}
+
+	status, got := f.call(t, http.MethodPost, "/external-issuers", body(false), squatter.headers)
+	require.Equal(t, http.StatusCreated, status, "a disabled row: %v", got)
+	squatterRow := got["id"].(string)
+
+	status, got = f.call(t, http.MethodPost, "/external-issuers", body(true), owner.headers)
+	require.Equal(t, http.StatusCreated, status, "another account's disabled row holds nothing: %v", got)
+
+	status, got = f.call(t, http.MethodPatch, "/external-issuers/"+squatterRow, map[string]any{"enabled": true}, squatter.headers)
+	assert.Equal(t, http.StatusConflict, status, "enabling is what claims the issuer: %v", got)
+}
+
+// TestTrustedIssuers_DisablingKeepsTheIssuer: a row that has been enabled
+// keeps its issuer while disabled, so disabling it (during an incident, say)
+// hands the issuer to no other account, and it can be enabled again.
+func TestTrustedIssuers_DisablingKeepsTheIssuer(t *testing.T) {
+	f := newDBFederation(t)
+	owner, other := newTITenant(t), newTITenant(t)
+	body := map[string]any{"kind": "workload", "display_name": "cluster", "issuer": f.idp.K8sIssuer(),
+		"audiences": []string{federationIssuer}}
+	status, got := f.call(t, http.MethodPost, "/external-issuers", body, owner.headers)
+	require.Equal(t, http.StatusCreated, status, "%v", got)
+	id := got["id"].(string)
+	status, got = f.call(t, http.MethodPatch, "/external-issuers/"+id, map[string]any{"enabled": false}, owner.headers)
+	require.Equal(t, http.StatusOK, status, "%v", got)
+
+	status, got = f.call(t, http.MethodPost, "/external-issuers", body, other.headers)
+	assert.Equal(t, http.StatusConflict, status, "the disabled row still holds the issuer: %v", got)
+	status, got = f.call(t, http.MethodPatch, "/external-issuers/"+id, map[string]any{"enabled": true}, owner.headers)
+	assert.Equal(t, http.StatusOK, status, "the owner enables it again: %v", got)
+}
+
+// TestTrustedIssuers_EnabledLaterKeepsTheIssuer: the deployer's flow writes a
+// row disabled and enables it once control is proven. From that enable it
+// holds the issuer, and keeps it when disabled again.
+func TestTrustedIssuers_EnabledLaterKeepsTheIssuer(t *testing.T) {
+	f := newDBFederation(t)
+	owner, other := newTITenant(t), newTITenant(t)
+	body := map[string]any{"kind": "workload", "display_name": "cluster", "issuer": f.idp.K8sIssuer(),
+		"audiences": []string{federationIssuer}, "enabled": false}
+	status, got := f.call(t, http.MethodPost, "/external-issuers", body, owner.headers)
+	require.Equal(t, http.StatusCreated, status, "%v", got)
+	id := got["id"].(string)
+	for _, enabled := range []bool{true, false} {
+		status, got = f.call(t, http.MethodPatch, "/external-issuers/"+id, map[string]any{"enabled": enabled}, owner.headers)
+		require.Equal(t, http.StatusOK, status, "enabled=%v: %v", enabled, got)
+	}
+	body["enabled"] = true
+	status, got = f.call(t, http.MethodPost, "/external-issuers", body, other.headers)
+	assert.Equal(t, http.StatusConflict, status, "enabled once, it still holds the issuer while disabled: %v", got)
 }

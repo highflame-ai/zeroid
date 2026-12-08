@@ -269,17 +269,36 @@ Anything else is a `403`. On a child, then:
 - `name`, `labels`, `metadata`, the descriptive fields and `sub_type` are
   otherwise the caller's to set on its children.
 
-Offboarding an owner (`POST /identities/offboard-by-owner`) and the discovery
-routes (`/identities/discovered`, its batch, prune, release-source and
-purge-source) are refused outright with `403` for a marked request.
+Offboarding an owner (`POST /identities/offboard-by-owner`), the discovery
+routes (`/identities/discovered`, its batch, prune, release-source,
+purge-source, relocate and locate) and `POST /identities/{id}/adopt-into-project`
+are refused outright with `403` for a marked request. So is a dismiss that
+names a `return_to_project_id` other than the identity's project: moving an
+identity between projects is the deployer's decision.
+
+## Moving between projects
+
+A registration tree lives in one project: a child is registered in its
+parent's account and project, and every walk above is scoped to it. So an
+identity that has a parent or any child is never moved to another project.
+`adopt-into-project`, a dismiss with `return_to_project_id`, the relocation of
+discovered identities and a standing adoption that moves an agent into an
+`adopt` row's mapped project all refuse it (`409 identity_has_relatives`, a
+`skipped` entry for relocate, or first-contact outcome `other_project` for a
+standing adoption; see
+[identity-lifecycle.md](identity-lifecycle.md#adopting-into-a-project)). A moved
+identity therefore has no relatives, in the project it leaves or the one it
+joins.
 
 ## Embedder responsibilities
 
 `CallerIdentity` is consulted on the identity and agent registry routes
 listed above and nowhere else. The routes that create or revoke API keys,
 issue, rotate or revoke credentials, create or edit credential policies,
-submit or verify attestations, or ingest signals do not consult it: on those
-a marked request is treated as any other admin request. The embedder must not
+submit or verify attestations, or ingest signals do not consult it, and
+neither do the tenant-wide reads: the credential list, signals,
+`/expiring-soon`, the identity audit logs and the delegation graph. On those a
+marked request is treated as any other admin request. The embedder must not
 let an identity's own token reach those routes. Mark only the routes an
 identity may use to manage its children, and send everything else through the
 embedder's own authorization.
@@ -440,6 +459,19 @@ refused with the same `409` when the parent is full.
 - `GET /identities?parent_identity_id={id}` and
   `GET /agents/registry?parent_identity_id={id}` list an identity's children.
   The filter must be an identity id; anything else is a `400`.
+- A calling identity lists only its own children. On `GET /identities` and
+  `GET /agents/registry`, a request the embedder marks with
+  `zeroid.WithCallerIdentity` gets the identities that caller registered,
+  with or without the filter. A filter naming any other parent is a `403`,
+  as is a caller that is not an active identity in the tenant.
+  `GET /agents/registry/facets` counts the whole tenant, and `include_parents`
+  follows the `parent_external_id` a registrant writes into metadata, so both
+  are a `403` for a calling identity.
+- A calling identity reads one identity only when it registered it:
+  `GET /agents/registry/{id}`, `GET /identities/{id}` and
+  `GET /identities/by-wimse` answer `404` for any other identity, itself
+  included. The identity OAuth-client routes (`/identities/{id}/oauth-clients`)
+  are a `403` for a calling identity.
 - `Server.IsRegisteredBy(ctx, identityID, zeroid.CallerIdentity{...}, accountID, projectID)`
   reports whether the named identity is `identityID`'s parent and that parent,
   and every identity above it, is active and unexpired. Only the direct parent
@@ -510,6 +542,65 @@ apply 071 and 072 by hand first:
    `IF NOT EXISTS` would skip it.
 4. Deploy the release with the tree. 071 then only swaps the audit trigger
    (catalog-only), and 072 finds both indexes.
+
+### Migrations that lock identities
+
+Migration 080 (one discovered row per agent, see
+[identity-lifecycle.md](identity-lifecycle.md#one-discovered-row-per-agent))
+also runs as one transaction. It takes
+`LOCK TABLE identities IN SHARE ROW EXCLUSIVE MODE` first: reads go on, and
+every write to `identities` waits until it commits, so a pod on the previous
+release cannot insert a duplicate between the merge and the index build. It
+then locks the duplicates it deletes and the rows they merge into `FOR UPDATE`, in one
+pass in id order, so a concurrent insert of a
+service key, OAuth client, token or refresh token naming a duplicate either commits
+before the credential check (and aborts the migration, which names the row)
+or waits and then fails its foreign key. The merge touches only duplicated
+discovered rows (a few dozen groups in practice) and the unique index is
+partial, so the lock is short; `lock_timeout` is 3 seconds and
+`statement_timeout` 60 seconds, so a table too large for an in-place build
+aborts the migration instead of holding writes up. A timeout or an abort
+leaves `(80, dirty)`: `migrate force 79` and run it again. It refuses to
+start, before merging anything, on an INVALID index of the same name (a
+failed hand-built `CONCURRENTLY`). Run it with discovery syncs paused: a transaction that holds
+a row lock on a duplicate or on the row it merges into, and then writes `identities`,
+deadlocks with it, and PostgreSQL aborts one of the two.
+
+During the rollout, a pod on the previous release that ingests an agent
+already discovered in another project of the account gets a unique violation
+and answers 409 for that agent until it is replaced. Rolling the application
+back past this release means running 080 down first.
+
+Because AuthN applies migrations as it boots and stops on an error, an abort
+keeps every new AuthN pod from starting. Before deploying 080, run the
+read-only preflight query in the header of
+`migrations/080_identity_discovered_one_per_agent.up.sql` (between
+`PREFLIGHT BEGIN` and `PREFLIGHT END`; strip the leading `--   `) against the
+database. Each row it returns is a duplicate the migration would abort on,
+with one boolean column per reason (active service key, unrevoked issued
+credential, active refresh token, OAuth client, enabled binding, parent,
+children, loser is an approval channel, winner is an approval channel). Fix or retire those rows until it returns none, then deploy.
+
+On a large `identities` table, build the index by hand first and let 080 find
+it:
+
+1. Merge the duplicates with the migration's statements up to (not including)
+   its `CREATE UNIQUE INDEX`, in one transaction.
+2. Build the indexes outside a transaction:
+
+   ```sql
+   CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS identities_discovered_account_origin_external_uq
+       ON identities (account_id, origin, external_id)
+       WHERE status = 'discovered';
+   CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_identities_account_origin_source
+       ON identities (account_id, origin, source_id)
+       WHERE source_id IS NOT NULL;
+   ```
+
+   A duplicate written between the two steps makes the build fail and leaves
+   an invalid index: drop it (`DROP INDEX CONCURRENTLY`), repeat step 1, and
+   build it again.
+3. Deploy. 080 merges nothing and finds both indexes.
 
 ### Rolling back
 

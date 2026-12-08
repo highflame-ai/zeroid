@@ -21,8 +21,8 @@ type ApproverAuth string
 const (
 	// ApproverAuthSession — the approver presented their own session or ID token.
 	ApproverAuthSession ApproverAuth = "session"
-	// ApproverAuthChannelAttested — an approval channel (a credential holding
-	// the ciba:approve scope) vouched for the approver's IdP subject.
+	// ApproverAuthChannelAttested — an approval channel (a service the
+	// deployer recognises as one) vouched for the approver's IdP subject.
 	ApproverAuthChannelAttested ApproverAuth = "channel_attested"
 )
 

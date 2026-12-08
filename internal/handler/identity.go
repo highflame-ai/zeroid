@@ -56,7 +56,8 @@ type IdentityIDInput struct {
 
 // OffboardByOwnerInput is the request for POST /identities/offboard-by-owner.
 // account_id comes from tenant context, never the body — the payload cannot
-// steer tenancy (INV-IDN-002 applied to the admin surface).
+// steer tenancy (the tenant comes from the caller, never the request, on the
+// admin surface too).
 type OffboardByOwnerInput struct {
 	Body struct {
 		OwnerUserID string `json:"owner_user_id" required:"true" minLength:"1" doc:"Stable user ID of the offboarded human (identities.owner_user_id)"`
@@ -68,6 +69,32 @@ type OffboardByOwnerOutput struct {
 	Body struct {
 		IdentitiesDeactivated int   `json:"identities_deactivated" doc:"Identities deactivated this call — the field to key offboarding evidence and zero-alerts on"`
 		CredentialsRevoked    int64 `json:"credentials_revoked" doc:"Stragglers caught by the final owner-scoped sweep only; ~0 on a healthy run because each identity's deactivation already cascade-revoked its credentials and descendants"`
+		// Unlike CredentialsRevoked, a non-zero value here is the normal,
+		// healthy case whenever the person had live sessions: nothing else in
+		// the offboarding path reaches these rows. Report this one as
+		// "sessions revoked".
+		ChainsRevokedActingFor int64    `json:"chains_revoked_acting_for" doc:"Credentials revoked because their PRINCIPAL was this person: chains acting FOR them, as opposed to agents they own. Non-zero is the healthy case when the person had live sessions."`
+		PrincipalIssuers       []string `json:"principal_issuers" doc:"Issuers the per-principal cascade covered, in the order revoked. Empty means the person held no live chains, not that the cascade was skipped."`
+	}
+}
+
+// RevokeUserChainsInput is the request for POST /users/{id}/revoke.
+//
+// {id} is the principal SUBJECT — the person a chain acts for — not an
+// identity id and not an owner. account_id comes from tenant context, never
+// the body, like every other route on this surface.
+type RevokeUserChainsInput struct {
+	ID   string `path:"id" doc:"Principal subject: the person whose chains to revoke (the token sub, not an identity id)"`
+	Body struct {
+		Issuer string `json:"issuer,omitempty" doc:"Issuer of the principal. Supply it to revoke exactly one issuer's chains. Omit it to revoke every issuer this subject holds live chains under — correct for offboarding, but it over-revokes if two issuers use the same subject string in one account."`
+		Reason string `json:"reason,omitempty" maxLength:"256" doc:"Audit reason recorded on the revocations (defaults to principal_revoked)"`
+	}
+}
+
+type RevokeUserChainsOutput struct {
+	Body struct {
+		CredentialsRevoked int64    `json:"credentials_revoked" doc:"Credentials revoked, including delegated descendants"`
+		Issuers            []string `json:"issuers" doc:"Issuers actually covered, in the order revoked. Empty means the person held no live chains, not that the call was skipped."`
 	}
 }
 
@@ -93,6 +120,8 @@ type ListIdentitiesInput struct {
 	IsActive      string   `query:"is_active" doc:"Filter by active status"`
 	Search        string   `query:"search" doc:"Search by name or external_id"`
 	Metadata      string   `query:"metadata" doc:"Filter by metadata: \"key\" (key present) or \"key:value\" (containment), e.g. redteam_target"`
+	MetadataAny   []string `query:"metadata_any,explode" doc:"Any-of metadata filter. Repeat as metadata_any=key:value (not comma-separated: a value may contain commas). Keeps identities where, for at least one term, metadata[key] is the string value or an array containing it. Terms are OR'ed together; the group is AND'ed with every other filter. At most 1000 terms (400 too_many_metadata_any_values); a term without a non-empty key and value, or with invalid UTF-8 or a NUL byte, is 400 invalid_metadata_any."`
+	MetadataNone  []string `query:"metadata_none,explode" doc:"None-of metadata filter. Repeat as metadata_none=key:value. Drops identities where, for any term, metadata[key] is the string value or an array containing it (same matching as metadata_any). AND'ed with every other filter, metadata_any included. At most 1000 terms (400 too_many_metadata_none_values); a term without a non-empty key and value, or with invalid UTF-8 or a NUL byte, is 400 invalid_metadata_none."`
 	IdentityClass string   `query:"identity_class" doc:"Filter by identity class: \"custom\" (user-created) or \"code_agent\" (auto-registered by hooks)"`
 	Origin        string   `query:"origin" doc:"Filter by provenance: an exact ecosystem (e.g. okta) or \"external\" for any discovered (non-native) identity"`
 	Status        []string `query:"status,explode" doc:"Filter by exact lifecycle status. Repeat or comma-separate for multiple (e.g. discovered,pending,active)."`
@@ -140,6 +169,8 @@ type UpdateIdentityInput struct {
 		// expiry), RFC3339 timestamp to set. The "Extend access" flow PATCHes
 		// a new RFC3339 value here.
 		ExpiresAt *string `json:"expires_at,omitempty" doc:"RFC3339 expiry, or empty string to clear"`
+		// AAuthPersonServer tri-state: omit to leave unchanged, "" to clear.
+		AAuthPersonServer *string `json:"aauth_person_server,omitempty" doc:"This agent's AAuth person server (https, host only), which wins over its credential policy's: the ps claim of its agent tokens and where ZeroID revokes them. Empty string clears it. Not settable by a calling identity."`
 	}
 }
 
@@ -182,7 +213,7 @@ func (a *API) registerIdentityRoutes(api huma.API) {
 		Method:      http.MethodPost,
 		Path:        "/identities/offboard-by-owner",
 		Summary:     "Offboard a human: deactivate every identity they own and cascade-revoke credentials",
-		Description: "Human-offboarding composition (INV-IDN-010 / ADR 0028): deactivates every " +
+		Description: "Human-offboarding composition: deactivates every " +
 			"identity owned by the given user in the caller's account — across ALL projects; the " +
 			"X-Project-ID header is required by the admin surface but not used to scope this sweep — " +
 			"sweeping each identity's API keys and credentials and emitting retirement CAE signals, " +
@@ -190,6 +221,20 @@ func (a *API) registerIdentityRoutes(api huma.API) {
 			"safe to retry until 200. Intended caller: admin's SCIM deactivation outbox worker.",
 		Tags: []string{"Identities"},
 	}, a.offboardByOwnerOp)
+
+	huma.Register(api, huma.Operation{
+		OperationID: "revoke-user-chains",
+		Method:      http.MethodPost,
+		Path:        "/users/{id}/revoke",
+		Summary:     "Revoke every chain acting for a person",
+		Description: "Revokes every live credential whose PRINCIPAL is the given person in the caller's account, " +
+			"cascading through delegated descendants, and revokes their refresh families. This is the companion " +
+			"to /identities/offboard-by-owner, which revokes the agents a person OWNS: a different set that " +
+			"misses every chain rooted in the person's own session. Supply `issuer` to revoke one issuer exactly; " +
+			"omit it to cover every issuer the subject holds live chains under. Idempotent: safe to retry until 200. " +
+			"Emits one CAEP session-revoked event per issuer covered, alongside the per-JTI revocation stream.",
+		Tags: []string{"Identities"},
+	}, a.revokeUserChainsOp)
 
 	huma.Register(api, huma.Operation{
 		OperationID: "get-identity",
@@ -229,7 +274,7 @@ func (a *API) registerIdentityRoutes(api huma.API) {
 		Method:      http.MethodPost,
 		Path:        "/identities/{id}/expire",
 		Summary:     "Expire an active identity (time-bound authority lapsed)",
-		Description: "Transitions an active identity to expired status and runs cleanup (revoke credentials, API keys, emit CAE signal). Used by Cerberus on subagent session stop.",
+		Description: "Transitions an active identity to expired status and runs cleanup (revoke credentials, API keys, emit CAE signal). Used to end a subagent's session.",
 		Tags:        []string{"Identities"},
 	}, a.expireIdentityOp)
 
@@ -242,7 +287,7 @@ func (a *API) registerIdentityRoutes(api huma.API) {
 		Method:      http.MethodPost,
 		Path:        "/identities/discovered",
 		Summary:     "Ingest (idempotent upsert) an identity discovered in an external IdP",
-		Description: "Idempotent on (account, project, external_id): a re-sync reconciles to the same row rather than 409ing. Creates the identity in the `discovered` state (owner-optional, credential-less, not usable). Called by the discovery connector framework, not end users.",
+		Description: "Reconciled across the account on (origin, external_id): if the agent has rows that are not `discovered` in any project, all of them are refreshed (descriptive fields only) and nothing is created; else its one `discovered` row is refreshed where it is; else the per-project lookup by external_id applies. Only a new agent is created, in the `discovered` state (owner-optional, credential-less, not usable), in the request's project. 409 when the ingest keeps losing races with concurrent writes of the same agent (the connector retries on its next sync), or when external_id belongs to a native identity of the project. Called by the discovery connector framework, not end users.",
 		Tags:        []string{"Identities"},
 	}, a.ingestDiscoveredIdentityOp)
 
@@ -259,8 +304,8 @@ func (a *API) registerIdentityRoutes(api huma.API) {
 		OperationID: "dismiss-identity",
 		Method:      http.MethodPost,
 		Path:        "/identities/{id}/dismiss",
-		Summary:     "Dismiss a discovered identity as out-of-scope (discovered → deactivated)",
-		Description: "Archives a discovered identity an operator has marked out of scope (audit-retained, never hard-deleted). Idempotent. Only valid for identities still in the `discovered` state.",
+		Summary:     "Dismiss a discovered identity (discovered → deactivated) or revert an adoption (pending → discovered)",
+		Description: "On a `discovered` identity: archives it as out of scope (audit-retained, never hard-deleted); any body is ignored. Idempotent. On a `pending` identity: reverts the adoption (owner and adopted_at cleared, the project's default policy). With `return_to_project_id` set and different from the current project (X-Project-ID), the identity also moves there in the same transaction, WIMSE URI rebuilt and that project's default policy, refused with 409 identity_has_credentials, identity_has_relatives, identity_is_approval_channel or external_id_taken as adopt-into-project is, and 400 invalid_field for a return_to_project_id that is not a WIMSE path segment. Another discovered identity of the same agent in the account is merged into the returning one; one that holds a credential, has relatives, has an enabled issuer binding or is an approval channel refuses the dismiss (409 identity_has_credentials, identity_has_relatives, identity_has_enabled_binding, identity_is_approval_channel). A policy deleted meanwhile is 400 credential_policy_not_found; a concurrent change is 409 identity_changed. A pending approval channel (sub_type approval_channel) is reverted only on a trusted write, and nothing is merged into it (409 identity_is_approval_channel). A request authenticated as an identity is refused (403 caller_identity_not_allowed) when the dismiss would move the identity or merge another row. Active, suspended and expired identities are refused.",
 		Tags:        []string{"Identities"},
 	}, a.dismissIdentityOp)
 
@@ -281,7 +326,7 @@ func (a *API) registerIdentityRoutes(api huma.API) {
 		Method:      http.MethodPost,
 		Path:        "/identities/discovered/prune",
 		Summary:     "Deactivate discovered identities a sync no longer sees (offboarding)",
-		Description: "Scoped to one (origin, source_id): deactivates only still-`discovered` rows last seen before `not_seen_since`. Never touches adopted/active identities, and never another connector's rows. The offboarding half of a connector reconcile.",
+		Description: "Scoped to one (origin, source_id), in every project of the account: deactivates only still-`discovered` rows last seen before `not_seen_since`. Never touches adopted/active identities, and never another connector's rows. The offboarding half of a connector reconcile.",
 		Tags:        []string{"Identities"},
 	}, a.pruneStaleDiscoveredOp)
 
@@ -290,7 +335,7 @@ func (a *API) registerIdentityRoutes(api huma.API) {
 		Method:      http.MethodPost,
 		Path:        "/identities/discovered/release-source",
 		Summary:     "Unclaim a deleted connector's discovered identities so another can adopt them",
-		Description: "Scoped to one (origin, source_id): clears source_id on still-`discovered` rows so a future connector's reconcile can claim them. Called when a connector is DELETED — otherwise its rows stay bound to a source that never syncs again, and prune (which is source-scoped) can never reach them. Does NOT deactivate: adopt/dismiss remains a human decision. Adopted and dismissed rows keep their source_id as provenance.",
+		Description: "Scoped to one (origin, source_id), in every project of the account: clears source_id on still-`discovered` rows so a future connector's reconcile can claim them. Called when a connector is DELETED — otherwise its rows stay bound to a source that never syncs again, and prune (which is source-scoped) can never reach them. Does NOT deactivate: adopt/dismiss remains a human decision. Adopted and dismissed rows keep their source_id as provenance.",
 		Tags:        []string{"Identities"},
 	}, a.releaseDiscoveredSourceOp)
 
@@ -299,9 +344,11 @@ func (a *API) registerIdentityRoutes(api huma.API) {
 		Method:      http.MethodPost,
 		Path:        "/identities/discovered/purge-source",
 		Summary:     "Remove a deleted connector's discovered identities",
-		Description: "Scoped to one (origin, source_id): hard-deletes still-`discovered` rows so no stale agents remain visible after a connector is removed. Identities a human has acted on — pending/active/suspended — are left alone; retiring those is a deliberate identity decision. A delete rather than a deactivation because `deactivated` is terminal, so a deactivated row could never be rediscovered if the connector were re-added. The audit trigger records the removal.",
+		Description: "Scoped to one (origin, source_id), in every project of the account: hard-deletes still-`discovered` rows so no stale agents remain visible after a connector is removed. Identities a human has acted on — pending/active/suspended — are left alone; retiring those is a deliberate identity decision. A delete rather than a deactivation because `deactivated` is terminal, so a deactivated row could never be rediscovered if the connector were re-added. The audit trigger records the removal.",
 		Tags:        []string{"Identities"},
 	}, a.purgeDiscoveredSourceOp)
+
+	registerIdentityInboxRoutes(api, a)
 }
 
 type IdentitySchemaOutput struct {
@@ -404,6 +451,13 @@ func (a *API) getIdentityOp(ctx context.Context, input *IdentityIDInput) (*Ident
 		return nil, huma.Error401Unauthorized("missing tenant context")
 	}
 
+	if ok, err := a.callerMayRead(ctx, input.ID, tenant.AccountID, tenant.ProjectID); err != nil || !ok {
+		if err != nil {
+			return nil, err
+		}
+		return nil, huma.Error404NotFound("identity not found")
+	}
+
 	identity, err := a.identitySvc.GetIdentity(ctx, input.ID, tenant.AccountID, tenant.ProjectID)
 	if err != nil {
 		return nil, huma.Error404NotFound("identity not found")
@@ -413,7 +467,7 @@ func (a *API) getIdentityOp(ctx context.Context, input *IdentityIDInput) (*Ident
 }
 
 // getIdentityByWIMSEOp resolves an identity by its WIMSE/SPIFFE URI within
-// the caller's tenant. Used by downstream gateways (firehog) to gate
+// the caller's tenant. Used by downstream gateways to gate
 // forwarding on identity status — a signature-valid, unexpired JWT for a
 // deactivated identity must still be rejected, and only the identity row
 // carries that signal.
@@ -447,6 +501,16 @@ func (a *API) getIdentityByWIMSEOp(ctx context.Context, input *GetIdentityByWIMS
 		}
 		log.Error().Err(err).Str("wimse_uri", input.URI).Msg("failed to resolve identity by wimse uri")
 		return nil, huma.Error500InternalServerError("failed to resolve identity")
+	}
+	if ok, err := a.callerMayRead(ctx, identity.ID, tenant.AccountID, tenant.ProjectID); err != nil || !ok {
+		if err != nil {
+			return nil, err
+		}
+		return nil, huma.Error404NotFound("identity_not_found", &huma.ErrorDetail{
+			Message:  "no identity matches the supplied WIMSE URI in this tenant",
+			Location: "query.uri",
+			Value:    input.URI,
+		})
 	}
 
 	return &IdentityOutput{Body: identity}, nil
@@ -489,12 +553,16 @@ func (a *API) listIdentitiesOp(ctx context.Context, input *ListIdentitiesInput) 
 	if input.Ownerless != "" && input.Ownerless != "true" && input.Ownerless != "false" {
 		return nil, huma.Error400BadRequest("invalid ownerless filter: must be true or false")
 	}
-	parentID, herr := parentFilter(input.ParentID)
+	metadataTerms, err := metadataTermFilter(input.MetadataAny, input.MetadataNone)
+	if err != nil {
+		return nil, err
+	}
+	parentID, herr := a.listParentFilter(ctx, tenant.AccountID, tenant.ProjectID, input.ParentID)
 	if herr != nil {
 		return nil, herr
 	}
 
-	identities, total, err := a.identitySvc.ListIdentities(ctx, tenant.AccountID, tenant.ProjectID, identityTypes, input.Label, trustLevels, input.IsActive, input.Search, input.Metadata, input.IdentityClass, input.Origin, statuses, input.OwnerUserID, input.Ownerless, parentID, limit, offset)
+	identities, total, err := a.identitySvc.ListIdentities(ctx, tenant.AccountID, tenant.ProjectID, identityTypes, input.Label, trustLevels, input.IsActive, input.Search, input.Metadata, metadataTerms, input.IdentityClass, input.Origin, statuses, input.OwnerUserID, input.Ownerless, parentID, limit, offset)
 	if err != nil {
 		log.Error().Err(err).Msg("failed to list identities")
 		return nil, huma.Error500InternalServerError("failed to list identities")
@@ -560,6 +628,7 @@ func (a *API) updateIdentityOp(ctx context.Context, input *UpdateIdentityInput) 
 		RiskTier:           input.Body.RiskTier,
 		IAL:                input.Body.IAL,
 		ExpiresAt:          input.Body.ExpiresAt,
+		AAuthPersonServer:  input.Body.AAuthPersonServer,
 	})
 	if err != nil {
 		if herr := approvalChannelWriteError(err); herr != nil {
@@ -592,7 +661,7 @@ func (a *API) deleteIdentityOp(ctx context.Context, input *IdentityIDInput) (*Id
 	// Soft delete: deactivate rather than hard-delete. Matches the route's
 	// "Deactivate an identity (soft delete)" summary and the platform "never
 	// hard DELETE" convention, and avoids the non-cascading service_keys FK
-	// that 500s a hard delete on existing deployments (authn#109). mapErr
+	// that 500s a hard delete on existing deployments. mapErr
 	// surfaces a missing identity as 404 rather than a blanket 500.
 	identity, err := a.identitySvc.DeactivateIdentity(ctx, input.ID, tenant.AccountID, tenant.ProjectID)
 	if err != nil {
@@ -634,6 +703,67 @@ func (a *API) offboardByOwnerOp(ctx context.Context, input *OffboardByOwnerInput
 	out := &OffboardByOwnerOutput{}
 	out.Body.IdentitiesDeactivated = result.IdentitiesDeactivated
 	out.Body.CredentialsRevoked = result.CredentialsRevoked
+	out.Body.ChainsRevokedActingFor = result.ChainsRevokedActingFor
+	out.Body.PrincipalIssuers = result.PrincipalIssuers
+
+	return out, nil
+}
+
+// revokeUserChainsOp revokes every chain ACTING FOR a person. This is the
+// companion to offboard-by-owner, not a duplicate of it: that one revokes the
+// agents a person OWNS, which is a different set and misses every chain rooted
+// in the person's own session.
+//
+// With an issuer in the body the match is exact. Without one, the service
+// enumerates the issuers the subject actually holds live chains under and
+// revokes each, because one person can hold chains under their IdP's issuer
+// and under ZeroID's own.
+func (a *API) revokeUserChainsOp(ctx context.Context, input *RevokeUserChainsInput) (*RevokeUserChainsOutput, error) {
+	tenant, err := internalMiddleware.GetTenant(ctx)
+	if err != nil {
+		return nil, huma.Error401Unauthorized("missing tenant context")
+	}
+
+	out := &RevokeUserChainsOutput{}
+
+	if iss := input.Body.Issuer; iss != "" {
+		revoked, rerr := a.credSvc.RevokeAllActiveForPrincipal(ctx, tenant.AccountID, iss, input.ID, input.Body.Reason)
+		out.Body.CredentialsRevoked = revoked
+		out.Body.Issuers = []string{iss}
+
+		if rerr != nil {
+			log.Error().Err(rerr).
+				Str("account_id", tenant.AccountID).
+				Str("principal_iss", iss).
+				Msg("per-principal revocation failed")
+
+			return nil, mapErr(rerr)
+		}
+
+		return out, nil
+	}
+
+	revoked, issuers, rerr := a.credSvc.RevokeAllActiveForPrincipalSubject(ctx, tenant.AccountID, input.ID, input.Body.Reason)
+	out.Body.CredentialsRevoked = revoked
+	out.Body.Issuers = issuers
+
+	if rerr != nil {
+		log.Error().Err(rerr).
+			Str("account_id", tenant.AccountID).
+			Int("issuers_found", len(issuers)).
+			Int64("credentials_revoked", revoked).
+			Msg("per-principal revocation failed or partially applied")
+
+		// Partially applied across issuers: the caller must retry, and the
+		// whole operation is idempotent. Same retry-oriented mapping as
+		// offboard-by-owner, and a fixed message, because the wrapped chain
+		// can carry DB driver text.
+		if revoked > 0 {
+			return nil, huma.Error502BadGateway("revocation partially applied; retry (the operation is idempotent)")
+		}
+
+		return nil, mapErr(rerr)
+	}
 
 	return out, nil
 }
@@ -663,10 +793,10 @@ type CreateDiscoveredIdentityInput struct {
 		Name         string `json:"name,omitempty" doc:"Human-readable identity name"`
 		IdentityType string `json:"identity_type,omitempty" enum:"agent,application,mcp_server,service" doc:"Identity type (default agent)"`
 		SubType      string `json:"sub_type,omitempty" enum:"orchestrator,autonomous,tool_agent,human_proxy,evaluator,chatbot,assistant,api_service,custom,code_agent" doc:"Sub-type within identity type"`
-		TrustLevel   string `json:"trust_level,omitempty" enum:"unverified,verified_third_party" doc:"Trust level (default unverified). first_party is not assertable on the discovery path — connector-sourced trust tops out at verified_third_party (CAP-DSC-004)."`
+		TrustLevel   string `json:"trust_level,omitempty" enum:"unverified,verified_third_party" doc:"Trust level (default unverified). first_party is not assertable on the discovery path — connector-sourced trust tops out at verified_third_party."`
 		OwnerUserID  string `json:"owner_user_id,omitempty" doc:"Optional owner — discovered identities may be ownerless until adopted"`
 		// OwnerResolved attests the connector definitively verified owner
-		// attribution against the tenant directory this sync (CAP-DSC-004);
+		// attribution against the tenant directory this sync;
 		// only then does a reconcile apply owner_user_id/trust_level to a
 		// still-discovered row (declaratively, clearing included).
 		OwnerResolved bool            `json:"owner_resolved,omitempty" doc:"Attests owner_user_id/trust_level carry a definitive directory-verification result for this sync; applies them to still-discovered rows on reconcile"`
@@ -754,6 +884,9 @@ func (a *API) ingestDiscoveredIdentityOp(ctx context.Context, input *CreateDisco
 		if errors.Is(err, service.ErrIdentityAlreadyExists) {
 			return nil, huma.Error409Conflict("external_id already belongs to a native identity in this tenant")
 		}
+		if errors.Is(err, service.ErrIdentityChanged) {
+			return nil, huma.Error409Conflict(err.Error())
+		}
 		if errors.Is(err, service.ErrInvalidIdentityField) {
 			return nil, huma.Error400BadRequest(err.Error())
 		}
@@ -796,14 +929,30 @@ func (a *API) adoptIdentityOp(ctx context.Context, input *AdoptIdentityInput) (*
 	return &IdentityOutput{Body: identity}, nil
 }
 
-func (a *API) dismissIdentityOp(ctx context.Context, input *IdentityIDInput) (*IdentityOutput, error) {
+// DismissIdentityInput is POST /identities/{id}/dismiss. The body is optional:
+// without it a pending identity is reverted in place, as before.
+type DismissIdentityInput struct {
+	ID   string `path:"id" doc:"Identity UUID"`
+	Body *struct {
+		ReturnToProjectID string `json:"return_to_project_id,omitempty" maxLength:"255" doc:"On a pending identity: the project it returns to as discovered (the deployer's inbox), moved in the same transaction with its WIMSE URI rebuilt and that project's default policy. Ignored on a discovered identity. Omitted or equal to the current project: reverted in place."`
+	}
+}
+
+func (a *API) dismissIdentityOp(ctx context.Context, input *DismissIdentityInput) (*IdentityOutput, error) {
 	tenant, err := internalMiddleware.GetTenant(ctx)
 	if err != nil {
 		return nil, huma.Error401Unauthorized("missing tenant context")
 	}
+	returnTo := ""
+	if input.Body != nil {
+		returnTo = input.Body.ReturnToProjectID
+	}
 
-	identity, err := a.identitySvc.DismissIdentity(ctx, input.ID, tenant.AccountID, tenant.ProjectID)
+	identity, err := a.identitySvc.DismissIdentity(ctx, input.ID, tenant.AccountID, tenant.ProjectID, returnTo)
 	if err != nil {
+		if herr := moveProblemFrom(err); herr != nil {
+			return nil, herr
+		}
 		if errors.Is(err, service.ErrInvalidIdentityField) {
 			return nil, huma.Error400BadRequest(err.Error())
 		}
@@ -825,9 +974,9 @@ type DiscoveredAgentItem struct {
 	Name         string `json:"name,omitempty" doc:"Human-readable identity name"`
 	IdentityType string `json:"identity_type,omitempty" enum:"agent,application,mcp_server,service" doc:"Identity type (default agent)"`
 	SubType      string `json:"sub_type,omitempty" enum:"orchestrator,autonomous,tool_agent,human_proxy,evaluator,chatbot,assistant,api_service,custom,code_agent" doc:"Sub-type"`
-	TrustLevel   string `json:"trust_level,omitempty" enum:"unverified,verified_third_party" doc:"Trust level (default unverified). first_party is not assertable on the discovery path (CAP-DSC-004)."`
+	TrustLevel   string `json:"trust_level,omitempty" enum:"unverified,verified_third_party" doc:"Trust level (default unverified). first_party is not assertable on the discovery path."`
 	OwnerUserID  string `json:"owner_user_id,omitempty" doc:"Optional owner"`
-	// See CreateDiscoveredIdentityInput.OwnerResolved (CAP-DSC-004).
+	// See CreateDiscoveredIdentityInput.OwnerResolved.
 	OwnerResolved bool            `json:"owner_resolved,omitempty" doc:"Attests owner_user_id/trust_level carry a definitive directory-verification result for this sync"`
 	Framework     string          `json:"framework,omitempty" doc:"Agent framework"`
 	Version       string          `json:"version,omitempty" doc:"Agent version"`
@@ -925,7 +1074,7 @@ func (a *API) pruneStaleDiscoveredOp(ctx context.Context, input *PruneDiscovered
 		return nil, huma.Error400BadRequest("invalid not_seen_since: must be an RFC3339 timestamp")
 	}
 
-	n, err := a.identitySvc.PruneStaleDiscovered(ctx, tenant.AccountID, tenant.ProjectID, domain.Origin(input.Body.Origin), input.Body.SourceID, notSeenSince)
+	n, err := a.identitySvc.PruneStaleDiscovered(ctx, tenant.AccountID, domain.Origin(input.Body.Origin), input.Body.SourceID, notSeenSince)
 	if err != nil {
 		if errors.Is(err, service.ErrInvalidIdentityField) {
 			return nil, huma.Error400BadRequest(err.Error())
@@ -961,7 +1110,7 @@ func (a *API) releaseDiscoveredSourceOp(ctx context.Context, input *ReleaseDisco
 		return nil, huma.Error401Unauthorized("missing tenant context")
 	}
 
-	n, err := a.identitySvc.ReleaseDiscoveredSource(ctx, tenant.AccountID, tenant.ProjectID, domain.Origin(input.Body.Origin), input.Body.SourceID)
+	n, err := a.identitySvc.ReleaseDiscoveredSource(ctx, tenant.AccountID, domain.Origin(input.Body.Origin), input.Body.SourceID)
 	if err != nil {
 		if errors.Is(err, service.ErrInvalidIdentityField) {
 			return nil, huma.Error400BadRequest(err.Error())
@@ -997,7 +1146,7 @@ func (a *API) purgeDiscoveredSourceOp(ctx context.Context, input *PurgeDiscovere
 		return nil, huma.Error401Unauthorized("missing tenant context")
 	}
 
-	n, err := a.identitySvc.PurgeDiscoveredSource(ctx, tenant.AccountID, tenant.ProjectID, domain.Origin(input.Body.Origin), input.Body.SourceID)
+	n, err := a.identitySvc.PurgeDiscoveredSource(ctx, tenant.AccountID, domain.Origin(input.Body.Origin), input.Body.SourceID)
 	if err != nil {
 		if errors.Is(err, service.ErrInvalidIdentityField) {
 			return nil, huma.Error400BadRequest(err.Error())

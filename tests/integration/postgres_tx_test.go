@@ -153,7 +153,7 @@ func TestPostgresWithoutTxFallsBackToAutoCommit(t *testing.T) {
 		Where("id = ?", identityID).
 		Count(ctx)
 	require.NoError(t, err)
-	assert.Equal(t, 1, count, "identity row must be persisted by the auto-commit path")
+	assert.Equal(t, int64(1), count, "identity row must be persisted by the auto-commit path")
 
 	// Tidy. No tx so this also auto-commits.
 	require.NoError(t, identityRepo.Delete(ctx, identityID, testAccountID, testProjectID))

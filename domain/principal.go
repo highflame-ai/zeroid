@@ -35,11 +35,10 @@ const (
 )
 
 // Principal requirements a credential policy may set, ordered from weakest to
-// strongest: any ("") < user < owner.
+// strongest: any ("") < user.
 const (
-	RequirePrincipalAny   = ""
-	RequirePrincipalUser  = "user"
-	RequirePrincipalOwner = "owner"
+	RequirePrincipalAny  = ""
+	RequirePrincipalUser = "user"
 )
 
 // PrincipalRequirementRank orders principal requirements for subset checks:
@@ -51,8 +50,6 @@ func PrincipalRequirementRank(req string) int {
 		return 0
 	case RequirePrincipalUser:
 		return 1
-	case RequirePrincipalOwner:
-		return 2
 	}
 	return -1
 }
@@ -100,17 +97,17 @@ type Actor struct {
 type TokenProfile string
 
 const (
-	// TokenProfileLegacy keeps the claim shape ZeroID has always issued, apart
-	// from purely additive fixes (issued_token_type, client_id, introspection
-	// fields, reserved claims). On an exchange the child's `sub` is the actor
-	// and `act` holds a single level. A tenant opts back into it with
-	// PUT /tenant-settings while its consumers still read only this shape.
-	TokenProfileLegacy TokenProfile = "legacy"
-
-	// TokenProfileRFC8693 issues the RFC 8693 delegation shape: `sub` is the
-	// principal for the whole chain, `act` nests the actors with the current
-	// one outermost, `principal_type` says whether `sub` is a person or a
-	// workload, and tokens carry the RFC 9068 `scope` string.
+	// TokenProfileRFC8693 issues the RFC 8693 delegation shape, and is the
+	// only shape ZeroID mints: `sub` is the principal for the whole chain,
+	// `act` nests the actors with the current one outermost, `principal_type`
+	// says whether `sub` is a person or a workload, and tokens carry the RFC
+	// 9068 `scope` string.
+	//
+	// The "legacy" profile — the single-level `act` that put the actor in an
+	// exchanged token's `sub` — is retired and can no longer be selected.
+	// Reading it is untouched: a legacy token already issued keeps verifying
+	// until it expires, and every reader recognises that shape by the absence
+	// of `principal_type`, never by a tenant setting.
 	TokenProfileRFC8693 TokenProfile = "rfc8693"
 )
 
@@ -119,7 +116,7 @@ const DefaultTokenProfile = TokenProfileRFC8693
 
 // IsValid reports whether p is a supported token profile.
 func (p TokenProfile) IsValid() bool {
-	return p == TokenProfileLegacy || p == TokenProfileRFC8693
+	return p == TokenProfileRFC8693
 }
 
 // TenantSettings holds per-tenant ZeroID settings. A tenant is

@@ -280,7 +280,7 @@ func (r *IdentityRepository) CreateUnderParent(ctx context.Context, identity *do
 			if err != nil {
 				return fmt.Errorf("count the parent identity's children: %w", err)
 			}
-			if n >= limits.MaxChildren {
+			if n >= int64(limits.MaxChildren) {
 				return fmt.Errorf("%w: it has %d that are not deactivated; the limit is %d",
 					ErrTooManyChildren, n, limits.MaxChildren)
 			}
@@ -305,6 +305,13 @@ type IdentityUpdate struct {
 	// it still has that status; otherwise Update returns ErrIdentityChanged
 	// and writes nothing. Required.
 	PriorStatus domain.IdentityStatus
+	// PriorSubType is the sub_type the caller read (NULL and '' are the
+	// same). The row is written only if it still has that sub_type;
+	// otherwise Update returns ErrIdentityChanged and writes nothing. A
+	// whole-row write would otherwise put back a sub_type a concurrent
+	// trusted write set or cleared, marking or un-marking an approval
+	// channel without one. Required.
+	PriorSubType domain.SubType
 	// MarkCascadePending sets cascade_pending_at in the same UPDATE, for a
 	// write that retires the identity. Otherwise the column is left as it is.
 	MarkCascadePending bool
@@ -323,7 +330,8 @@ type IdentityUpdate struct {
 
 // Update writes every column of identity except cascade_pending_at (which
 // only MarkCascadePending, the walk and its cleanup change), provided its
-// status is still u.PriorStatus. A whole-row write would otherwise put back a
+// status is still u.PriorStatus and its sub_type u.PriorSubType. A whole-row
+// write would otherwise put back a
 // status that a concurrent write, such as a deactivation cascade, changed in
 // between.
 func (r *IdentityRepository) Update(ctx context.Context, identity *domain.Identity, u IdentityUpdate) error {
@@ -357,7 +365,7 @@ func (r *IdentityRepository) Update(ctx context.Context, identity *domain.Identi
 				if err != nil {
 					return fmt.Errorf("count the parent identity's children: %w", err)
 				}
-				if n >= u.MaxChildren {
+				if n >= int64(u.MaxChildren) {
 					return fmt.Errorf("%w: it has %d that are not deactivated; the limit is %d",
 						ErrTooManyChildren, n, u.MaxChildren)
 				}
@@ -370,6 +378,7 @@ func (r *IdentityRepository) Update(ctx context.Context, identity *domain.Identi
 		res, err := q.
 			Where("id = ? AND account_id = ? AND project_id = ?", identity.ID, identity.AccountID, identity.ProjectID).
 			Where("status = ?", string(u.PriorStatus)).
+			Where("COALESCE(sub_type, '') = ?", string(u.PriorSubType)).
 			Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("failed to update identity: %w", err)
@@ -549,7 +558,7 @@ func (r *IdentityRepository) ListCascadePending(ctx context.Context, limit int) 
 	if err := dbOrTx(ctx, r.db).NewSelect().Model(&identities).
 		Where("cascade_pending_at IS NOT NULL").
 		OrderExpr("cascade_pending_at ASC").
-		Limit(limit).
+		Limit(int64(limit)).
 		Scan(ctx); err != nil {
 		return nil, fmt.Errorf("list identities with a pending cascade: %w", err)
 	}

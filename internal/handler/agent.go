@@ -82,6 +82,10 @@ func mapErr(err error) error {
 	if herr := treeWriteError(err); herr != nil {
 		return herr
 	}
+	// A refusal with a stable code (409 external_id_taken, say) keeps it.
+	if herr := moveProblemFrom(err); herr != nil {
+		return herr
+	}
 	// Typed sentinels first. Service-layer callers wrap with these so
 	// callers see a 400 instead of a 500 on caller-fixable states.
 	if errors.Is(err, domain.ErrIdentityExpired) || errors.Is(err, domain.ErrIdentityNotUsable) {
@@ -178,6 +182,31 @@ func splitCSV(vals []string) []string {
 	return out
 }
 
+// metadataTermFilter validates the repeated metadata_any / metadata_none
+// key:value list filters. Values are taken as sent (no comma splitting, unlike
+// splitCSV): an IdP group name or id may legitimately contain a comma.
+func metadataTermFilter(anyRaw, noneRaw []string) (domain.MetadataTermFilter, error) {
+	var f domain.MetadataTermFilter
+	var err error
+	if f.Any, err = domain.ParseMetadataTerms("metadata_any", anyRaw); err != nil {
+		return f, metadataTermProblem("metadata_any", err)
+	}
+	if f.None, err = domain.ParseMetadataTerms("metadata_none", noneRaw); err != nil {
+		return f, metadataTermProblem("metadata_none", err)
+	}
+	return f, nil
+}
+
+// metadataTermProblem is the coded problem shape of the inbox routes, so a
+// caller can branch on body.code rather than parse the detail text.
+func metadataTermProblem(param string, err error) error {
+	code := "invalid_" + param
+	if errors.Is(err, domain.ErrTooManyMetadataTerms) {
+		code = "too_many_" + param + "_values"
+	}
+	return &moveProblem{Status: http.StatusBadRequest, Title: http.StatusText(http.StatusBadRequest), Detail: err.Error(), Code: code}
+}
+
 // parentFilter validates a parent_identity_id list filter and returns it in
 // canonical form. Anything but an identity id would otherwise reach the uuid
 // column and fail as a 500.
@@ -192,6 +221,59 @@ func parentFilter(v string) (string, error) {
 	return id.String(), nil
 }
 
+// listParentFilter is the parent_identity_id filter a registry list applies.
+// A request made by a calling identity (zeroid.WithCallerIdentity) lists only
+// the identities that identity registered: with no filter it gets its own
+// children, and a filter naming any other parent is refused with 403, never
+// widened. Every other request keeps the filter it sent.
+func (a *API) listParentFilter(ctx context.Context, accountID, projectID, raw string) (string, error) {
+	parentID, herr := parentFilter(raw)
+	if herr != nil {
+		return "", herr
+	}
+	caller := callerIdentity(ctx)
+	if caller == nil {
+		return parentID, nil
+	}
+	self, err := a.identitySvc.CallerIdentityID(ctx, *caller, accountID, projectID)
+	if err != nil {
+		if herr := treeWriteError(err); herr != nil {
+			return "", herr
+		}
+		return "", mapErr(err)
+	}
+	if parentID != "" && parentID != self {
+		return "", huma.Error403Forbidden(service.ErrParentIdentityRefused.Error() + ": a calling identity lists only the identities it registered")
+	}
+	return self, nil
+}
+
+// callerMayRead reports whether a read of one identity may proceed. An
+// unmarked request always may; a request marked with a calling identity only
+// for an identity that caller registered (its direct child, under an active
+// chain). Callers answer false with a 404, as if the identity did not exist.
+// The caller is first resolved as a list resolves it, so a caller the list
+// refuses (inactive, or presenting a revoked key) is refused here too. The
+// error is a 500 for a parent check that could not run.
+func (a *API) callerMayRead(ctx context.Context, identityID, accountID, projectID string) (bool, error) {
+	caller := callerIdentity(ctx)
+	if caller == nil {
+		return true, nil
+	}
+	if _, err := a.identitySvc.CallerIdentityID(ctx, *caller, accountID, projectID); err != nil {
+		if herr := treeWriteError(err); herr != nil {
+			return false, herr
+		}
+		return false, mapErr(err)
+	}
+	ok, err := a.identitySvc.IsRegisteredBy(ctx, identityID, *caller, accountID, projectID)
+	if err != nil {
+		log.Error().Err(err).Str("identity_id", identityID).Msg("calling identity read: parent check failed")
+		return false, huma.Error500InternalServerError("cannot verify the identity's parent")
+	}
+	return ok, nil
+}
+
 type ListAgentsInput struct {
 	AgentType      string   `query:"agent_type" doc:"Filter by agent type"`
 	IdentityType   []string `query:"identity_type,explode" doc:"Filter by identity type. Repeat or comma-separate for multiple (e.g. agent,application)."`
@@ -200,6 +282,8 @@ type ListAgentsInput struct {
 	IsActive       string   `query:"is_active" doc:"Filter by active status"`
 	Search         string   `query:"search" doc:"Search by name or external_id"`
 	Metadata       string   `query:"metadata" doc:"Filter by metadata: \"key\" (key present) or \"key:value\" (containment), e.g. redteam_target"`
+	MetadataAny    []string `query:"metadata_any,explode" doc:"Any-of metadata filter. Repeat as metadata_any=key:value (not comma-separated: a value may contain commas). Keeps identities where, for at least one term, metadata[key] is the string value or an array containing it. Terms are OR'ed together; the group is AND'ed with every other filter. At most 1000 terms (400 too_many_metadata_any_values); a term without a non-empty key and value, or with invalid UTF-8 or a NUL byte, is 400 invalid_metadata_any."`
+	MetadataNone   []string `query:"metadata_none,explode" doc:"None-of metadata filter. Repeat as metadata_none=key:value. Drops identities where, for any term, metadata[key] is the string value or an array containing it (same matching as metadata_any). AND'ed with every other filter, metadata_any included. At most 1000 terms (400 too_many_metadata_none_values); a term without a non-empty key and value, or with invalid UTF-8 or a NUL byte, is 400 invalid_metadata_none."`
 	IdentityClass  string   `query:"identity_class" doc:"Filter by identity class: \"custom\" (user-created) or \"code_agent\" (auto-registered by hooks)"`
 	Origin         string   `query:"origin" doc:"Filter by provenance: an exact ecosystem (e.g. okta) or \"external\" for any discovered (non-native) identity"`
 	Status         []string `query:"status,explode" doc:"Filter by lifecycle status. Repeat or comma-separate for multiple."`
@@ -387,7 +471,7 @@ func selfKeyTokenRefusal(c internalMiddleware.AgentClaims) string {
 	}
 	// A token minted from a federated client assertion is held by whatever
 	// runs the agent's credential provider, for an agent meant to hold no
-	// secret (ADR 0042 D8). It must not become a durable key either.
+	// secret. It must not become a durable key either.
 	if c.ClientAuth == service.ClientAuthFederatedAssertion {
 		return "key enrollment needs the agent's own token, not one minted from a federated client assertion"
 	}
@@ -539,6 +623,13 @@ func (a *API) getAgentOp(ctx context.Context, input *GetAgentInput) (*GetAgentOu
 		return nil, huma.Error401Unauthorized("missing tenant context")
 	}
 
+	if ok, err := a.callerMayRead(ctx, input.ID, tenant.AccountID, tenant.ProjectID); err != nil || !ok {
+		if err != nil {
+			return nil, err
+		}
+		return nil, huma.Error404NotFound("resource not found")
+	}
+
 	resp, err := a.agentSvc.GetAgent(ctx, input.ID, tenant.AccountID, tenant.ProjectID)
 	if err != nil {
 		return nil, mapErr(err)
@@ -578,12 +669,22 @@ func (a *API) listAgentsOp(ctx context.Context, input *ListAgentsInput) (*ListAg
 	if input.Ownerless != "" && input.Ownerless != "true" && input.Ownerless != "false" {
 		return nil, huma.Error400BadRequest("invalid ownerless filter: must be true or false")
 	}
-	parentID, herr := parentFilter(input.ParentID)
+	metadataTerms, err := metadataTermFilter(input.MetadataAny, input.MetadataNone)
+	if err != nil {
+		return nil, err
+	}
+	parentID, herr := a.listParentFilter(ctx, tenant.AccountID, tenant.ProjectID, input.ParentID)
 	if herr != nil {
 		return nil, herr
 	}
+	// include_parents nests by the parent_external_id a registrant writes into
+	// metadata, so a calling identity's child could name any agent in the
+	// tenant and pull its record into the response.
+	if input.IncludeParents && callerIdentity(ctx) != nil {
+		return nil, huma.Error403Forbidden(service.ErrParentIdentityRefused.Error() + ": include_parents is not open to a calling identity")
+	}
 
-	resp, err := a.agentSvc.ListAgents(ctx, tenant.AccountID, tenant.ProjectID, identityTypes, input.Label, trustLevels, input.IsActive, input.Search, input.Metadata, input.IdentityClass, input.Origin, statuses, input.OwnerUserID, input.Ownerless, parentID, input.Limit, input.Offset, input.IncludeParents)
+	resp, err := a.agentSvc.ListAgents(ctx, tenant.AccountID, tenant.ProjectID, identityTypes, input.Label, trustLevels, input.IsActive, input.Search, input.Metadata, metadataTerms, input.IdentityClass, input.Origin, statuses, input.OwnerUserID, input.Ownerless, parentID, input.Limit, input.Offset, input.IncludeParents)
 	if err != nil {
 		return nil, mapErr(err)
 	}
@@ -597,6 +698,10 @@ func (a *API) agentFacetsOp(ctx context.Context, input *struct{}) (*AgentFacetsO
 		return nil, huma.Error401Unauthorized("missing tenant context")
 	}
 
+	// Facets count the whole tenant, which a calling identity may not see.
+	if err := refuseCallerIdentity(ctx); err != nil {
+		return nil, err
+	}
 	facets, err := a.agentSvc.GetIdentityFacets(ctx, tenant.AccountID, tenant.ProjectID)
 	if err != nil {
 		return nil, mapErr(err)

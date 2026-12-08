@@ -297,6 +297,10 @@ func TestStandingAdoptionRefusal(t *testing.T) {
 	disabled := func() *domain.IssuerBinding { return &domain.IssuerBinding{ID: "b1", IdentityID: "id-1"} }
 
 	assert.Empty(t, standingAdoptionRefusal(row, disabled(), discovered()), "a discovered agent in the mapped project is adopted")
+	elsewhere := discovered()
+	elsewhere.ProjectID = "proj-inbox"
+	assert.Empty(t, standingAdoptionRefusal(row, disabled(), elsewhere),
+		"a discovered agent in another project of the account is adopted: it is moved into the mapped project first (ADR 0009 Amendment 2 (g))")
 
 	for name, tc := range map[string]struct {
 		binding  func(*domain.IssuerBinding)
@@ -309,7 +313,7 @@ func TestStandingAdoptionRefusal(t *testing.T) {
 		"an active agent whose binding is disabled": {identity: func(i *domain.Identity) { i.Status = domain.IdentityStatusActive }, want: firstContactNotDiscovered},
 		"a suspended agent":                         {identity: func(i *domain.Identity) { i.Status = domain.IdentityStatusSuspended }, want: firstContactNotDiscovered},
 		"a dismissed agent":                         {identity: func(i *domain.Identity) { i.Status = domain.IdentityStatusDeactivated }, want: firstContactNotDiscovered},
-		"an agent in another project":               {identity: func(i *domain.Identity) { i.ProjectID = "proj-other" }, want: firstContactOtherProject},
+		"a pending agent in another project":        {identity: func(i *domain.Identity) { i.ProjectID = "proj-other"; i.Status = domain.IdentityStatusPending }, want: firstContactNotDiscovered},
 		"an agent in another account":               {identity: func(i *domain.Identity) { i.AccountID = "acct-b" }, want: firstContactOtherProject},
 		"the explicit disable is named before the state": {
 			binding:  func(b *domain.IssuerBinding) { b.ExplicitlyDisabled = true },
@@ -338,6 +342,7 @@ func TestFirstContactOutcomeRereads(t *testing.T) {
 		firstContactRowChanged, firstContactRateLimited, firstContactAccountCap, firstContactExternalIDTaken,
 		firstContactSubjectTooLong, firstContactRegisteredClient, firstContactExplicitlyDisabled,
 		firstContactAmbiguousBinding, firstContactNotDiscovered, firstContactOtherProject, firstContactApprovalChannel,
+		firstContactPolicyUnusable,
 	} {
 		assert.False(t, o.rereads(), o)
 	}
@@ -482,6 +487,9 @@ func TestStampFirstContact(t *testing.T) {
 		"the mode":    func(r *domain.ExternalIssuer) { r.FirstContact = domain.FirstContactDiscover },
 		"the project": func(r *domain.ExternalIssuer) { r.FirstContactProjectID = "q" },
 		"the owner":   func(r *domain.ExternalIssuer) { r.FirstContactOwnerUserID = "o2" },
+		"the credential policy": func(r *domain.ExternalIssuer) {
+			r.FirstContactCredentialPolicyID = "11111111-2222-4333-8444-555555555555"
+		},
 	} {
 		t.Run("an update of "+name+" names its author", func(t *testing.T) {
 			r := stored

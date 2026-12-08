@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/uptrace/bun"
+	"github.com/uptrace/bun/dialect/pgdialect"
 
 	"github.com/highflame-ai/zeroid/domain"
 	"github.com/highflame-ai/zeroid/internal/middleware"
@@ -171,7 +172,7 @@ func (r *IdentityRepository) CountByOriginAndStatus(ctx context.Context, account
 	if err != nil {
 		return 0, fmt.Errorf("failed to count identities: %w", err)
 	}
-	return n, nil
+	return int(n), nil
 }
 
 // GetByOriginAndMetadata returns the oldest identity in a tenant with the
@@ -195,6 +196,107 @@ func (r *IdentityRepository) GetByOriginAndMetadata(ctx context.Context, account
 		return nil, fmt.Errorf("failed to get identity by metadata: %w", err)
 	}
 	return identity, nil
+}
+
+// metadataKeyMatchSQL is one key's check of the metadata set filters: true
+// when metadata[key] is a string in the value list, or an array with a string
+// element in it. A number, bool, object or null under the key, or an absent
+// key, never matches, so the check is never NULL and NOT of it is safe.
+//
+// It is one hashed `= ANY(text[])` per key rather than one `metadata @>`
+// containment per term: with ~2000 terms over a 20k-row inbox, per-term
+// containment ran ~15s per statement (every row against every term), this
+// ~0.1s. It does not use the GIN index on metadata, so it costs a pass over
+// the tenant's rows (~50ms for a 20k-row inbox) however few terms there are;
+// a small metadata_any uses metadataContainmentSQL instead.
+const metadataKeyMatchSQL = `EXISTS (SELECT 1 FROM jsonb_array_elements(` +
+	`CASE jsonb_typeof(metadata -> ?) WHEN 'array' THEN metadata -> ? WHEN 'string' THEN jsonb_build_array(metadata -> ?) END` +
+	`) AS mt(v) WHERE jsonb_typeof(mt.v) = 'string' AND mt.v #>> '{}' = ANY(?::text[]))`
+
+// metadataContainmentSQL is one term of a small metadata_any, checked as two
+// GIN-indexable containments: metadata[key] is the string value, or an array
+// with that string element. It matches exactly the rows metadataKeyMatchSQL
+// does for the term ({"k":["v"]} contains neither {"k":"v"} nor a nested
+// ["v"], and a number, bool, object or null never contains a string).
+const metadataContainmentSQL = `metadata @> ?::jsonb OR metadata @> ?::jsonb`
+
+// metadataAnyContainmentMaxTerms is the largest metadata_any rendered as
+// per-term containments, which a BitmapOr over the GIN index on metadata
+// serves: over a 20k-row inbox, 1 term takes ~1ms there against ~50ms as a
+// set lookup, and the two forms cost the same around 64 terms; beyond that
+// the containments grow without bound (~2s at 256). metadata_none always uses
+// the set lookup: a negation cannot use the index.
+const metadataAnyContainmentMaxTerms = 32
+
+// applyMetadataTerms ANDs onto q the metadata set filters: for Any, one
+// parenthesised OR group, of two containments per term when there are at most
+// metadataAnyContainmentMaxTerms terms (see metadataContainmentSQL), else of
+// one set lookup per distinct key (see metadataKeyMatchSQL); for None, the
+// set-lookup group negated. Keys and values are bound arguments that bun
+// renders as escaped literals, never SQL text.
+func applyMetadataTerms(q *bun.SelectQuery, f domain.MetadataTermFilter) (*bun.SelectQuery, error) {
+	anyKeys, err := metadataTermsByKey(f.Any)
+	if err != nil {
+		return nil, err
+	}
+	noneKeys, err := metadataTermsByKey(f.None)
+	if err != nil {
+		return nil, err
+	}
+	orGroup := func(byKey []metadataKeyValues) func(*bun.SelectQuery) *bun.SelectQuery {
+		return func(g *bun.SelectQuery) *bun.SelectQuery {
+			for _, kv := range byKey {
+				g = g.WhereOr(metadataKeyMatchSQL, kv.key, kv.key, kv.key, pgdialect.Array(kv.values))
+			}
+			return g
+		}
+	}
+	switch {
+	case len(f.Any) > 0 && len(f.Any) <= metadataAnyContainmentMaxTerms:
+		q = q.WhereGroup(" AND ", func(g *bun.SelectQuery) *bun.SelectQuery {
+			for _, t := range f.Any {
+				scalar, _ := json.Marshal(map[string]string{t.Key: t.Value})
+				array, _ := json.Marshal(map[string][]string{t.Key: {t.Value}})
+				g = g.WhereOr(metadataContainmentSQL, string(scalar), string(array))
+			}
+			return g
+		})
+	case len(anyKeys) > 0:
+		q = q.WhereGroup(" AND ", orGroup(anyKeys))
+	}
+	if len(noneKeys) > 0 {
+		q = q.WhereGroup(" AND NOT ", orGroup(noneKeys))
+	}
+	return q, nil
+}
+
+// metadataKeyValues is the values one metadata key is matched against.
+type metadataKeyValues struct {
+	key    string
+	values []string
+}
+
+// metadataTermsByKey validates the terms and groups them by key, in
+// first-seen order so the rendered SQL is deterministic.
+func metadataTermsByKey(terms []domain.MetadataMatch) ([]metadataKeyValues, error) {
+	if len(terms) > domain.MaxMetadataTermValues {
+		return nil, fmt.Errorf("%w: at most %d allowed, got %d", domain.ErrTooManyMetadataTerms, domain.MaxMetadataTermValues, len(terms))
+	}
+	var out []metadataKeyValues
+	idx := map[string]int{}
+	for _, t := range terms {
+		if err := domain.ValidateMetadataMatch(t); err != nil {
+			return nil, err
+		}
+		i, ok := idx[t.Key]
+		if !ok {
+			i = len(out)
+			idx[t.Key] = i
+			out = append(out, metadataKeyValues{key: t.Key})
+		}
+		out[i].values = append(out[i].values, t.Value)
+	}
+	return out, nil
 }
 
 // GetByWIMSEURI retrieves an identity by its WIMSE URI, scoped to tenant.
@@ -222,13 +324,18 @@ func (r *IdentityRepository) GetByWIMSEURI(ctx context.Context, wimseURI, accoun
 // "key:value" — containment (metadata @> {"key": "value"}). Key-presence is used
 // e.g. to list identities that have a redteam_target object configured, whose
 // value is not a scalar and so can't be matched by containment.
+// metadataTerms holds the any-of and none-of filters: an identity is kept when,
+// for at least one Any term, metadata[key] is the string value or an array
+// containing it, and no None term matches that way. Each group is AND'ed with
+// every other filter. A small Any group is GIN-indexed containments, anything
+// else one hashed text-set check per distinct key (see applyMetadataTerms).
 // The origin filter accepts an exact ecosystem (e.g. "okta") or the sentinel
 // "external" — any non-native (discovered) provenance. The status filter is an
 // exact lifecycle match (e.g. "discovered") — the discovery adoption inbox is
 // status="discovered". Both are independent of the legacy is_active boolean.
 // parentIdentityID, when set, keeps only the identities that identity
 // registered (its direct children); the caller validates it as a UUID.
-func (r *IdentityRepository) List(ctx context.Context, accountID, projectID string, identityTypes []string, label string, trustLevels []string, isActive, search, metadata, identityClass, origin string, statuses []string, ownerUserID, ownerless, parentIdentityID string, limit, offset int) ([]*domain.Identity, int, error) {
+func (r *IdentityRepository) List(ctx context.Context, accountID, projectID string, identityTypes []string, label string, trustLevels []string, isActive, search, metadata string, metadataTerms domain.MetadataTermFilter, identityClass, origin string, statuses []string, ownerUserID, ownerless, parentIdentityID string, limit, offset int) ([]*domain.Identity, int, error) {
 	var identities []*domain.Identity
 	db := dbOrTx(ctx, r.db)
 	q := db.NewSelect().Model(&identities).
@@ -263,6 +370,12 @@ func (r *IdentityRepository) List(ctx context.Context, accountID, projectID stri
 		} else {
 			// key-presence: identities whose metadata has this top-level key.
 			q = q.Where("jsonb_exists(metadata, ?)", parts[0])
+		}
+	}
+	if len(metadataTerms.Any) > 0 || len(metadataTerms.None) > 0 {
+		var err error
+		if q, err = applyMetadataTerms(q, metadataTerms); err != nil {
+			return nil, 0, err
 		}
 	}
 	switch identityClass {
@@ -329,21 +442,21 @@ func (r *IdentityRepository) List(ctx context.Context, accountID, projectID stri
 	}
 
 	if limit > 0 {
-		q = q.Limit(limit)
+		q = q.Limit(int64(limit))
 	}
 	if offset > 0 {
-		q = q.Offset(offset)
+		q = q.Offset(int64(offset))
 	}
 
 	if err := q.Scan(ctx); err != nil {
 		return nil, 0, fmt.Errorf("failed to list identities: %w", err)
 	}
-	return identities, total, nil
+	return identities, int(total), nil
 }
 
 // ListByOwnerForOffboard returns every not-yet-deactivated identity owned by
 // ownerUserID within accountID — deliberately ACROSS ALL PROJECTS, unlike List:
-// offboarding a human (INV-IDN-010 / ADR 0028 D5) must sweep every project the
+// offboarding a human must sweep every project the
 // account has, mirroring the (owner_user_id, account_id) scoping of the
 // revoke_credentials_by_owner cascade (migration 041). No status default is
 // applied beyond excluding already-deactivated rows: discovered/pending/
@@ -542,7 +655,7 @@ func (r *IdentityRepository) GetFacets(ctx context.Context, accountID, projectID
 	if err != nil {
 		return nil, fmt.Errorf("failed to get ownerless count: %w", err)
 	}
-	facets.Ownerless = ownerless
+	facets.Ownerless = int(ownerless)
 
 	// discovered count — separate from the registered facets above.
 	discovered, err := db.NewSelect().TableExpr("identities").
@@ -553,7 +666,7 @@ func (r *IdentityRepository) GetFacets(ctx context.Context, accountID, projectID
 	if err != nil {
 		return nil, fmt.Errorf("failed to get discovered count: %w", err)
 	}
-	facets.Discovered = discovered
+	facets.Discovered = int(discovered)
 
 	return facets, nil
 }
@@ -645,23 +758,20 @@ func (r *IdentityRepository) DeactivateIfActive(ctx context.Context, id, account
 	return true, identity, nil
 }
 
+// notApprovalChannel is the predicate the discovery sweeps (prune, release,
+// purge) add so they never touch an approval channel: an identity whose
+// sub_type is approval_channel. No scope makes an identity one.
+const notApprovalChannel = `identities.sub_type IS DISTINCT FROM 'approval_channel'`
+
 // DeactivateStaleDiscovered flips to 'deactivated' every still-`discovered`
-// identity from the given (origin, source_id) whose updated_at predates
+// identity of the account, in any project (ADR 0009 Amendment 2 (f)), from
+// the given (origin, source_id) whose updated_at predates
 // notSeenSince — the rows a connector sync no longer reported. It is a bulk
 // status flip (discovered rows hold no credential, so nothing to cascade); the
 // caller_name on the context stamps modified_by so the audit trigger records who
 // pruned. Scoped by source_id so one connector's sweep never touches another's
 // agents of the same origin. Returns the number of rows deactivated.
-// notApprovalChannel is the predicate the discovery sweeps (prune, release,
-// purge) add so they never touch an approval channel: sub_type
-// approval_channel, or ciba:approve listed on the identity or its credential
-// policy.
-const notApprovalChannel = `identities.sub_type IS DISTINCT FROM 'approval_channel'
-	AND NOT COALESCE('ciba:approve' = ANY(identities.allowed_scopes), false)
-	AND NOT EXISTS (SELECT 1 FROM credential_policies cp
-		WHERE cp.id = identities.credential_policy_id AND 'ciba:approve' = ANY(cp.allowed_scopes))`
-
-func (r *IdentityRepository) DeactivateStaleDiscovered(ctx context.Context, accountID, projectID, origin, sourceID string, notSeenSince time.Time) (int, error) {
+func (r *IdentityRepository) DeactivateStaleDiscovered(ctx context.Context, accountID, origin, sourceID string, notSeenSince time.Time) (int, error) {
 	db := dbOrTx(ctx, r.db)
 	q := db.NewUpdate().
 		TableExpr("identities").
@@ -672,7 +782,6 @@ func (r *IdentityRepository) DeactivateStaleDiscovered(ctx context.Context, acco
 	}
 	res, err := q.
 		Where("account_id = ?", accountID).
-		Where("project_id = ?", projectID).
 		Where("origin = ?", origin).
 		Where("source_id = ?", sourceID).
 		Where("status = ?", string(domain.IdentityStatusDiscovered)).
@@ -690,7 +799,8 @@ func (r *IdentityRepository) DeactivateStaleDiscovered(ctx context.Context, acco
 }
 
 // ReleaseDiscoveredSource clears source_id on every still-`discovered` identity
-// belonging to (origin, source_id), returning the number of rows released.
+// of the account, in any project (ADR 0009 Amendment 2 (f)), belonging to
+// (origin, source_id), returning the number of rows released.
 //
 // Called when a discovery connector is deleted. Reconcile adopts a source_id
 // only onto a row that has none — it never overwrites one, so that a live
@@ -704,7 +814,7 @@ func (r *IdentityRepository) DeactivateStaleDiscovered(ctx context.Context, acco
 // Only `discovered` rows are touched. An adopted or dismissed identity keeps
 // its source_id as provenance — it is outside prune scope anyway, so a stale
 // pointer there is a historical record, not a leak.
-func (r *IdentityRepository) ReleaseDiscoveredSource(ctx context.Context, accountID, projectID, origin, sourceID string) (int, error) {
+func (r *IdentityRepository) ReleaseDiscoveredSource(ctx context.Context, accountID, origin, sourceID string) (int, error) {
 	db := dbOrTx(ctx, r.db)
 	q := db.NewUpdate().
 		TableExpr("identities").
@@ -715,7 +825,6 @@ func (r *IdentityRepository) ReleaseDiscoveredSource(ctx context.Context, accoun
 	}
 	res, err := q.
 		Where("account_id = ?", accountID).
-		Where("project_id = ?", projectID).
 		Where("origin = ?", origin).
 		Where("source_id = ?", sourceID).
 		Where("status = ?", string(domain.IdentityStatusDiscovered)).
@@ -731,12 +840,13 @@ func (r *IdentityRepository) ReleaseDiscoveredSource(ctx context.Context, accoun
 	return int(n), nil
 }
 
-// PurgeDiscoveredSource hard-deletes every still-`discovered` identity belonging
-// to (origin, source_id), returning the number of rows removed.
+// PurgeDiscoveredSource hard-deletes every still-`discovered` identity of the
+// account, in any project (ADR 0009 Amendment 2 (f)), belonging to (origin,
+// source_id), returning the number of rows removed.
 //
 // Called when a discovery connector is deleted: the agents it found are
 // inventory belonging to that connection, so removing the connection removes
-// them (highflame-discovery#65). A `discovered` row carries no owner and no
+// them. A `discovered` row carries no owner and no
 // credentials — nothing cascades — so this is a plain delete rather than the
 // deactivation cascade a real identity would need.
 //
@@ -755,7 +865,7 @@ func (r *IdentityRepository) ReleaseDiscoveredSource(ctx context.Context, accoun
 // reads OLD.modified_by on DELETE (see 012_identity_audit_trigger). Without it
 // the audit row attributes the removal to whoever last touched the identity
 // rather than to the purge. The audit log therefore survives the row.
-func (r *IdentityRepository) PurgeDiscoveredSource(ctx context.Context, accountID, projectID, origin, sourceID string) (int, error) {
+func (r *IdentityRepository) PurgeDiscoveredSource(ctx context.Context, accountID, origin, sourceID string) (int, error) {
 	db := dbOrTx(ctx, r.db)
 
 	// The stamp and the delete MUST match on exactly the same rows: a wider
@@ -765,7 +875,6 @@ func (r *IdentityRepository) PurgeDiscoveredSource(ctx context.Context, accountI
 	// from this one definition rather than from two lists kept in step by hand.
 	scope := func(qb bun.QueryBuilder) bun.QueryBuilder {
 		return qb.Where("account_id = ?", accountID).
-			Where("project_id = ?", projectID).
 			Where("origin = ?", origin).
 			Where("source_id = ?", sourceID).
 			Where("status = ?", string(domain.IdentityStatusDiscovered)).

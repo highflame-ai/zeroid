@@ -1,6 +1,6 @@
 package integration_test
 
-// Federated client assertions (ADR 0042 D8, path P2): an agent authenticates
+// Federated client assertions: an agent authenticates
 // on client_credentials with a token its workload issuer signed for it (here
 // a Kubernetes service account token from the mock IdP), resolved to its
 // identity through a binding, with no secret and no registered client.
@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -110,18 +111,22 @@ func TestFederatedClientAssertion(t *testing.T) {
 	})
 
 	t.Run("an aud naming this server's token endpoint is accepted", func(t *testing.T) {
+		// The row lists only the issuer. The token endpoint names the same server
+		// (RFC 7523 §3), so the row accepts it without listing it: some platforms
+		// always put the token endpoint in aud and ignore the requested audience.
 		resp := w.clientCredentials(t, w.assertion(t, map[string]any{"aud": federationIssuer + "/oauth2/token"}), nil)
-		// The row must list it too; it lists only the issuer, so this is the
-		// row's refusal, after verification, not the server-audience one.
-		requireRefused(t, resp, "invalid_client")
+		assert.Equal(t, http.StatusOK, resp.StatusCode, "body=%s", resp.RawBody)
+	})
+
+	t.Run("a row that lists only the token endpoint accepts the issuer", func(t *testing.T) {
 		status, _ := w.f.call(t, http.MethodPatch, "/external-issuers/"+w.rowID,
-			map[string]any{"audiences": []string{federationIssuer, federationIssuer + "/oauth2/token"}}, w.tn.headers)
+			map[string]any{"audiences": []string{federationIssuer + "/oauth2/token"}}, w.tn.headers)
 		require.Equal(t, http.StatusOK, status)
 		t.Cleanup(func() {
 			_, _ = w.f.call(t, http.MethodPatch, "/external-issuers/"+w.rowID,
 				map[string]any{"audiences": []string{federationIssuer}}, w.tn.headers)
 		})
-		resp = w.clientCredentials(t, w.assertion(t, map[string]any{"aud": federationIssuer + "/oauth2/token"}), nil)
+		resp := w.clientCredentials(t, w.assertion(t, map[string]any{"aud": federationIssuer}), nil)
 		assert.Equal(t, http.StatusOK, resp.StatusCode, "body=%s", resp.RawBody)
 	})
 
@@ -207,6 +212,23 @@ func TestFederatedClientAssertion(t *testing.T) {
 		replayed := w.assertion(t, nil)
 		require.Equal(t, http.StatusOK, w.clientCredentials(t, replayed, nil).StatusCode)
 
+		// A token with no jti (a Google service-account ID token carries
+		// none) is single use by its signed claims.
+		noJTI := w.assertion(t, map[string]any{"jti": nil})
+		require.Equal(t, http.StatusOK, w.clientCredentials(t, noJTI, nil).StatusCode, "a token with no jti is accepted once")
+		again := w.clientCredentials(t, noJTI, nil)
+		assert.Equal(t, http.StatusUnauthorized, again.StatusCode, "and refused as a replay after")
+		// The same claims under another spelling of the signature (its last
+		// base64url character's spare bits), which verifies as well: still
+		// the same token, so still a replay.
+		const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+		last := noJTI[len(noJTI)-1]
+		respelled := noJTI[:len(noJTI)-1] + string(alphabet[strings.IndexByte(alphabet, last)^1])
+		require.NotEqual(t, noJTI, respelled)
+		variant := w.clientCredentials(t, respelled, nil)
+		assert.Equal(t, http.StatusUnauthorized, variant.StatusCode, "a respelled token is the same token")
+		assert.Contains(t, variant.RawBody, "replay")
+
 		cases := []struct {
 			name      string
 			assertion string
@@ -217,7 +239,6 @@ func TestFederatedClientAssertion(t *testing.T) {
 			{"a replayed assertion", replayed, nil, "invalid_client", "replay"},
 			{"several audiences", w.assertion(t, map[string]any{"aud": []string{federationIssuer, "https://elsewhere.example"}}), nil, "invalid_client", "exactly one audience"},
 			{"an audience the row does not trust", w.assertion(t, map[string]any{"aud": "https://elsewhere.example"}), nil, "invalid_client", "invalid client credentials"},
-			{"no jti", w.assertion(t, map[string]any{"jti": nil}), nil, "invalid_client", "jti"},
 			{"a client_id that is not the sub", w.assertion(t, nil), map[string]any{"client_id": "someone-else"}, "invalid_client", "client_id"},
 			{"a subject with no binding", w.assertion(t, map[string]any{"sub": "system:serviceaccount:agents:unbound"}), nil, "invalid_grant", "no enabled binding"},
 			{"another tenant named in the request", w.assertion(t, nil), map[string]any{"account_id": uid("other"), "project_id": "p"}, "invalid_grant", "tenant"},
@@ -343,7 +364,7 @@ func TestFederatedClientAssertion(t *testing.T) {
 // A token minted from a federated client assertion is held by whatever runs
 // the agent's credential provider, so it cannot enroll a durable key on an
 // agent that was meant to hold no secret.
-// A federated token lives 15 minutes (ADR 0042 D9), however long the
+// A federated token lives 15 minutes, however long the
 // identity's policy would allow, and no longer than a stricter policy allows.
 func TestFederatedClientAssertion_TokenLifetime(t *testing.T) {
 	lifetime := func(t *testing.T, resp tokenResponse) float64 {
@@ -369,7 +390,7 @@ func TestFederatedClientAssertion_TokenLifetime(t *testing.T) {
 
 // An agent with no scope limit (no allowed_scopes on its identity or its
 // credential policy, as on the tenant default policy) is refused, whatever it
-// asks for, rather than granted the scopes it names (highflame-authn#317).
+// asks for, rather than granted the scopes it names.
 func TestFederatedClientAssertion_NoScopeLimitIsRefused(t *testing.T) {
 	w := newWorkloadFed(t)
 
@@ -400,8 +421,75 @@ func TestFederatedClientAssertion_NoScopeLimitIsRefused(t *testing.T) {
 	assert.Equal(t, []any{"tools:read"}, decodeJWTPayload(t, ok.AccessToken)["scopes"])
 }
 
+// With token.scope_rules=enforce, rules A and B bound an agent with no scope
+// limit instead of the refusal above: a request that names no scope is issued
+// an identity-only token, and shadow mode records that change as rule A. A
+// named scope stays refused in every mode, as rule B refuses a scope nothing
+// lists. Off and shadow answer as before.
+func TestFederatedClientAssertion_NoScopeLimitUnderScopeRules(t *testing.T) {
+	w := newWorkloadFed(t)
+
+	resp := post(t, adminPath("/identities"), map[string]any{
+		"external_id":   uid("wl-agent-norules"),
+		"identity_type": "agent",
+		"trust_level":   "unverified",
+		"owner_user_id": "user-test-owner",
+	}, w.tn.headers)
+	require.Equal(t, http.StatusCreated, resp.StatusCode)
+	got := decode(t, resp)
+	_ = resp.Body.Close()
+
+	sub := "system:serviceaccount:agents:" + uid("norules")
+	status, body := w.f.bind(t, w.tn, w.rowID, sub, got["id"].(string), false)
+	require.Equal(t, http.StatusCreated, status, "%v", body)
+
+	request := func(scope string) func(t *testing.T) map[string]any {
+		return func(t *testing.T) map[string]any {
+			req := map[string]any{
+				"grant_type":            "client_credentials",
+				"client_assertion":      w.assertion(t, map[string]any{"sub": sub}),
+				"client_assertion_type": clientAssertionType,
+			}
+			if scope != "" {
+				req["scope"] = scope
+			}
+			return federationOutcome(t, w.f.http.URL, req)
+		}
+	}
+
+	t.Run("a request that names no scope is issued none in enforce", func(t *testing.T) {
+		run := runModes(t, w.f.srv, request(""))
+		require.Equal(t, http.StatusBadRequest, run.today["status"])
+		assert.Equal(t, "invalid_scope", run.today["error"], "precondition: today it is refused")
+
+		requireNoScopes(t, run.enforced)
+		claims := run.enforced["access_token.claims"].(map[string]any)
+		assert.Equal(t, got["wimse_uri"], claims["sub"], "the token is the agent's")
+
+		shadow := scopeRuleLine(t, run.shadowRecords)
+		assert.Equal(t, "shadow", shadow["mode"])
+		assert.Equal(t, "omitted_request", shadow["rule"])
+		line := enforceLine(t, run.records)
+		assert.Equal(t, "omitted_request", line["rule"])
+		assert.Equal(t, "refused", line["today"])
+		assert.Equal(t, "invalid_scope", line["today_code"])
+		assert.Equal(t, "issued", line["would"])
+		assert.Equal(t, []any{}, line["would_scopes"])
+	})
+
+	t.Run("a named scope stays refused in every mode", func(t *testing.T) {
+		run := runModes(t, w.f.srv, request("nhi:manage"))
+		require.Equal(t, http.StatusBadRequest, run.today["status"])
+		assert.Equal(t, "invalid_scope", run.today["error"])
+		require.Equal(t, http.StatusBadRequest, run.enforced["status"], "outcome=%v", run.enforced)
+		assert.Equal(t, "invalid_scope", run.enforced["error"])
+		assert.NotContains(t, run.enforced, "access_token.claims")
+		assert.Empty(t, run.records.lines(t), "already invalid_scope, and named: nothing to change")
+	})
+}
+
 // A server-side failure after the assertion's jti is spent releases it, so
-// retrying the same platform token works (highflame-authn#319). A refusal
+// retrying the same platform token works. A refusal
 // keeps it spent: the retry of a refused assertion is a replay.
 func TestFederatedClientAssertion_RetryAfterServerFailure(t *testing.T) {
 	w := newWorkloadFed(t)

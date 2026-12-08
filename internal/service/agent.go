@@ -293,9 +293,9 @@ func (s *AgentService) GetAgent(ctx context.Context, id, accountID, projectID st
 }
 
 // ListAgents lists agents for a tenant, optionally filtered by identity_type(s),
-// label, metadata (key presence or key:value), and the identity that
-// registered them (parentIdentityID).
-func (s *AgentService) ListAgents(ctx context.Context, accountID, projectID string, identityTypes []string, label string, trustLevels []string, isActive, search, metadata, identityClass, origin string, statuses []string, ownerUserID, ownerless, parentIdentityID string, limit, offset int, includeParents bool) (*AgentListResponse, error) {
+// label, metadata (key presence or key:value), metadataTerms (any-of / none-of
+// key:value), and the identity that registered them (parentIdentityID).
+func (s *AgentService) ListAgents(ctx context.Context, accountID, projectID string, identityTypes []string, label string, trustLevels []string, isActive, search, metadata string, metadataTerms domain.MetadataTermFilter, identityClass, origin string, statuses []string, ownerUserID, ownerless, parentIdentityID string, limit, offset int, includeParents bool) (*AgentListResponse, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 20
 	}
@@ -305,7 +305,7 @@ func (s *AgentService) ListAgents(ctx context.Context, accountID, projectID stri
 
 	// origin/status surface the unified native∪discovered inventory through the
 	// agent registry list endpoint — the same filters the identities list exposes.
-	identities, total, err := s.identitySvc.ListIdentities(ctx, accountID, projectID, identityTypes, label, trustLevels, isActive, search, metadata, identityClass, origin, statuses, ownerUserID, ownerless, parentIdentityID, limit, offset)
+	identities, total, err := s.identitySvc.ListIdentities(ctx, accountID, projectID, identityTypes, label, trustLevels, isActive, search, metadata, metadataTerms, identityClass, origin, statuses, ownerUserID, ownerless, parentIdentityID, limit, offset)
 	if err != nil {
 		return nil, err
 	}
@@ -486,7 +486,7 @@ func (s *AgentService) SetPublicKey(ctx context.Context, identityID, accountID, 
 //
 // A hard delete here previously returned 500 for any agent that had a service
 // key, because service_keys carries a non-cascading FK to identities on
-// existing deployments (authn#109). Deactivation sidesteps that entirely and
+// existing deployments. Deactivation sidesteps that entirely and
 // keeps the audit trail. Idempotent: deleting an already-deactivated agent is
 // a no-op success (DeactivateIdentity short-circuits the status-transition
 // guard).

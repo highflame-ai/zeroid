@@ -451,7 +451,7 @@ func (s *OAuthService) verifyClientAssertion(
 	// Single-use enforcement, LAST — after every other check has passed, so a
 	// malformed or unverifiable assertion cannot burn a jti and thereby lock out
 	// the legitimate assertion that happens to reuse it. Mirrors the ordering
-	// the ID-JAG path documents (ADR 0010 D2a).
+	// the ID-JAG path documents.
 	//
 	// Fail closed on a missing store: reaching here means a private_key_jwt
 	// client is authenticating for real, and accepting it with no replay ledger
@@ -508,6 +508,30 @@ func (s *OAuthService) checkClientAssertionAudience(verified jwt.Token) error {
 		}
 	}
 	return oauthUnauthorized("client_assertion aud does not identify this authorization server", nil)
+}
+
+// serverAudienceAliases returns, for an external issuer's configured
+// audiences, the other names of this server that those audiences imply.
+//
+// RFC 7523 §3 lets an assertion name the authorization server by its issuer or
+// by its token endpoint, and both name the same server. A row trusted for one of
+// the two is therefore trusted for the other: a platform that always puts the
+// token endpoint in aud (some cloud credential brokers do, and ignore any
+// requested audience) then works with a row that lists only the issuer. The
+// aliases never add an audience that names any other server.
+func (s *OAuthService) serverAudienceAliases(configured []string) []string {
+	issuer := strings.TrimRight(s.issuer, "/")
+	tokenEndpoint := issuer + "/oauth2/token"
+	var aliases []string
+	for _, a := range configured {
+		switch strings.TrimRight(a, "/") {
+		case issuer:
+			aliases = append(aliases, tokenEndpoint)
+		case tokenEndpoint:
+			aliases = append(aliases, s.issuer)
+		}
+	}
+	return aliases
 }
 
 // acceptedClientAssertionAudiences is the set of aud values that identify this

@@ -84,8 +84,8 @@ func (r *APIKeyRepository) ListByAccountProject(ctx context.Context, accountID, 
 		Where("sk.account_id = ?", accountID).
 		// id breaks created_at ties, so pages never repeat or skip a key.
 		OrderExpr("sk.created_at DESC, sk.id DESC").
-		Limit(limit).
-		Offset(offset)
+		Limit(int64(limit)).
+		Offset(int64(offset))
 
 	if projectID != "" {
 		q = q.Where("sk.project_id = ?", projectID)
@@ -133,7 +133,7 @@ func (r *APIKeyRepository) ListByAccountProject(ctx context.Context, accountID, 
 		return nil, 0, fmt.Errorf("failed to list API keys: %w", err)
 	}
 
-	return keys, count, nil
+	return keys, int(count), nil
 }
 
 // Revoke marks an API key as revoked, scoped to the given tenant. Returns

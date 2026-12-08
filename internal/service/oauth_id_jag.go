@@ -18,7 +18,7 @@ import (
 // idJAGTyp is the JWS `typ` header value that identifies an assertion as an
 // MCP Enterprise-Managed-Authorization ID-JAG (Identity Assertion Authorization
 // Grant), per the ext-auth STABLE spec
-// (draft-ietf-oauth-identity-assertion-authz-grant §4.4.1 / ADR 0010). The
+// (draft-ietf-oauth-identity-assertion-authz-grant §4.4.1). The
 // jwt-bearer grant branches on this value: an assertion carrying it is an
 // ID-JAG signed by a corporate IdP and MUST be validated against that IdP's
 // JWKS via the #88 external-issuer substrate, NOT the NHI self-signed
@@ -26,7 +26,7 @@ import (
 const idJAGTyp = "oauth-id-jag+jwt"
 
 // idJAGGrantProfile is the authorization grant profile URN ZeroID advertises in
-// the AS metadata's authorization_grant_profiles_supported field (ADR 0010 D6).
+// the AS metadata's authorization_grant_profiles_supported field.
 const idJAGGrantProfile = "urn:ietf:params:oauth:grant-profile:id-jag"
 
 // isIDJAGAssertion reports whether the compact JWS in assertion carries the
@@ -50,7 +50,7 @@ func isIDJAGAssertion(assertion string) bool {
 //
 // role and privilege_scope are never set here, whatever the issuer's
 // claim_mapping says: an IdP claim must not place a role or capabilities in a
-// token (ADR 0044 D16). Validation refuses both as mapping keys, and a row
+// token. Validation refuses both as mapping keys, and a row
 // stored before that refusal may still name them, so they are not read.
 func buildIDJAGCustomClaims(
 	rawClaims map[string]any,
@@ -84,7 +84,7 @@ func buildIDJAGCustomClaims(
 	// serve as the signal: ZeroID stamps `aud` on every token it issues,
 	// defaulting to the issuer URL to satisfy JWT-SVID §3, so a non-empty `aud`
 	// says nothing about whether a binding exists. Shield treating it as if it did
-	// denied every MCP-targeted request in prod (shield#366). Presence of THIS
+	// denied every MCP-targeted request in prod. Presence of THIS
 	// claim is the discriminator; its absence means "not resource-bound".
 	//
 	// Set LAST, after the PropagateClaims loop, so a deployer who lists "resource"
@@ -93,6 +93,59 @@ func buildIDJAGCustomClaims(
 	customClaims["resource"] = resources
 
 	return customClaims
+}
+
+// idJAGScopes returns the scopes an ID-JAG redemption asks for: the ID-JAG's
+// scope claim, or the narrower set the request names. The claim NAME is
+// configurable via ClaimMapping["scope"] (some IdPs emit it under a
+// non-standard name, e.g. Microsoft Entra's `scp`), defaulting to "scope"; the
+// value may be a space-delimited string (standard) or an array.
+//
+// The claim is the IdP's grant, so each scope the request names must be one of
+// them, and the token then carries exactly what was named. A named scope the
+// ID-JAG does not grant is refused rather than dropped: a token silently
+// narrower than the request would leave the client believing it holds
+// authority it does not.
+func idJAGScopes(rawClaims map[string]any, cfg domain.ExternalIssuerConfig, rawRequested string) ([]string, error) {
+	scopeClaim := cfg.ClaimMapping["scope"]
+	if scopeClaim == "" {
+		scopeClaim = "scope"
+	}
+
+	granted, _ := extractMappedClaimStrings(rawClaims, scopeClaim)
+
+	requested := parseScopeString(rawRequested)
+	if len(requested) == 0 {
+		return granted, nil
+	}
+
+	return narrowIDJAGScopes(requested, granted)
+}
+
+// narrowIDJAGScopes returns the scopes a redemption names, in order and
+// without duplicates, when the ID-JAG grants every one of them. Otherwise it
+// returns invalid_scope naming the first scope the ID-JAG does not grant.
+func narrowIDJAGScopes(requested, granted []string) ([]string, error) {
+	allowed := make(map[string]bool, len(granted))
+	for _, sc := range granted {
+		allowed[sc] = true
+	}
+
+	out := make([]string, 0, len(requested))
+	seen := make(map[string]bool, len(requested))
+
+	for _, sc := range requested {
+		if !allowed[sc] {
+			return nil, oauthBadRequest(oautherror.InvalidScope, fmt.Sprintf("scope %q is not granted by the ID-JAG", sc))
+		}
+
+		if !seen[sc] {
+			seen[sc] = true
+			out = append(out, sc)
+		}
+	}
+
+	return out, nil
 }
 
 // idJAGActors returns the RFC 8693 §4.1 actor chain for an ID-JAG-minted
@@ -118,7 +171,7 @@ func idJAGActors(identity *domain.Identity) []domain.Actor {
 
 // idJAGBearer mints an audience-restricted ZeroID access token from an MCP
 // ID-JAG presented at POST /oauth2/token with
-// grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer (ADR 0010 D2-D4).
+// grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer.
 //
 // ZeroID plays the MCP Authorization Server role: the corporate IdP (Okta /
 // Entra) has already evaluated admission policy and minted the ID-JAG carrying
@@ -127,7 +180,7 @@ func idJAGActors(identity *domain.Identity) []domain.Actor {
 // — the same #88 substrate the id_token-exchange path uses), maps the external
 // identity to a Highflame principal, and mints a ZeroID access token
 // audience-restricted to `resource`. The ID-JAG terminates here; only the minted
-// ZeroID token travels downstream to Firehog/Shield (ADR 0010 D5).
+// ZeroID token travels downstream to the gateway and Shield.
 //
 // Fail closed (OAuth invalid_grant, never mint) when: the issuer is not a
 // configured external issuer, no tenant can be derived from the issuer's
@@ -137,12 +190,12 @@ func idJAGActors(identity *domain.Identity) []domain.Actor {
 // claim is absent (D3, D4).
 func (s *OAuthService) idJAGBearer(ctx context.Context, req TokenRequest) (*domain.AccessToken, error) {
 	// No account_id / project_id requirement. The tenant is derived below from
-	// the issuer and the authenticated client (ADR 0042 D5); a conformant
+	// the issuer and the authenticated client; a conformant
 	// client sends neither field (draft §4.4, EMA §5).
 	trace := scopeTraceFrom(ctx)
 	trace.setGrant(scopeTraceGrantIDJAG)
 
-	// Confidential-client authentication (ADR 0010 D2b). A leaked ID-JAG must
+	// Confidential-client authentication. A leaked ID-JAG must
 	// not be redeemable by another party: the draft (with §9.1) requires
 	// redemption to come from an authenticated confidential client. Require
 	// client_id (no client auth presented → invalid_client) and verify the
@@ -181,7 +234,7 @@ func (s *OAuthService) idJAGBearer(ctx context.Context, req TokenRequest) (*doma
 		// ID-JAG against, so fail closed rather than fall back to any other path.
 		return nil, oauthBadRequest(oautherror.InvalidGrant, "ID-JAG federation is not configured (no external issuers)")
 	}
-	// Any issuer refusal is one generic invalid_grant (ADR 0010 D3 fails
+	// Any issuer refusal is one generic invalid_grant (fails
 	// closed here); resolved only after the client authenticated.
 	entry, upstreamIss, err := s.resolvePersonIssuer(ctx, req.Assertion, "ID-JAG assertion")
 	if err != nil {
@@ -215,7 +268,7 @@ func (s *OAuthService) idJAGBearer(ctx context.Context, req TokenRequest) (*doma
 		}
 	}
 
-	// client_id binding (ADR 0010 D2b). Signature validity alone is not enough:
+	// client_id binding. Signature validity alone is not enough:
 	// the ID-JAG's `client_id` claim MUST equal the authenticated client, so a
 	// stolen-but-validly-signed ID-JAG cannot be redeemed by a different client
 	// at the mint boundary. This binding (not the signature) is the control.
@@ -227,7 +280,7 @@ func (s *OAuthService) idJAGBearer(ctx context.Context, req TokenRequest) (*doma
 		return nil, oauthBadRequest(oautherror.InvalidGrant, "ID-JAG client_id does not match the authenticated client")
 	}
 
-	// Tenant binding (ADR 0042 D5). Derived from the issuer's allowed_accounts
+	// Tenant binding. Derived from the issuer's allowed_accounts
 	// and the authenticated client's registration, never chosen by the request;
 	// a request that also names a tenant must name this one. Runs after the
 	// client_id binding, so a CIMD client is held to the same binding before
@@ -239,7 +292,7 @@ func (s *OAuthService) idJAGBearer(ctx context.Context, req TokenRequest) (*doma
 	//
 	// For an issuer row the agent is the ID-JAG's act.sub, or its client_id
 	// when the IdP names no actor (act is OPTIONAL in the draft), mapped
-	// through an enabled binding (ADR 0042 D6), and the tenant is that
+	// through an enabled binding, and the tenant is that
 	// identity's; a registered client linked to another identity is refused.
 	// This also gives a CIMD client its tenant.
 	//
@@ -274,7 +327,8 @@ func (s *OAuthService) idJAGBearer(ctx context.Context, req TokenRequest) (*doma
 		req.AccountID, req.ProjectID = row.AccountID, row.FirstContactProjectID
 	case entry.Row != nil:
 		// With first contact on, a registered client's ID-JAG still registers
-		// and adopts nothing, nor does one a standing adoption declined;
+		// and adopts nothing, nor does one a standing adoption declined, nor
+		// one under a row whose credential policy cannot be assigned;
 		// firstContactFor's step only logs why.
 		var declined firstContactFunc
 		if outcome := fc.declined; outcome != "" || !authedClient.SelfAsserted() {
@@ -362,7 +416,7 @@ func (s *OAuthService) idJAGBearer(ctx context.Context, req TokenRequest) (*doma
 		return nil, oauthBadRequest(oautherror.InvalidGrant, fmt.Sprintf("ID-JAG missing claim %q (mapped to user_id) and has no usable sub_id — cannot map to a Highflame principal", cfg.ClaimMapping["user_id"]))
 	}
 	// The ID-JAG names a person; a workload subject would mint
-	// principal_type=user for a machine (zeroid#415, ADR 0043 D3).
+	// principal_type=user for a machine.
 	if err := refuseWorkloadSubject(rawClaims, userID); err != nil {
 		return nil, err
 	}
@@ -393,7 +447,7 @@ func (s *OAuthService) idJAGBearer(ctx context.Context, req TokenRequest) (*doma
 	}
 
 	// RFC 8707 `resource` on the token request NARROWS the binding to a subset of
-	// what the IdP authorized (CAP-IDN-026). Where an ID-JAG names several
+	// what the IdP authorized. Where an ID-JAG names several
 	// servers, the client — which knows which one it is about to call — selects;
 	// without the parameter the claim decides for it and the token is minted good
 	// for every server in the assertion, which is wider than any single call
@@ -405,6 +459,14 @@ func (s *OAuthService) idJAGBearer(ctx context.Context, req TokenRequest) (*doma
 	// when the ID-JAG names none, so the narrowing is then a no-op), and BEFORE
 	// the single-use jti is consumed so a bad `resource` does not burn the grant.
 	resources, err = narrowResourcesTo(resources, req.Resource)
+	if err != nil {
+		return nil, err
+	}
+
+	// A redemption may name scopes of its own (RFC 7521 §4.1, RFC 6749 §3.3).
+	// Placed with the resource narrowing, BEFORE first contact and the
+	// single-use jti, so a bad `scope` does not burn the grant either.
+	scopes, err := idJAGScopes(rawClaims, cfg, req.Scope)
 	if err != nil {
 		return nil, err
 	}
@@ -469,21 +531,13 @@ func (s *OAuthService) idJAGBearer(ctx context.Context, req TokenRequest) (*doma
 	}
 
 	// Scopes come from the ID-JAG's scope claim — the IdP already evaluated
-	// policy and scoped the grant (ADR 0010). The minted token's scopes are
-	// that set, gated through the identity-policy ceiling as defense in depth
-	// (a real identity row enforces it via IssueCredential; the synthetic
-	// service-identity carrier is governed by the tenant default policy through
-	// ResolveIdentityPolicy below). The value may be a space-delimited string
-	// (standard) or an array — extractMappedClaimStrings handles both. The claim
-	// NAME is configurable via ClaimMapping["scope"] (some IdPs emit it under a
-	// non-standard name, e.g. Microsoft Entra's `scp`), defaulting to "scope".
-	scopeClaim := cfg.ClaimMapping["scope"]
-	if scopeClaim == "" {
-		scopeClaim = "scope"
-	}
-	scopes, _ := extractMappedClaimStrings(rawClaims, scopeClaim)
-	// The ID-JAG's scope claim is what this redemption asks for: an IdP's
-	// grant is a request to this server, not a listing it controls.
+	// policy and scoped the grant — or the narrower set the redemption named
+	// (idJAGScopes, above). The minted token's scopes are that set, gated
+	// through the identity-policy ceiling as defense in depth (a real identity
+	// row enforces it via IssueCredential; the synthetic service-identity
+	// carrier is governed by the tenant default policy through
+	// ResolveIdentityPolicy below). An IdP's grant is a request to this server,
+	// not a listing it controls.
 	trace.setIdentity(identity)
 	trace.ask(scopes, true)
 
@@ -522,7 +576,7 @@ func (s *OAuthService) idJAGBearer(ctx context.Context, req TokenRequest) (*doma
 		CustomClaims:      customClaims,
 		DPoPKeyThumbprint: req.DPoPKeyThumbprint,
 	}
-	// Single-use enforcement (ADR 0010 D2a) — CONSUMED LAST, only after every
+	// Single-use enforcement — CONSUMED LAST, only after every
 	// other check (D2b client auth + client_id binding, ID-JAG validation,
 	// identity mapping, resource, policy resolution) has passed and immediately
 	// before issuance. A request that fails an earlier check must NOT consume the
@@ -553,7 +607,7 @@ func (s *OAuthService) idJAGBearer(ctx context.Context, req TokenRequest) (*doma
 			return nil, oauthBadRequest(oautherror.InvalidGrant, "ID-JAG has already been redeemed")
 		}
 	}
-	// The person must be a member of the tenant (ADR 0042 D5a). Resolved here,
+	// The person must be a member of the tenant. Resolved here,
 	// before the burn, so a non-member does not consume the grant, and before
 	// the ceiling, which is keyed on the resolved user. First contact resolved
 	// it already, before registering the agent.
@@ -646,7 +700,9 @@ type idJAGFirstContact struct {
 // (read here without locks; decided again under them). Only a CIMD client,
 // whose registration is the IdP-signed ID-JAG itself: a registered client
 // must be linked to the agent it redeems for, and first contact neither
-// creates nor links clients.
+// creates nor links clients. An adopt row whose credential policy cannot be
+// assigned declines either way, before the person is resolved or the jti
+// spent, so the ID-JAG is refused as without first contact.
 func (s *OAuthService) firstContactIDJAGPending(ctx context.Context, row *domain.ExternalIssuer, agentKey string, client *domain.OAuthClient) (idJAGFirstContact, error) {
 	if s.firstContactFor(row, agentKey, federatedGrantIDJAG, nil, nil) == nil || agentKey == "" || s.issuerBindings == nil {
 		return idJAGFirstContact{}, nil
@@ -657,7 +713,17 @@ func (s *OAuthService) firstContactIDJAGPending(ctx context.Context, row *domain
 	}
 	switch {
 	case len(existing) == 0:
-		return idJAGFirstContact{pending: client.SelfAsserted()}, nil
+		if !client.SelfAsserted() {
+			return idJAGFirstContact{}, nil
+		}
+		declined, err := s.firstContact.policyDeclines(ctx, row)
+		if err != nil {
+			return idJAGFirstContact{}, oauthServerError("failed to read the issuer's first-contact credential policy", err)
+		}
+		if declined.outcome != "" {
+			return idJAGFirstContact{declined: declined.outcome}, nil
+		}
+		return idJAGFirstContact{pending: true}, nil
 	case existing[0].Enabled || row.FirstContact != domain.FirstContactAdopt || !client.SelfAsserted():
 		return idJAGFirstContact{}, nil
 	}
@@ -816,7 +882,7 @@ func (s *OAuthService) recordObservedResources(
 //
 //   - token_endpoint_auth_method must be private_key_jwt. The profile "SHOULD
 //     only be supported for confidential clients" (draft-ietf-oauth-identity-
-//     assertion-authz-grant-04 §9.1), ADR 0010 D2b requires an authenticated
+//     assertion-authz-grant-04 §9.1), ZeroID requires an authenticated
 //     redeeming client, and a document can carry no shared secret (CIMD §4.1),
 //     so a key is the only credential it can have. authenticateRegisteredClient
 //     already refuses a CIMD client with any other method; this re-states it at

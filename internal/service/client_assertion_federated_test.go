@@ -114,3 +114,27 @@ func TestWorkloadIssuerFor_UnusableRowsAreRefusedGenerically(t *testing.T) {
 		})
 	}
 }
+
+// The issuer and the token endpoint both name this server (RFC 7523 §3), so a
+// row trusted for one accepts the other, and nothing else.
+func TestServerAudienceAliases(t *testing.T) {
+	s := &OAuthService{issuer: "https://auth.example.com"}
+	cases := []struct {
+		name       string
+		configured []string
+		want       []string
+	}{
+		{"the issuer adds the token endpoint", []string{"https://auth.example.com"}, []string{"https://auth.example.com/oauth2/token"}},
+		{"a trailing slash still names the issuer", []string{"https://auth.example.com/"}, []string{"https://auth.example.com/oauth2/token"}},
+		{"the token endpoint adds the issuer", []string{"https://auth.example.com/oauth2/token"}, []string{"https://auth.example.com"}},
+		{"another server adds nothing", []string{"https://elsewhere.example"}, nil},
+		{"another path on this host adds nothing", []string{"https://auth.example.com/other"}, nil},
+		{"a lookalike host adds nothing", []string{"https://auth.example.com.evil.example"}, nil},
+		{"no audiences add nothing", nil, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, s.serverAudienceAliases(tc.configured))
+		})
+	}
+}

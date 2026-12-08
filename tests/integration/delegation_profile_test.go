@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/lestrrat-go/jwx/v4/jwa"
+	"github.com/lestrrat-go/jwx/v4/jws"
 	"github.com/lestrrat-go/jwx/v4/jwt"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -21,16 +22,16 @@ import (
 	"github.com/highflame-ai/zeroid/domain"
 )
 
-// Human-rooted delegation, phase 1 (highflame-architecture#359). The tests in
+// Human-rooted delegation, phase 1. The tests in
 // this file follow the design's test plan (§9); the names it gives are kept so
 // the plan and the suite can be read side by side.
 
 const issuedTokenTypeAccessToken = "urn:ietf:params:oauth:token-type:access_token"
 
-// hrdTenant is a tenant of its own for one test. Token profile is a tenant
-// setting, so a test that switched the shared test tenant to another profile
-// would change the token shape every later test in the suite sees. An empty
-// profile leaves the tenant with no settings row, on the default (rfc8693).
+// hrdTenant is a tenant of its own for one test. An empty profile leaves the
+// tenant with no settings row, which is the default (rfc8693) — the only
+// profile ZeroID still mints in. Passing "rfc8693" explicitly additionally
+// exercises PUT /tenant-settings, which is why both spellings are in use.
 type hrdTenant struct {
 	account, project string
 	headers          map[string]string
@@ -174,9 +175,10 @@ func forgetPrincipal(t *testing.T, token string) {
 	require.NoError(t, err)
 }
 
-// TestTenantSettings_TokenProfile covers the per-tenant switch: a tenant with
-// no settings is on rfc8693, an admin can move it to legacy, the switch is
-// scoped to that tenant alone, and an unknown profile is refused.
+// TestTenantSettings_TokenProfile covers the settings routes now that only one
+// profile is issuable: a tenant with no settings reads rfc8693, setting
+// rfc8693 is accepted and scoped to that tenant, and both the retired legacy
+// profile and an unknown one are refused without changing the stored value.
 func TestTenantSettings_TokenProfile(t *testing.T) {
 	tn := newTenant(t, "")
 	other := newTenant(t, "")
@@ -190,25 +192,26 @@ func TestTenantSettings_TokenProfile(t *testing.T) {
 	}
 	assert.Equal(t, "rfc8693", get(tn.headers), "a tenant with no settings is on rfc8693")
 
-	resp := doRequest(t, http.MethodPut, adminPath("/tenant-settings"), map[string]any{"token_profile": "legacy"}, tn.headers)
+	resp := doRequest(t, http.MethodPut, adminPath("/tenant-settings"), map[string]any{"token_profile": "rfc8693"}, tn.headers)
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	_ = resp.Body.Close()
-	assert.Equal(t, "legacy", get(tn.headers))
-	assert.Equal(t, "rfc8693", get(other.headers), "the switch is scoped to one tenant")
+	assert.Equal(t, "rfc8693", get(tn.headers))
+	assert.Equal(t, "rfc8693", get(other.headers), "the write is scoped to one tenant")
 
-	resp = doRequest(t, http.MethodPut, adminPath("/tenant-settings"), map[string]any{"token_profile": "rfc9999"}, tn.headers)
-	assert.Contains(t, []int{http.StatusBadRequest, http.StatusUnprocessableEntity}, resp.StatusCode, "an unknown profile is refused")
-	_ = resp.Body.Close()
-	assert.Equal(t, "legacy", get(tn.headers), "a refused update leaves the setting unchanged")
+	for _, refused := range []string{"legacy", "rfc9999"} {
+		resp = doRequest(t, http.MethodPut, adminPath("/tenant-settings"), map[string]any{"token_profile": refused}, tn.headers)
+		assert.Contains(t, []int{http.StatusBadRequest, http.StatusUnprocessableEntity}, resp.StatusCode,
+			"token_profile=%s must be refused", refused)
+		_ = resp.Body.Close()
+		assert.Equal(t, "rfc8693", get(tn.headers), "a refused update leaves the setting unchanged")
+	}
 }
 
-// TestPrincipal_PersistedForEveryTenant: the principal is written for every
-// credential whatever the profile, so a chain minted on legacy today is
-// reachable by per-user revocation when it ships. On an exchange the child
-// inherits the principal — under legacy too, where the token's own `sub` is
-// the actor, which is why this runs on a legacy tenant.
-func TestPrincipal_PersistedForEveryTenant(t *testing.T) {
-	tn := newTenant(t, "legacy")
+// TestPrincipal_PersistedOnEveryCredential: the principal is written to the
+// credential row on every grant, which is what makes per-user revocation one
+// indexed lookup, and an exchange inherits it rather than re-deriving it.
+func TestPrincipal_PersistedOnEveryCredential(t *testing.T) {
+	tn := newTenant(t, "")
 	scopes := []string{"data:read"}
 	policyID := tn.policy(t, scopes)
 
@@ -221,7 +224,6 @@ func TestPrincipal_PersistedForEveryTenant(t *testing.T) {
 
 	child, _ := tn.exchange(t, policyID, uid("hrd-child"), scopes, user)
 	childToken := child["access_token"].(string)
-	assert.NotEqual(t, userID, decodeJWTPayload(t, childToken)["sub"], "precondition: legacy puts the actor in sub")
 	assert.Equal(t, principalRow{"user", userID, iss}, principalOf(t, childToken),
 		"the child's principal is the person, inherited from the parent")
 
@@ -231,11 +233,14 @@ func TestPrincipal_PersistedForEveryTenant(t *testing.T) {
 }
 
 // TestPrincipal_LegacyParentRule covers parents minted before principals were
-// persisted. At depth 0 the parent's sub is genuine; above it, the legacy
-// shape put the actor in sub, so the principal is unknown (fail closed).
-// Such parents were minted in the legacy shape, so the tenant is on legacy.
+// persisted (the row's principal columns are NULL — forgetPrincipal
+// reproduces that). At depth 0 the parent's sub is genuine; above it, the
+// legacy shape put the actor in sub, so the principal is unknown (fail
+// closed). The rule reads the parent's row and claims, never the tenant's
+// setting, so retiring the legacy profile leaves it exactly as it was: these
+// parents are still out there until they expire.
 func TestPrincipal_LegacyParentRule(t *testing.T) {
-	tn := newTenant(t, "legacy")
+	tn := newTenant(t, "")
 	scopes := []string{"data:read"}
 	policyID := tn.policy(t, scopes)
 
@@ -329,25 +334,6 @@ func TestIntrospection_Fields(t *testing.T) {
 	assert.Equal(t, rootClaims["sub"], claims["sub"], "precondition: rfc8693 sub is the root")
 	assert.Equal(t, rootClaims["sub"], got["principal_sub"])
 	assert.Equal(t, rootClaims["iss"], got["principal_iss"])
-
-	t.Run("legacy", func(t *testing.T) {
-		tn := newTenant(t, "legacy")
-		policyID := tn.policy(t, scopes)
-		root, rootWIMSE := tn.workloadRoot(t, policyID, scopes)
-		child, _ := tn.exchange(t, policyID, uid("d2-legacy-actor"), scopes, root)
-		claims := decodeJWTPayload(t, child["access_token"].(string))
-		got := introspect(t, child["access_token"].(string))
-		require.Equal(t, true, got["active"])
-		// principal_type is read from the credential row, so it is reported
-		// even for a legacy-profile token, which does not carry the claim.
-		assert.NotContains(t, claims, "principal_type", "precondition: a legacy token")
-		assert.Equal(t, "workload", got["principal_type"])
-		// Under legacy the exchanged token's sub is the actor, so the principal
-		// is reported on its own: here the root workload, not the actor in sub.
-		assert.Equal(t, rootWIMSE, got["principal_sub"], "the principal is the root, not the actor in sub")
-		assert.NotEqual(t, claims["sub"], got["principal_sub"], "precondition: legacy sub is the actor")
-		assert.Equal(t, decodeJWTPayload(t, root)["iss"], got["principal_iss"])
-	})
 }
 
 // TestTokenExchange_ClientIDIsTheActor covers the exchange half of D8: RFC 9068
@@ -533,34 +519,6 @@ func TestRFC8693_ScopeString(t *testing.T) {
 	assert.ElementsMatch(t, []any{"data:read", "data:write"}, claims["scopes"], "scopes stays until consumers move")
 }
 
-// TestLegacyProfile_Unchanged is the golden check that a tenant opted into the
-// legacy profile sees the legacy claims, apart from the additive fixes
-// (issued_token_type, client_id): the actor in `sub`, a single-level `act`,
-// identity attributes at the top level, no principal_type and no scope string.
-func TestLegacyProfile_Unchanged(t *testing.T) {
-	tn := newTenant(t, "legacy")
-	scopes := []string{"data:read"}
-	policyID := tn.policy(t, scopes)
-
-	root, alice := tn.userRoot(t, scopes)
-	mid, wimseA := tn.exchange(t, policyID, uid("hrd-lg-a"), scopes, root)
-	leaf, wimseB := tn.exchange(t, policyID, uid("hrd-lg-b"), scopes, mid["access_token"].(string))
-
-	midClaims := decodeJWTPayload(t, mid["access_token"].(string))
-	assert.Equal(t, wimseA, midClaims["sub"], "legacy: the actor is sub")
-	assert.Equal(t, map[string]any{"sub": alice}, midClaims["act"], "legacy: act holds the parent's sub, one level")
-
-	claims := decodeJWTPayload(t, leaf["access_token"].(string))
-	assert.Equal(t, wimseB, claims["sub"])
-	assert.Equal(t, map[string]any{"sub": wimseA}, claims["act"], "legacy: one level, no nesting")
-	for _, absent := range []string{"principal_type", "scope", "user_id_iss"} {
-		assert.NotContains(t, claims, absent, "legacy must not emit %s", absent)
-	}
-	for _, present := range []string{"external_id", "identity_type", "trust_level", "sub_type", "status"} {
-		assert.Contains(t, claims, present, "legacy keeps %s at the top level", present)
-	}
-}
-
 // TestRFC8693Profile_DelegationGraphKeepsTheDelegatingAgent: the delegation
 // graph records which agent delegated (delegated_by_wimse_uri). Under rfc8693
 // the parent's `sub` is the person, so the delegating agent must be read from
@@ -676,31 +634,17 @@ func TestRFC8693_ExchangeResponse(t *testing.T) {
 
 // TestAccessTokenTyp_PolicyToggle covers D9's resolution of the RFC 9068 vs
 // JWT-SVID conflict: at+jwt is the default for every tenant, and a policy can
-// choose JWT so an agent's tokens stay valid JWT-SVIDs, under either profile.
+// choose JWT so an agent's tokens stay valid JWT-SVIDs.
 func TestAccessTokenTyp_PolicyToggle(t *testing.T) {
 	scopes := []string{"data:read"}
 
-	t.Run("rfc8693 policy choosing JWT keeps the token a JWT-SVID", func(t *testing.T) {
+	t.Run("a policy choosing JWT keeps the token a JWT-SVID", func(t *testing.T) {
 		tn := newTenant(t, "rfc8693")
 		policyID := tn.policyWith(t, scopes, map[string]any{"jwt_typ": "JWT"})
 		root, _ := tn.workloadRoot(t, policyID, scopes)
 		assert.Equal(t, "JWT", headerTyp(t, root))
 		child, _ := tn.exchange(t, policyID, uid("hrd-typ"), scopes, root)
 		assert.Equal(t, "JWT", headerTyp(t, child["access_token"].(string)), "the actor's own policy decides its token")
-	})
-
-	t.Run("legacy defaults to at+jwt too", func(t *testing.T) {
-		tn := newTenant(t, "legacy")
-		policyID := tn.policy(t, scopes)
-		root, _ := tn.workloadRoot(t, policyID, scopes)
-		assert.Equal(t, "at+jwt", headerTyp(t, root), "the typ default does not depend on the token profile")
-	})
-
-	t.Run("legacy policy choosing JWT keeps the token a JWT-SVID", func(t *testing.T) {
-		tn := newTenant(t, "legacy")
-		policyID := tn.policyWith(t, scopes, map[string]any{"jwt_typ": "JWT"})
-		root, _ := tn.workloadRoot(t, policyID, scopes)
-		assert.Equal(t, "JWT", headerTyp(t, root))
 	})
 
 	t.Run("an update can reset to the default", func(t *testing.T) {
@@ -745,13 +689,13 @@ func (tn hrdTenant) apiKeyRoot(t *testing.T, scopes []string) (string, string) {
 }
 
 // TestRFC8693Profile_APIKeyHasNoActor covers D6: the key's creator is not
-// acting, so under rfc8693 an api-key token is a workload-subject token with no
-// `act`. The creator stays identity metadata in owner_user_id, which
-// introspection returns (D2). Legacy keeps act.sub = the creator, unchanged.
+// acting, so an api-key token is a workload-subject token with no `act`. The
+// creator stays identity metadata in owner_user_id, which introspection
+// returns (D2).
 func TestRFC8693Profile_APIKeyHasNoActor(t *testing.T) {
 	scopes := []string{"data:read"}
 
-	t.Run("rfc8693: no act, creator stays metadata", func(t *testing.T) {
+	t.Run("no act, creator stays metadata", func(t *testing.T) {
 		tn := newTenant(t, "rfc8693")
 		token, agent := tn.apiKeyRoot(t, scopes)
 		claims := decodeJWTPayload(t, token)
@@ -768,14 +712,6 @@ func TestRFC8693Profile_APIKeyHasNoActor(t *testing.T) {
 		childClaims := decodeJWTPayload(t, child["access_token"].(string))
 		assert.Equal(t, agent, childClaims["sub"])
 		assert.Equal(t, subAgent, actChain(t, childClaims)[0])
-	})
-
-	t.Run("legacy: act.sub is still the creator", func(t *testing.T) {
-		tn := newTenant(t, "legacy")
-		token, _ := tn.apiKeyRoot(t, scopes)
-		act, ok := decodeJWTPayload(t, token)["act"].(map[string]any)
-		require.True(t, ok, "legacy api-key tokens keep act")
-		assert.Equal(t, "test-user", act["sub"])
 	})
 }
 
@@ -841,10 +777,12 @@ func TestRequiredPrincipalType_BlocksLaundering(t *testing.T) {
 }
 
 // TestRequiredPrincipalType_LegacyParentFailsClosed: a child of a delegated
-// legacy parent has an unknown principal, which never satisfies a user
-// requirement — the human may have been in that chain, but nothing proves it.
+// parent with no recorded principal — a row from before migration 048, or a
+// chain minted under the retired legacy profile — has an unknown principal,
+// which never satisfies a user requirement. The human may have been in that
+// chain, but nothing proves it.
 func TestRequiredPrincipalType_LegacyParentFailsClosed(t *testing.T) {
-	tn := newTenant(t, "legacy")
+	tn := newTenant(t, "")
 	scopes := []string{"data:read"}
 	openPolicy := tn.policy(t, scopes)
 	userOnly := tn.policyWith(t, scopes, map[string]any{"required_principal_type": "user"})
@@ -859,14 +797,15 @@ func TestRequiredPrincipalType_LegacyParentFailsClosed(t *testing.T) {
 	assert.Equal(t, "policy_violation", body["error"])
 }
 
-// TestRequiredPrincipalType_PolicyValidation: owner is refused until personal
-// agents ship, and an API key's policy may not require less than its identity's.
+// TestRequiredPrincipalType_PolicyValidation: "" and "user" are the whole set
+// a policy may require. "owner" was reserved for the cancelled personal-agent
+// profile and is refused like any other unknown value, on create and on patch.
 func TestRequiredPrincipalType_PolicyValidation(t *testing.T) {
 	tn := newTenant(t, "")
 	status, _ := postStatus(t, adminPath("/credential-policies"), map[string]any{
 		"name": uid("hrd-owner"), "required_principal_type": "owner",
 	}, tn.headers)
-	assert.Contains(t, []int{http.StatusBadRequest, http.StatusUnprocessableEntity}, status, "owner is not available yet")
+	assert.Contains(t, []int{http.StatusBadRequest, http.StatusUnprocessableEntity}, status, "owner is not a principal requirement")
 
 	policyID := tn.policy(t, nil)
 	resp := doRequest(t, http.MethodPatch, adminPath("/credential-policies/"+policyID), map[string]any{"required_principal_type": "owner"}, tn.headers)
@@ -1011,10 +950,9 @@ func TestIDJAG_ApplicationAllowedScopesDoNotRejectIdPScopes(t *testing.T) {
 }
 
 // TestIDJAG_RedeemingAgentIsCurrentActor: an ID-JAG redeemed with an
-// application_id names that identity as the current actor under rfc8693
-// (RFC 8693 §4.1), with the attributes token exchange gives its actor, while
-// `sub` stays the person. Legacy output and the synthetic carrier (no
-// application_id) carry no act.
+// application_id names that identity as the current actor (RFC 8693 §4.1),
+// with the attributes token exchange gives its actor, while `sub` stays the
+// person. The synthetic carrier (no application_id) carries no act.
 func TestIDJAG_RedeemingAgentIsCurrentActor(t *testing.T) {
 	upstreamIss := "https://corp-idp.act416.test"
 	federationAud := "https://zeroid.act416.test"
@@ -1031,8 +969,7 @@ func TestIDJAG_RedeemingAgentIsCurrentActor(t *testing.T) {
 	defer func() { _ = fedSrv.Shutdown(context.Background()) }()
 
 	// The account is pinned by AllowedAccounts, so each case gets a project of
-	// its own: the token profile is a tenant setting, and switching the shared
-	// federation project would change the shape other tests see.
+	// its own, leaving the shared federation project's settings alone.
 	tenant := func(profile string) hrdTenant {
 		tn := hrdTenant{account: fedCfg.AccountID, project: uid("act416-proj")}
 		tn.headers = map[string]string{"X-Account-ID": tn.account, "X-Project-ID": tn.project}
@@ -1120,17 +1057,6 @@ func TestIDJAG_RedeemingAgentIsCurrentActor(t *testing.T) {
 		assert.NotContains(t, claims, "act", "the synthetic carrier has no identity to name")
 	})
 
-	t.Run("legacy is unchanged", func(t *testing.T) {
-		tn := tenant("legacy")
-		appID, _, extID := agent(tn)
-		alice := uid("act416-alice")
-		claims := redeem(tn, alice, appID)
-		assert.Equal(t, alice, claims["sub"])
-		assert.NotContains(t, claims, "act", "legacy emits no act for an ID-JAG")
-		assert.NotContains(t, claims, "principal_type")
-		assert.Equal(t, extID, claims["external_id"], "legacy keeps the identity's attributes at the top level")
-		assert.Equal(t, "agent", claims["identity_type"])
-	})
 }
 
 // TestWorkloadSubject_EmptyCeilingCountedNotRefused pins the ceiling rule's
@@ -1198,7 +1124,7 @@ func TestIDTokenExchange_RequiresBoundClient(t *testing.T) {
 		assert.Equal(t, "invalid_client", body["error"])
 	})
 	t.Run("a static issuer keeps the client's registered method, secrets included", func(t *testing.T) {
-		// ADR 0042 D3a's secret-free rule is for issuer rows; standalone
+		// The secret-free rule is for issuer rows; standalone
 		// ZeroID on static config keeps main's client authentication.
 		secretRP := registerOAuthClient(t, uid("d13-secret-rp"), nil)
 		status, body := redeem(idToken(map[string]any{"aud": []string{aud, secretRP.ClientID}, "azp": secretRP.ClientID}), &secretRP)
@@ -1319,14 +1245,17 @@ func TestUserSubject_NoNinetyDayTTL(t *testing.T) {
 	assert.Empty(t, body["refresh_token"], "a no-refresh client re-authorizes instead")
 }
 
-// TestProfileSwitch_RevokesLongLivedUserTokens: switching a tenant from legacy
-// to rfc8693 revokes its user-subject access tokens longer-lived than the
-// short default, so 90-day roots minted under legacy do not outlive the switch
-// (D14). Short-lived ones are left alone, other tenants are untouched, and
-// repeating the request is safe.
+// TestProfileSwitch_RevokesLongLivedUserTokens: setting rfc8693 revokes the
+// tenant's user-subject access tokens longer-lived than the short default, so
+// a 90-day root does not outlive the switch (D14). Short-lived ones are left
+// alone, other tenants are untouched, and repeating the request is safe.
+//
+// This is why migration 078 refuses to run while a tenant still reads legacy
+// rather than flipping the column itself: the revocation and its notifications
+// happen here, in SetTokenProfile, and a SQL UPDATE would skip both.
 func TestProfileSwitch_RevokesLongLivedUserTokens(t *testing.T) {
-	tn := newTenant(t, "legacy")
-	other := newTenant(t, "legacy")
+	tn := newTenant(t, "")
+	other := newTenant(t, "")
 	longClient := ensureAuthCodeClient(t, 90*24*3600)
 	shortClient := ensureAuthCodeClient(t, 0)
 
@@ -1365,42 +1294,98 @@ func verifyHeaders(t *testing.T, token string) http.Header {
 
 // TestForwardAuth_RFC8693Headers covers #228's forward-auth surface: upstreams
 // that do not parse claims get the principal, its type and the current actor.
-// Under rfc8693 an exchanged token's identity attributes are inside act, and
-// the headers are read from there — without that they would go missing.
+// An exchanged token's identity attributes are inside act, and the headers are
+// read from there — without that they would go missing. The matching case for
+// a legacy-shaped token still in flight is
+// TestForwardAuth_LegacyTokenStillVerifies.
 func TestForwardAuth_RFC8693Headers(t *testing.T) {
 	scopes := []string{"data:read"}
+	tn := newTenant(t, "rfc8693")
+	policyID := tn.policy(t, scopes)
+	root, alice := tn.userRoot(t, scopes)
+	extB := uid("hrd-fa-b")
+	body, wimseB := tn.exchange(t, policyID, extB, scopes, root)
 
-	t.Run("rfc8693 exchanged token", func(t *testing.T) {
-		tn := newTenant(t, "rfc8693")
-		policyID := tn.policy(t, scopes)
-		root, alice := tn.userRoot(t, scopes)
-		extB := uid("hrd-fa-b")
-		body, wimseB := tn.exchange(t, policyID, extB, scopes, root)
+	h := verifyHeaders(t, body["access_token"].(string))
+	assert.Equal(t, alice, h.Get("X-Forwarded-User"), "X-Forwarded-User keeps meaning sub")
+	assert.Equal(t, alice, h.Get("X-Zeroid-Subject"))
+	assert.Equal(t, "user", h.Get("X-Zeroid-Principal-Type"))
+	assert.Equal(t, wimseB, h.Get("X-Zeroid-Actor"), "the agent presenting the token")
+	assert.Equal(t, extB, h.Get("X-Zeroid-External-ID"), "read from act")
+	assert.NotEmpty(t, h.Get("X-Zeroid-Identity-Type"), "read from act")
+	assert.NotEmpty(t, h.Get("X-Zeroid-Trust-Level"), "read from act")
+}
 
-		h := verifyHeaders(t, body["access_token"].(string))
-		assert.Equal(t, alice, h.Get("X-Forwarded-User"), "X-Forwarded-User keeps meaning sub")
-		assert.Equal(t, alice, h.Get("X-Zeroid-Subject"))
-		assert.Equal(t, "user", h.Get("X-Zeroid-Principal-Type"))
-		assert.Equal(t, wimseB, h.Get("X-Zeroid-Actor"), "the agent presenting the token")
-		assert.Equal(t, extB, h.Get("X-Zeroid-External-ID"), "read from act")
-		assert.NotEmpty(t, h.Get("X-Zeroid-Identity-Type"), "read from act")
-		assert.NotEmpty(t, h.Get("X-Zeroid-Trust-Level"), "read from act")
-	})
+// legacyShapedToken re-mints token's credential in the retired legacy claim
+// shape, signed with the server's own ES256 key so it verifies like any other:
+// the actor in `sub`, a single-level `act` naming the parent's subject, the
+// identity's attributes at the top level, and no `principal_type`. The jti,
+// issuer and expiry are the original's, so the token still names the same live
+// credential row.
+//
+// ZeroID no longer issues this shape (migration 078), so there is no server
+// path left that would build one — it has to be assembled here. That is the
+// point of the test it serves: the read path must not have been narrowed along
+// with the write path.
+func legacyShapedToken(t *testing.T, token, actorSub, parentSub, externalID string) string {
+	t.Helper()
+	claims := decodeJWTPayload(t, token)
+	iss := claims["iss"].(string)
+	tok, err := jwt.NewBuilder().
+		Issuer(iss).
+		Subject(actorSub).
+		Audience([]string{iss}).
+		IssuedAt(time.Unix(int64(claims["iat"].(float64)), 0)).
+		Expiration(time.Unix(int64(claims["exp"].(float64)), 0)).
+		JwtID(claims["jti"].(string)).
+		Claim("account_id", claims["account_id"]).
+		Claim("project_id", claims["project_id"]).
+		Claim("grant_type", claims["grant_type"]).
+		Claim("delegation_depth", claims["delegation_depth"]).
+		Claim("act", map[string]any{"sub": parentSub}).
+		Claim("external_id", externalID).
+		Claim("identity_type", "agent").
+		Claim("trust_level", "unverified").
+		Build()
+	require.NoError(t, err)
+	hdrs := jws.NewHeaders()
+	require.NoError(t, hdrs.Set(jws.KeyIDKey, testKeyID))
+	require.NoError(t, hdrs.Set(jws.TypeKey, "at+jwt"))
+	signed, err := jwt.Sign(tok, jwt.WithKey(jwa.ES256(), testServerPrivKey, jws.WithProtectedHeaders(hdrs)))
+	require.NoError(t, err)
+	return string(signed)
+}
 
-	t.Run("legacy exchanged token", func(t *testing.T) {
-		tn := newTenant(t, "legacy")
-		policyID := tn.policy(t, scopes)
-		root, alice := tn.userRoot(t, scopes)
-		extB := uid("hrd-fa-lb")
-		body, wimseB := tn.exchange(t, policyID, extB, scopes, root)
+// TestForwardAuth_LegacyTokenStillVerifies: retiring the legacy profile stopped
+// ZeroID MINTING that shape. It did not stop it READING one, and must not:
+// tokens issued before the retirement stay valid until they expire, and other
+// companies deploy this library with such tokens in flight.
+//
+// The separation holds because no reader consults the tenant's setting. Each
+// one recognises the legacy shape by the ABSENCE of `principal_type` — here
+// the forward-auth endpoint, which reports the actor as `sub` rather than
+// act.sub for exactly that reason, while the principal comes from the
+// credential row.
+func TestForwardAuth_LegacyTokenStillVerifies(t *testing.T) {
+	tn := newTenant(t, "")
+	scopes := []string{"data:read"}
+	policyID := tn.policy(t, scopes)
+	root, alice := tn.userRoot(t, scopes)
+	extB := uid("hrd-fa-legacy")
+	body, wimseB := tn.exchange(t, policyID, extB, scopes, root)
 
-		h := verifyHeaders(t, body["access_token"].(string))
-		assert.Equal(t, wimseB, h.Get("X-Forwarded-User"), "legacy: the actor is sub")
-		assert.Equal(t, wimseB, h.Get("X-Zeroid-Actor"), "a legacy act is not the current actor")
-		assert.Equal(t, "user", h.Get("X-Zeroid-Principal-Type"), "the recorded principal, for every tenant")
-		assert.Equal(t, alice, h.Get("X-Zeroid-Subject"), "the subject is the recorded principal, agreeing with the principal type, not the actor in sub")
-		assert.Equal(t, extB, h.Get("X-Zeroid-External-ID"))
-	})
+	legacy := legacyShapedToken(t, body["access_token"].(string), wimseB, alice, extB)
+	require.NotContains(t, decodeJWTPayload(t, legacy), "principal_type", "precondition: a legacy-shaped token")
+
+	assert.Equal(t, true, introspect(t, legacy)["active"], "an unexpired legacy token is still active")
+
+	h := verifyHeaders(t, legacy)
+	assert.Equal(t, wimseB, h.Get("X-Forwarded-User"), "legacy: the actor is sub")
+	assert.Equal(t, wimseB, h.Get("X-Zeroid-Actor"), "a legacy act is not the current actor")
+	assert.Equal(t, alice, h.Get("X-Zeroid-Act-Sub"), "a legacy act names the delegating parent")
+	assert.Equal(t, "user", h.Get("X-Zeroid-Principal-Type"), "the recorded principal, read from the row")
+	assert.Equal(t, alice, h.Get("X-Zeroid-Subject"), "the subject is the recorded principal, not the actor in sub")
+	assert.Equal(t, extB, h.Get("X-Zeroid-External-ID"), "legacy keeps the actor's attributes at the top level")
 }
 
 // TestDelegationByJTI_IncludesThePrincipal covers #228's lineage surface: the

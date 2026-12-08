@@ -16,18 +16,16 @@ func TestResolveAudienceScopeProfiles(t *testing.T) {
 		out, err := ResolveAudienceScopeProfiles(nil)
 		require.NoError(t, err)
 		assert.Contains(t, out, audienceCodeoid)
-		assert.Equal(t, []string{"nhi:manage"}, out[audienceAgentSandbox],
-			"agent-sandbox is the minimal mint profile")
+		assert.NotContains(t, out, "agent-sandbox", "the agent-sandbox profile is retired")
 	})
 
 	t.Run("config adds a NEW audience without a code change; defaults survive", func(t *testing.T) {
 		out, err := ResolveAudienceScopeProfiles(map[string][]string{
-			"my-new-audience": {"session:read", "nhi:manage"},
+			"my-new-audience": {"session:read", "fs:read"},
 		})
 		require.NoError(t, err)
 		assert.Contains(t, out, audienceCodeoid, "built-in defaults survive the merge")
-		assert.Contains(t, out, audienceAgentSandbox)
-		assert.ElementsMatch(t, []string{"session:read", "nhi:manage"}, out["my-new-audience"])
+		assert.ElementsMatch(t, []string{"session:read", "fs:read"}, out["my-new-audience"])
 	})
 
 	t.Run("config can override a default audience's scopes", func(t *testing.T) {
@@ -46,8 +44,17 @@ func TestResolveAudienceScopeProfiles(t *testing.T) {
 	})
 
 	t.Run("an empty audience name is rejected", func(t *testing.T) {
-		_, err := ResolveAudienceScopeProfiles(map[string][]string{"  ": {"nhi:manage"}})
+		_, err := ResolveAudienceScopeProfiles(map[string][]string{"  ": {"fs:read"}})
 		require.Error(t, err)
+	})
+
+	t.Run("a config that still grants the retired agent-sandbox profile fails startup", func(t *testing.T) {
+		// nhi:manage is no longer a profile scope. A deployment must drop the
+		// agent-sandbox entry from its config before it takes this release, or
+		// the server refuses to start; this pins that the refusal is loud.
+		_, err := ResolveAudienceScopeProfiles(map[string][]string{"agent-sandbox": {"nhi:manage"}})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "nhi:manage")
 	})
 
 	t.Run("an empty scope LIST is rejected (would silently neuter a profile)", func(t *testing.T) {

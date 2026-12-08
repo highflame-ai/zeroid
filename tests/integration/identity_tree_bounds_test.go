@@ -269,7 +269,7 @@ func TestIdentityTree_UpdateCannotRestoreStatus(t *testing.T) {
 
 	setInDB(t, "identities", id.ID, "status = 'deactivated'")
 	stale.Name = "renamed"
-	err = repo.Update(ctx, stale, postgres.IdentityUpdate{PriorStatus: stale.Status})
+	err = repo.Update(ctx, stale, postgres.IdentityUpdate{PriorStatus: stale.Status, PriorSubType: stale.SubType})
 	require.ErrorIs(t, err, postgres.ErrIdentityChanged)
 	assert.Equal(t, "deactivated", getTreeIdentity(t, tn, id.ID).Status)
 }
@@ -320,7 +320,7 @@ func activeTreeCount(t *testing.T, tn treeTenant) int {
 		Where("account_id = ?", tn.account).Where("project_id = ?", tn.project).
 		Where("status = 'active'").Count(context.Background())
 	require.NoError(t, err)
-	return n
+	return int(n)
 }
 
 func cascadePending(t *testing.T, id string) bool {

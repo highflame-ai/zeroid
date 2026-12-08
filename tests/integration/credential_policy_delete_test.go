@@ -34,7 +34,7 @@ func countServiceKeysForPolicy(t *testing.T, policyID, accountID, projectID stri
 		Where("project_id = ?", projectID).
 		Count(context.Background())
 	require.NoError(t, err)
-	return n
+	return int(n)
 }
 
 // TestDeleteCredentialPolicy_Unreferenced_Succeeds is the primary regression
@@ -151,4 +151,59 @@ func TestDeleteCredentialPolicy_CrossTenant_NotFound(t *testing.T) {
 	assert.Equal(t, http.StatusOK, getResp.StatusCode,
 		"cross-tenant delete attempt must not affect the owning tenant's policy")
 	_ = getResp.Body.Close()
+}
+
+// TestDeleteCredentialPolicy_IdentityHolds_Returns409 covers the identity
+// reference. identities.credential_policy_id is ON DELETE SET NULL (009), and
+// an identity with no policy is governed by the tenant default policy, so a
+// delete would silently move the identity onto the default. The delete is
+// refused while any identity in the tenant names the policy, a deactivated
+// one too (it can be activated again), and goes through once the identity is
+// assigned another policy.
+func TestDeleteCredentialPolicy_IdentityHolds_Returns409(t *testing.T) {
+	ctx := context.Background()
+	headers := tenantHeaders(uid("acct-del-ident"), uid("proj-del-ident"))
+	headers["X-User-ID"] = "test-user"
+
+	policyID := createCredentialPolicy(t, uid("del-ident-cp"), headers)
+	resp := post(t, adminPath("/identities"), map[string]any{
+		"external_id":          uid("del-ident"),
+		"trust_level":          "unverified",
+		"owner_user_id":        "user-test-owner",
+		"credential_policy_id": policyID,
+	}, headers)
+	require.Equal(t, http.StatusCreated, resp.StatusCode)
+	identityID := decode(t, resp)["id"].(string)
+
+	policyOf := func() string {
+		var got string
+		require.NoError(t, testDB.NewSelect().Table("identities").
+			ColumnExpr("COALESCE(credential_policy_id::text, '')").
+			Where("id = ?", identityID).Scan(ctx, &got))
+		return got
+	}
+
+	resp = doRequest(t, http.MethodDelete, adminPath("/credential-policies/"+policyID), nil, headers)
+	require.Equal(t, http.StatusConflict, resp.StatusCode,
+		"deleting a policy an identity names must return 409, not move the identity onto the default policy")
+	assert.Equal(t,
+		"credential policy is still in use by one or more identities (credential_policy_id); assign them another policy first",
+		decode(t, resp)["detail"])
+	assert.Equal(t, policyID, policyOf(), "a refused delete must leave the identity's policy unchanged")
+
+	_, err := testDB.NewUpdate().Table("identities").
+		Set("status = ?", string(domain.IdentityStatusDeactivated)).
+		Where("id = ?", identityID).Exec(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusConflict, deleteCredentialPolicy(t, policyID, headers),
+		"a deactivated identity can be activated again, so it still holds the policy")
+
+	resp = doRequest(t, http.MethodPatch, adminPath("/identities/"+identityID),
+		map[string]any{"credential_policy_id": ""}, headers)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	_ = resp.Body.Close()
+	require.NotEqual(t, policyID, policyOf(), "precondition: the identity is assigned the default policy")
+
+	assert.Equal(t, http.StatusNoContent, deleteCredentialPolicy(t, policyID, headers),
+		"once no identity names the policy, delete must return 204")
 }

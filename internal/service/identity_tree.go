@@ -306,6 +306,23 @@ func usablePolicy(p *domain.CredentialPolicy) error {
 	return nil
 }
 
+// CallerIdentityID returns the canonical id of the identity a request was
+// authenticated as, in (accountID, projectID). It refuses, with
+// ErrParentIdentityRefused, every caller resolveCaller refuses: one from
+// another tenant, an inactive or expired one, or one whose presented key is
+// not usable.
+func (s *IdentityService) CallerIdentityID(ctx context.Context, caller CallerIdentity, accountID, projectID string) (string, error) {
+	b, err := s.resolveCaller(ctx, caller, accountID, projectID)
+	if err != nil {
+		return "", err
+	}
+	id, err := uuid.Parse(b.identity.ID)
+	if err != nil {
+		return "", fmt.Errorf("the calling identity's stored id %q is not a UUID: %w", b.identity.ID, err)
+	}
+	return id.String(), nil
+}
+
 // resolveCaller resolves the identity a request was authenticated as into
 // the bound it places, in (accountID, projectID). The lookup is scoped to
 // that tenant, so a caller from another account or project is not found. The

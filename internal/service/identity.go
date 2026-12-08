@@ -212,8 +212,7 @@ const defaultTrustLevel = domain.TrustLevelUnverified
 func (s *IdentityService) RegisterIdentity(ctx context.Context, req RegisterIdentityRequest) (*domain.Identity, error) {
 	// A child takes its owner, and any ceiling the request leaves empty, from
 	// its parent. Resolved first, so what is inherited passes the same checks
-	// below as a value the request named: an inherited ciba:approve still
-	// needs a trusted approval-channel write.
+	// below as a value the request named.
 	var parent *treeBound
 	rowNamed := len(req.AllowedScopes) > 0
 	policyNamed := req.CredentialPolicyID != ""
@@ -271,10 +270,7 @@ func (s *IdentityService) RegisterIdentity(ctx context.Context, req RegisterIden
 	}
 
 	// Approval-channel grants need a trusted caller (approval_channel_write.go).
-	if err := requireTrustedApprovalChannelWrite(ctx, req.SubType, req.AllowedScopes); err != nil {
-		return nil, err
-	}
-	if err := requireTrustedPolicyAttachment(ctx, s.policySvc, req.CredentialPolicyID, req.AccountID, req.ProjectID); err != nil {
+	if err := requireTrustedApprovalChannelWrite(ctx, req.SubType); err != nil {
 		return nil, err
 	}
 	if req.Origin == "" {
@@ -294,8 +290,11 @@ func (s *IdentityService) RegisterIdentity(ctx context.Context, req RegisterIden
 	// Ownership is mandatory for native identities and relaxed for discovered
 	// (ownerless is the posture signal). It becomes mandatory again at adoption
 	// (discovered → pending/active), enforced in UpdateIdentity.
+	// A missing owner is the caller's to fix: wrapped as ErrInvalidIdentityField
+	// so the handlers answer 400, not 500. A child whose parent has no owner
+	// is refused earlier, as ErrParentIdentityRefused (403).
 	if (!discovered || req.adopted) && req.OwnerUserID == "" {
-		return nil, fmt.Errorf("owner_user_id is required")
+		return nil, fmt.Errorf("%w: owner_user_id is required", ErrInvalidIdentityField)
 	}
 
 	// A discovered identity is pre-authoritative; a native one is active on
@@ -489,7 +488,7 @@ type DiscoveredIdentityRequest struct {
 	TrustLevel   domain.TrustLevel
 	OwnerUserID  string // optional
 	// OwnerResolved attests that the connector DEFINITIVELY computed owner
-	// attribution this sync (CAP-DSC-004): it verified the IdP-asserted owner
+	// attribution this sync: it verified the IdP-asserted owner
 	// against the tenant human directory and OwnerUserID/TrustLevel carry the
 	// result — including an empty owner (verification failed or the agent is
 	// ownerless). Only with this attestation does a reconcile apply owner and
@@ -510,10 +509,18 @@ type DiscoveredIdentityRequest struct {
 // UpsertDiscoveredIdentity idempotently ingests an identity observed in an
 // external IdP. It is the discovery service's write path into the one identity
 // registry (see docs/identity-lifecycle.md, "Reconciliation is structural"):
-// keyed on (account_id, project_id, external_id), a re-sync reconciles to the
-// SAME row rather than creating a duplicate or 409ing.
+// keyed on (account_id, origin, external_id) across every project of the
+// account (ADR 0009 Amendment 2 (a)), a re-sync reconciles to the SAME rows
+// rather than creating a duplicate or 409ing.
 //
-//   - new external_id              → create in the `discovered` state.
+//   - adopted anywhere in the account (any row not `discovered`) → every such
+//     row is refreshed, and the discovered one too if there is one; nothing
+//     is created. The latest adopted row is returned.
+//   - discovered somewhere in the account → that row is refreshed where it is.
+//   - otherwise today's per-project lookup by external_id, then an agent first
+//     contact registered for the same subject anywhere in the account.
+//   - new agent                    → create in the `discovered` state, in the
+//     request's project.
 //   - existing (still discovered)  → refresh the connector-sourced descriptive
 //     fields; lifecycle untouched.
 //   - existing (already adopted or dismissed) → refresh only non-authoritative
@@ -524,7 +531,7 @@ type DiscoveredIdentityRequest struct {
 // Returns the resulting identity and whether it was newly created.
 func (s *IdentityService) UpsertDiscoveredIdentity(ctx context.Context, req DiscoveredIdentityRequest) (*domain.Identity, bool, error) {
 	// Approval-channel grants need a trusted caller (approval_channel_write.go).
-	if err := requireTrustedApprovalChannelWrite(ctx, req.SubType, nil); err != nil {
+	if err := requireTrustedApprovalChannelWrite(ctx, req.SubType); err != nil {
 		return nil, false, err
 	}
 	if !req.Origin.IsExternal() {
@@ -545,7 +552,7 @@ func (s *IdentityService) UpsertDiscoveredIdentity(ctx context.Context, req Disc
 		return nil, false, errFirstContactExternalIDReserved
 	}
 	// The discovery path can only carry trust it can EARN: unverified or
-	// verified_third_party (directory verification, CAP-DSC-004). first_party
+	// verified_third_party (directory verification). first_party
 	// is reserved for natively-registered identities, and anything else is a
 	// caller bug that must not be written — this guard is the single entry
 	// point for both the create and reconcile paths, so the attested
@@ -558,20 +565,44 @@ func (s *IdentityService) UpsertDiscoveredIdentity(ctx context.Context, req Disc
 		return nil, false, fmt.Errorf("%w: invalid trust_level for a discovered identity: %q", ErrInvalidIdentityField, req.TrustLevel)
 	}
 
+	for attempt := 1; ; attempt++ {
+		identity, created, err := s.upsertDiscoveredOnce(ctx, req)
+		if errors.Is(err, errDiscoveredRetry) {
+			if attempt < maxDiscoveredAttempts {
+				continue
+			}
+			return nil, false, fmt.Errorf("%w: concurrent writes to external_id %q", ErrIdentityChanged, req.ExternalID)
+		}
+		return identity, created, err
+	}
+}
+
+// upsertDiscoveredOnce is one lookup-then-write of UpsertDiscoveredIdentity.
+// It returns errDiscoveredRetry when a concurrent write moved or created a
+// row of the agent between its lookup and its write.
+func (s *IdentityService) upsertDiscoveredOnce(ctx context.Context, req DiscoveredIdentityRequest) (*domain.Identity, bool, error) {
+	// (a) steps 1-2: the agent anywhere in the account, by (origin,
+	// external_id). A native row never matches: its origin differs.
+	if identity, found, err := s.reconcileAcrossAccount(ctx, req); err != nil || found {
+		return identity, false, err
+	}
+	// (a) step 3: today's lookup by external_id in the request's project (any
+	// origin, so a native collision is still refused and an inventory record
+	// of another origin still merges), then an agent first contact already
+	// registered for the same runtime subject, anywhere in the account.
 	if existing, err := s.inventoryByExternalID(ctx, req); err != nil {
 		return nil, false, err
 	} else if existing != nil {
-		return s.reconcileDiscovered(ctx, existing, req)
+		return s.reconcileOne(ctx, existing, req)
 	}
-	// An agent first contact already registered, keyed on the same runtime
-	// subject: the inventory merges into it instead of adding a second one.
 	if existing, err := s.firstContactMatch(ctx, req); err != nil {
 		return nil, false, err
 	} else if existing != nil {
-		return s.reconcileDiscovered(ctx, existing, req)
+		return s.reconcileOne(ctx, existing, req)
 	}
 
-	// An ingest never claims a standing adoption that did not happen.
+	// (a) step 4: create in the request's project. An ingest never claims a
+	// standing adoption that did not happen.
 	ingested := &domain.Identity{Labels: req.Labels, Metadata: req.Metadata}
 	keepStandingAdoptionMarkers(ingested, nil, nil)
 	identity, err := s.RegisterIdentity(ctx, RegisterIdentityRequest{
@@ -595,26 +626,39 @@ func (s *IdentityService) UpsertDiscoveredIdentity(ctx context.Context, req Disc
 		CreatedBy:    req.CreatedBy,
 	})
 	if err != nil {
-		// A concurrent sync may have created the row between our lookup and
-		// Create. Fold any "already exists" signal (live duplicate or a
-		// soft-deleted/dismissed collision) back into the reconcile path so the
-		// upsert stays idempotent under races.
+		// A concurrent sync may have created the row (in this project, or a
+		// discovered row of the agent in another: the one-discovered-row
+		// index) between the lookup and Create. Fold any "already exists"
+		// signal back into the lookup so the upsert stays idempotent under
+		// races. Only a genuine "no row" result lets the original conflict
+		// error through; an operational DB failure surfaces as-is.
 		var deactErr *IdentityDeactivatedConflictError
 		if errors.Is(err, ErrIdentityAlreadyExists) || errors.As(err, &deactErr) {
-			existing, gerr := s.inventoryByExternalID(ctx, req)
-			// Only a genuine "no row" result lets us fall through to the
-			// original conflict error. An operational DB failure (connection
-			// loss, timeout) must surface as-is, not be masked as a 409.
+			rows, gerr := s.repo.ListByOriginExternalIDInAccount(ctx, req.AccountID, req.Origin, req.ExternalID)
 			if gerr != nil {
 				return nil, false, gerr
 			}
-			if existing != nil {
-				return s.reconcileDiscovered(ctx, existing, req)
+			existing, gerr := s.inventoryByExternalID(ctx, req)
+			if gerr != nil {
+				return nil, false, gerr
+			}
+			if len(rows) > 0 || existing != nil {
+				return nil, false, errDiscoveredRetry
 			}
 		}
 		return nil, false, err
 	}
 	return identity, true, nil
+}
+
+// reconcileOne reconciles one row found by the fallback lookups, asking for
+// another lookup when a concurrent write changed it first.
+func (s *IdentityService) reconcileOne(ctx context.Context, identity *domain.Identity, req DiscoveredIdentityRequest) (*domain.Identity, bool, error) {
+	reconciled, created, err := s.reconcileDiscovered(ctx, identity, req)
+	if errors.Is(err, ErrIdentityChanged) {
+		return nil, false, errDiscoveredRetry
+	}
+	return reconciled, created, err
 }
 
 // inventoryByExternalID returns the identity a discovered-identity ingest
@@ -642,7 +686,7 @@ func (s *IdentityService) inventoryByExternalID(ctx context.Context, req Discove
 }
 
 // applyDiscoveredOwnerAttribution applies a connector's verified owner
-// attribution (CAP-DSC-004) to a still-discovered row. Declarative on
+// attribution to a still-discovered row. Declarative on
 // purpose: with the OwnerResolved attestation, OwnerUserID and TrustLevel are
 // the definitive result of directory verification — including an empty owner
 // (verification failed, or the agent is ownerless) — and an empty trust level
@@ -668,7 +712,7 @@ func applyDiscoveredOwnerAttribution(identity *domain.Identity, req DiscoveredId
 // non-empty inputs overwrite, so a connector that omits a field leaves the
 // curated value intact. Returns (identity, created=false).
 //
-// One deliberate exception (CAP-DSC-004): when the request carries the
+// One deliberate exception: when the request carries the
 // OwnerResolved attestation AND the row is still in the `discovered` state,
 // owner_user_id and trust_level are applied DECLARATIVELY — including clearing
 // them — because pre-adoption those fields are connector-owned (the verified
@@ -688,11 +732,7 @@ func (s *IdentityService) reconcileDiscovered(ctx context.Context, identity *dom
 	// Discovery never modifies an approval channel: its configuration
 	// (metadata included) is managed only through trusted writes. The row is
 	// returned unchanged.
-	channel, err := s.IsApprovalChannel(ctx, identity)
-	if err != nil {
-		return nil, false, err
-	}
-	if channel {
+	if IsApprovalChannel(identity) {
 		log.Info().
 			Str("identity_id", identity.ID).
 			Str("external_id", identity.ExternalID).
@@ -700,6 +740,10 @@ func (s *IdentityService) reconcileDiscovered(ctx context.Context, identity *dom
 			Msg("discovery reconcile skipped an approval-channel identity")
 		return identity, false, nil
 	}
+	// The write below goes through only if the row is still not an approval
+	// channel (the sub_type read here): a concurrent trusted write that made
+	// it one wins, and the ingest retries and then skips it.
+	priorSubType := identity.SubType
 	applyDiscoveredOwnerAttribution(identity, req)
 	// Adopt a source_id only when the row doesn't already have one (e.g. it was
 	// ingested manually first, then a connector picked it up). Never overwrite a
@@ -738,8 +782,8 @@ func (s *IdentityService) reconcileDiscovered(ctx context.Context, identity *dom
 	keepFirstContactProvenance(identity, prevLabels, prevMetadata)
 	keepStandingAdoptionMarkers(identity, prevLabels, prevMetadata)
 	// Re-type a still-discovered row from the connector's current classification
-	// (e.g. application → mcp_server once it's recognised as an MCP server,
-	// CAP-DSC-003). domain.CanRetypeDiscovered leaves adopted rows untouched and
+	// (e.g. application → mcp_server once it's recognised as an MCP server).
+	// domain.CanRetypeDiscovered leaves adopted rows untouched and
 	// validates the incoming (identity_type, sub_type) pair. Adopt both from the
 	// connector so the pair stays consistent — e.g. a row that was ingested as
 	// agent (defaulted to a tool_agent sub_type, invalid for mcp_server) has its
@@ -756,8 +800,8 @@ func (s *IdentityService) reconcileDiscovered(ctx context.Context, identity *dom
 		identity.WIMSEURI = newURI
 	}
 	identity.UpdatedAt = time.Now()
-	if err := s.repo.Update(ctx, identity, postgres.IdentityUpdate{PriorStatus: identity.Status}); err != nil {
-		return nil, false, treeStoreError(err)
+	if err := s.repo.Update(ctx, identity, postgres.IdentityUpdate{PriorStatus: identity.Status, PriorSubType: priorSubType}); err != nil {
+		return nil, false, treeStoreError(discoveredRowConflict(err))
 	}
 	return identity, false, nil
 }
@@ -818,10 +862,14 @@ func (s *IdentityService) BulkUpsertDiscoveredIdentities(ctx context.Context, re
 //     then calls prune).
 //
 // origin and sourceID are required, so a prune is always scoped to one source
-// and can never sweep the whole tenant. Discovered rows hold no credential, so
+// and can never sweep the whole tenant. It reaches the account's rows in every
+// project (ADR 0009 Amendment 2 (f)): after the inbox migration every
+// discovered row is in the inbox, and an older Discovery that still names its
+// old target project must not miss the rows already moved. source_id is the
+// connector's own id, so the widening reaches no other connector's rows. Discovered rows hold no credential, so
 // this is a plain bulk status flip (no cascade revoke). Returns the count
 // deactivated.
-func (s *IdentityService) PruneStaleDiscovered(ctx context.Context, accountID, projectID string, origin domain.Origin, sourceID string, notSeenSince time.Time) (int, error) {
+func (s *IdentityService) PruneStaleDiscovered(ctx context.Context, accountID string, origin domain.Origin, sourceID string, notSeenSince time.Time) (int, error) {
 	if !origin.IsExternal() {
 		return 0, fmt.Errorf("%w: prune requires an external origin (got %q)", ErrInvalidIdentityField, origin)
 	}
@@ -839,7 +887,7 @@ func (s *IdentityService) PruneStaleDiscovered(ctx context.Context, accountID, p
 		return 0, fmt.Errorf("%w: not_seen_since must not be in the future (got %s)", ErrInvalidIdentityField, notSeenSince.UTC().Format(time.RFC3339))
 	}
 	ctx = middleware.SetCallerName(ctx, middleware.SystemCallerPrefix+"discovery_prune")
-	n, err := s.repo.DeactivateStaleDiscovered(ctx, accountID, projectID, string(origin), sourceID, notSeenSince)
+	n, err := s.repo.DeactivateStaleDiscovered(ctx, accountID, string(origin), sourceID, notSeenSince)
 	if err != nil {
 		return 0, fmt.Errorf("prune stale discovered: %w", err)
 	}
@@ -870,7 +918,7 @@ func (s *IdentityService) PruneStaleDiscovered(ctx context.Context, accountID, p
 //
 // Scoped like prune: origin and sourceID are both required, so a release can
 // never unclaim a whole tenant's inventory.
-func (s *IdentityService) ReleaseDiscoveredSource(ctx context.Context, accountID, projectID string, origin domain.Origin, sourceID string) (int, error) {
+func (s *IdentityService) ReleaseDiscoveredSource(ctx context.Context, accountID string, origin domain.Origin, sourceID string) (int, error) {
 	if !origin.IsExternal() {
 		return 0, fmt.Errorf("%w: release requires an external origin (got %q)", ErrInvalidIdentityField, origin)
 	}
@@ -886,7 +934,7 @@ func (s *IdentityService) ReleaseDiscoveredSource(ctx context.Context, accountID
 		return 0, fmt.Errorf("%w: release requires a source_id (a release is always scoped to one discovery source)", ErrInvalidIdentityField)
 	}
 	ctx = middleware.SetCallerName(ctx, middleware.SystemCallerPrefix+"discovery_release_source")
-	n, err := s.repo.ReleaseDiscoveredSource(ctx, accountID, projectID, string(origin), sourceID)
+	n, err := s.repo.ReleaseDiscoveredSource(ctx, accountID, string(origin), sourceID)
 	if err != nil {
 		return 0, fmt.Errorf("release discovered source: %w", err)
 	}
@@ -902,7 +950,7 @@ func (s *IdentityService) ReleaseDiscoveredSource(ctx context.Context, accountID
 //
 // Called when a connector is DELETED: the agents it found are inventory
 // belonging to that connection, so removing the connection removes them
-// (highflame-discovery#65) — no stale agents left visible, and nothing left for
+// — no stale agents left visible, and nothing left for
 // a user to act on.
 //
 // Only `discovered` rows. Anything a human has acted on — `pending` (an owner
@@ -920,7 +968,7 @@ func (s *IdentityService) ReleaseDiscoveredSource(ctx context.Context, accountID
 //
 // Scoped like prune and release: origin and sourceID are both required, so a
 // purge can never sweep a whole tenant's inventory.
-func (s *IdentityService) PurgeDiscoveredSource(ctx context.Context, accountID, projectID string, origin domain.Origin, sourceID string) (int, error) {
+func (s *IdentityService) PurgeDiscoveredSource(ctx context.Context, accountID string, origin domain.Origin, sourceID string) (int, error) {
 	if !origin.IsExternal() {
 		return 0, fmt.Errorf("%w: purge requires an external origin (got %q)", ErrInvalidIdentityField, origin)
 	}
@@ -935,7 +983,7 @@ func (s *IdentityService) PurgeDiscoveredSource(ctx context.Context, accountID, 
 	// matched rows immediately before deleting them; without it the audit entry
 	// would credit whoever last touched each identity rather than the purge.
 	ctx = middleware.SetCallerName(ctx, middleware.SystemCallerPrefix+"discovery_purge_source")
-	n, err := s.repo.PurgeDiscoveredSource(ctx, accountID, projectID, string(origin), sourceID)
+	n, err := s.repo.PurgeDiscoveredSource(ctx, accountID, string(origin), sourceID)
 	if err != nil {
 		return 0, fmt.Errorf("purge discovered source: %w", err)
 	}
@@ -979,7 +1027,9 @@ func (s *IdentityService) SetPublicKey(ctx context.Context, id, accountID, proje
 	}
 	identity.PublicKeyPEM = publicKeyPEM
 	identity.PublicKeyChannelTrusted = TrustedApprovalChannelWrite(ctx)
-	if err := s.repo.Update(ctx, identity, postgres.IdentityUpdate{PriorStatus: identity.Status}); err != nil {
+	// Written only if the row is still what the trust check above read: a
+	// concurrent trusted write that made it an approval channel wins.
+	if err := s.repo.Update(ctx, identity, postgres.IdentityUpdate{PriorStatus: identity.Status, PriorSubType: identity.SubType}); err != nil {
 		return nil, treeStoreError(err)
 	}
 	return identity, nil
@@ -992,7 +1042,7 @@ func (s *IdentityService) GetIdentityByExternalID(ctx context.Context, externalI
 
 // GetIdentityByWIMSEURI resolves an identity by its WIMSE/SPIFFE URI within a
 // tenant. Used by the /identities/by-wimse lookup endpoint that downstream
-// gateways (firehog) hit to confirm a JWT's sub claim still resolves to an
+// gateways hit to confirm a JWT's sub claim still resolves to an
 // active identity row before forwarding the request.
 //
 // Tenant isolation is enforced at the store layer: the same URI in a
@@ -1016,8 +1066,10 @@ func (s *IdentityService) GetIdentityByWIMSEURI(ctx context.Context, wimseURI, a
 // status (e.g. discovered). origin + status are the discovery-inventory filters:
 // status=discovered surfaces the adoption inbox, origin=<idp> drills into one
 // ecosystem. parentIdentityID keeps the identities that identity registered.
-func (s *IdentityService) ListIdentities(ctx context.Context, accountID, projectID string, identityTypes []string, label string, trustLevels []string, isActive, search, metadata, identityClass, origin string, statuses []string, ownerUserID, ownerless, parentIdentityID string, limit, offset int) ([]*domain.Identity, int, error) {
-	return s.repo.List(ctx, accountID, projectID, identityTypes, label, trustLevels, isActive, search, metadata, identityClass, origin, statuses, ownerUserID, ownerless, parentIdentityID, limit, offset)
+// metadataTerms holds the any-of / none-of metadata filters (see
+// postgres.IdentityRepository.List).
+func (s *IdentityService) ListIdentities(ctx context.Context, accountID, projectID string, identityTypes []string, label string, trustLevels []string, isActive, search, metadata string, metadataTerms domain.MetadataTermFilter, identityClass, origin string, statuses []string, ownerUserID, ownerless, parentIdentityID string, limit, offset int) ([]*domain.Identity, int, error) {
+	return s.repo.List(ctx, accountID, projectID, identityTypes, label, trustLevels, isActive, search, metadata, metadataTerms, identityClass, origin, statuses, ownerUserID, ownerless, parentIdentityID, limit, offset)
 }
 
 // ListByExternalIDs fetches identities by external_id within a tenant, used to
@@ -1074,6 +1126,11 @@ type UpdateIdentityRequest struct {
 	//   pointer to ""          → clear to NULL (remove expiry, extend forever)
 	//   pointer to RFC3339 str → set new expiry
 	ExpiresAt *string
+	// AAuthPersonServer sets the agent's own AAuth person server, which wins
+	// over its credential policy's: nil leaves it unchanged, "" clears it.
+	// Only the deployer may set it: it names who governs the agent and where
+	// ZeroID sends its revocations, so a calling identity is refused.
+	AAuthPersonServer *string
 	// trustEarnedByProof marks TrustLevel as earned by a verified
 	// attestation rather than chosen by the caller, so a request
 	// authenticated as an identity is not held to that identity's level. A
@@ -1085,13 +1142,8 @@ type UpdateIdentityRequest struct {
 // UpdateIdentity updates mutable fields of an existing identity.
 func (s *IdentityService) UpdateIdentity(ctx context.Context, id, accountID, projectID string, req UpdateIdentityRequest) (*domain.Identity, error) {
 	// Approval-channel grants need a trusted caller (approval_channel_write.go).
-	if err := requireTrustedApprovalChannelWrite(ctx, req.SubType, req.AllowedScopes); err != nil {
+	if err := requireTrustedApprovalChannelWrite(ctx, req.SubType); err != nil {
 		return nil, err
-	}
-	if req.CredentialPolicyID != nil {
-		if err := requireTrustedPolicyAttachment(ctx, s.policySvc, *req.CredentialPolicyID, accountID, projectID); err != nil {
-			return nil, err
-		}
 	}
 	// Input-only check, so it runs before the row is read. Empty means "leave
 	// the key unchanged" — this path cannot clear an enrolled key.
@@ -1122,6 +1174,13 @@ func (s *IdentityService) UpdateIdentity(ctx context.Context, id, accountID, pro
 	// stored keeps the row as read, for the checks that compare a write with
 	// what it replaces.
 	stored := *identity
+	// An approval channel stops being one only through a trusted write, as
+	// it becomes one: its sub_type is the only thing that makes it one, and
+	// every guard that protects it (the inbox moves and merges, the
+	// discovery sweeps, reconcile) reads it.
+	if IsApprovalChannel(&stored) && req.SubType != "" && req.SubType != stored.SubType && !TrustedApprovalChannelWrite(ctx) {
+		return nil, ErrApprovalChannelWriteNotTrusted
+	}
 	if req.Name != "" {
 		identity.Name = req.Name
 	}
@@ -1203,6 +1262,12 @@ func (s *IdentityService) UpdateIdentity(ctx context.Context, id, accountID, pro
 		if !identity.Status.CanTransitionTo(*req.Status) {
 			return nil, fmt.Errorf("invalid status transition: %s → %s", identity.Status, *req.Status)
 		}
+		// Reverting an adoption is dismiss's: it checks an approval channel's
+		// trusted write and merges the agent's other discovered row, which a
+		// bare status write would collide with.
+		if *req.Status == domain.IdentityStatusDiscovered {
+			return nil, fmt.Errorf("%w: status discovered is set only by reverting the adoption; use dismiss", ErrInvalidIdentityField)
+		}
 		// Adopting (discovered → pending) or directly activating
 		// (discovered → active) makes a human accountable for the identity —
 		// the platform NHI ownership invariant, relaxed only while discovered,
@@ -1248,9 +1313,6 @@ func (s *IdentityService) UpdateIdentity(ctx context.Context, id, accountID, pro
 		if parent != nil && supplied == "" {
 			// A child's default is its parent's policy, not the tenant
 			// default, which may place no ceiling at all.
-			if err := requireTrustedPolicyAttachment(ctx, s.policySvc, parent.policy.ID, identity.AccountID, identity.ProjectID); err != nil {
-				return nil, err
-			}
 			supplied = parent.policy.ID
 		}
 		policyID, err := s.resolveIdentityPolicyID(ctx, identity.AccountID, identity.ProjectID, supplied)
@@ -1287,6 +1349,17 @@ func (s *IdentityService) UpdateIdentity(ctx context.Context, id, accountID, pro
 		}
 		identity.IAL = *req.IAL
 	}
+	if req.AAuthPersonServer != nil {
+		if _, ok := CallerIdentityFromContext(ctx); ok {
+			return nil, fmt.Errorf("%w: aauth_person_server is set by the deployer, not by a calling identity", ErrParentIdentityRefused)
+		}
+		if v := *req.AAuthPersonServer; v != "" {
+			if _, err := domain.ValidateServerIdentifier(v); err != nil {
+				return nil, fmt.Errorf("%w: aauth_person_server must be an AAuth server identifier (https, host only, lower case): %v", ErrInvalidIdentityField, err)
+			}
+		}
+		identity.AAuthPersonServer = *req.AAuthPersonServer
+	}
 	if req.ExpiresAt != nil {
 		t, cleared, err := parseExpiresAtPatch(*req.ExpiresAt)
 		if err != nil {
@@ -1319,7 +1392,8 @@ func (s *IdentityService) UpdateIdentity(ctx context.Context, id, accountID, pro
 		}
 	}
 
-	upd := postgres.IdentityUpdate{PriorStatus: priorStatus}
+	// Written only if the sub_type is still the one the checks above read.
+	upd := postgres.IdentityUpdate{PriorStatus: priorStatus, PriorSubType: stored.SubType}
 	if identity.Status != priorStatus {
 		if identity.Status == domain.IdentityStatusActive {
 			// Not while the identities below it are still being retired, and,
@@ -1344,7 +1418,7 @@ func (s *IdentityService) UpdateIdentity(ctx context.Context, id, accountID, pro
 	}
 	identity.UpdatedAt = time.Now()
 	if err := s.repo.Update(ctx, identity, upd); err != nil {
-		return nil, treeStoreError(err)
+		return nil, treeStoreError(discoveredRowConflict(err))
 	}
 
 	// Fresh transition into deactivated or expired: sweep linked API keys,
@@ -1568,7 +1642,7 @@ func (s *IdentityService) SweepExpiredIdentities(ctx context.Context) (int, erro
 // DELETE /agents/registry/{id} are SOFT deletes (DeactivateIdentity /
 // DeactivateAgent) per the platform "never hard DELETE" convention, which also
 // preserves the audit trail. A hard delete additionally trips the
-// non-cascading service_keys FK on existing deployments (authn#109); that is
+// non-cascading service_keys FK on existing deployments; that is
 // safe in the rollback path only because it runs before any service key is
 // persisted (CreateKey writes its row last).
 //
@@ -1613,7 +1687,7 @@ func (s *IdentityService) PurgeIdentity(ctx context.Context, id, accountID, proj
 // signal on a fresh transition. This is what DELETE /identities/{id} and
 // DELETE /agents/registry/{id} resolve to — the identity row is RETAINED
 // (preserving the audit trail) and no hard DELETE is issued, so the
-// non-cascading service_keys FK (authn#109) is never touched.
+// non-cascading service_keys FK is never touched.
 //
 // Idempotent: an already-deactivated identity is a no-op success. Without this
 // short-circuit a repeated DELETE would hit UpdateIdentity's status-transition
@@ -1676,12 +1750,25 @@ type OffboardResult struct {
 	// stragglers — descendants of identities that failed to deactivate, or
 	// credentials issued mid-loop. Do NOT alert on this being zero.
 	CredentialsRevoked int64
+	// ChainsRevokedActingFor counts credentials revoked because their
+	// PRINCIPAL was this person — chains acting FOR them, as opposed to agents
+	// they own. Unlike CredentialsRevoked, a non-zero value here is the normal,
+	// healthy case whenever the person had live sessions: nothing else in the
+	// offboarding path reaches these rows. This is the field to report as
+	// "sessions revoked" in an offboarding summary.
+	ChainsRevokedActingFor int64
+	// PrincipalIssuers lists the issuers the per-principal cascade covered, in
+	// the order it revoked them. One person can hold chains under several
+	// issuers (their IdP's for federated sessions, ZeroID's own for locally
+	// resolved ones), so this records what was actually reached. Empty means
+	// the person held no live chains, not that the cascade was skipped.
+	PrincipalIssuers []string
 }
 
-// OffboardOwner is the human-offboarding composition (INV-IDN-010 / ADR 0028
-// D5): when the org IdP deactivates a person, every agent identity they own in
-// the account — across all projects — is deactivated, and the owner-scoped
-// credential cascade sweeps anything delegation reached beyond them.
+// OffboardOwner is the human-offboarding composition: when the org IdP
+// deactivates a person, every agent identity they own in the account — across
+// all projects — is deactivated, and the owner-scoped credential cascade sweeps
+// anything delegation reached beyond them.
 //
 // Order matters and both halves are required:
 //
@@ -1702,7 +1789,7 @@ type OffboardResult struct {
 // already-revoked credentials emit no duplicate revocation events).
 //
 // Re-activation is deliberately NOT offered here: a SCIM active:true after an
-// offboarding restores org membership only (ADR 0028 D6); agents are never
+// offboarding restores org membership only; agents are never
 // silently resurrected.
 func (s *IdentityService) OffboardOwner(ctx context.Context, ownerUserID, accountID, reason string) (*OffboardResult, error) {
 	// Offboarding is the deployer's, keyed by a person: a request
@@ -1770,6 +1857,38 @@ func (s *IdentityService) OffboardOwner(ctx context.Context, ownerUserID, accoun
 			result.IdentitiesDeactivated, err)
 	}
 	result.CredentialsRevoked = revoked
+
+	// The owner cascade above covers agents this person OWNS. It does not
+	// cover chains that were ACTING FOR this person: those are rooted in the
+	// person's own session and have no owning identity, so nothing above
+	// reaches them. Before this, offboarding Alice left every chain acting as
+	// Alice running until its natural TTL. That is the bug this second cascade
+	// closes, and it is the one that matters when somebody leaves.
+	//
+	// ownerUserID is used as the principal SUBJECT here. That is correct when
+	// the deployer's user ids and its token subjects are the same identifier
+	// space, which is the normal case: the six person-minting grants set
+	// `sub` from the deployer's own user id. A deployment whose subjects are
+	// external ids that differ from its owner ids will not match here, and must
+	// revoke those chains through CredentialService.RevokeAllActiveForPrincipal
+	// with the issuer named.
+	//
+	// MIND THE ARGUMENT ORDER. RevokeAllActiveForOwner above takes
+	// (owner, account); this one takes (account, subject). The two read the
+	// same at the call site and both parameters are plain strings, so copying
+	// the line above compiles and then matches nothing: every offboarding
+	// reports chains_revoked_acting_for = 0 and leaves the person's own
+	// sessions running. That is exactly what happened, and what
+	// TestOffboardByOwner_RevokesChainsActingForThePerson now catches.
+	actingFor, issuers, err := s.credentialSvc.RevokeAllActiveForPrincipalSubject(ctx, accountID, ownerUserID, reason)
+	result.ChainsRevokedActingFor = actingFor
+	result.PrincipalIssuers = issuers
+
+	if err != nil {
+		return result, fmt.Errorf(
+			"offboard: per-principal cascade failed after deactivating %d identities and revoking %d owned credentials: %w",
+			result.IdentitiesDeactivated, result.CredentialsRevoked, err)
+	}
 
 	if len(result.FailedIdentityIDs) > 0 {
 		return result, fmt.Errorf("offboard incomplete: %d of %d identities failed to deactivate — retry (idempotent)",
@@ -1842,15 +1961,24 @@ func (s *IdentityService) AdoptIdentity(ctx context.Context, id, accountID, proj
 //
 //   - discovered → deactivated: an operator marks an externally-observed agent
 //     out of scope. The row is archived (audit-retained, never hard-deleted).
+//     returnToProjectID is ignored.
 //
 //   - pending → discovered: an operator reverts an adoption. The owner and
-//     credential policy are cleared and the identity returns to the adoption
-//     inbox so it can be re-adopted or dismissed later.
+//     adopted_at are cleared, the credential policy becomes the project's
+//     default, and the identity returns to the adoption inbox so it can be
+//     re-adopted or dismissed later. With returnToProjectID set and different
+//     from its project, the identity also moves there in the same transaction
+//     (ADR 0009 Amendment 2 (d)): its WIMSE URI is rebuilt and its policy is
+//     that project's default, and it is refused (IdentityMoveError) when it
+//     holds a credential, has relatives, or that project holds another
+//     identity with its external_id. Either way, another discovered row of
+//     the same agent anywhere in the account is merged into the returning
+//     one, which wins, so at most one discovered row per agent remains.
 //
 // Idempotent: an already-dismissed (deactivated) identity is a no-op success.
 // Active, suspended, or expired identities cannot be dismissed — use
 // DeactivateIdentity for those.
-func (s *IdentityService) DismissIdentity(ctx context.Context, id, accountID, projectID string) (*domain.Identity, error) {
+func (s *IdentityService) DismissIdentity(ctx context.Context, id, accountID, projectID, returnToProjectID string) (*domain.Identity, error) {
 	identity, err := s.repo.GetByID(ctx, id, accountID, projectID)
 	if err != nil {
 		return nil, err
@@ -1866,27 +1994,11 @@ func (s *IdentityService) DismissIdentity(ctx context.Context, id, accountID, pr
 		return s.UpdateIdentity(ctx, id, accountID, projectID, UpdateIdentityRequest{Status: &status})
 	}
 	if identity.Status.CanTransitionTo(domain.IdentityStatusDiscovered) {
-		// Revert the adoption: clear owner, restore the tenant default credential
-		// policy, and move back to discovered. Every discovered identity has the
-		// tenant default policy from birth (set by resolveIdentityPolicyID at
-		// ingest), so we restore that rather than clearing to NULL — which would
-		// produce a state that normal ingest never creates.
-		// UpdateIdentity cannot clear OwnerUserID (empty string is a no-op there),
-		// so we modify the domain struct directly and persist via the repo.
-		defaultPolicyID, err := s.resolveIdentityPolicyID(ctx, identity.AccountID, identity.ProjectID, "")
-		if err != nil {
-			return nil, fmt.Errorf("resolve default policy on dismiss: %w", err)
+		dest := identity.ProjectID
+		if returnToProjectID != "" {
+			dest = returnToProjectID
 		}
-		prior := identity.Status
-		identity.Status = domain.IdentityStatusDiscovered
-		identity.OwnerUserID = ""
-		identity.CredentialPolicyID = defaultPolicyID
-		identity.AdoptedAt = nil
-		identity.UpdatedAt = time.Now()
-		if err := s.repo.Update(ctx, identity, postgres.IdentityUpdate{PriorStatus: prior}); err != nil {
-			return nil, treeStoreError(err)
-		}
-		return identity, nil
+		return s.revertAdoption(ctx, identity, dest)
 	}
 	return nil, fmt.Errorf("%w: dismiss is only valid for discovered or pending identities (status=%s); use delete to deactivate a live identity", ErrInvalidIdentityField, identity.Status)
 }

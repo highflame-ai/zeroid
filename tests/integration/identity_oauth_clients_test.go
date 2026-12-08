@@ -214,7 +214,7 @@ func TestIdentityOAuthClients(t *testing.T) {
 	})
 
 	t.Run("an approval-channel client is removed only from a trusted context", func(t *testing.T) {
-		ch := registerChannel(t, "approval_channel", "")
+		ch := registerChannel(t)
 		resp := registerClient(t, uid("ioc-chan-client"), ch.ID, channelWriteHeaders())
 		body := decode(t, resp)
 		require.Equal(t, http.StatusCreated, resp.StatusCode, "%v", body)

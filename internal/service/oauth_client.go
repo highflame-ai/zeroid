@@ -31,6 +31,11 @@ var ErrOAuthClientNotFound = errors.New("oauth client not found")
 // ErrOAuthClientAlreadyExists is returned when a client with the same client_id already exists.
 var ErrOAuthClientAlreadyExists = errors.New("oauth client already exists")
 
+// ErrLinkedIdentityNotInTenant is returned when the identity a new client
+// links to left the tenant it was checked in before the client was written
+// (a concurrent move to another project).
+var ErrLinkedIdentityNotInTenant = errors.New("identity_id not found in this tenant")
+
 // ErrInvalidClientSecret is returned when secret verification fails.
 var ErrInvalidClientSecret = errors.New("invalid client secret")
 
@@ -210,6 +215,11 @@ type RegisterClientRequest struct {
 	// IDOR validation happens at the handler boundary before this struct is
 	// built. Empty = plain human-session client.
 	IdentityID string
+	// IdentityAccountID and IdentityProjectID are the tenant IdentityID was
+	// checked in. When set, the insert locks the identity FOR SHARE there and
+	// is refused (ErrLinkedIdentityNotInTenant) if it has moved since.
+	IdentityAccountID string
+	IdentityProjectID string
 
 	// CIBA ping/push endpoint. Must be HTTPS when non-empty; validated at registration.
 	ClientNotificationEndpoint string
@@ -431,7 +441,16 @@ func (s *OAuthClientService) RegisterClient(ctx context.Context, req RegisterCli
 		UpdatedAt:                    now,
 	}
 
-	if err := s.repo.Create(ctx, client); err != nil {
+	var createErr error
+	if identityID != nil && req.IdentityProjectID != "" {
+		createErr = s.repo.CreateLinked(ctx, client, req.IdentityAccountID, req.IdentityProjectID)
+	} else {
+		createErr = s.repo.Create(ctx, client)
+	}
+	if err := createErr; err != nil {
+		if errors.Is(err, postgres.ErrLinkedIdentityNotInTenant) {
+			return nil, "", ErrLinkedIdentityNotInTenant
+		}
 		if isDuplicateKeyError(err) {
 			return nil, "", ErrOAuthClientAlreadyExists
 		}

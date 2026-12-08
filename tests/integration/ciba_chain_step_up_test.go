@@ -8,9 +8,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// A CIBA step-up into a delegation chain is issued in the shape of the token
-// profile in effect when it is minted, whichever profile the chain's earlier
-// tokens were minted under, and always carries the actor's attributes (#411).
+// A CIBA step-up into a delegation chain carries that chain's act over
+// unchanged and keeps the actor's attributes inside it (#411).
+//
+// This file used to pair that with a profile-switch case: a chain minted under
+// the legacy profile, stepped up after the tenant moved to rfc8693. The legacy
+// profile is retired and no tenant can mint in it, so only the same-shape case
+// is left — and it is still the one that covers IssueRequest.ActClaim reaching
+// a token through rfc8693Act.
 
 // cibaClient registers a confidential CIBA client in the tenant.
 func (tn hrdTenant) cibaClient(t *testing.T) cibaClient {
@@ -47,13 +52,6 @@ func (tn hrdTenant) stepUp(t *testing.T, requestingToken, scope string) map[stri
 	return decodeJWTPayload(t, pollCIBA(t, c, id, requestingToken)["access_token"].(string))
 }
 
-func (tn hrdTenant) setTokenProfile(t *testing.T, profile string) {
-	t.Helper()
-	resp := doRequest(t, http.MethodPut, adminPath("/tenant-settings"), map[string]any{"token_profile": profile}, tn.headers)
-	require.Equal(t, http.StatusOK, resp.StatusCode, "set token_profile=%s", profile)
-	_ = resp.Body.Close()
-}
-
 // workloadChain mints root -> A -> B in the tenant and returns B's token with
 // the WIMSE URIs and external ids of the agents.
 func (tn hrdTenant) workloadChain(t *testing.T, scopes []string) (leaf, rootWIMSE, wimseA, wimseB, extB string) {
@@ -66,8 +64,8 @@ func (tn hrdTenant) workloadChain(t *testing.T, scopes []string) (leaf, rootWIMS
 	return body["access_token"].(string), rootWIMSE, wimseA, wimseB, extB
 }
 
-// assertActorInAct checks the rfc8693 placement of the current actor's
-// attributes: inside the outermost act, not at the top level.
+// assertActorInAct checks the placement of the current actor's attributes:
+// inside the outermost act, not at the top level.
 func assertActorInAct(t *testing.T, claims map[string]any, wimse, extID string) {
 	t.Helper()
 	act, ok := claims["act"].(map[string]any)
@@ -81,30 +79,9 @@ func assertActorInAct(t *testing.T, claims map[string]any, wimse, extID string) 
 	}
 }
 
-func TestCIBAStepUp_LegacyChainAfterSwitchToRFC8693(t *testing.T) {
-	tn := newTenant(t, "legacy")
-	scopes := []string{"tools:read"}
-	leaf, rootWIMSE, wimseA, wimseB, extB := tn.workloadChain(t, scopes)
-
-	leafClaims := decodeJWTPayload(t, leaf)
-	require.Equal(t, wimseB, leafClaims["sub"], "minted under legacy: the actor is sub")
-	require.Equal(t, map[string]any{"sub": wimseA}, leafClaims["act"], "minted under legacy: one-level act")
-
-	tn.setTokenProfile(t, "rfc8693")
-	claims := tn.stepUp(t, leaf, "tools:read")
-
-	assert.Equal(t, rootWIMSE, claims["sub"], "rfc8693: sub is the chain's principal")
-	assert.Equal(t, "workload", claims["principal_type"])
-	assertActorInAct(t, claims, wimseB, extB)
-	assert.Equal(t, []string{wimseB, wimseA}, actChain(t, claims),
-		"the delegating agent is kept as the prior actor; the principal is never an actor")
-	inner := claims["act"].(map[string]any)["act"].(map[string]any)
-	assert.Equal(t, []string{"sub"}, mapKeys(inner, "act"), "prior actors carry only sub")
-}
-
-// Same-profile control: a chain minted and stepped up under rfc8693 keeps the
-// act it already carried.
-func TestCIBAStepUp_RFC8693ChainUnderRFC8693(t *testing.T) {
+// A step-up into an existing chain keeps the act that chain already carried,
+// with the current actor's own attributes inside it.
+func TestCIBAStepUp_CarriesTheChainsAct(t *testing.T) {
 	tn := newTenant(t, "rfc8693")
 	scopes := []string{"tools:read"}
 	leaf, rootWIMSE, _, wimseB, extB := tn.workloadChain(t, scopes)
@@ -116,20 +93,4 @@ func TestCIBAStepUp_RFC8693ChainUnderRFC8693(t *testing.T) {
 	assert.Equal(t, leafClaims["sub"], claims["sub"])
 	assert.Equal(t, leafClaims["act"], claims["act"], "the chain's act is carried over unchanged")
 	assertActorInAct(t, claims, wimseB, extB)
-}
-
-// Same-profile control: a chain minted and stepped up under legacy keeps its
-// one-level act and the actor's attributes at the top level.
-func TestCIBAStepUp_LegacyChainUnderLegacy(t *testing.T) {
-	tn := newTenant(t, "legacy")
-	scopes := []string{"tools:read"}
-	leaf, _, _, wimseB, extB := tn.workloadChain(t, scopes)
-	leafClaims := decodeJWTPayload(t, leaf)
-
-	claims := tn.stepUp(t, leaf, "tools:read")
-
-	assert.Equal(t, wimseB, claims["sub"])
-	assert.Equal(t, leafClaims["act"], claims["act"])
-	assert.Equal(t, extB, claims["external_id"])
-	assert.NotContains(t, claims, "principal_type")
 }

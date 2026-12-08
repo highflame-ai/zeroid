@@ -7,6 +7,7 @@ package handler
 import (
 	"context"
 	"io"
+	"net/http"
 	"time"
 
 	"github.com/danielgtaylor/huma/v2"
@@ -46,7 +47,11 @@ type API struct {
 	// profile). Set with SetTenantSettingsService; the routes are registered
 	// only when it is non-nil.
 	tenantSettingsSvc *service.TenantSettingsService
-	// externalIssuerSvc backs /external-issuers (ADR 0042 D4). Set with
+	// ssfReceiver backs the SSF push route. Set with SetSSFReceiver; the route
+	// is registered only when it is non-nil, so a deployment that trusts no
+	// external person issuers exposes no receiver at all.
+	ssfReceiver *service.SSFReceiver
+	// externalIssuerSvc backs /external-issuers. Set with
 	// SetExternalIssuerService; the routes are registered only when non-nil.
 	externalIssuerSvc *service.ExternalIssuerService
 	db                *bun.DB
@@ -282,6 +287,34 @@ func (a *API) RegisterPublic(api huma.API, router chi.Router) {
 	a.registerDynamicRegistrationRoutes(api)
 	a.registerAuthVerifyRoute(router)
 	a.registerAuthorizeRoute(router)
+	a.registerSSFRoute(api)
+}
+
+// registerSSFRoute registers the RFC 8935 push endpoint, and only when a
+// receiver is installed. A deployment that trusts no external person issuers
+// exposes nothing.
+func (a *API) registerSSFRoute(api huma.API) {
+	if a.ssfReceiver == nil {
+		return
+	}
+
+	huma.Register(api, huma.Operation{
+		OperationID:   "ssf-push",
+		Method:        http.MethodPost,
+		Path:          "/ssf/events",
+		DefaultStatus: http.StatusAccepted,
+		Summary:       "Receive a Security Event Token from a trusted identity provider",
+		Description: "RFC 8935 push delivery. The body is a compact-serialized Security Event Token " +
+			"(application/secevent+jwt), not JSON. A CAEP session-revoked or RISC account-disabled event " +
+			"revokes every chain acting for the named person, in every account whose trusted issuer row " +
+			"both names this issuer and accepts this SET's audience. " +
+			"Authentication is the SET's own signature, verified against the issuer row's JWKS: there is " +
+			"no shared secret, because the signature is what makes the event trustworthy. " +
+			"Answers 202 when accepted (including a valid SET with no event this receiver acts on), " +
+			"400 when malformed, 401 when no trusted row verifies it, and 500 when the signal was good " +
+			"but could not be fully applied, which the transmitter should retry: the operation is idempotent.",
+		Tags: []string{"SSF"},
+	}, a.ssfPushOp)
 }
 
 // SetPrincipalResolverFunc wires the PrincipalResolver chain walker
@@ -411,6 +444,12 @@ func (a *API) SetInteractiveLoginPassthroughParams(fn func() []string) {
 // grow for every new admin surface.
 func (a *API) SetTenantSettingsService(svc *service.TenantSettingsService) {
 	a.tenantSettingsSvc = svc
+}
+
+// SetSSFReceiver installs the Shared Signals receiver. Without it, the push
+// route is not registered.
+func (a *API) SetSSFReceiver(r *service.SSFReceiver) {
+	a.ssfReceiver = r
 }
 
 // RegisterAdmin registers admin/management endpoints:
