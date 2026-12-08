@@ -322,7 +322,7 @@ func TestAAuthPersonServerAuthTokenPresentedExpires(t *testing.T) {
 	assert.Equal(t, http.StatusGone, again.status, "final: not reopened, %v", again.body)
 }
 
-// TestAAuthAuthTokensMigration applies migration 083's down and up scripts
+// TestAAuthAuthTokensMigration applies migration 084's down and up scripts
 // with an auth request pending, in a transaction it rolls back.
 func TestAAuthAuthTokensMigration(t *testing.T) {
 	p, _ := newPSFed(t)
@@ -332,7 +332,7 @@ func TestAAuthAuthTokensMigration(t *testing.T) {
 	pendingID(t, p.authToken(t, k, token, res.token(t, k, pt, "write"), pt))
 
 	ctx := context.Background()
-	const name = "083_aauth_auth_tokens"
+	const name = "084_aauth_auth_tokens"
 	up, err := fs.ReadFile(zeroid.MigrationFiles(), name+".up.sql")
 	require.NoError(t, err)
 	down, err := fs.ReadFile(zeroid.MigrationFiles(), name+".down.sql")
