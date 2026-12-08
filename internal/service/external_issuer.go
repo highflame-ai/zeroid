@@ -813,11 +813,14 @@ func (s *ExternalIssuerService) discover(ctx context.Context, iss string, kind d
 	return doc, nil
 }
 
-// Errors of FetchDiscovery.
+// Errors of FetchDiscovery. ErrDiscoveryInvalid wraps those where the
+// issuer answered with a document that can't be used: its own fault, unlike
+// failing to reach it, which may be ours.
 var (
+	ErrDiscoveryInvalid        = errors.New("the discovery document is unusable")
 	errDiscoveryUnreachable    = errors.New("the discovery document could not be fetched")
-	errDiscoveryNoJWKS         = errors.New("the discovery document names no jwks_uri")
-	errDiscoveryIssuerMismatch = errors.New("the discovery document names a different issuer")
+	errDiscoveryNoJWKS         = fmt.Errorf("%w: it names no jwks_uri", ErrDiscoveryInvalid)
+	errDiscoveryIssuerMismatch = fmt.Errorf("%w: it names a different issuer", ErrDiscoveryInvalid)
 )
 
 // FetchDiscovery fetches iss's discovery document {iss}/.well-known/{document}
@@ -867,7 +870,7 @@ func FetchDiscovery(ctx context.Context, client *http.Client, iss, document stri
 		return nil, errDiscoveryIssuerMismatch
 	}
 	if err := domain.ValidateIssuerURL(doc.JWKSURI, allowHTTP); err != nil {
-		return nil, fmt.Errorf("the discovery document names an unusable jwks_uri: %w", err)
+		return nil, fmt.Errorf("%w: it names an unusable jwks_uri: %w", ErrDiscoveryInvalid, err)
 	}
 	return &doc, nil
 }

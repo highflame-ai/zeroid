@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -222,6 +223,9 @@ func (s *CredentialPolicyService) CreatePolicy(ctx context.Context, req CreatePo
 	if err := validateAAuthAllowedResources(req.AAuthAllowedResources); err != nil {
 		return nil, err
 	}
+	if err := validateAAuthPreapprovedScopes(req.AAuthPreapprovedScopes); err != nil {
+		return nil, err
+	}
 
 	policy := &domain.CredentialPolicy{
 		ID:                     uuid.New().String(),
@@ -428,6 +432,9 @@ func (s *CredentialPolicyService) UpdatePolicy(ctx context.Context, id, accountI
 		policy.UserGrantScopes = req.UserGrantScopes
 	}
 	if req.AAuthPreapprovedScopes != nil {
+		if err := validateAAuthPreapprovedScopes(req.AAuthPreapprovedScopes); err != nil {
+			return nil, err
+		}
 		policy.AAuthPreapprovedScopes = req.AAuthPreapprovedScopes
 	}
 	if req.IsActive != nil {
@@ -726,6 +733,30 @@ func validateAAuthAllowedResources(v []string) error {
 			return fmt.Errorf("%w: aauth_allowed_resources lists %q twice", ErrInvalidPolicyField, r)
 		}
 		seen[r] = true
+	}
+	return nil
+}
+
+// maxAAuthPreapprovedScopes bounds a policy's aauth_preapproved_scopes.
+const maxAAuthPreapprovedScopes = 100
+
+// validateAAuthPreapprovedScopes accepts up to maxAAuthPreapprovedScopes
+// scope values (RFC 6749 §3.3 scope-token: printable ASCII with no space,
+// quote or backslash), each once. A value with a space would never match: a
+// requested scope is compared one value at a time.
+func validateAAuthPreapprovedScopes(v []string) error {
+	if len(v) > maxAAuthPreapprovedScopes {
+		return fmt.Errorf("%w: aauth_preapproved_scopes lists at most %d scopes, got %d", ErrInvalidPolicyField, maxAAuthPreapprovedScopes, len(v))
+	}
+	seen := make(map[string]bool, len(v))
+	for _, sc := range v {
+		if sc == "" || strings.ContainsFunc(sc, func(c rune) bool { return c < 0x21 || c > 0x7e || c == '"' || c == '\\' }) {
+			return fmt.Errorf("%w: aauth_preapproved_scopes: %q is not one scope value (printable ASCII with no space, quote or backslash)", ErrInvalidPolicyField, sc)
+		}
+		if seen[sc] {
+			return fmt.Errorf("%w: aauth_preapproved_scopes lists %q twice", ErrInvalidPolicyField, sc)
+		}
+		seen[sc] = true
 	}
 	return nil
 }

@@ -188,7 +188,7 @@ ZeroID checks, in this order, and answers `400` with the code shown:
 | No `interaction` claim (a resource's own interaction step is not supported yet) | `invalid_request` |
 | The agent's person is still the one the presented token named | `revoked_presented_token` |
 
-The presented token is checked first, against ZeroID's own keys and rows, so ZeroID only ever fetches keys from a resource the agent's person has approved it for. A failure to fetch them is a `500`, never a refusal. Resource keys are fetched through the SSRF-guarded client.
+The presented token is checked first, against ZeroID's own keys and rows, so ZeroID only ever fetches keys from a resource the agent's person has approved it for. A failure to fetch them is a `500`, never a refusal: it may be ZeroID's network. Metadata the resource serves but that can't be used (another `issuer`, no usable `jwks_uri`) is `400` `invalid_resource_token`, as is a resource token whose `iat` is more than a minute ahead of ZeroID's clock. Resource keys are fetched through the SSRF-guarded client.
 
 Then, before anyone is asked:
 

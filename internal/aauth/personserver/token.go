@@ -12,6 +12,7 @@ import (
 
 	"github.com/lestrrat-go/jwx/v4/jws"
 	"github.com/lestrrat-go/jwx/v4/jwt"
+	"github.com/rs/zerolog/log"
 
 	"github.com/highflame-ai/zeroid/domain"
 	"github.com/highflame-ai/zeroid/internal/aauth"
@@ -26,6 +27,10 @@ const (
 	// maxResourceTokenLifetime is the longest resource token accepted: a
 	// resource SHOULD NOT issue one for longer.
 	maxResourceTokenLifetime = 5 * time.Minute
+	// maxResourceClockAhead is how far ahead of this Person Server a
+	// resource's clock may be: a later iat would stretch the token's life
+	// past maxResourceTokenLifetime.
+	maxResourceClockAhead = time.Minute
 )
 
 // The kinds of token a request asks for: a pending request's and a
@@ -169,6 +174,12 @@ func (s *Server) verifyAuthRequest(ctx context.Context, a *agent, req authReques
 
 	rc, err := aauth.ParseJWT(req.ResourceToken, ResourceTokenType, s.resources.keyFor(ctx, resource))
 	switch {
+	case errors.Is(err, service.ErrDiscoveryInvalid):
+		// The resource answered with metadata that can't be used: its to
+		// fix, and not worth the agent retrying. Failing to reach it (below)
+		// may be ours.
+		log.Info().Err(err).Str("resource", resource).Msg("aauth: person server: a resource's metadata is unusable")
+		return tokenRequest{}, refuse("invalid_resource_token", "the resource's metadata names another issuer or no usable jwks_uri")
 	case errors.Is(err, aauth.ErrUnavailable):
 		return tokenRequest{}, err
 	case err != nil:
@@ -184,6 +195,8 @@ func (s *Server) verifyAuthRequest(ctx context.Context, a *agent, req authReques
 		return tokenRequest{}, refuse("invalid_resource_token", "dwk is not %s", ResourceMetadataDWK)
 	case !okIat || !okExp || exp.Sub(iat) > maxResourceTokenLifetime:
 		return tokenRequest{}, refuse("invalid_resource_token", "no iat or exp, or a lifetime over %s", maxResourceTokenLifetime)
+	case iat.After(s.now().Add(maxResourceClockAhead)):
+		return tokenRequest{}, refuse("invalid_resource_token", "iat is in the future")
 	case !s.now().Before(exp):
 		return tokenRequest{}, refuse("expired_resource_token", "the resource token has expired")
 	case jti == "" || sub == "" || claim("ps") == "" || claim("presented_jti") == "" || claim("agent_jkt") == "":

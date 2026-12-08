@@ -257,6 +257,9 @@ func TestAAuthPersonServerAuthTokens(t *testing.T) {
 		"sub is another person":               {func(c map[string]any) { c["sub"] = "someone-else" }, "invalid_resource_token"},
 		"a mission the presented token lacks": {func(c map[string]any) { c["mission_s256"] = "abc" }, "invalid_resource_token"},
 		"a lifetime over five minutes":        {func(c map[string]any) { c["exp"] = time.Now().Add(10 * time.Minute) }, "invalid_resource_token"},
+		"issued in the future": {func(c map[string]any) {
+			c["iat"], c["exp"] = time.Now().Add(3*time.Minute), time.Now().Add(5*time.Minute)
+		}, "invalid_resource_token"},
 		"expired": {func(c map[string]any) {
 			c["iat"], c["exp"] = time.Now().Add(-4*time.Minute), time.Now().Add(-time.Second)
 		}, "expired_resource_token"},
