@@ -9,9 +9,11 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -40,8 +42,9 @@ const pendingTTL = 10 * time.Minute
 // for the same resource at once, without asking again.
 const denialCooldown = 10 * time.Minute
 
-// maxJustification bounds the agent's justification, shown to the person.
-const maxJustification = 2048
+// maxJustification bounds the agent's justification, shown to the person:
+// about 1,500 words of English, well inside the request body's limit.
+const maxJustification = 8 << 10
 
 // personRequest is the body of POST /ps/person (protocol draft, "Person
 // Token Request").
@@ -52,6 +55,9 @@ type personRequest struct {
 	UpstreamToken string   `json:"upstream_token"`
 	Justification string   `json:"justification"`
 	Capabilities  []string `json:"capabilities"`
+	// Extra keeps every member ZeroID does not read, as sent, for when the
+	// draft or a policy acts on it.
+	Extra map[string]jsontext.Value `json:",embed"`
 }
 
 // handlePersonToken is POST /ps/person. A person token is issued at once
@@ -71,6 +77,11 @@ func (s *Server) handlePersonToken(w http.ResponseWriter, r *http.Request) {
 	if err := json.Unmarshal(body, &req); err != nil {
 		aauth.WriteError(w, r, http.StatusBadRequest, "invalid_request", "the body is not a JSON object")
 		return
+	}
+	if len(req.Extra) > 0 {
+		// Names only: a value may carry a credential.
+		log.Info().Strs("members", slices.Sorted(maps.Keys(req.Extra))).
+			Msg("aauth: a /ps/person request carried members ZeroID does not read yet")
 	}
 	switch _, err := domain.ValidateServerIdentifier(req.Resource); {
 	case err != nil:
