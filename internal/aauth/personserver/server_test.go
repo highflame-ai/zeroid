@@ -7,7 +7,7 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
-	"encoding/json"
+	"encoding/json/v2"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -151,7 +151,7 @@ func TestMetadataAndKeys(t *testing.T) {
 			t.Fatalf("%s: %d", path, w.Code)
 		}
 		var v map[string]any
-		if err := json.Unmarshal(w.Body.Bytes(), &v); err != nil {
+		if err := json.UnmarshalRead(w.Body, &v); err != nil {
 			t.Fatal(err)
 		}
 		return v
@@ -218,8 +218,10 @@ func TestAuthenticate(t *testing.T) {
 			for _, path := range []string{pathPersonToken, pathAuthToken, pathPending + "p1"} {
 				w := httptest.NewRecorder()
 				h.ServeHTTP(w, signed(t, agentPriv, path, tc.sigKey, authority, created))
-				var body struct{ Error string }
-				_ = json.Unmarshal(w.Body.Bytes(), &body)
+				var body struct {
+					Error string `json:"error"`
+				}
+				_ = json.UnmarshalRead(w.Body, &body)
 				if w.Code != tc.status || body.Error != tc.code {
 					t.Fatalf("%s: %d %s, want %d %s (Signature-Error %q)", path, w.Code, body.Error, tc.status, tc.code, w.Header().Get("Signature-Error"))
 				}
@@ -318,7 +320,7 @@ func TestMetadataDisplay(t *testing.T) {
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, pathMetadata, nil))
 	var md map[string]any
-	_ = json.Unmarshal(w.Body.Bytes(), &md)
+	_ = json.UnmarshalRead(w.Body, &md)
 	if md["name"] != "Acme approvals" || md["logo_uri"] != "https://acme.example/logo.svg" || md["revocation_endpoint"] != issuer+PathRevoke {
 		t.Errorf("metadata: %v", md)
 	}

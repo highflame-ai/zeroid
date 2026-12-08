@@ -54,8 +54,8 @@ type personRequest struct {
 	UpstreamToken string   `json:"upstream_token"`
 	Justification string   `json:"justification"`
 	Capabilities  []string `json:"capabilities"`
-	// Extra keeps every member ZeroID does not read, as sent, for when the
-	// draft or a policy acts on it.
+	// Extra keeps every member beyond those above, as sent, for a policy or
+	// a later version of the protocol to act on.
 	Extra map[string]jsontext.Value `json:",embed"`
 }
 
@@ -79,7 +79,7 @@ func (s *Server) handlePersonToken(w http.ResponseWriter, r *http.Request) {
 		aauth.WriteError(w, r, http.StatusBadRequest, "invalid_request", "the body is not a JSON object")
 		return
 	}
-	aauth.LogUnreadMembers("/ps/person", req.Extra)
+	aauth.LogExtraMembers("/ps/person", req.Extra)
 	switch _, err := domain.ValidateServerIdentifier(req.Resource); {
 	case err != nil:
 		aauth.WriteError(w, r, http.StatusBadRequest, "invalid_request", "resource must be an AAuth server identifier")

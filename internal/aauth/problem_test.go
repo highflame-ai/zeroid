@@ -2,7 +2,7 @@ package aauth
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -15,24 +15,30 @@ func TestErrorResponsesCarryTraceID(t *testing.T) {
 	decode := func(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
 		t.Helper()
 		var body map[string]any
-		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		if err := json.UnmarshalRead(rec.Body, &body); err != nil {
 			t.Fatalf("body: %v", err)
 		}
 		return body
 	}
 
-	t.Run("the request's id", func(t *testing.T) {
+	t.Run("a fresh id, never the request's, which a caller can set", func(t *testing.T) {
 		r := httptest.NewRequest(http.MethodGet, "/ps/person", nil)
-		r = r.WithContext(context.WithValue(r.Context(), chimiddleware.RequestIDKey, "host/abc-000001"))
+		r = r.WithContext(context.WithValue(r.Context(), chimiddleware.RequestIDKey, "caller-chosen"))
 		rec := httptest.NewRecorder()
 		WriteError(rec, r, http.StatusForbidden, "denied", "no")
 		body := decode(t, rec)
-		if body["error_trace_id"] != "host/abc-000001" || body["error"] != "denied" || body["detail"] != "no" {
+		id, _ := body["error_trace_id"].(string)
+		if len(id) != 32 || id == "caller-chosen" || body["error"] != "denied" || body["detail"] != "no" {
 			t.Fatalf("body = %v", body)
+		}
+		again := httptest.NewRecorder()
+		WriteError(again, r, http.StatusForbidden, "denied", "no")
+		if decode(t, again)["error_trace_id"] == id {
+			t.Fatal("two errors, one id")
 		}
 	})
 
-	t.Run("a fresh one when the request has none", func(t *testing.T) {
+	t.Run("a server error: the id, never the cause", func(t *testing.T) {
 		rec := httptest.NewRecorder()
 		WriteServerError(rec, httptest.NewRequest(http.MethodGet, "/", nil), "reading", errors.New("db down"))
 		body := decode(t, rec)

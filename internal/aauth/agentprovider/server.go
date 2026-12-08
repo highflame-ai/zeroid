@@ -283,7 +283,8 @@ func (p *Server) handleJWKS(w http.ResponseWriter, _ *http.Request) {
 // members yet, so ZeroID reads two and keeps the rest: evidence lists the
 // workload's platform tokens (exactly one today), and attestation, the one
 // member aauth-go's agentprovider client sends, is accepted in its place.
-// Every other member is kept in extra, as sent, for when the draft defines it.
+// Every other member is kept in extra, as sent, for a policy or a later
+// draft to act on.
 type bootstrapRequest struct {
 	evidence string
 	extra    map[string]jsontext.Value
@@ -327,7 +328,7 @@ func (p *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 		aauth.WriteError(w, r, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	aauth.LogUnreadMembers("/ap/token", req.extra)
+	aauth.LogExtraMembers("/ap/token", req.extra)
 	token, ttl, err := p.bootstrap(r.Context(), req.evidence, key)
 	respondIssued(w, r, token, ttl, err, failure{http.StatusServiceUnavailable, "temporarily_unavailable",
 		"agent token issuance is temporarily unavailable", "bootstrap"})
