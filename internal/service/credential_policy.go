@@ -172,6 +172,9 @@ type CreatePolicyRequest struct {
 	// AAuthPersonServer is the AAuth person server of the agents the policy
 	// governs: an AAuth server identifier, or empty for none.
 	AAuthPersonServer string
+	// AAuthAllowedResources are the resources the Person Server may ask a
+	// person about for the policy's agents; empty means any.
+	AAuthAllowedResources []string
 	// AAuthConsentTTL is how long the Person Server remembers a person's
 	// approval for these agents, in seconds; zero for its default.
 	AAuthConsentTTL int
@@ -213,6 +216,9 @@ func (s *CredentialPolicyService) CreatePolicy(ctx context.Context, req CreatePo
 	if err := validateAAuthConsentTTL(req.AAuthConsentTTL); err != nil {
 		return nil, err
 	}
+	if err := validateAAuthAllowedResources(req.AAuthAllowedResources); err != nil {
+		return nil, err
+	}
 
 	policy := &domain.CredentialPolicy{
 		ID:                     uuid.New().String(),
@@ -235,6 +241,7 @@ func (s *CredentialPolicyService) CreatePolicy(ctx context.Context, req CreatePo
 		UserGrantScopes:        req.UserGrantScopes,
 		AAuthPersonServer:      req.AAuthPersonServer,
 		AAuthConsentTTLSeconds: req.AAuthConsentTTL,
+		AAuthAllowedResources:  req.AAuthAllowedResources,
 		CreatedAt:              time.Now(),
 		UpdatedAt:              time.Now(),
 	}
@@ -330,6 +337,8 @@ type UpdatePolicyRequest struct {
 	AAuthPersonServer *string
 	// AAuthConsentTTL: nil leaves it unchanged; 0 resets it to the default.
 	AAuthConsentTTL *int
+	// AAuthAllowedResources: nil leaves it unchanged; an empty list clears it.
+	AAuthAllowedResources []string
 }
 
 // UpdatePolicy updates mutable fields of an existing credential policy.
@@ -402,6 +411,12 @@ func (s *CredentialPolicyService) UpdatePolicy(ctx context.Context, id, accountI
 			return nil, err
 		}
 		policy.AAuthConsentTTLSeconds = *req.AAuthConsentTTL
+	}
+	if req.AAuthAllowedResources != nil {
+		if err := validateAAuthAllowedResources(req.AAuthAllowedResources); err != nil {
+			return nil, err
+		}
+		policy.AAuthAllowedResources = req.AAuthAllowedResources
 	}
 	if req.UserGrantScopes != nil {
 		policy.UserGrantScopes = req.UserGrantScopes
@@ -686,6 +701,28 @@ func validateAAuthConsentTTL(v int) error {
 
 // validateAAuthPersonServer accepts an AAuth server identifier or empty. The
 // value becomes the ps claim and the host ZeroID sends revocations to.
+// maxAAuthAllowedResources bounds a policy's aauth_allowed_resources.
+const maxAAuthAllowedResources = 100
+
+// validateAAuthAllowedResources accepts up to maxAAuthAllowedResources AAuth
+// server identifiers, each once.
+func validateAAuthAllowedResources(v []string) error {
+	if len(v) > maxAAuthAllowedResources {
+		return fmt.Errorf("%w: aauth_allowed_resources lists at most %d resources, got %d", ErrInvalidPolicyField, maxAAuthAllowedResources, len(v))
+	}
+	seen := make(map[string]bool, len(v))
+	for _, r := range v {
+		if _, err := domain.ValidateServerIdentifier(r); err != nil {
+			return fmt.Errorf("%w: aauth_allowed_resources: %q is not an AAuth server identifier (https, host only, lower case): %v", ErrInvalidPolicyField, r, err)
+		}
+		if seen[r] {
+			return fmt.Errorf("%w: aauth_allowed_resources lists %q twice", ErrInvalidPolicyField, r)
+		}
+		seen[r] = true
+	}
+	return nil
+}
+
 func validateAAuthPersonServer(v string) error {
 	if v == "" {
 		return nil

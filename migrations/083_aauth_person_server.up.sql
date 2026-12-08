@@ -94,6 +94,9 @@ CREATE INDEX IF NOT EXISTS idx_aauth_ps_rate_limits_window_start
 -- How long the agents a policy governs keep a person's approval. NULL: the
 -- Person Server's aauth.person_server.consent_ttl_seconds.
 ALTER TABLE credential_policies ADD COLUMN IF NOT EXISTS aauth_consent_ttl_seconds INTEGER;
+-- The resources the Person Server may ask a person about for the agents a
+-- policy governs; a request for any other is refused unasked. NULL: any.
+ALTER TABLE credential_policies ADD COLUMN IF NOT EXISTS aauth_allowed_resources TEXT[];
 
 -- Trusted remote AAuth Agent Providers are issuer rows of their own kind
 -- (aauth_agent_provider): keys from {issuer}/.well-known/aauth-agent.json,

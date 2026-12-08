@@ -95,6 +95,16 @@ func (s *Server) handlePersonToken(w http.ResponseWriter, r *http.Request) {
 		aauth.WriteError(w, r, http.StatusBadRequest, "invalid_request", fmt.Sprintf("justification is over %d bytes", maxJustification))
 		return
 	}
+	// Decided before anyone is asked: a resource the agent's policy does not
+	// list is refused, so an agent never bothers its person about it.
+	switch allowed, err := s.resourceAllowed(r.Context(), a, req.Resource); {
+	case err != nil:
+		serverError(w, r, "resolving the agent's credential policy", err)
+		return
+	case !allowed:
+		writeResourceNotAllowed(w, r)
+		return
+	}
 	// Each agent is bound to one person: its identity's owner. An agent
 	// with none has nobody to ask; it can still act as itself at resources
 	// that take its agent token alone.
@@ -128,6 +138,21 @@ func (s *Server) handlePersonToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeAccepted(w, id, s.cfg.InteractionURL, code)
+}
+
+// resourceAllowed reports whether the agent's credential policy lets the
+// Person Server ask about resource: its aauth_allowed_resources lists it, or
+// lists nothing.
+func (s *Server) resourceAllowed(ctx context.Context, a *agent, resource string) (bool, error) {
+	policy, err := s.identities.ResolveCredentialPolicy(service.WithPolicyMemo(ctx), a.identity)
+	if err != nil {
+		return false, err
+	}
+	return policy == nil || len(policy.AAuthAllowedResources) == 0 || slices.Contains(policy.AAuthAllowedResources, resource), nil
+}
+
+func writeResourceNotAllowed(w http.ResponseWriter, r *http.Request) {
+	aauth.WriteError(w, r, http.StatusForbidden, "access_denied", "the agent's credential policy does not let it ask for this resource")
 }
 
 // consent reports the person's remembered decision about the agent at

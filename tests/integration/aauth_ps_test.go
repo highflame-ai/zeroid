@@ -536,6 +536,46 @@ func TestAAuthPersonServerCoHosted(t *testing.T) {
 		assert.Equal(t, "denied", res.body["error"])
 	})
 
+	t.Run("a resource the policy does not list is refused before anyone is asked", func(t *testing.T) {
+		allowed := "https://" + uid("ci") + ".example"
+		setAllowed := func(resources ...string) {
+			if resources == nil {
+				resources = []string{} // an empty list clears it; null leaves it
+			}
+			status, body := p.f.call(t, http.MethodPatch, "/credential-policies/"+p.policy,
+				map[string]any{"aauth_allowed_resources": resources}, p.tn.headers)
+			require.Equal(t, http.StatusOK, status, "%v", body)
+		}
+		k, token := p.enroll(t)
+		// Approved for a resource while the policy allowed any.
+		approved := pendingID(t, p.personToken(t, k, token, "https://"+uid("docs")+".example"))
+		status, _ := p.decide(t, approved, psOwner, true, p.tn.headers)
+		require.Equal(t, http.StatusOK, status)
+
+		setAllowed(allowed)
+		defer setAllowed()
+		before := p.promptCount()
+		res := p.personToken(t, k, token, "https://"+uid("docs")+".example", `,"capabilities":["interaction"]`)
+		assert.Equal(t, http.StatusForbidden, res.status, "body=%v", res.body)
+		assert.Equal(t, "access_denied", res.body["error"])
+		assert.Equal(t, before, p.promptCount(), "nobody was asked")
+
+		got := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+approved, token)
+		assert.Equal(t, http.StatusForbidden, got.status, "an approval from before the policy narrowed issues nothing: %v", got.body)
+		assert.Equal(t, "access_denied", got.body["error"])
+		assert.Equal(t, http.StatusGone, p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+approved, token).status, "answered once")
+
+		assert.Equal(t, http.StatusAccepted, p.personToken(t, k, token, allowed).status, "a listed resource still asks")
+	})
+
+	t.Run("refused: a policy listing something that is not a resource", func(t *testing.T) {
+		for _, bad := range [][]string{{"https://api.example/path"}, {"http://api.example"}, {"https://a.example", "https://a.example"}} {
+			status, _ := p.f.call(t, http.MethodPatch, "/credential-policies/"+p.policy,
+				map[string]any{"aauth_allowed_resources": bad}, p.tn.headers)
+			assert.Equal(t, http.StatusBadRequest, status, "%v", bad)
+		}
+	})
+
 	t.Run("refused: an agent with no person", func(t *testing.T) {
 		k, token := p.enroll(t)
 		p.setOwner(t, "")

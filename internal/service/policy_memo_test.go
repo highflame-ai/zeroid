@@ -88,7 +88,7 @@ func TestMemoPolicy(t *testing.T) {
 // clonePolicy must deep-copy every reference-typed field. Adding one to
 // domain.CredentialPolicy fails this until clonePolicy handles it.
 func TestClonePolicyCoversReferenceFields(t *testing.T) {
-	handled := map[string]bool{"AllowedGrantTypes": true, "AllowedScopes": true, "UserGrantScopes": true, "ExpiresAt": true}
+	handled := map[string]bool{"AllowedGrantTypes": true, "AllowedScopes": true, "UserGrantScopes": true, "AAuthAllowedResources": true, "ExpiresAt": true}
 	typ := reflect.TypeFor[domain.CredentialPolicy]()
 	for i := range typ.NumField() {
 		f := typ.Field(i)

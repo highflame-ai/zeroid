@@ -102,9 +102,11 @@ Signature-Key: sig=jwt;jwt="<agent token>"
 {"resource": "https://api.example.com", "justification": "to read your calendar", "capabilities": ["interaction"]}
 ```
 
-`resource` is the resource's server identifier and is required. `justification` (at most 2 KB) is shown to the person as the agent's own words. `mission_s256`, `subagent_token` and `upstream_token` are refused with `400` for now.
+`resource` is the resource's server identifier and is required. `justification` (at most 8 KB) is shown to the person as the agent's own words. Other members are kept as sent and their names logged; nothing acts on them yet. `mission_s256`, `subagent_token` and `upstream_token` are refused with `400` for now.
 
-What happens next depends on what the agent's person has said about this agent at this resource:
+First, the agent's credential policy decides whether its person may be asked at all. A policy that sets `aauth_allowed_resources` (AAuth server identifiers, at most 100) lets its agents ask only about those resources: a request for any other is refused with `403` `access_denied` at once, and nobody is asked, so an agent fixing CI never prompts its person about their documents. A policy that lists none lets them ask about any resource. The list is read again when an approved request is collected, so narrowing it also stops approvals already given.
+
+Then it depends on what the agent's person has said about this agent at this resource:
 
 | The person | Answer |
 |---|---|
@@ -182,7 +184,7 @@ These admin routes are tenant-scoped (`X-Account-ID`, `X-Project-ID`) and refuse
 
 Show the person the agent and resource from ZeroID's record, apart from the agent's `justification`, which is the agent's own claim.
 
-An approval is remembered for that agent and person at that resource for `consent_ttl_seconds` (or the policy's `aauth_consent_ttl_seconds`), so the agent's next request gets a token at once. A denial refuses the agent's requests for that resource for 10 minutes (except for a remote agent with no person yet: nothing is remembered for it). Both are keyed by the person too: an agent with a new owner starts afresh.
+An approval is remembered for that agent and person at that resource for `consent_ttl_seconds` (or the policy's `aauth_consent_ttl_seconds`), so the agent's next request gets a token at once. A denial refuses the agent's requests for that resource for 10 minutes. Both are keyed by the person too: an agent with a new owner starts afresh.
 
 ---
 

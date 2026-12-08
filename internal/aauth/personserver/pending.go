@@ -109,12 +109,18 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 				aauth.WriteError(w, r, http.StatusForbidden, "denied", "the agent's person changed since the approval")
 				return
 			}
+			// And the policy: one narrowed since no longer lets it ask.
+			switch allowed, err := s.resourceAllowed(ctx, a, p.Resource); {
+			case err != nil:
+				serverError(w, r, "resolving the agent's credential policy", err)
+				s.reopen(ctx, p.ID)
+				return
+			case !allowed:
+				writeResourceNotAllowed(w, r)
+				return
+			}
 			if !s.issue(w, r, a, p.Resource, p.PersonUserID) {
-				// The answer was not handed over: the agent may poll again.
-				if _, err := s.db.NewUpdate().Table("aauth_ps_pending").Set("status = ?", statusApproved).
-					Where("id = ? AND status = ?", p.ID, statusDelivered).Exec(context.WithoutCancel(ctx)); err != nil {
-					log.Warn().Err(err).Str("pending_id", p.ID).Msg("aauth: person server: could not reopen an approved request")
-				}
+				s.reopen(ctx, p.ID)
 			}
 		})
 	case statusDenied:
@@ -210,6 +216,15 @@ func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.claim(ctx, w, r, p.ID, statusPending, statusCancelled, func() { w.WriteHeader(http.StatusNoContent) })
+}
+
+// reopen hands approved request id back to its agent's next poll, when its
+// answer was not handed over.
+func (s *Server) reopen(ctx context.Context, id string) {
+	if _, err := s.db.NewUpdate().Table("aauth_ps_pending").Set("status = ?", statusApproved).
+		Where("id = ? AND status = ?", id, statusDelivered).Exec(context.WithoutCancel(ctx)); err != nil {
+		log.Warn().Err(err).Str("pending_id", id).Msg("aauth: person server: could not reopen an approved request")
+	}
 }
 
 func writeGone(w http.ResponseWriter, r *http.Request) {
