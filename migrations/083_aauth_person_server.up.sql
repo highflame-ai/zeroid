@@ -1,4 +1,4 @@
--- 082_aauth_person_server.up.sql
+-- 083_aauth_person_server.up.sql
 -- AAuth Person Server (internal/aauth/personserver): what it keeps of the
 -- requests it defers to a person and of the decisions it remembers. The
 -- tokens it issues are issued_credentials rows like any other.

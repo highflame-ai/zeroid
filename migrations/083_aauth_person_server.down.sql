@@ -1,4 +1,4 @@
--- 082_aauth_person_server.down.sql
+-- 083_aauth_person_server.down.sql
 SET LOCAL lock_timeout = '3s';
 DELETE FROM external_issuer_bindings WHERE issuer_id IN (SELECT id FROM external_issuers WHERE kind = 'aauth_agent_provider');
 DELETE FROM external_issuers WHERE kind = 'aauth_agent_provider';

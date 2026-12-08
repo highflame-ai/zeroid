@@ -540,7 +540,7 @@ func TestFirstContactPolicyMigration(t *testing.T) {
 
 	require.True(t, hasColumn(tx), "migration must be applied by the suite")
 	require.Contains(t, checkDef(tx), "first_contact_credential_policy_id")
-	// 075's CHECK predates rows a later migration admits (082: an AAuth
+	// 075's CHECK predates rows a later migration admits (083: an AAuth
 	// Agent Provider row adopting with no owner); other tests may have left
 	// one. The transaction is rolled back.
 	_, err = tx.ExecContext(ctx, `UPDATE external_issuers SET first_contact = 'off', first_contact_project_id = '',
