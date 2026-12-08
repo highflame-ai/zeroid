@@ -6,7 +6,7 @@ package agentprovider
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -142,7 +142,7 @@ func (p *Server) psRevocationEndpoint(ctx context.Context, ps string) (string, e
 		Issuer             string `json:"issuer"`
 		RevocationEndpoint string `json:"revocation_endpoint"`
 	}
-	if err := json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&md); err != nil {
+	if err := json.UnmarshalRead(io.LimitReader(res.Body, 64<<10), &md); err != nil {
 		return "", &errPSRetry{err: fmt.Errorf("person server metadata: %w", err)}
 	}
 	switch {

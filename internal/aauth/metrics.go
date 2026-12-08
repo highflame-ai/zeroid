@@ -2,7 +2,7 @@ package aauth
 
 import (
 	"bytes"
-	"encoding/json"
+	"encoding/json/v2"
 	"net/http"
 	"strings"
 

@@ -3,7 +3,7 @@ package aauth
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
+	"encoding/json/v2"
 	"net/http"
 
 	chimiddleware "github.com/go-chi/chi/v5/middleware"
@@ -16,7 +16,7 @@ func WriteJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
+	_ = json.MarshalWrite(w, v)
 }
 
 // WriteError writes an AAuth error response (protocol draft, "Error Response
@@ -57,7 +57,7 @@ func writeProblem(w http.ResponseWriter, traceID string, status int, code, detai
 	if detail != "" {
 		body["detail"] = detail
 	}
-	_ = json.NewEncoder(w).Encode(body)
+	_ = json.MarshalWrite(w, body)
 }
 
 // TraceID is r's request id (chi's RequestID middleware), else a fresh one.

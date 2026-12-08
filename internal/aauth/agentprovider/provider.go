@@ -12,7 +12,8 @@ package agentprovider
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"maps"
@@ -287,11 +288,11 @@ func (p *Server) handleJWKS(w http.ResponseWriter, _ *http.Request) {
 // Every other member is kept in extra, as sent, for when the draft defines it.
 type bootstrapRequest struct {
 	evidence string
-	extra    map[string]json.RawMessage
+	extra    map[string]jsontext.Value
 }
 
 func parseBootstrapRequest(body []byte) (bootstrapRequest, error) {
-	var members map[string]json.RawMessage
+	var members map[string]jsontext.Value
 	if err := json.Unmarshal(body, &members); err != nil {
 		return bootstrapRequest{}, errors.New("the body must be a JSON object")
 	}

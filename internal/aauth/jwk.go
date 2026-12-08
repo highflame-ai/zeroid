@@ -12,7 +12,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 
@@ -144,7 +144,8 @@ func (k JWK) MarshalJSON() ([]byte, error) {
 			m[name] = v
 		}
 	}
-	return json.Marshal(m)
+	// Sorted, as v1 wrote it: one key, one spelling.
+	return json.Marshal(m, json.Deterministic(true))
 }
 
 // publicMembers rebuilds key from its raw public key, so the result has the

@@ -3,7 +3,7 @@ package aauth
 import (
 	"crypto"
 	"encoding/base64"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"net/url"
