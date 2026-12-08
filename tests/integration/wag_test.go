@@ -240,7 +240,9 @@ func TestWorkloadAuthorizationGrant_AAuth(t *testing.T) {
 		require.Equal(t, http.StatusOK, res.status, "body=%v", res.body)
 		eph := newAgentKey(t)
 		refreshed := a.refresh(t, eph, namingJWT(t, durable, eph, time.Now().Add(5*time.Minute)))
-		assert.Equal(t, http.StatusUnauthorized, refreshed.status, "body=%v", refreshed.body)
+		assert.Equal(t, http.StatusForbidden, refreshed.status, "body=%v", refreshed.body)
+		assert.Equal(t, "denied", refreshed.body["error"])
+		assert.Contains(t, refreshed.body["detail"], "cannot refresh")
 	})
 
 	t.Run("a key enrolled from an untyped platform token still can", func(t *testing.T) {
