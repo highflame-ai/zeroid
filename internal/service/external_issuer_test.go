@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"crypto"
+	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
@@ -18,6 +20,7 @@ import (
 	"github.com/lestrrat-go/jwx/v4/jwk"
 
 	"github.com/highflame-ai/zeroid/domain"
+	"github.com/highflame-ai/zeroid/internal/aauth"
 )
 
 func TestUniquenessConflict(t *testing.T) {
@@ -116,7 +119,13 @@ func testJWKS(t *testing.T, kid string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key, err := jwk.Import[jwk.Key](&priv.PublicKey)
+	return jwksOf(t, kid, &priv.PublicKey)
+}
+
+// jwksOf is a JWKS holding pub under kid.
+func jwksOf(t *testing.T, kid string, pub crypto.PublicKey) string {
+	t.Helper()
+	key, err := jwk.Import[jwk.Key](pub)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,20 +161,13 @@ func issuerServer(t *testing.T, docIssuer string, keysStatus int, keysBody strin
 }
 
 // TestExternalIssuerCheckAgentProvider: an AAuth Agent Provider is found
-// through /.well-known/aauth-agent.json, and only its Ed25519 keys count.
+// through /.well-known/aauth-agent.json, and only keys of an algorithm AAuth
+// supports count. Which those are is aauth's algorithm table: the test
+// follows it, so adding an algorithm (RS256, ML-DSA-65) changes no test here.
 func TestExternalIssuerCheckAgentProvider(t *testing.T) {
 	svc := NewExternalIssuerService(nil, nil, nil, ExternalIssuerServiceConfig{
 		Store: IssuerStoreDB, AllowPrivateEndpoints: true, HTTPClient: http.DefaultClient,
 	})
-	pub, _, _ := ed25519.GenerateKey(rand.Reader)
-	okp, err := jwk.Import[jwk.Key](pub)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = okp.Set(jwk.KeyIDKey, "ed")
-	okpSet := jwk.NewSet()
-	_ = okpSet.AddKey(okp)
-	okpJWKS, _ := json.Marshal(okpSet)
 	serve := func(t *testing.T, keys string) *httptest.Server {
 		var srv *httptest.Server
 		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -181,25 +183,36 @@ func TestExternalIssuerCheckAgentProvider(t *testing.T) {
 		t.Cleanup(srv.Close)
 		return srv
 	}
+	edPub, _, _ := ed25519.GenerateKey(rand.Reader)
+	ecPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	rsaPriv, _ := rsa.GenerateKey(rand.Reader, 2048)
+	xPriv, _ := ecdh.X25519().GenerateKey(rand.Reader)
+	keys := map[string]crypto.PublicKey{
+		"Ed25519": edPub, "P-256": &ecPriv.PublicKey, "RSA": &rsaPriv.PublicKey,
+		"X25519": xPriv.PublicKey(), // key agreement only: never a signing algorithm
+	}
 	ctx := context.Background()
 	kind := domain.IssuerKindAAuthAgentProvider
-
-	got, err := svc.Check(ctx, serve(t, string(okpJWKS)).URL, kind)
-	if err != nil || got.Error != "" || got.KeyCount != 1 || got.KIDs[0] != "ed" {
-		t.Fatalf("an Ed25519 key set: %+v, %v", got, err)
+	counted := 0 // keys of a supported algorithm: the test means nothing without one
+	for name, pub := range keys {
+		got, err := svc.Check(ctx, serve(t, jwksOf(t, "k", pub)).URL, kind)
+		alg := aauth.AlgFor(pub)
+		switch {
+		case err != nil:
+			t.Errorf("%s: %v", name, err)
+		case alg != "" && (got.Error != "" || got.KeyCount != 1 || got.KIDs[0] != "k"):
+			t.Errorf("%s, an %s key, is not counted: %+v", name, alg, got)
+		case alg == "" && got.Error != "jwks_empty":
+			t.Errorf("%s, which no AAuth algorithm uses, was counted: %+v", name, got)
+		}
+		if alg != "" {
+			counted++
+		}
 	}
-	if got, _ := svc.Check(ctx, serve(t, testJWKS(t, "ec")).URL, kind); got.Error != "" || got.KeyCount != 1 {
-		t.Errorf("a P-256 key, ES256's: %+v", got)
+	if counted == 0 {
+		t.Fatal("no key of a supported algorithm was checked")
 	}
-	rsaPriv, _ := rsa.GenerateKey(rand.Reader, 2048)
-	rsaKey, _ := jwk.Import[jwk.Key](&rsaPriv.PublicKey)
-	rsaSet := jwk.NewSet()
-	_ = rsaSet.AddKey(rsaKey)
-	rsaJWKS, _ := json.Marshal(rsaSet)
-	if got, _ := svc.Check(ctx, serve(t, string(rsaJWKS)).URL, kind); got.Error != "jwks_empty" {
-		t.Errorf("only an RSA key, which AAuth does not support: %+v", got)
-	}
-	if got, _ := svc.Check(ctx, serve(t, string(okpJWKS)).URL, ""); got.Error == "" {
+	if got, _ := svc.Check(ctx, serve(t, jwksOf(t, "k", edPub)).URL, ""); got.Error == "" {
 		t.Errorf("a person row reads openid-configuration, which this server does not serve: %+v", got)
 	}
 }

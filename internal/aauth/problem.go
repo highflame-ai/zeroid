@@ -1,12 +1,11 @@
 package aauth
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json/v2"
 	"maps"
 	"net/http"
 	"slices"
+	"uuid"
 
 	chimiddleware "github.com/go-chi/chi/v5/middleware"
 	"github.com/rs/zerolog/log"
@@ -64,11 +63,9 @@ func writeProblem(w http.ResponseWriter, traceID string, status int, code, detai
 	_ = json.MarshalWrite(w, body)
 }
 
-// newTraceID is a fresh error_trace_id: 128 random bits, hex.
+// newTraceID is a fresh error_trace_id: a random (version 4) UUID.
 func newTraceID() string {
-	b := make([]byte, 16)
-	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
+	return uuid.New().String()
 }
 
 // requestID is r's id from chi's RequestID middleware, for the log only.

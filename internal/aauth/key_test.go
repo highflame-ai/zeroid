@@ -1,6 +1,8 @@
 package aauth
 
 import (
+	"crypto"
+	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
@@ -9,6 +11,7 @@ import (
 	"crypto/x509"
 	"encoding/json/v2"
 	"encoding/pem"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -81,9 +84,38 @@ func TestLoadSigningKey(t *testing.T) {
 		})
 	}
 
+	// A key naming an alg AAuth doesn't support: HS256, which no asymmetric
+	// table holds, so the refusal is tested however many algorithms are added.
+	hs, err := jwk.Import[jwk.Key](ecPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hs.Set(jwk.AlgorithmKey, "HS256"); err != nil {
+		t.Fatal(err)
+	}
+	hsJSON, err := json.Marshal(hs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadSigningKey(write("hs256.jwk", hsJSON), ""); !errors.Is(err, errUnsupportedAlg) {
+		t.Errorf("a key naming an alg AAuth has no algorithm for: %v", err)
+	}
+	// A key of a type the table has no algorithm for, named by no alg: each
+	// of these the table doesn't cover yet.
 	rsaPriv, _ := rsa.GenerateKey(rand.Reader, 2048)
-	if _, err := LoadSigningKey(write("rsa.pem", asPEM(rsaPriv)), ""); err == nil {
-		t.Error("an RSA key, which AAuth does not support")
+	p521, _ := ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
+	for _, priv := range []crypto.Signer{rsaPriv, p521} {
+		if AlgFor(priv.Public()) != "" {
+			continue
+		}
+		if _, err := LoadSigningKey(write("unsupported.pem", asPEM(priv)), ""); !errors.Is(err, errUnsupportedAlg) {
+			t.Errorf("a %T key, which AAuth has no algorithm for: %v", priv, err)
+		}
+	}
+	// X25519 is key agreement only: it signs nothing.
+	xPriv, _ := ecdh.X25519().GenerateKey(rand.Reader)
+	if _, err := LoadSigningKey(write("x25519.pem", asPEM(xPriv)), ""); err == nil {
+		t.Error("an X25519 key, which signs nothing")
 	}
 	if _, err := LoadSigningKey(write("pub.jwk", asJWK(ecPriv.Public(), "")), ""); err == nil {
 		t.Error("a public key as the signing key")

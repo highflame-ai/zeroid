@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"uuid"
 
 	chimiddleware "github.com/go-chi/chi/v5/middleware"
 )
@@ -23,12 +24,13 @@ func TestErrorResponsesCarryTraceID(t *testing.T) {
 
 	t.Run("a fresh id, never the request's, which a caller can set", func(t *testing.T) {
 		r := httptest.NewRequest(http.MethodGet, "/ps/person", nil)
-		r = r.WithContext(context.WithValue(r.Context(), chimiddleware.RequestIDKey, "caller-chosen"))
+		callerID := uuid.New().String() // shaped like a trace id, so only != tells them apart
+		r = r.WithContext(context.WithValue(r.Context(), chimiddleware.RequestIDKey, callerID))
 		rec := httptest.NewRecorder()
 		WriteError(rec, r, http.StatusForbidden, "denied", "no")
 		body := decode(t, rec)
 		id, _ := body["error_trace_id"].(string)
-		if len(id) != 32 || id == "caller-chosen" || body["error"] != "denied" || body["detail"] != "no" {
+		if !isTraceID(id) || id == callerID || body["error"] != "denied" || body["detail"] != "no" {
 			t.Fatalf("body = %v", body)
 		}
 		again := httptest.NewRecorder()
@@ -43,11 +45,17 @@ func TestErrorResponsesCarryTraceID(t *testing.T) {
 		WriteServerError(rec, httptest.NewRequest(http.MethodGet, "/", nil), "reading", errors.New("db down"))
 		body := decode(t, rec)
 		id, _ := body["error_trace_id"].(string)
-		if rec.Code != http.StatusInternalServerError || len(id) != 32 || body["error"] != "server_error" {
+		if !isTraceID(id) || rec.Code != http.StatusInternalServerError || body["error"] != "server_error" {
 			t.Fatalf("status %d, body = %v", rec.Code, body)
 		}
 		if _, sent := body["detail"]; sent {
 			t.Fatalf("the cause is never sent: %v", body)
 		}
 	})
+}
+
+// isTraceID: id is a UUID in its canonical form, so never a caller's string.
+func isTraceID(id string) bool {
+	u, err := uuid.Parse(id)
+	return err == nil && u.String() == id
 }
