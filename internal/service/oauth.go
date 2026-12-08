@@ -210,6 +210,9 @@ var reservedClaims = map[string]bool{
 	"user_email": true, "user_name": true,
 	// ZeroID internal claims
 	"act": true, "token_exchange": true, "trusted_by": true, "user_id_iss": true,
+	// grant_profile names the authorization grant profile a token was minted
+	// from (a Workload Authorization Grant); only that grant writes it.
+	"grant_profile": true,
 	// The IdP's issuer and subject for a person ZeroID resolved to the
 	// deployer's user; only the federated grants write them.
 	"user_idp_iss": true, "user_idp_sub": true,
@@ -1145,6 +1148,13 @@ func (s *OAuthService) jwtBearer(ctx context.Context, req TokenRequest) (*domain
 	// NHI self-signed behavior below.
 	if isIDJAGAssertion(req.Assertion) {
 		return s.idJAGBearer(ctx, req)
+	}
+	// Workload Authorization Grant: an assertion typed oauth-wag+jwt was
+	// signed by a platform's Workload Identity Provider for one workload, and
+	// is verified against that WIP's workload issuer row, never this path's
+	// registered-per-identity key (oauth_wag.go).
+	if isWAGAssertion(req.Assertion) {
+		return s.wagBearer(ctx, req)
 	}
 
 	// `resource` is honoured on the ID-JAG profile only, where it narrows the

@@ -60,6 +60,12 @@ func (s *OAuthService) federatedClientCredentials(ctx context.Context, req Token
 	if req.ClientSecret != "" {
 		return nil, refuseUnverifiedWorkload(row, "client_secret sent with a client_assertion", nil)
 	}
+	// A Workload Authorization Grant is an authorization grant, redeemed on
+	// the jwt-bearer grant; its explicit type keeps it from being read as
+	// client authentication (RFC 8725 §3.11).
+	if isWAGAssertion(req.ClientAssertion) {
+		return nil, refuseUnverifiedWorkload(row, "a workload authorization grant (typ oauth-wag+jwt) is not a client assertion", nil)
+	}
 
 	var clientID string
 	wa, err := s.VerifyWorkloadAssertion(ctx, req.ClientAssertion, entry, "client_assertion", func(sub string) error {

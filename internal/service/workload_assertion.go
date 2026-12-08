@@ -43,7 +43,19 @@ type WorkloadAssertion struct {
 	// (iss, sub, jti), because a Kubernetes subject repeats across clusters,
 	// so the subject alone does not name one client.
 	ReplayKey string
+	// JWTID is the assertion's jti, empty when it carries none (ReplayKey is
+	// then keyed on its signed claims).
+	JWTID string
+	// WAG is true when the assertion's signed JWS typ marks it as a Workload
+	// Authorization Grant (oauth-wag+jwt). The AAuth Agent Provider reads it
+	// to keep such an enrollment from outliving the platform's grant.
+	WAG bool
 }
+
+// unverifiedWorkloadDescription is the generic refusal of a workload
+// assertion before its signature has verified, in client_credentials' terms.
+// Callers with their own generic answer recognize it by this description.
+const unverifiedWorkloadDescription = "invalid client credentials"
 
 // LookupWorkloadIssuer and the pre-verification refusals keep the
 // client_credentials wording ("invalid client credentials") that grant has
@@ -85,7 +97,7 @@ func (s *OAuthService) LookupWorkloadIssuer(ctx context.Context, assertion strin
 		// gets: a distinct answer would tell an unsigned probe which issuers,
 		// and which claim values, an account trusts. The reason goes to the log.
 		log.Info().Str("issuer", iss).Err(err).Msg("federated client assertion refused before verification")
-		return nil, false, oauthUnauthorized("invalid client credentials", err)
+		return nil, false, oauthUnauthorized(unverifiedWorkloadDescription, err)
 	}
 }
 
@@ -175,6 +187,7 @@ func (s *OAuthService) VerifyWorkloadAssertion(ctx context.Context, assertion st
 	// string from the same claims without the key, and the base64 of a part
 	// can be spelled more than one way. A token is spent once either way.
 	jti, ok := verified.JwtID()
+	tokenJTI := jti // the token's own jti, before a claims key replaces it
 	if !ok || jti == "" {
 		msg, err := jws.Parse([]byte(assertion))
 		if err != nil {
@@ -193,6 +206,8 @@ func (s *OAuthService) VerifyWorkloadAssertion(ctx context.Context, assertion st
 		ExpiresAt: exp,
 		Claims:    tokenClaimsAsMap(verified),
 		ReplayKey: clientAssertionReplayKey("federated\x00"+row.Issuer+"\x00"+sub, jti),
+		JWTID:     tokenJTI,
+		WAG:       isWAGAssertion(assertion),
 	}, nil
 }
 
@@ -203,7 +218,7 @@ func (s *OAuthService) VerifyWorkloadAssertion(ctx context.Context, assertion st
 func refuseUnverifiedWorkload(row *domain.ExternalIssuer, reason string, cause error) error {
 	log.Info().Str("issuer", row.Issuer).Str("reason", reason).Err(cause).
 		Msg("federated client assertion refused before verification")
-	return oauthUnauthorized("invalid client credentials", cause)
+	return oauthUnauthorized(unverifiedWorkloadDescription, cause)
 }
 
 // ReleaseWorkloadAssertion forgets a spent assertion after a server-side

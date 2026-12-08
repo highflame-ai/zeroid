@@ -9,6 +9,8 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/lestrrat-go/jwx/v4/jwk"
+
+	"github.com/highflame-ai/zeroid/internal/service"
 )
 
 // ── Well-known types ─────────────────────────────────────────────────────────
@@ -217,6 +219,20 @@ func pruneEmptyClaims(body map[string]any) map[string]any {
 	return body
 }
 
+// authorizationGrantProfiles is the AS metadata's
+// authorization_grant_profiles_supported: ID-JAG always, and the Workload
+// Authorization Grant when this server can redeem one, which needs workload
+// issuer rows (federation.issuer_store: db). Both are presented on the
+// jwt-bearer grant, which grant_types_supported lists, as the profiles
+// require of any document that names them.
+func (a *API) authorizationGrantProfiles() []string {
+	profiles := []string{"urn:ietf:params:oauth:grant-profile:id-jag"}
+	if a.oauthSvc != nil && a.oauthSvc.AcceptsWorkloadAuthorizationGrants() {
+		profiles = append(profiles, service.WAGGrantProfile)
+	}
+	return profiles
+}
+
 func (a *API) oauthMetadataOp(_ context.Context, _ *struct{}) (*OAuthMetadataOutput, error) {
 	return &OAuthMetadataOutput{Body: pruneEmptyClaims(a.buildASMetadata())}, nil
 }
@@ -275,12 +291,14 @@ func (a *API) buildASMetadata() map[string]any {
 		// (presented via the jwt-bearer grant above). Distinct from
 		// grant_types_supported — the profile names *how* the jwt-bearer grant
 		// is used, not a new grant_type.
-		"authorization_grant_profiles_supported": []string{
-			"urn:ietf:params:oauth:grant-profile:id-jag",
-		},
-		"jwks_uri":               a.issuer + "/.well-known/jwks.json",
-		"introspection_endpoint": a.issuer + "/oauth2/token/introspect",
-		"revocation_endpoint":    a.issuer + "/oauth2/token/revoke",
+		//
+		// The Workload Authorization Grant profile (draft-carleton-workload-
+		// authz-grant §7) joins it only where it can be redeemed; see
+		// authorizationGrantProfiles.
+		"authorization_grant_profiles_supported": a.authorizationGrantProfiles(),
+		"jwks_uri":                               a.issuer + "/.well-known/jwks.json",
+		"introspection_endpoint":                 a.issuer + "/oauth2/token/introspect",
+		"revocation_endpoint":                    a.issuer + "/oauth2/token/revoke",
 		// RFC 8414 — client auth methods accepted by the introspection and
 		// revocation endpoints (client_secret_basic via Authorization header,
 		// client_secret_post via body fields). "none" is included because

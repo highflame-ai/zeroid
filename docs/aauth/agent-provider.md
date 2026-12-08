@@ -114,7 +114,7 @@ Body: `{"attestation": "<platform token>"}`, signed under the `hwk` scheme with 
 
 - The platform token's audience must be the Agent Provider's issuer, or ZeroID's own issuer or token endpoint (the audiences the federated `client_credentials` grant accepts). It is verified exactly as at that grant: issuer row, signature, audience, age, the row's claim constraints, and the binding. The single-use store is shared, so a platform token spent at one is refused at the other.
 - **Single use, per key.** The first key to redeem a platform token holds it: the same key may redeem it again (pod restarts, several workers sharing one key), any other key is refused. A key that had any of its agent tokens revoked cannot redeem the same platform token again; it must enroll with a fresh one.
-- When the policy lists `aauth_refresh`, the key is enrolled for refresh.
+- When the policy lists `aauth_refresh`, the key is enrolled for refresh, unless the platform token is a [Workload Authorization Grant](../workload-authorization-grant.md) (`typ` `oauth-wag+jwt`): the draft forbids refreshing that grant, so the agent enrolls again with a fresh one.
 
 ### `POST /ap/subagent` — sub-agents
 
