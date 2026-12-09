@@ -1066,8 +1066,10 @@ func (s *IdentityService) GetIdentityByWIMSEURI(ctx context.Context, wimseURI, a
 // status (e.g. discovered). origin + status are the discovery-inventory filters:
 // status=discovered surfaces the adoption inbox, origin=<idp> drills into one
 // ecosystem. parentIdentityID keeps the identities that identity registered.
-func (s *IdentityService) ListIdentities(ctx context.Context, accountID, projectID string, identityTypes []string, label string, trustLevels []string, isActive, search, metadata, identityClass, origin string, statuses []string, ownerUserID, ownerless, parentIdentityID string, limit, offset int) ([]*domain.Identity, int, error) {
-	return s.repo.List(ctx, accountID, projectID, identityTypes, label, trustLevels, isActive, search, metadata, identityClass, origin, statuses, ownerUserID, ownerless, parentIdentityID, limit, offset)
+// metadataTerms holds the any-of / none-of metadata filters (see
+// postgres.IdentityRepository.List).
+func (s *IdentityService) ListIdentities(ctx context.Context, accountID, projectID string, identityTypes []string, label string, trustLevels []string, isActive, search, metadata string, metadataTerms domain.MetadataTermFilter, identityClass, origin string, statuses []string, ownerUserID, ownerless, parentIdentityID string, limit, offset int) ([]*domain.Identity, int, error) {
+	return s.repo.List(ctx, accountID, projectID, identityTypes, label, trustLevels, isActive, search, metadata, metadataTerms, identityClass, origin, statuses, ownerUserID, ownerless, parentIdentityID, limit, offset)
 }
 
 // ListByExternalIDs fetches identities by external_id within a tenant, used to
