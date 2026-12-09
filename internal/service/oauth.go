@@ -212,7 +212,7 @@ var reservedClaims = map[string]bool{
 	"act": true, "token_exchange": true, "trusted_by": true, "user_id_iss": true,
 	// grant_profile names the authorization grant profile a token was minted
 	// from (a Workload Authorization Grant); only that grant writes it.
-	"grant_profile": true,
+	GrantProfileClaim: true,
 	// The IdP's issuer and subject for a person ZeroID resolved to the
 	// deployer's user; only the federated grants write them.
 	"user_idp_iss": true, "user_idp_sub": true,

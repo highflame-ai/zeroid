@@ -49,10 +49,15 @@ type WorkloadAssertion struct {
 	WAG bool
 }
 
-// unverifiedWorkloadDescription is the generic refusal of a workload
-// assertion before its signature has verified, in client_credentials' terms.
-// Callers with their own generic answer recognize it by this description.
-const unverifiedWorkloadDescription = "invalid client credentials"
+// errUnverifiedWorkload marks the generic refusal of a workload assertion
+// before its signature has verified, which answers in client_credentials'
+// terms. A caller with its own generic answer recognizes it with errors.Is.
+var errUnverifiedWorkload = errors.New("workload assertion refused before verification")
+
+// unverifiedWorkload is that refusal.
+func unverifiedWorkload(cause error) error {
+	return oauthUnauthorized("invalid client credentials", errors.Join(errUnverifiedWorkload, cause))
+}
 
 // LookupWorkloadIssuer and the pre-verification refusals keep the
 // client_credentials wording ("invalid client credentials") that grant has
@@ -94,7 +99,7 @@ func (s *OAuthService) LookupWorkloadIssuer(ctx context.Context, assertion strin
 		// gets: a distinct answer would tell an unsigned probe which issuers,
 		// and which claim values, an account trusts. The reason goes to the log.
 		log.Info().Str("issuer", iss).Err(err).Msg("federated client assertion refused before verification")
-		return nil, false, oauthUnauthorized(unverifiedWorkloadDescription, err)
+		return nil, false, unverifiedWorkload(err)
 	}
 }
 
@@ -213,7 +218,7 @@ func (s *OAuthService) VerifyWorkloadAssertion(ctx context.Context, assertion st
 func refuseUnverifiedWorkload(row *domain.ExternalIssuer, reason string, cause error) error {
 	log.Info().Str("issuer", row.Issuer).Str("reason", reason).Err(cause).
 		Msg("federated client assertion refused before verification")
-	return oauthUnauthorized(unverifiedWorkloadDescription, cause)
+	return unverifiedWorkload(cause)
 }
 
 // ReleaseWorkloadAssertion forgets a spent assertion after a server-side

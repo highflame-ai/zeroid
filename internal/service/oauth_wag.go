@@ -3,9 +3,7 @@ package service
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
-	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -25,24 +23,9 @@ import (
 //
 // It is the workload path ZeroID already has (federated client assertions,
 // the AAuth Agent Provider) presented as a grant rather than as client
-// authentication, so it reuses that path whole: the row, its keys, claim
-// constraints and lifetime cap, the single aud naming this server, the
-// binding from (row, sub) to an identity, first contact for an agent seen for
-// the first time, and the shared single-use store, so one platform token is
-// redeemed once whichever endpoint it reaches. What the draft adds:
-//
-//   - The JWS typ is oauth-wag+jwt, and only an assertion carrying it takes
-//     this path (§5.1). A WIP must not give the type to any other JWT, and an
-//     assertion carrying it is refused as a client assertion and as an ID
-//     token, so a grant is never read as something else.
-//   - jti is required (§5.1), not only honoured when present.
-//   - Scope is asserted in the JWT's scope claim. The AS may grant a subset
-//     (§5.2). ZeroID narrows it to the identity's ceilings as on every
-//     workload grant, and a request's scope parameter may narrow it further.
-//   - No client authentication and no client registration (§5.2).
-//   - No refresh token, and no access token that outlives the assertion
-//     (§5.2, RFC 7521 §4.1).
-//   - Refusals are invalid_grant (RFC 7523 §3.1), not invalid_client.
+// authentication, so it reuses that path whole, the single-use store included.
+// What the draft adds, and how ZeroID meets it, is in
+// docs/workload-authorization-grant.md and at each check below.
 
 const (
 	// WAGTyp is the JWS typ header of a Workload Authorization Grant.
@@ -90,6 +73,18 @@ const (
 func isWAGAssertion(assertion string) bool {
 	hdr, ok := decodeJWTHeader(assertion)
 	return ok && hdr.Typ == WAGTyp
+}
+
+// AuthorizationGrantProfiles is the AS metadata's
+// authorization_grant_profiles_supported: ID-JAG always, and the Workload
+// Authorization Grant when this server can redeem one. Both are presented on
+// the jwt-bearer grant, which grant_types_supported lists.
+func (s *OAuthService) AuthorizationGrantProfiles() []string {
+	profiles := []string{idJAGGrantProfile}
+	if s.AcceptsWorkloadAuthorizationGrants() {
+		profiles = append(profiles, WAGGrantProfile)
+	}
+	return profiles
 }
 
 // AcceptsWorkloadAuthorizationGrants reports whether this server can redeem a
@@ -214,11 +209,8 @@ func wagRequestedScope(claims map[string]any, requestScope string) (string, erro
 	if len(requested) == 0 {
 		return strings.Join(asserted, " "), nil
 	}
-	for _, scope := range requested {
-		if len(asserted) > 0 && !slices.Contains(asserted, scope) {
-			return "", oauthBadRequest(oautherror.InvalidScope,
-				fmt.Sprintf("scope %q is not in the workload authorization grant's scope claim", scope))
-		}
+	if err := requireScopesWithin(requested, asserted, "the workload authorization grant's scope claim"); err != nil {
+		return "", err
 	}
 	return strings.Join(requested, " "), nil
 }
@@ -257,7 +249,7 @@ func wagRefusal(err error) error {
 		return &OAuthError{Code: oe.Code, Description: wagUnavailable, HTTPStatus: oe.HTTPStatus, err: err}
 	}
 	description := oe.Description
-	if description == unverifiedWorkloadDescription {
+	if errors.Is(err, errUnverifiedWorkload) {
 		description = wagNotAccepted
 	}
 	return oauthBadRequestCause(oautherror.InvalidGrant, description, err)

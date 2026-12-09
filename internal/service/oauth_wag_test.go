@@ -219,9 +219,12 @@ func TestWAGBearer_ServerFailureNamesNoIssuer(t *testing.T) {
 
 func TestWAGRefusal(t *testing.T) {
 	t.Run("the generic pre-verification refusal becomes this grant's", func(t *testing.T) {
-		oe := requireWAGError(t, wagRefusal(oauthUnauthorized(unverifiedWorkloadDescription, nil)),
+		oe := requireWAGError(t, wagRefusal(unverifiedWorkload(nil)),
 			oautherror.InvalidGrant, http.StatusBadRequest)
 		require.Equal(t, wagNotAccepted, oe.Description)
+		oe = requireWAGError(t, wagRefusal(unverifiedWorkload(errors.New("constraint unmet"))),
+			oautherror.InvalidGrant, http.StatusBadRequest)
+		require.Equal(t, wagNotAccepted, oe.Description, "the reason stays in the cause, never the answer")
 	})
 	t.Run("a refusal after verification keeps its reason", func(t *testing.T) {
 		oe := requireWAGError(t, wagRefusal(oauthUnauthorized("assertion aud must name exactly one audience", nil)),
@@ -253,7 +256,7 @@ func TestFederatedClientCredentials_RefusesAWorkloadAuthorizationGrant(t *testin
 		ClientAssertionType: clientAssertionTypeJWTBearer,
 	}, entry)
 	oe := requireWAGError(t, err, oautherror.InvalidClient, http.StatusUnauthorized)
-	require.Equal(t, unverifiedWorkloadDescription, oe.Description)
+	require.Equal(t, "invalid client credentials", oe.Description)
 }
 
 // A WAG is not an ID token either.
