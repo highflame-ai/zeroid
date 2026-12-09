@@ -8,7 +8,9 @@ This demo shows another way. An agent running in Kubernetes or on AWS proves
 who it is with the identity its platform **already gives it**. ZeroID turns
 that into an [AAuth](https://aauth.dev) agent identity, and the agent uses it
 to call both AAuth-native resources and ordinary OAuth-protected MCP servers.
-**No secret is created, stored or shipped at any point.**
+When an API needs the person the agent acts for, that person approves once,
+and ZeroID vouches for them. **No secret is created, stored or shipped at any
+point.**
 
 ## Why it matters
 
@@ -193,8 +195,6 @@ public keys.
       aud [https://resource.zeroid.test]
     200 via OAuth, retried with the DPoP-bound access token
     map[content:[map[text:ran search for spiffe://zeroid.test/acme/prod/agent/planner type:text]]]
-
-Done: no secret was stored, shipped or exchanged.
 ```
 
 The MCP server only accepts OAuth. It answers the signed request with `401`
@@ -209,6 +209,29 @@ The token carries both the agent's ZeroID identity and its AAuth identity, so
 the call can be audited back to the workload that made it. The agent code
 never decided between AAuth and OAuth: `demo.AutoTransport` does it from each
 resource's answer.
+
+```text
+[6] Call an API that needs the agent's person (the same client)
+    202: ZeroID's Person Server asks the agent's person
+      open https://app.zeroid.test/consent and enter GM42-6FK5
+    alice signs in to the product, sees the agent and the resource, and approves
+    200 via AAuth with a person token from https://auth.zeroid.test
+      person YxQH49nm051MJxeIFAN2C4Lmzw5eDMkCVdFn5hu1M5g (this resource's own identifier for alice)
+
+Done: no secret was stored, shipped or exchanged, and alice approved what the agent did for her.
+```
+
+Some APIs need to know which person an agent is acting for, and that the
+person agreed. This one asks for a person token. The client gets one from
+ZeroID's Person Server, which first asks the agent's owner, alice. Here the
+agent shows her a code for your product's consent page. A stand-in for your
+product signs her in and sends her approval to ZeroID. The client then gets
+the token and the call goes through.
+
+The person token names alice by an identifier that only this API sees, so
+two APIs can't match their records of her. ZeroID remembers her approval, so
+the agent's next call to this API needs no prompt. See the
+[Person Server reference](../../docs/aauth/person-server.md).
 
 ## Try it with your own AWS identity
 
@@ -322,7 +345,7 @@ the agent's credential policy.
 | Enrollment | `POST /ap/token` | listing `aauth_agent` in `allowed_grant_types` | Trades a platform token, in a request signed by the agent's key, for an agent token bound to that key |
 | Refresh | `POST /ap/refresh` | also listing `aauth_refresh` | Lets an enrolled key move its identity to a fresh key without a new platform token, for up to 8 hours. Every refresh re-checks the issuer, the binding and the agent's status |
 | Sub-agents | `POST /ap/subagent` | also listing `aauth_subagent` | Lets an agent get tokens for helper agents with keys of their own. They never outlive the parent, can't have sub-agents of their own, and are revoked with it |
-| Person server | none | setting `aauth_person_server` on the policy, or on one agent (`PATCH /identities/{id}`), which wins over the policy's | Puts the agent's person server in its tokens (the `ps` claim), and revokes the agent there whenever ZeroID revokes it |
+| Person server | none | setting `aauth_person_server` on the policy, or on one agent (`PATCH /identities/{id}`), which wins over the policy's; ZeroID's own Person Server when it is on and neither names one | Puts the agent's person server in its tokens (the `ps` claim), and revokes the agent there whenever ZeroID revokes it |
 | OAuth bridge | `POST /oauth2/token` | also listing `aauth_bridge` | Exchanges an agent token for a DPoP-bound OAuth token for one resource |
 
 ZeroID publishes `/.well-known/aauth-agent.json` and its signing keys. It
@@ -344,13 +367,13 @@ the Agent Provider are not supported.
 
 | Service | What it does |
 | --- | --- |
-| `zeroid` | ZeroID, acting as the AAuth Agent Provider at `https://auth.zeroid.test` |
+| `zeroid` | ZeroID, acting as the AAuth Agent Provider and Person Server at `https://auth.zeroid.test` |
 | `caddy` | Serves ZeroID and the resource over HTTPS, as AAuth requires |
 | `keygen` | Creates ZeroID's signing keys on first start |
 | `mockidp` | Stands in for a Kubernetes cluster's token issuer |
 | `demo-setup` | The administrator's one-time setup: which issuer to trust, which service account (or AWS role) maps to which agent, and which credentials that agent may receive |
-| `demo-resource` | Two endpoints: `/whoami`, an AAuth resource, and `/mcp`, an OAuth-only MCP-style tool |
-| `demo-agent` | The workload: no secrets, one key |
+| `demo-resource` | Three endpoints: `/whoami`, an AAuth resource; `/me`, an AAuth resource that needs the agent's person; and `/mcp`, an OAuth-only MCP-style tool |
+| `demo-agent` | The workload: no secrets, one key. It also stands in for your product when alice approves |
 
 ## Taking it further
 

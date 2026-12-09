@@ -320,13 +320,15 @@ type IssueRequest struct {
 	// FederatedClientAuth marks a token whose client authenticated with a
 	// federated client assertion; see ClientAuthClaim.
 	FederatedClientAuth bool
-	// AgentTokenSigner, set only by the AAuth Agent Provider (internal/aauth),
+	// AAuthTokenSigner, set only by the AAuth roles (internal/aauth/...),
 	// signs the issued token instead of the OAuth access token below: an
-	// aa-agent+jwt carrying jti, iat and exp as issued here. Everything else
-	// is the same as for any grant: identity checks, policy enforcement, the
-	// issued_credentials row and revocation. Required with, and only with,
-	// GrantTypeAAuthAgent and GrantTypeAAuthSubagent.
-	AgentTokenSigner func(jti string, issuedAt, expiresAt time.Time) (string, error)
+	// aa-agent+jwt from the Agent Provider, or an aa-person+jwt from the
+	// Person Server, carrying jti, iat and exp as issued here. Everything
+	// else is the same as for any grant: identity checks, policy
+	// enforcement, the issued_credentials row and revocation. Required with,
+	// and only with, GrantTypeAAuthAgent, GrantTypeAAuthSubagent and
+	// GrantTypeAAuthPerson.
+	AAuthTokenSigner func(jti string, issuedAt, expiresAt time.Time) (string, error)
 	// CustomClaims allows callers to add arbitrary key-value pairs to the JWT.
 	// This is the extensibility hook for deployment-specific claims.
 	CustomClaims map[string]any
@@ -660,7 +662,7 @@ var ErrCredentialNotRotatable = errors.New("credential cannot be rotated")
 
 // checkAAuthIssuance keeps the AAuth grant types to their own endpoints, so
 // no other path (an admin issue, a rotation) mints an OAuth token labelled as
-// an agent token, or an agent token under another grant type.
+// an agent or person token, or such a token under another grant type.
 //
 // The grant type is compared in its short form: a caller may send the URN.
 // The bridge rule only requires a parent; the bridge grant itself checks that
@@ -668,14 +670,14 @@ var ErrCredentialNotRotatable = errors.New("credential cannot be rotated")
 func checkAAuthIssuance(req IssueRequest) error {
 	g := domain.NormalizeGrantType(string(req.GrantType))
 	switch {
-	case req.AgentTokenSigner != nil && !g.IsAAuthAgentToken():
-		return fmt.Errorf("%w: an agent token signer is only for %s and %s", ErrGrantTypeNotIssuable,
-			domain.GrantTypeAAuthAgent, domain.GrantTypeAAuthSubagent)
-	case g.IsAAuthAgentToken() && req.AgentTokenSigner == nil:
-		return fmt.Errorf("%w: %s is minted only at the AAuth Agent Provider", ErrGrantTypeNotIssuable, req.GrantType)
+	case req.AAuthTokenSigner != nil && !g.IsAAuthSigned():
+		return fmt.Errorf("%w: an AAuth token signer is only for %s, %s and %s", ErrGrantTypeNotIssuable,
+			domain.GrantTypeAAuthAgent, domain.GrantTypeAAuthSubagent, domain.GrantTypeAAuthPerson)
+	case g.IsAAuthSigned() && req.AAuthTokenSigner == nil:
+		return fmt.Errorf("%w: %s is minted only at its AAuth endpoint", ErrGrantTypeNotIssuable, req.GrantType)
 	case g == domain.GrantTypeAAuthRefresh:
 		return fmt.Errorf("%w: %s is a credential policy opt-in, never issued", ErrGrantTypeNotIssuable, req.GrantType)
-	case (g == domain.GrantTypeAAuthBridge || g == domain.GrantTypeAAuthSubagent) && req.ParentJTI == "":
+	case g.RequiresParent() && req.ParentJTI == "":
 		return fmt.Errorf("%w: %s needs its parent agent token", ErrGrantTypeNotIssuable, req.GrantType)
 	}
 	return nil
@@ -1246,15 +1248,15 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 	typ := accessTokenTyp(identityPolicy)
 	var signed []byte
 	var signErr error
-	if req.AgentTokenSigner != nil {
-		// An AAuth agent token: its own format and key. The OAuth claims
-		// built above are not signed.
-		var agentToken string
-		agentToken, signErr = req.AgentTokenSigner(jti, now, expiresAt)
-		if signErr == nil && agentToken == "" {
-			signErr = errors.New("agent token signer returned no token")
+	if req.AAuthTokenSigner != nil {
+		// An AAuth agent or person token: its own format and key. The
+		// OAuth claims built above are not signed.
+		var aauthToken string
+		aauthToken, signErr = req.AAuthTokenSigner(jti, now, expiresAt)
+		if signErr == nil && aauthToken == "" {
+			signErr = errors.New("AAuth token signer returned no token")
 		}
-		signed = []byte(agentToken)
+		signed = []byte(aauthToken)
 	} else if req.UseRS256 && s.jwksSvc.HasRSAKeys() {
 		hdrs := jws.NewHeaders()
 		_ = hdrs.Set(jws.KeyIDKey, s.jwksSvc.RSAKeyID())

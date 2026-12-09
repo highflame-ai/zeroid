@@ -109,9 +109,18 @@ type CredentialPolicy struct {
 	// ZeroID revokes those tokens (protocol draft, "Token Revocation"). An
 	// AAuth server identifier (https, host only), or empty for agents with
 	// no person server.
-	AAuthPersonServer string    `bun:"aauth_person_server,type:text,nullzero" json:"aauth_person_server,omitempty"`
-	CreatedAt         time.Time `bun:"created_at,nullzero,notnull,default:current_timestamp" json:"created_at"`
-	UpdatedAt         time.Time `bun:"updated_at,nullzero,notnull,default:current_timestamp" json:"updated_at"`
+	AAuthPersonServer string `bun:"aauth_person_server,type:text,nullzero" json:"aauth_person_server,omitempty"`
+	// AAuthConsentTTLSeconds is how long the ZeroID Person Server remembers
+	// a person's approval of an agent this policy governs, for a resource.
+	// Zero means the Person Server's default (aauth.person_server).
+	AAuthConsentTTLSeconds int `bun:"aauth_consent_ttl_seconds,nullzero" json:"aauth_consent_ttl_seconds,omitempty"`
+	// AAuthAllowedResources are the resources (AAuth server identifiers)
+	// the ZeroID Person Server may ask a person about for the agents this
+	// policy governs. A request for any other is refused before anyone is
+	// asked. Empty means any resource.
+	AAuthAllowedResources []string  `bun:"aauth_allowed_resources,array" json:"aauth_allowed_resources,omitempty"`
+	CreatedAt             time.Time `bun:"created_at,nullzero,notnull,default:current_timestamp" json:"created_at"`
+	UpdatedAt             time.Time `bun:"updated_at,nullzero,notnull,default:current_timestamp" json:"updated_at"`
 }
 
 // Access token `typ` header values a credential policy may choose.
@@ -157,4 +166,12 @@ func ValidateServerIdentifier(s string) (string, error) {
 		return "", errors.New("not lower case")
 	}
 	return u.Host, nil
+}
+
+// GetID is the policy's id, or "" for no policy.
+func (p *CredentialPolicy) GetID() string {
+	if p == nil {
+		return ""
+	}
+	return p.ID
 }

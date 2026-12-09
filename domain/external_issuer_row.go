@@ -22,12 +22,23 @@ const (
 	IssuerKindPerson IssuerKind = "person"
 	// IssuerKindWorkload is a client-assertion issuer for workloads.
 	IssuerKindWorkload IssuerKind = "workload"
+	// IssuerKindAAuthAgentProvider is a remote AAuth Agent Provider whose
+	// agents ZeroID's Person Server acts for: its agent tokens (aa-agent+jwt,
+	// under AAuthAgentProviderAlgorithms) are verified against the keys its
+	// /.well-known/aauth-agent.json names, and each agent maps to an identity
+	// through a binding on its agent identifier.
+	IssuerKindAAuthAgentProvider IssuerKind = "aauth_agent_provider"
 )
 
 // Valid reports whether k is a known kind.
 func (k IssuerKind) Valid() bool {
-	return k == IssuerKindPerson || k == IssuerKindWorkload
+	return k == IssuerKindPerson || k == IssuerKindWorkload || k == IssuerKindAAuthAgentProvider
 }
+
+// AAuthAgentProviderAlgorithms are the algorithms an AAuth Agent Provider
+// row may accept, its default: AAuth's (internal/aauth.SupportedAlgs, which
+// a test keeps equal). A row may narrow them.
+var AAuthAgentProviderAlgorithms = []string{"Ed25519", "ES256"}
 
 // IssuerSource says who created an external issuer.
 type IssuerSource string
@@ -228,7 +239,11 @@ func (e *ExternalIssuer) Normalize() {
 	e.Issuer = strings.TrimSpace(e.Issuer)
 	e.JWKSURI = strings.TrimSpace(e.JWKSURI)
 	e.DisplayName = strings.TrimSpace(e.DisplayName)
-	if len(e.Algorithms) == 0 {
+	switch {
+	case len(e.Algorithms) > 0:
+	case e.Kind == IssuerKindAAuthAgentProvider:
+		e.Algorithms = slices.Clone(AAuthAgentProviderAlgorithms)
+	default:
 		// ES384 for AWS STS, which signs with RS256 or ES384 as the caller asks.
 		e.Algorithms = []string{"RS256", "ES256", "ES384", "PS256"}
 	}
@@ -314,7 +329,19 @@ func (e *ExternalIssuer) ValidateFirstContact() error {
 // Validate checks a row before it is written. Call Normalize first.
 func (e *ExternalIssuer) Validate(v IssuerValidation) error {
 	if !e.Kind.Valid() {
-		return issuerInvalid("invalid_kind", "kind must be person or workload")
+		return issuerInvalid("invalid_kind", "kind must be person, workload or aauth_agent_provider")
+	}
+	if e.Kind == IssuerKindAAuthAgentProvider {
+		// An agent token carries nothing these would apply to: no aud, and
+		// a provider names only its own agents, so it is one account's.
+		switch {
+		case len(e.Algorithms) == 0 || slices.ContainsFunc(e.Algorithms, func(a string) bool { return !slices.Contains(AAuthAgentProviderAlgorithms, a) }):
+			return issuerInvalid("invalid_algorithms", "an AAuth Agent Provider's algorithms are some of %s", strings.Join(AAuthAgentProviderAlgorithms, ", "))
+		case len(e.Audiences) > 0:
+			return issuerInvalid("invalid_audiences", "an AAuth Agent Provider row takes no audiences")
+		case len(e.ClaimMapping) > 0 || len(e.ClaimConstraints) > 0 || len(e.PropagateClaims) > 0:
+			return issuerInvalid("invalid_claim_mapping", "an AAuth Agent Provider row takes no claim_mapping, claim_constraints or propagate_claims")
+		}
 	}
 	if err := checkIssuerURL(e.Issuer, v.AllowHTTP); err != nil {
 		return issuerInvalid("invalid_issuer", "issuer %v", err)
@@ -354,7 +381,7 @@ func (e *ExternalIssuer) Validate(v IssuerValidation) error {
 		return issuerInvalid("invalid_audiences", "at most %d audiences of at most %d bytes", maxAudiences, MaxIssuerURLBytes)
 	}
 	for _, alg := range e.Algorithms {
-		if !ExternalIssuerAlgorithmAllowed(alg) {
+		if e.Kind != IssuerKindAAuthAgentProvider && !ExternalIssuerAlgorithmAllowed(alg) {
 			return issuerInvalid("invalid_algorithms", "algorithm %q is not supported (allowed: RS256, ES256, ES384, PS256)", alg)
 		}
 	}
@@ -450,8 +477,14 @@ func (e *ExternalIssuer) Validate(v IssuerValidation) error {
 
 // UniquenessKey is the constraints_key column: empty for a customer-unique
 // issuer, so the unique index allows one row per kind, and a hash of the
-// pinning claim's values for a shared one (pin is that claim).
+// pinning claim's values for a shared one (pin is that claim). An AAuth
+// Agent Provider row's is its account, so several accounts may trust one
+// provider; who may hold it is the service's to decide.
 func (e *ExternalIssuer) UniquenessKey(pin string) string {
+	if e.Kind == IssuerKindAAuthAgentProvider {
+		sum := sha256.Sum256([]byte("aauth_agent_provider\x00" + e.AccountID))
+		return hex.EncodeToString(sum[:])
+	}
 	if pin == "" {
 		return ""
 	}

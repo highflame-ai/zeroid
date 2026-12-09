@@ -68,10 +68,9 @@ Under `aauth.agent_provider` in `zeroid.yaml`, or the matching environment varia
 | --- | --- | --- | --- |
 | `enabled` | `ZEROID_AAUTH_AGENT_PROVIDER_ENABLED` | `false` | Mounts the endpoints below |
 | `issuer` | `ZEROID_AAUTH_AGENT_PROVIDER_ISSUER` | `token.issuer` | An AAuth server identifier: `https`, host only, lower case. Set it when `token.issuer` has a port or path, and route that host to ZeroID |
-| `signing_key_path` | `ZEROID_AAUTH_AGENT_PROVIDER_SIGNING_KEY_PATH` | required | PKCS#8 PEM Ed25519 private key. Signs agent tokens and the Agent Provider's own requests to person servers (revocations), nothing else |
+| `signing_key_path` | `ZEROID_AAUTH_AGENT_PROVIDER_SIGNING_KEY_PATH` | required | A private key, as a JWK or a PKCS#8 PEM, of an algorithm AAuth supports (Ed25519 or ES256): it signs under the key's own algorithm (a JWK's `alg`, else the one for its key type). Signs agent tokens and the Agent Provider's own requests to person servers (revocations), nothing else |
 | `signing_key_id` | `ZEROID_AAUTH_AGENT_PROVIDER_SIGNING_KEY_ID` | thumbprint | The key's `kid` |
-| `retired_signing_key_paths` | `ZEROID_AAUTH_AGENT_PROVIDER_RETIRED_SIGNING_KEY_PATHS` | none | Comma-separated. Published and accepted, never used to sign. See [Key rotation](#key-rotation) |
-| `retired_signing_key_ids` | `ZEROID_AAUTH_AGENT_PROVIDER_RETIRED_SIGNING_KEY_IDS` | thumbprints | Their `kid`s, in the same order |
+| `retired_signing_key_paths` | `ZEROID_AAUTH_AGENT_PROVIDER_RETIRED_SIGNING_KEY_PATHS` | none | Comma-separated. Published and accepted, never used to sign. Each key's `kid` is its JWK's `kid`, else its thumbprint. See [Key rotation](#key-rotation) |
 | `agent_token_ttl_seconds` | `ZEROID_AAUTH_AGENT_PROVIDER_AGENT_TOKEN_TTL_SECONDS` | `900` | Over 300, at most 3600. A credential policy's `max_ttl_seconds` can only shorten it; a policy of 300 seconds or less makes enrollment, refresh and sub-agent issuance refuse, since an agent refreshes when fewer than five minutes remain |
 | `enrollment_ttl_seconds` | `ZEROID_AAUTH_AGENT_PROVIDER_ENROLLMENT_TTL_SECONDS` | `28800` | How long an enrolled key may refresh (600 to 604800). Must not exceed how long credential rows are kept |
 | `max_live_subagents` | `ZEROID_AAUTH_AGENT_PROVIDER_MAX_LIVE_SUBAGENTS` | `16` | Per parent agent token, at most 1000 |
@@ -110,7 +109,9 @@ Every signed request follows the AAuth signature profile: it covers `@method`, `
 
 ### `POST /ap/token` — enrollment
 
-Body: `{"attestation": "<platform token>"}`, signed under the `hwk` scheme with the key the agent token will be bound to. Success: `200 {"agent_token": "...", "expires_in": 900}`.
+Body: `{"evidence": ["<platform token>"]}`, signed under the `hwk` scheme with the key the agent token will be bound to. Success: `200 {"agent_token": "...", "expires_in": 900}`.
+
+The bootstrap draft does not name the body's members yet. `evidence` carries exactly one platform token today; `{"attestation": "<platform token>"}`, which aauth-go's client sends, is accepted in its place (not both). Any other member is kept as sent and its name logged, for when the draft defines it; nothing acts on it yet.
 
 - The platform token's audience must be the Agent Provider's issuer, or ZeroID's own issuer or token endpoint (the audiences the federated `client_credentials` grant accepts). It is verified exactly as at that grant: issuer row, signature, audience, age, the row's claim constraints, and the binding. The single-use store is shared, so a platform token spent at one is refused at the other.
 - **Single use, per key.** The first key to redeem a platform token holds it: the same key may redeem it again (pod restarts, several workers sharing one key), any other key is refused. A key that had any of its agent tokens revoked cannot redeem the same platform token again; it must enroll with a fresh one.
@@ -130,7 +131,7 @@ Every refresh re-checks what the platform token proved, without the platform tok
 
 ### Metadata and keys
 
-`/.well-known/aauth-agent.json` publishes `issuer`, `jwks_uri` and `accept_signature_algs`, plus the display members configured above. `/ap/jwks.json` publishes the current key and every retired one, each with `kid`, `use: sig` and `alg`. Both are cacheable for 5 minutes.
+`/.well-known/aauth-agent.json` publishes `issuer`, `jwks_uri` and `accept_signature_algs`, plus the display members configured above. `/ap/jwks.json` publishes the current key and every retired one, each with `kid`, `use: sig` and `alg`. A client may cache both for 5 minutes (`Cache-Control: private`, so shared caches never serve a JWKS older than a rotation).
 
 ### The bridge grant
 
@@ -157,22 +158,22 @@ A resource that answers `401` with a `WWW-Authenticate` challenge naming its RFC
 | Claim | Value |
 | --- | --- |
 | header `typ` | `aa-agent+jwt` |
-| header `alg`, `kid` | `Ed25519`, the signing key's `kid` |
+| header `alg`, `kid` | The signing key's algorithm and `kid` |
 | `iss` | The Agent Provider's issuer |
 | `dwk` | `aauth-agent.json` |
 | `sub` | `aauth:<identity id>@<issuer host>`, stable across refreshes; a sub-agent's ends in `+<discriminator>` |
 | `jti`, `iat`, `exp` | `exp` is at most `agent_token_ttl_seconds` after `iat`, capped by the policy and, for a sub-agent, by its parent |
 | `cnf.jwk` | The agent's public key, with `alg` |
-| `ps` | The agent's person server, when one is set |
+| `ps` | The agent's person server, when it has one (see below) |
 | `parent_agent` | A sub-agent's parent identifier |
 
 ---
 
 ## Person servers
 
-An agent's person server is the `ps` claim of its agent tokens. It comes from the credential policy's `aauth_person_server`, or from the agent itself: `PATCH /identities/{id}` with `{"aauth_person_server": "https://ps.example.com"}`, which wins over the policy's for that agent. An empty string clears it. Only the deployer may set it on an identity (a request made as a registered identity is refused with 403), because it decides who governs the agent and where ZeroID sends its revocations. Sub-agents copy `ps` from their parent token.
+An agent's person server is the `ps` claim of its agent tokens. When ZeroID's own [Person Server](person-server.md) is on, it is that Person Server unless the policy or the agent names another. It comes from the credential policy's `aauth_person_server`, or from the agent itself: `PATCH /identities/{id}` with `{"aauth_person_server": "https://ps.example.com"}`, which wins over the policy's for that agent. An empty string clears it. Only the deployer may set it on an identity (a request made as a registered identity is refused with 403), because it decides who governs the agent and where ZeroID sends its revocations. Sub-agents copy `ps` from their parent token.
 
-ZeroID records every agent token issued with a `ps` claim before signing it. When ZeroID treats such a token as inactive (revoked, its identity no longer active, or an identity above it in the registration tree stopped), a background worker sends the revocation to the person server: it reads the person server's `/.well-known/aauth-person.json` for its `revocation_endpoint` and posts `{jti, exp}`, signed under the `jwks_uri` scheme as the Agent Provider. Failures are retried with backoff from 10 seconds up to 10 minutes; a person server that publishes no revocation endpoint is recorded as not supporting revocation. Requests to person servers go through the same SSRF guard as other outbound fetches, unless the embedder supplies its own client with `WithAAuthRevocationHTTPClient`.
+ZeroID records every agent token issued with a `ps` claim naming another person server before signing it; its own Person Server reads the token's credential row on every request, so it needs no message. When ZeroID treats such a token as inactive (revoked, its identity no longer active, or an identity above it in the registration tree stopped), a background worker sends the revocation to the person server: it reads the person server's `/.well-known/aauth-person.json` for its `revocation_endpoint` and posts `{jti, exp}`, signed under the `jwks_uri` scheme as the Agent Provider. Failures are retried with backoff from 10 seconds up to 10 minutes; a person server that publishes no revocation endpoint is recorded as not supporting revocation. Requests to person servers go through the same SSRF guard as other outbound fetches, unless the embedder supplies its own client with `WithAAuthRevocationHTTPClient`.
 
 ---
 
@@ -180,16 +181,18 @@ ZeroID records every agent token issued with a `ps` claim before signing it. Whe
 
 Rotate in two steps so that no agent token is ever signed under a key that a cached copy of `/ap/jwks.json` does not yet publish:
 
-1. Add the new key to `retired_signing_key_paths` (and its `kid` to `retired_signing_key_ids`). It is now published and accepted, but signs nothing.
+1. Add the new key to `retired_signing_key_paths`. It is now published and accepted, but signs nothing.
 2. Once every replica serves it and five minutes have passed, make it `signing_key_path` and move the old key into the retired list.
 
 Drop the old key once the longest agent token it signed has expired.
+
+A retired key is published under the `kid` in its JWK, else its RFC 7638 thumbprint, which must be the `kid` it signed with. A key that signed under a `signing_key_id` of your choosing is retired as a JWK carrying that `kid` (a PEM has nowhere to keep one). `retired_signing_key_ids`, which earlier releases read, is refused at startup.
 
 ---
 
 ## Errors and observability
 
-At the `/ap/*` endpoints, refusals are RFC 9457 `application/problem+json` with `error` and `detail`; the bridge grant at `/oauth2/token` answers with RFC 6749 errors (`error`, `error_description`), as the rest of the token endpoint does. Signature failures are always `401` with a `Signature-Error` header (`invalid_signature`, `invalid_input`, `unsupported_scheme`, `unsupported_algorithm`, `invalid_key`, `clock_skew`, `invalid_jwt`, `expired_jwt`, `revoked_jwt`); the body repeats the same code. Rate limits answer `429 rate_limited` with `Retry-After`. At `/ap/token`, a redemption still in progress answers `503 temporarily_unavailable` with `Retry-After: 1`; a passing server-side failure answers `503 temporarily_unavailable` with no `Retry-After` and leaves the platform token redeemable for a retry. At `/ap/subagent` and `/ap/refresh` a server-side failure answers `500 server_error`.
+At the `/ap/*` endpoints, refusals are RFC 9457 `application/problem+json` with `error`, `detail` and `error_trace_id` (a random id ZeroID makes for that error, logged with it, with the request's `request_id` and, for a server-side failure, its cause); the bridge grant at `/oauth2/token` answers with RFC 6749 errors (`error`, `error_description`), as the rest of the token endpoint does. Signature failures are always `401` with a `Signature-Error` header (`invalid_signature`, `invalid_input`, `unsupported_scheme`, `unsupported_algorithm`, `invalid_key`, `clock_skew`, `invalid_jwt`, `expired_jwt`, `revoked_jwt`); the body repeats the same code. Rate limits answer `429 rate_limited` with `Retry-After`. At `/ap/token`, a redemption still in progress answers `503 temporarily_unavailable` with `Retry-After: 1`; a passing server-side failure answers `503 temporarily_unavailable` with no `Retry-After` and leaves the platform token redeemable for a retry. At `/ap/subagent` and `/ap/refresh` a server-side failure answers `500 server_error`.
 
 Metrics: `zeroid.aauth.requests` counts every Agent Provider response by `endpoint`, `outcome` and `code`; `zeroid.aauth.ps_revocations` counts revocations sent to person servers by outcome.
 
@@ -197,6 +200,6 @@ Metrics: `zeroid.aauth.requests` counts every Agent Provider response by `endpoi
 
 ## Limits and what is not supported
 
-- ZeroID implements the Agent Provider role only. Person tokens, auth tokens, missions and the person server role are not yet implemented.
+- Auth tokens and missions are not yet implemented. ZeroID's Person Server issues person tokens; see its [reference](person-server.md) for its limits.
 - AAuth events and deferred (`202`) responses from the Agent Provider are not supported.
 - Platform tokens are bearer tokens. ZeroID limits what a leaked one can do (audience, single use per key, maximum age), but the issuer row's claim constraints decide which workloads count as the agent; for GitHub Actions in particular, see [GitHub Actions rows](../external-issuers.md).

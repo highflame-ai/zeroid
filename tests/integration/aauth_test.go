@@ -1,9 +1,9 @@
 package integration_test
 
-// AAuth Agent Provider (internal/aauth): a workload presents its platform
-// token (here a Kubernetes service account token from the mock IdP) in an
-// hwk-signed POST /ap/token and gets an AAuth agent token bound to its own
-// key, issued through IssueCredential like every other token.
+// AAuth Agent Provider (internal/aauth/agentprovider): a workload presents
+// its platform token (here a Kubernetes service account token from the mock
+// IdP) in an hwk-signed POST /ap/token and gets an AAuth agent token bound to
+// its own key, issued through IssueCredential like every other token.
 //
 // The request signer below is written independently of internal/aauth, from
 // RFC 9421 and the AAuth profile, so these tests check ZeroID against the
@@ -131,12 +131,7 @@ var aauthDialOverrides sync.Map
 func newAAuthServer(t *testing.T, mutate func(*zeroid.Config)) (*zeroid.Server, *httptest.Server) {
 	t.Helper()
 	require.NoError(t, initFederationKeyMaterial())
-	_, apKey, err := ed25519.GenerateKey(rand.Reader)
-	require.NoError(t, err)
-	der, err := x509.MarshalPKCS8PrivateKey(apKey)
-	require.NoError(t, err)
-	keyPath := filepath.Join(t.TempDir(), "aauth.pem")
-	require.NoError(t, os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600))
+	keyPath, _ := writeAAuthKey(t)
 
 	cfg := zeroid.Config{
 		Server:   zeroid.ServerConfig{Port: "0", Env: "test", ShutdownTimeoutSeconds: 5},
@@ -183,6 +178,18 @@ func newAAuthServer(t *testing.T, mutate func(*zeroid.Config)) (*zeroid.Server, 
 	t.Cleanup(httpSrv.Close)
 	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
 	return srv, httpSrv
+}
+
+// writeAAuthKey writes a fresh PKCS#8 PEM Ed25519 key.
+func writeAAuthKey(t *testing.T) (string, ed25519.PrivateKey) {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	der, err := x509.MarshalPKCS8PrivateKey(priv)
+	require.NoError(t, err)
+	path := filepath.Join(t.TempDir(), "aauth.pem")
+	require.NoError(t, os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600))
+	return path, priv
 }
 
 // agentKey is an agent's Ed25519 signing key and its public JWK.

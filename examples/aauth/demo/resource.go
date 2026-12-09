@@ -26,7 +26,8 @@ type ResourceConfig struct {
 	// /whoami accepts (ZeroID's issuer).
 	AgentProviders []string
 	// ZeroIDIssuer is where /mcp introspects the bridged tokens it is shown,
-	// so a revoked token stops working at once.
+	// so a revoked token stops working at once. It is also the Person
+	// Server whose person tokens /me accepts.
 	ZeroIDIssuer string
 	// HTTPClient makes discovery and introspection requests.
 	HTTPClient *http.Client
@@ -38,6 +39,10 @@ type ResourceConfig struct {
 //     aauth-go's ResourceGuard: it verifies the request signature and the
 //     agent token itself, discovering the Agent Provider's keys from its
 //     metadata, and answers with the caller.
+//   - GET /me needs the agent's person: a person token from ZeroID's Person
+//     Server, which the guard asks the agent for (requirement=person-token)
+//     and verifies itself. It answers with the person as this resource
+//     sees them: a directed identifier, its own.
 //   - POST /mcp stands in for an MCP server that only speaks OAuth: it takes
 //     a DPoP-bound access token from ZeroID's bridge grant, checks the DPoP
 //     proof against the token's cnf.jkt, and introspects the token. Without
@@ -47,10 +52,11 @@ func NewResource(cfg ResourceConfig) (http.Handler, error) {
 	if cfg.HTTPClient == nil {
 		cfg.HTTPClient = http.DefaultClient
 	}
-	resolver := trustedProviders{inner: aauth.NewJWKSResolver(cfg.HTTPClient), issuers: cfg.AgentProviders}
+	resolver := trustedProviders{inner: aauth.NewJWKSResolver(cfg.HTTPClient), issuers: append(slices.Clone(cfg.AgentProviders), cfg.ZeroIDIssuer)}
 	guard, err := aauth.NewResourceGuard(aauth.ResourceGuardConfig{
-		Resource: cfg.Resource,
-		Verify:   aauth.TokenVerifyOptions{Resolver: resolver},
+		Resource:    cfg.Resource,
+		Verify:      aauth.TokenVerifyOptions{Resolver: resolver},
+		TrustIssuer: aauth.TrustIssuers(cfg.ZeroIDIssuer),
 	})
 	if err != nil {
 		return nil, err
@@ -61,6 +67,7 @@ func NewResource(cfg ResourceConfig) (http.Handler, error) {
 	}
 	mux := http.NewServeMux()
 	mux.Handle("GET /whoami", guard.Require(aauth.Access{Level: aauth.AccessAgent}, http.HandlerFunc(whoami)))
+	mux.Handle("GET /me", guard.Require(aauth.Access{Level: aauth.AccessPerson}, http.HandlerFunc(me)))
 	mux.Handle("POST /mcp", &mcpResource{cfg: cfg, dpop: verifier})
 	mux.Handle("GET /.well-known/aauth-resource.json", guard.WellKnown())
 	mux.HandleFunc("GET "+protectedResourcePath, func(w http.ResponseWriter, _ *http.Request) {
@@ -84,8 +91,20 @@ func whoami(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// trustedProviders resolves agent-token keys only for the configured Agent
-// Providers. A valid signature proves only that some issuer signed a token.
+// me answers with the person a person token names, as this resource sees
+// them.
+func me(w http.ResponseWriter, r *http.Request) {
+	caller, _ := aauth.CallerFromContext(r.Context())
+	writeJSONResponse(w, http.StatusOK, map[string]any{
+		"person":        caller.Subject,
+		"person_server": caller.Issuer,
+		"agent_jkt":     caller.AgentJKT,
+		"token_type":    caller.TokenType,
+	})
+}
+
+// trustedProviders resolves token keys only for the configured Agent
+// Providers and ZeroID's Person Server. A valid signature proves only that some issuer signed a token.
 type trustedProviders struct {
 	inner   aauth.JWKSResolver
 	issuers []string

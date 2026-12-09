@@ -1,27 +1,41 @@
-package aauth
+package agentprovider
 
 import (
 	"bytes"
+	"crypto"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/base64"
-	"encoding/json"
+	"encoding/json/v2"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/highflame-ai/zeroid/internal/aauth"
 )
 
 // TestSignAsServerVerifies signs a revocation as the Agent Provider and
 // verifies it with the package's own verifier, as a person server would
 // after discovering the key from id, dwk and kid.
 func TestSignAsServerVerifies(t *testing.T) {
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	_, edPriv, _ := ed25519.GenerateKey(rand.Reader)
+	ecPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	for _, priv := range []crypto.Signer{edPriv, ecPriv} {
+		t.Run(fmt.Sprintf("%T", priv), func(t *testing.T) { testSignAsServer(t, priv) })
+	}
+}
+
+func testSignAsServer(t *testing.T, priv crypto.Signer) {
+	key, err := aauth.NewSigningKey(priv, "ap-key-1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	jwk := Ed25519JWK(pub).withID("ap-key-1", "sig")
-	k := &signingKey{priv: priv, jwk: jwk}
+	jwk := key.JWK
+	k := &signingKey{key}
 
 	body := []byte(`{"jti":"abc","exp":1900000000}`)
 	req, _ := http.NewRequest(http.MethodPost, "https://ps.example/revoke", bytes.NewReader(body))
@@ -30,31 +44,31 @@ func TestSignAsServerVerifies(t *testing.T) {
 	if err := k.signAsServer(req, body, "https://ap.example", now); err != nil {
 		t.Fatal(err)
 	}
-	if got := req.Header.Get(HeaderSignatureKey); got != `sig=jwks_uri;id="https://ap.example";dwk="aauth-agent.json";kid="ap-key-1"` {
+	if got := req.Header.Get(aauth.HeaderSignatureKey); got != `sig=jwks_uri;id="https://ap.example";dwk="aauth-agent.json";kid="ap-key-1"` {
 		t.Fatalf("Signature-Key = %s", got)
 	}
-	if !strings.Contains(req.Header.Get(HeaderSignatureInput), `"content-digest" "content-type");created=`) {
-		t.Fatalf("Signature-Input does not cover the body: %s", req.Header.Get(HeaderSignatureInput))
+	if !strings.Contains(req.Header.Get(aauth.HeaderSignatureInput), `"content-digest" "content-type");created=`) {
+		t.Fatalf("Signature-Input does not cover the body: %s", req.Header.Get(aauth.HeaderSignatureInput))
 	}
 
 	// As received by ps.example.
 	req.Host = "ps.example"
 	var gotParams map[string]any
-	v, err := VerifyRequest(req, body, VerifyOptions{
+	v, err := aauth.VerifyRequest(req, body, aauth.VerifyOptions{
 		Now: now, Authority: "ps.example", RequireBodyCoverage: true, Schemes: []string{"jwks_uri"},
-		ResolveKey: func(_ string, params map[string]any) (JWK, error) { gotParams = params; return jwk, nil },
+		ResolveKey: func(_ string, params map[string]any) (aauth.JWK, error) { gotParams = params; return jwk, nil },
 	})
 	if err != nil {
 		t.Fatalf("verify: %v", err)
 	}
-	if v.Scheme != "jwks_uri" || gotParams["id"] != "https://ap.example" || gotParams["dwk"] != AgentProviderMetadataDWK || gotParams["kid"] != "ap-key-1" {
+	if v.Scheme != "jwks_uri" || gotParams["id"] != "https://ap.example" || gotParams["dwk"] != aauth.AgentMetadataDWK || gotParams["kid"] != "ap-key-1" {
 		t.Fatalf("scheme %s, params %v", v.Scheme, gotParams)
 	}
 
 	// A body changed after signing does not verify.
-	if _, err := VerifyRequest(req, []byte(`{"jti":"xyz","exp":1900000000}`), VerifyOptions{
+	if _, err := aauth.VerifyRequest(req, []byte(`{"jti":"xyz","exp":1900000000}`), aauth.VerifyOptions{
 		Now: now, Authority: "ps.example", RequireBodyCoverage: true, Schemes: []string{"jwks_uri"},
-		ResolveKey: func(string, map[string]any) (JWK, error) { return jwk, nil },
+		ResolveKey: func(string, map[string]any) (aauth.JWK, error) { return jwk, nil },
 	}); err == nil {
 		t.Fatal("a changed body verified")
 	}
@@ -65,9 +79,9 @@ func TestSignAsServerVerifies(t *testing.T) {
 		t.Fatal(err)
 	}
 	poll.Host = "ps.example"
-	if _, err := VerifyRequest(poll, nil, VerifyOptions{
+	if _, err := aauth.VerifyRequest(poll, nil, aauth.VerifyOptions{
 		Now: now, Authority: "ps.example", Schemes: []string{"jwks_uri"},
-		ResolveKey: func(string, map[string]any) (JWK, error) { return jwk, nil },
+		ResolveKey: func(string, map[string]any) (aauth.JWK, error) { return jwk, nil },
 	}); err != nil {
 		t.Fatalf("verify poll: %v", err)
 	}
@@ -83,7 +97,7 @@ func TestJWKStrictBase64(t *testing.T) {
 	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 	i := strings.IndexByte(alphabet, last)
 	x = x[:len(x)-1] + string(alphabet[i^1]) // flip a spare bit
-	var k JWK
+	var k aauth.JWK
 	if err := json.Unmarshal([]byte(`{"kty":"OKP","crv":"Ed25519","alg":"Ed25519","x":"`+x+`"}`), &k); err != nil {
 		t.Fatal(err)
 	}

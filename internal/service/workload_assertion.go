@@ -22,9 +22,9 @@ import (
 // platform signs for it in place of a secret: an AWS STS web identity token,
 // a Kubernetes service account token, a SPIFFE JWT-SVID. These checks are
 // shared by the federated client_credentials grant and the AAuth agent
-// provider (internal/aauth), so a platform token means the same thing at both
-// endpoints and is spent in one replay namespace: it cannot be redeemed once
-// at each.
+// provider (internal/aauth/agentprovider), so a platform token means the same
+// thing at both endpoints and is spent in one replay namespace: it cannot be
+// redeemed once at each.
 
 // WorkloadAssertion is a workload assertion that has passed every check but
 // has not been spent.
@@ -229,6 +229,59 @@ func (s *OAuthService) ResolveWorkloadAgent(ctx context.Context, wa *WorkloadAss
 	row := wa.Entry.Row
 	firstContact := s.firstContactFor(row, wa.Subject, grant, wa.Claims, nil)
 	return s.bindFederatedAgent(ctx, row, wa.Subject, nil, grant, firstContact)
+}
+
+// AAuthAgentGrant labels the AAuth Person Server's resolution of a remote
+// agent in first-contact records and the unmatched-agent metrics.
+const AAuthAgentGrant = "aauth_agent"
+
+// ErrAAuthAgentUnbound is SelectAAuthAgentRow's refusal of an agent no
+// account that trusts its Agent Provider has bound.
+var ErrAAuthAgentUnbound = errors.New("no account that trusts this Agent Provider has bound the agent")
+
+// SelectAAuthAgentRow chooses, among the rows of the accounts that trust a
+// remote Agent Provider (ExternalIssuerRegistry.AgentProviderRows), the
+// one an agent belongs to, by its agent identifier, before its token is
+// verified: the caller then verifies the token with that row's key set
+// alone, so the account and the keys that vouch for the agent are one row's.
+// With one row it is that row. With several (none has first contact on: see
+// agentProviderConflict) it is the one whose enabled binding names the
+// agent; an agent none has bound is ErrAAuthAgentUnbound.
+func (s *OAuthService) SelectAAuthAgentRow(ctx context.Context, rows []*domain.ExternalIssuer, agentID string) (*domain.ExternalIssuer, error) {
+	if len(rows) == 1 {
+		return rows[0], nil
+	}
+	if s.issuerBindings == nil {
+		return nil, errors.New("credential bindings are not configured")
+	}
+	ids := make([]string, len(rows))
+	for i, row := range rows {
+		ids[i] = row.ID
+	}
+	bound, err := s.issuerBindings.EnabledBindingIssuers(ctx, ids, agentID)
+	if err != nil {
+		return nil, fmt.Errorf("reading the agent's credential binding: %w", err)
+	}
+	switch len(bound) {
+	case 1:
+		return rows[slices.Index(ids, bound[0])], nil
+	case 0:
+		return nil, ErrAAuthAgentUnbound
+	}
+	return nil, errors.New("several accounts bind the same agent")
+}
+
+// ResolveAAuthAgent returns the active identity an enabled binding maps a
+// remote AAuth agent to under row (SelectAAuthAgentRow's choice): the
+// subject key is the verified agent token's agent identifier (sub). An
+// unbound agent is handled as the row's first_contact says, as a workload
+// is: under adopt, it is owned by the row's first_contact_owner_user_id.
+func (s *OAuthService) ResolveAAuthAgent(ctx context.Context, row *domain.ExternalIssuer, agentID string) (*domain.Identity, error) {
+	if row == nil || row.Kind != domain.IssuerKindAAuthAgentProvider {
+		return nil, oauthServerError("not an AAuth Agent Provider row", nil)
+	}
+	firstContact := s.firstContactFor(row, agentID, AAuthAgentGrant, map[string]any{"sub": agentID}, nil)
+	return s.bindFederatedAgent(ctx, row, agentID, nil, AAuthAgentGrant, firstContact)
 }
 
 // WorkloadGrant is what a workload's identity may be issued on its own

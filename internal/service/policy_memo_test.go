@@ -34,9 +34,9 @@ func TestMemoPolicy(t *testing.T) {
 
 	// With one, a request fetches each policy once.
 	calls = 0
-	ctx := withPolicyMemo(context.Background())
+	ctx := WithPolicyMemo(context.Background())
 	a, _ := memoPolicy(ctx, "p1", fetch)
-	b, _ := memoPolicy(withPolicyMemo(ctx), "p1", fetch) // nesting keeps the same memo
+	b, _ := memoPolicy(WithPolicyMemo(ctx), "p1", fetch) // nesting keeps the same memo
 	if calls != 1 {
 		t.Fatalf("memo: %d fetches, want 1", calls)
 	}
@@ -88,7 +88,7 @@ func TestMemoPolicy(t *testing.T) {
 // clonePolicy must deep-copy every reference-typed field. Adding one to
 // domain.CredentialPolicy fails this until clonePolicy handles it.
 func TestClonePolicyCoversReferenceFields(t *testing.T) {
-	handled := map[string]bool{"AllowedGrantTypes": true, "AllowedScopes": true, "UserGrantScopes": true, "ExpiresAt": true}
+	handled := map[string]bool{"AllowedGrantTypes": true, "AllowedScopes": true, "UserGrantScopes": true, "AAuthAllowedResources": true, "ExpiresAt": true}
 	typ := reflect.TypeFor[domain.CredentialPolicy]()
 	for i := range typ.NumField() {
 		f := typ.Field(i)

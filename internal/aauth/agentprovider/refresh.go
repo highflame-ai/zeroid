@@ -1,10 +1,10 @@
-package aauth
+package agentprovider
 
 import (
 	"context"
 	"database/sql"
 	"encoding/base64"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"net/http"
@@ -18,6 +18,7 @@ import (
 	"github.com/uptrace/bun"
 
 	"github.com/highflame-ai/zeroid/domain"
+	"github.com/highflame-ai/zeroid/internal/aauth"
 	"github.com/highflame-ai/zeroid/internal/service"
 	"github.com/highflame-ai/zeroid/pkg/dpop"
 )
@@ -33,12 +34,12 @@ import (
 // A policy opts in by listing aauth_refresh. A workload can always enroll
 // again with a fresh platform token instead.
 
-// PathRefresh is the two-key refresh endpoint.
-const PathRefresh = "/ap/refresh"
+// pathRefresh is the two-key refresh endpoint.
+const pathRefresh = "/ap/refresh"
 
-// DefaultEnrollmentTTL is how long an enrollment may refresh before its key
+// defaultEnrollmentTTL is how long an enrollment may refresh before its key
 // must enroll again with a platform token, when none is configured.
-const DefaultEnrollmentTTL = 8 * time.Hour
+const defaultEnrollmentTTL = 8 * time.Hour
 
 // namingJWTType is the typ of a jkt-jwt naming JWT whose thumbprint is
 // SHA-256; its iss is jktURNPrefix and the thumbprint.
@@ -54,7 +55,7 @@ const maxNamingJWTLifetime = 10 * time.Minute
 // delegation is a verified naming JWT: the durable key and the ephemeral key
 // it delegated to.
 type delegation struct {
-	durable, ephemeral JWK
+	durable, ephemeral aauth.JWK
 	durableJKT         string
 	jti                string
 	exp                time.Time
@@ -74,9 +75,9 @@ func verifyNamingJWT(raw string, now time.Time) (*delegation, error) {
 		return nil, errors.New("unreadable header")
 	}
 	var hdr struct {
-		Typ string `json:"typ"`
-		Alg string `json:"alg"`
-		JWK *JWK   `json:"jwk"`
+		Typ string     `json:"typ"`
+		Alg string     `json:"alg"`
+		JWK *aauth.JWK `json:"jwk"`
 	}
 	if err := json.Unmarshal(hb, &hdr); err != nil || hdr.JWK == nil {
 		return nil, errors.New("the header needs typ, alg and jwk")
@@ -85,7 +86,7 @@ func verifyNamingJWT(raw string, now time.Time) (*delegation, error) {
 		return nil, fmt.Errorf("typ is %q, not %s", hdr.Typ, namingJWTType)
 	}
 	durable := *hdr.JWK
-	if hdr.Alg != durable.Alg() || !slices.Contains(SupportedAlgs, hdr.Alg) {
+	if hdr.Alg != durable.Alg() || !slices.Contains(aauth.SupportedAlgs, hdr.Alg) {
 		return nil, fmt.Errorf("alg %q must be the jwk's, and Ed25519 or ES256", hdr.Alg)
 	}
 	pub, err := durable.PublicKey()
@@ -93,7 +94,7 @@ func verifyNamingJWT(raw string, now time.Time) (*delegation, error) {
 		return nil, fmt.Errorf("header jwk: %w", err)
 	}
 	alg := jwa.EdDSAEd25519()
-	if hdr.Alg == AlgES256 {
+	if hdr.Alg == aauth.AlgES256 {
 		alg = jwa.ES256()
 	}
 	payload, err := jws.Verify([]byte(raw), jws.WithKey(alg, pub))
@@ -106,7 +107,7 @@ func verifyNamingJWT(raw string, now time.Time) (*delegation, error) {
 		Exp *int64 `json:"exp"`
 		JTI string `json:"jti"`
 		Cnf struct {
-			JWK *JWK `json:"jwk"`
+			JWK *aauth.JWK `json:"jwk"`
 		} `json:"cnf"`
 	}
 	if err := json.Unmarshal(payload, &claims); err != nil {
@@ -129,10 +130,10 @@ func verifyNamingJWT(raw string, now time.Time) (*delegation, error) {
 	exp, iat := time.Unix(*claims.Exp, 0), time.Unix(*claims.Iat, 0)
 	switch {
 	case !now.Before(exp):
-		return nil, errAgentTokenExpired
-	case exp.Sub(now) > maxNamingJWTLifetime+DefaultSignatureWindow:
+		return nil, aauth.ErrAgentTokenExpired
+	case exp.Sub(now) > maxNamingJWTLifetime+aauth.DefaultSignatureWindow:
 		return nil, fmt.Errorf("exp is more than %v ahead", maxNamingJWTLifetime)
-	case iat.Sub(now) > DefaultSignatureWindow:
+	case iat.Sub(now) > aauth.DefaultSignatureWindow:
 		return nil, errors.New("iat is ahead of this server's clock")
 	}
 	ephemeral := *claims.Cnf.JWK
@@ -146,20 +147,20 @@ func verifyNamingJWT(raw string, now time.Time) (*delegation, error) {
 }
 
 // handleRefresh is POST /ap/refresh.
-func (p *Provider) handleRefresh(w http.ResponseWriter, r *http.Request) {
+func (p *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	now := p.now()
 	var d *delegation
-	_, _, ok := p.verifySigned(w, r, maxBootstrapBody, "jkt-jwt", func(params map[string]any) (JWK, error) {
-		raw, err := jwtParam(params, "jkt-jwt")
+	_, _, ok := aauth.VerifySigned(w, r, maxBootstrapBody, p.authority, p.now(), "jkt-jwt", func(params map[string]any) (aauth.JWK, error) {
+		raw, err := aauth.JWTParam(params, "jkt-jwt")
 		if err != nil {
-			return JWK{}, err
+			return aauth.JWK{}, err
 		}
 		got, err := verifyNamingJWT(raw, now)
-		if errors.Is(err, errAgentTokenExpired) {
-			return JWK{}, sigErr(ErrCodeExpiredJWT, "the naming JWT has expired")
+		if errors.Is(err, aauth.ErrAgentTokenExpired) {
+			return aauth.JWK{}, aauth.SigErr(aauth.ErrCodeExpiredJWT, "the naming JWT has expired")
 		}
 		if err != nil {
-			return JWK{}, sigErr(ErrCodeInvalidJWT, "naming JWT: %v", err)
+			return aauth.JWK{}, aauth.SigErr(aauth.ErrCodeInvalidJWT, "naming JWT: %v", err)
 		}
 		d = got
 		return got.ephemeral, nil
@@ -168,7 +169,7 @@ func (p *Provider) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token, ttl, err := p.refresh(r.Context(), d, now)
-	respondIssued(w, token, ttl, err, failure{http.StatusInternalServerError, "server_error",
+	respondIssued(w, r, token, ttl, err, failure{http.StatusInternalServerError, "server_error",
 		"agent token refresh failed", "refresh"})
 }
 
@@ -195,7 +196,7 @@ func notEnrolled(reason string) error {
 
 // refresh issues an agent token for d's ephemeral key on its durable key's
 // enrollment.
-func (p *Provider) refresh(ctx context.Context, d *delegation, now time.Time) (string, int, error) {
+func (p *Server) refresh(ctx context.Context, d *delegation, now time.Time) (string, int, error) {
 	var e enrollment
 	err := p.db.NewRaw(`SELECT durable_jkt, identity_id, account_id, project_id, issuer_id, subject, root_jti, claims, expires_at
 		FROM aauth_enrollments WHERE durable_jkt = ?`, d.durableJKT).Scan(ctx, &e)
@@ -210,7 +211,7 @@ func (p *Provider) refresh(ctx context.Context, d *delegation, now time.Time) (s
 	// Limited once the key is known to be enrolled: a self-signed naming JWT
 	// from a fresh key costs one primary-key read and is refused, and never
 	// occupies a limiter slot.
-	if ok, wait := p.limits.allow("refresh:" + e.DurableJKT); !ok {
+	if ok, wait := p.limits.Allow("refresh:" + e.DurableJKT); !ok {
 		return "", 0, rateLimited(wait)
 	}
 	root, err := p.rootLive(ctx, e.RootJTI)
@@ -240,6 +241,8 @@ func (p *Provider) refresh(ctx context.Context, d *delegation, now time.Time) (s
 	if identity.ID != e.IdentityID {
 		return "", 0, notEnrolled("the binding now maps the subject to another identity")
 	}
+	// One policy read for this resolve and the issuance's enforcement.
+	ctx = service.WithPolicyMemo(ctx)
 	policy, err := p.oauth.ResolveWorkloadPolicy(ctx, identity)
 	if err != nil {
 		return "", 0, err
@@ -258,7 +261,7 @@ func (p *Provider) refresh(ctx context.Context, d *delegation, now time.Time) (s
 	// the upgrade.
 	if err := p.oauth.SpendSingleUse(ctx, "aauth-refresh"+d.durableJKT+d.jti, d.exp); err != nil {
 		if errors.Is(err, dpop.ErrReplay) {
-			return "", 0, sigErr(ErrCodeInvalidJWT, "the naming JWT has already been used")
+			return "", 0, aauth.SigErr(aauth.ErrCodeInvalidJWT, "the naming JWT has already been used")
 		}
 		return "", 0, fmt.Errorf("spending the naming JWT: %w", err)
 	}
@@ -273,8 +276,8 @@ func (p *Provider) refresh(ctx context.Context, d *delegation, now time.Time) (s
 		return "", 0, err
 	}
 	sub := p.agentID(identity.ID)
-	ps := personServer(identity, policy)
-	ictx, icancel := detached(ctx, 10*time.Second)
+	ps := p.personServer(identity, policy)
+	ictx, icancel := aauth.Detached(ctx, 10*time.Second)
 	defer icancel()
 	issued, issuedRow, err := p.creds.IssueCredential(ictx, service.IssueRequest{
 		Identity:          identity,
@@ -284,7 +287,7 @@ func (p *Provider) refresh(ctx context.Context, d *delegation, now time.Time) (s
 		ParentJTI:         e.RootJTI,      // revoking the first token while it lives revokes every refresh
 		MissionID:         root.MissionID, // every refresh stays in the enrollment's delegation tree
 		DPoPKeyThumbprint: ephemeralJKT,
-		AgentTokenSigner: p.signTracked(ictx, ps, func(jti string, iat, exp time.Time) (string, error) {
+		AAuthTokenSigner: p.signTracked(ictx, ps, func(jti string, iat, exp time.Time) (string, error) {
 			return p.key.sign(p.cfg.Issuer, sub, d.ephemeral, jti, iat, exp, tokenExtras{PS: ps})
 		}),
 	})
@@ -310,7 +313,7 @@ func (p *Provider) refresh(ctx context.Context, d *delegation, now time.Time) (s
 // so the first token (which lives minutes) cannot be revoked for most of the
 // enrollment's life, but the agent's current token can. Revoking it cuts off
 // the durable key; the workload enrolls again with a platform token.
-func (p *Provider) rootLive(ctx context.Context, rootJTI string) (*domain.IssuedCredential, error) {
+func (p *Server) rootLive(ctx context.Context, rootJTI string) (*domain.IssuedCredential, error) {
 	root, err := p.creds.CredentialByJTI(ctx, rootJTI)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, notEnrolled("the enrollment's first agent token is gone")
@@ -337,7 +340,7 @@ func (p *Provider) rootLive(ctx context.Context, rootJTI string) (*domain.Issued
 // identity's policy lists aauth_refresh. The latest enrollment of a key
 // wins: a fresh platform token is the authoritative statement of whose key
 // it is. A failure leaves the token valid; the key just cannot refresh.
-func (p *Provider) enroll(ctx context.Context, jkt string, wa *service.WorkloadAssertion, identity *domain.Identity,
+func (p *Server) enroll(ctx context.Context, jkt string, wa *service.WorkloadAssertion, identity *domain.Identity,
 	policy *domain.CredentialPolicy, root *domain.IssuedCredential) {
 	if policy == nil || root == nil || !slices.Contains(policy.AllowedGrantTypes, string(domain.GrantTypeAAuthRefresh)) {
 		return

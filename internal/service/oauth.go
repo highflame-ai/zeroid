@@ -819,7 +819,7 @@ type TokenRequest struct {
 
 // Token handles the /oauth2/token endpoint dispatch.
 func (s *OAuthService) Token(ctx context.Context, req TokenRequest) (tok *domain.AccessToken, err error) {
-	ctx = withPolicyMemo(ctx)
+	ctx = WithPolicyMemo(ctx)
 	// With token.scope_rules=shadow, record what the stricter scope rules
 	// would change about this request once its outcome is known. The trace
 	// only observes: the token and the error returned are untouched. With

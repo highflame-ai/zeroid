@@ -1275,28 +1275,41 @@ func TestValidateAAuthMetadataURLs(t *testing.T) {
 	}
 }
 
-// TestLoadAAuthRetiredKeysFromEnv: rotation is configurable from env alone:
-// comma-separated retired key paths, and their kids in the same order.
+// TestLoadAAuthRetiredKeysFromEnv: rotation is configurable from env alone,
+// as comma-separated retired key paths.
 func TestLoadAAuthRetiredKeysFromEnv(t *testing.T) {
-	t.Setenv("ZEROID_AAUTH_AGENT_PROVIDER_RETIRED_SIGNING_KEY_PATHS", "/keys/a.pem, /keys/b.pem")
-	t.Setenv("ZEROID_AAUTH_AGENT_PROVIDER_RETIRED_SIGNING_KEY_IDS", "key-a,")
+	t.Setenv("ZEROID_AAUTH_AGENT_PROVIDER_RETIRED_SIGNING_KEY_PATHS", "/keys/a.pem, /keys/b.jwk")
 	cfg, err := LoadConfig("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := cfg.AAuth.AgentProvider.RetiredSigningKeyPaths; len(got) != 2 || got[0] != "/keys/a.pem" || got[1] != "/keys/b.pem" {
+	if got := cfg.AAuth.AgentProvider.RetiredSigningKeyPaths; len(got) != 2 || got[0] != "/keys/a.pem" || got[1] != "/keys/b.jwk" {
 		t.Fatalf("retired paths: %q", got)
-	}
-	if got := cfg.AAuth.AgentProvider.RetiredSigningKeyIDs; len(got) != 2 || got[0] != "key-a" || got[1] != "" {
-		t.Fatalf("retired kids: %q", got)
 	}
 }
 
-// TestAAuthRetiredKeysEmptyPathRefused: a stray comma in the paths must not
-// shift the kids paired with the paths after it.
+// TestAAuthRetiredKeyIDsRefused: retired_signing_key_ids is no longer read. A
+// deployment that set it fails at startup instead of publishing its retired
+// keys under different kids.
+func TestAAuthRetiredKeyIDsRefused(t *testing.T) {
+	t.Setenv("ZEROID_AAUTH_AGENT_PROVIDER_RETIRED_SIGNING_KEY_PATHS", "/keys/a.pem")
+	t.Setenv("ZEROID_AAUTH_AGENT_PROVIDER_RETIRED_SIGNING_KEY_IDS", "key-a")
+	cfg, err := LoadConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid := baseValidConfig(t)
+	valid.Federation.IssuerStore = "db"
+	valid.AAuth = cfg.AAuth
+	valid.AAuth.AgentProvider.Enabled, valid.AAuth.AgentProvider.SigningKeyPath = true, "/keys/current.pem"
+	if err := valid.Validate(); err == nil || !strings.Contains(err.Error(), "retired_signing_key_ids is no longer supported") {
+		t.Fatalf("want retired_signing_key_ids refused, got %v", err)
+	}
+}
+
+// TestAAuthRetiredKeysEmptyPathRefused: a stray comma in the paths is refused.
 func TestAAuthRetiredKeysEmptyPathRefused(t *testing.T) {
 	t.Setenv("ZEROID_AAUTH_AGENT_PROVIDER_RETIRED_SIGNING_KEY_PATHS", "/keys/a.pem,,/keys/b.pem")
-	t.Setenv("ZEROID_AAUTH_AGENT_PROVIDER_RETIRED_SIGNING_KEY_IDS", "key-a,key-b")
 	cfg, err := LoadConfig("")
 	if err != nil {
 		t.Fatal(err)
@@ -1373,6 +1386,94 @@ func TestLoadAAuthIssuerFromEnv(t *testing.T) {
 	}
 	if cfg.AAuth.AgentProvider.Issuer != "https://agents.example.com" {
 		t.Fatalf("aauth.agent_provider.issuer from env: %q", cfg.AAuth.AgentProvider.Issuer)
+	}
+}
+
+// TestValidateAAuthPersonServer: the Person Server needs an AAuth server
+// identifier as its issuer (by default the Agent Provider's) and a key of
+// its own.
+func TestValidateAAuthPersonServer(t *testing.T) {
+	base := func(t *testing.T) Config {
+		cfg := baseValidConfig(t)
+		cfg.Federation.IssuerStore = "db"
+		cfg.AAuth.AgentProvider = AAuthAgentProviderConfig{Enabled: true, SigningKeyPath: "/keys/ap.pem", Issuer: "https://agents.example.com"}
+		cfg.AAuth.PersonServer = AAuthPersonServerConfig{Enabled: true, SigningKeyPath: "/keys/ps.pem", SubjectSecret: strings.Repeat("s", 32)}
+		return cfg
+	}
+
+	cfg := base(t)
+	if err := cfg.Validate(); err != nil || cfg.AAuthPersonServerIssuer() != "https://agents.example.com" {
+		t.Fatalf("the Agent Provider's issuer is shared by default: err %v, issuer %q", err, cfg.AAuthPersonServerIssuer())
+	}
+
+	for name, tc := range map[string]struct {
+		edit func(*Config)
+		want string
+	}{
+		"no key":               {func(c *Config) { c.AAuth.PersonServer.SigningKeyPath = "" }, "aauth.person_server.signing_key_path is required"},
+		"issuer w/ port":       {func(c *Config) { c.AAuth.PersonServer.Issuer = "https://ps.example.com:8443" }, "set aauth.person_server.issuer"},
+		"empty retired":        {func(c *Config) { c.AAuth.PersonServer.RetiredSigningKeyPaths = []string{""} }, "aauth.person_server.retired_signing_key_paths has an empty entry"},
+		"short secret":         {func(c *Config) { c.AAuth.PersonServer.SubjectSecret = "short" }, "aauth.person_server.subject_secret must be at least 32 bytes"},
+		"long consent":         {func(c *Config) { c.AAuth.PersonServer.ConsentTTLSeconds = 91 * 24 * 3600 }, "aauth.person_server.consent_ttl_seconds must be"},
+		"negative limit":       {func(c *Config) { c.AAuth.PersonServer.RequestsPerMinute = -1 }, "aauth.person_server.requests_per_minute"},
+		"http logo":            {func(c *Config) { c.AAuth.PersonServer.LogoURI = "http://acme.example/logo.svg" }, "aauth.person_server.logo_uri must be an https URL"},
+		"http interaction":     {func(c *Config) { c.AAuth.PersonServer.InteractionURL = "http://consent.example.com" }, "aauth.person_server.interaction_url must be an https URL"},
+		"interaction userinfo": {func(c *Config) { c.AAuth.PersonServer.InteractionURL = "https://u:p@consent.example.com" }, "aauth.person_server.interaction_url must be an https URL"},
+		"no usable issuer": {func(c *Config) {
+			c.AAuth.AgentProvider = AAuthAgentProviderConfig{}
+			c.Token.Issuer = "https://auth.example.com/zeroid"
+		}, "set aauth.person_server.issuer"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := base(t)
+			tc.edit(&cfg)
+			if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want %q, got %v", tc.want, err)
+			}
+		})
+	}
+
+	cfg = base(t)
+	cfg.AAuth.PersonServer.InteractionURL = "https://consent.example.com/aauth"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("a public interaction URL: %v", err)
+	}
+	cfg.AAuth.PersonServer.InteractionURL = "https://10.0.0.5/consent"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("a consent page on an internal network: %v", err)
+	}
+
+	cfg = base(t)
+	cfg.AAuth.PersonServer.Issuer = "https://people.example.com"
+	if err := cfg.Validate(); err != nil || cfg.AAuthPersonServerIssuer() != "https://people.example.com" {
+		t.Fatalf("an issuer of its own: err %v, issuer %q", err, cfg.AAuthPersonServerIssuer())
+	}
+
+	cfg = base(t)
+	cfg.AAuth.PersonServer = AAuthPersonServerConfig{}
+	cfg.AAuth.AgentProvider.SigningKeyPath = ""
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "aauth.agent_provider.signing_key_path is required") {
+		t.Fatalf("the Agent Provider's own key checks are unchanged: %v", err)
+	}
+}
+
+func TestLoadAAuthPersonServerFromEnv(t *testing.T) {
+	t.Setenv("ZEROID_AAUTH_PERSON_SERVER_ENABLED", "true")
+	t.Setenv("ZEROID_AAUTH_PERSON_SERVER_ISSUER", "https://people.example.com")
+	t.Setenv("ZEROID_AAUTH_PERSON_SERVER_RETIRED_SIGNING_KEY_PATHS", "/a.pem,/b.pem")
+	t.Setenv("ZEROID_AAUTH_PERSON_SERVER_SUBJECT_SECRET", "s3cret")
+	t.Setenv("ZEROID_AAUTH_PERSON_SERVER_CONSENT_TTL_SECONDS", "3600")
+	t.Setenv("ZEROID_AAUTH_PERSON_SERVER_INTERACTION_URL", "https://consent.example.com")
+	t.Setenv("ZEROID_AAUTH_PERSON_SERVER_REQUESTS_PER_MINUTE", "30")
+	t.Setenv("ZEROID_AAUTH_PERSON_SERVER_NAME", "Acme approvals")
+	cfg, err := LoadConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ps := cfg.AAuth.PersonServer
+	if !ps.Enabled || ps.Issuer != "https://people.example.com" || len(ps.RetiredSigningKeyPaths) != 2 ||
+		ps.SubjectSecret != "s3cret" || ps.ConsentTTLSeconds != 3600 || ps.InteractionURL != "https://consent.example.com" || ps.RequestsPerMinute != 30 || ps.Name != "Acme approvals" {
+		t.Fatalf("aauth.person_server from env: %+v", ps)
 	}
 }
 

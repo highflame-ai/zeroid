@@ -22,6 +22,7 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/highflame-ai/zeroid/domain"
+	"github.com/highflame-ai/zeroid/internal/aauth"
 	"github.com/highflame-ai/zeroid/internal/service"
 	"github.com/highflame-ai/zeroid/internal/store/postgres"
 )
@@ -92,18 +93,74 @@ type Config struct {
 	// fetched. See docs/external-issuers.md.
 	Federation FederationConfig `koanf:"federation"`
 
-	// AAuth turns on the AAuth Agent Provider (internal/aauth): POST
-	// /ap/token, /ap/subagent and /ap/refresh, /ap/jwks.json and
-	// /.well-known/aauth-agent.json. Off by default.
+	// AAuth turns on ZeroID's AAuth roles: the Agent Provider
+	// (internal/aauth/agentprovider, /ap/* and /.well-known/aauth-agent.json)
+	// and the Person Server (internal/aauth/personserver, /ps/* and
+	// /.well-known/aauth-person.json). Each is off by default.
 	AAuth AAuthConfig `koanf:"aauth"`
 }
 
 // AAuthConfig configures the AAuth roles ZeroID plays. Each role is its own
-// section and is turned on by itself; today ZeroID plays the Agent Provider.
+// section and is turned on by itself.
 type AAuthConfig struct {
 	// AgentProvider issues agent tokens to workloads (POST /ap/token and the
 	// endpoints around it).
 	AgentProvider AAuthAgentProviderConfig `koanf:"agent_provider"`
+	// PersonServer acts for people toward agents (the /ps/* endpoints).
+	PersonServer AAuthPersonServerConfig `koanf:"person_server"`
+}
+
+// AAuthPersonServerConfig configures the AAuth Person Server. It publishes
+// /.well-known/aauth-person.json and /ps/jwks.json, and issues person tokens
+// at /ps/person once the agent's person has consented. It trusts the
+// co-hosted Agent Provider's agents and those of remote Agent Providers a
+// tenant trusts (issuer rows of kind aauth_agent_provider), and does not
+// issue auth tokens yet.
+type AAuthPersonServerConfig struct {
+	// Enabled turns the Person Server on (default off).
+	Enabled bool `koanf:"enabled"`
+	// Issuer is the Person Server's issuer and where it publishes
+	// /.well-known/aauth-person.json: an AAuth server identifier (https,
+	// host only, lower case). Empty means the Agent Provider's issuer, so
+	// both roles share one host and are told apart by their metadata
+	// documents.
+	Issuer string `koanf:"issuer"`
+	// SigningKeyPath is the Person Server's private key, a JWK or PKCS#8
+	// PEM (Ed25519 or ES256): its own, or the Agent Provider's. Required
+	// when enabled.
+	SigningKeyPath string `koanf:"signing_key_path"`
+	// SigningKeyID is the key's kid in /ps/jwks.json. Empty means its RFC 7638
+	// thumbprint.
+	SigningKeyID string `koanf:"signing_key_id"`
+	// RetiredSigningKeyPaths rotate the key as the Agent Provider's do:
+	// published at /ps/jwks.json, never used to sign.
+	RetiredSigningKeyPaths []string `koanf:"retired_signing_key_paths"`
+	// SubjectSecret keys the directed sub of the tokens the Person Server
+	// issues: each resource sees its own stable identifier for a person.
+	// At least 32 bytes; required when enabled. Changing it changes every
+	// person's sub at every resource, so set it once and keep it.
+	SubjectSecret string `koanf:"subject_secret"`
+	// ConsentTTLSeconds is how long a person's approval of an agent for a
+	// resource is remembered, so the agent's next request for it needs no
+	// prompt. Zero means 7 days.
+	ConsentTTLSeconds int `koanf:"consent_ttl_seconds"`
+	// InteractionURL is the deployer's consent page (https). When set, an
+	// agent that declares the interaction capability is told to send its
+	// person there with a code; the page looks the request up by that code.
+	// Empty means prompts go only through the consent notifier.
+	InteractionURL string `koanf:"interaction_url"`
+	// RequestsPerMinute bounds one agent's /ps/person requests, and one
+	// pending request's polls at twice that. Zero means 60.
+	RequestsPerMinute int `koanf:"requests_per_minute"`
+	// Optional display members of /.well-known/aauth-person.json: what an
+	// agent shows its person about this Person Server. URLs must be https.
+	Name             string `koanf:"name"`
+	Description      string `koanf:"description"` // Markdown
+	LogoURI          string `koanf:"logo_uri"`
+	LogoDarkURI      string `koanf:"logo_dark_uri"`
+	DocumentationURI string `koanf:"documentation_uri"`
+	TOSURI           string `koanf:"tos_uri"`
+	PolicyURI        string `koanf:"policy_uri"`
 }
 
 // AAuthAgentProviderConfig configures the AAuth Agent Provider. A workload presents its
@@ -129,16 +186,18 @@ type AAuthAgentProviderConfig struct {
 	// SigningKeyID is the key's kid in /ap/jwks.json. Empty means its RFC 7638
 	// thumbprint.
 	SigningKeyID string `koanf:"signing_key_id"`
-	// RetiredSigningKeyPaths are keys (PKCS#8 private or PKIX public PEM)
+	// RetiredSigningKeyPaths are keys (private or public, JWK or PEM)
 	// published at /ap/jwks.json and accepted, never used to sign. To rotate
 	// with no token refused: list the new key here first, and once every
 	// replica serves it and five minutes (the JWKS cache lifetime) have
 	// passed, make it signing_key_path and move the old key here; drop the
-	// old key once the longest agent token it signed has expired.
-	// RetiredSigningKeyIDs are their kids in the same order (empty: the key's
-	// thumbprint), and must be the kids they sign or signed with.
+	// old key once the longest agent token it signed has expired. Each
+	// key's kid is its JWK's kid, else its RFC 7638 thumbprint.
 	RetiredSigningKeyPaths []string `koanf:"retired_signing_key_paths"`
-	RetiredSigningKeyIDs   []string `koanf:"retired_signing_key_ids"`
+	// RetiredSigningKeyIDs is no longer read, and refused when set: a
+	// retired key's kid is the one in its JWK. Kept only so a deployment that
+	// set it fails at startup rather than publishing its keys under new kids.
+	RetiredSigningKeyIDs []string `koanf:"retired_signing_key_ids"`
 	// AgentTokenTTLSeconds is the agent token's lifetime, held to the
 	// identity's credential policy. 0 means 900 (15 minutes). It must be over
 	// 300: an agent refreshes when fewer than five minutes remain.
@@ -1109,16 +1168,12 @@ func (c *Config) Validate() error {
 		} else if _, err := domain.ValidateServerIdentifier(c.Token.Issuer); err != nil {
 			return fmt.Errorf("aauth.agent_provider.enabled needs an AAuth server identifier (https, host only, lower case) as its issuer: token.issuer %q is not one (%v); set aauth.agent_provider.issuer", c.Token.Issuer, err)
 		}
-		if c.AAuth.AgentProvider.SigningKeyPath == "" {
-			return fmt.Errorf("aauth.agent_provider.signing_key_path is required when aauth.agent_provider.enabled is true")
+		ap := c.AAuth.AgentProvider
+		if err := validateAAuthKeys("aauth.agent_provider", ap.SigningKeyPath, ap.RetiredSigningKeyPaths); err != nil {
+			return err
 		}
-		if len(c.AAuth.AgentProvider.RetiredSigningKeyIDs) > len(c.AAuth.AgentProvider.RetiredSigningKeyPaths) {
-			return fmt.Errorf("aauth.agent_provider.retired_signing_key_ids has more entries than aauth.agent_provider.retired_signing_key_paths")
-		}
-		if slices.Contains(c.AAuth.AgentProvider.RetiredSigningKeyPaths, "") {
-			// Kids pair with paths by position, so a dropped entry would
-			// publish the keys after it under the wrong kids.
-			return fmt.Errorf("aauth.agent_provider.retired_signing_key_paths has an empty entry")
+		if len(ap.RetiredSigningKeyIDs) > 0 {
+			return fmt.Errorf("aauth.agent_provider.retired_signing_key_ids is no longer supported: a retired key's kid is its JWK's kid (else its thumbprint); give a key that signed under another kid as a JWK carrying that kid")
 		}
 		if c.Federation.IssuerStore != "db" {
 			return fmt.Errorf("aauth.agent_provider.enabled needs federation.issuer_store=db: agents bootstrap from workload issuer rows and bindings")
@@ -1149,13 +1204,32 @@ func (c *Config) Validate() error {
 		if c.AAuth.AgentProvider.MaxLiveSubagents < 0 || c.AAuth.AgentProvider.MaxLiveSubagents > 1000 {
 			return fmt.Errorf("aauth.agent_provider.max_live_subagents must be 0 (the default, 16) to 1000, got %d", c.AAuth.AgentProvider.MaxLiveSubagents)
 		}
-		for name, v := range map[string]string{
-			"logo_uri": c.AAuth.AgentProvider.LogoURI, "logo_dark_uri": c.AAuth.AgentProvider.LogoDarkURI,
-			"documentation_uri": c.AAuth.AgentProvider.DocumentationURI, "tos_uri": c.AAuth.AgentProvider.TOSURI, "policy_uri": c.AAuth.AgentProvider.PolicyURI,
-		} {
-			if u, err := url.Parse(v); v != "" && (err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil) {
-				return fmt.Errorf("aauth.agent_provider.%s must be an https URL, got %q", name, v)
-			}
+		if err := validateDisplayURIs("aauth.agent_provider", ap.display()); err != nil {
+			return err
+		}
+	}
+
+	if ps := c.AAuth.PersonServer; ps.Enabled {
+		if _, err := domain.ValidateServerIdentifier(c.AAuthPersonServerIssuer()); err != nil {
+			return fmt.Errorf("the Person Server's issuer %q (aauth.person_server.issuer, else the Agent Provider's) must be an AAuth server identifier (https, host only, lower case): %v; set aauth.person_server.issuer", c.AAuthPersonServerIssuer(), err)
+		}
+		if err := validateAAuthKeys("aauth.person_server", ps.SigningKeyPath, ps.RetiredSigningKeyPaths); err != nil {
+			return err
+		}
+		if len(ps.SubjectSecret) < 32 {
+			return fmt.Errorf("aauth.person_server.subject_secret must be at least 32 bytes, got %d", len(ps.SubjectSecret))
+		}
+		if t := ps.ConsentTTLSeconds; t < 0 || t > 90*24*3600 {
+			return fmt.Errorf("aauth.person_server.consent_ttl_seconds must be 0 (the default, 7 days) to 7776000 (90 days), got %d", t)
+		}
+		if ps.RequestsPerMinute < 0 {
+			return fmt.Errorf("aauth.person_server.requests_per_minute must be 0 (the default, 60) or more, got %d", ps.RequestsPerMinute)
+		}
+		if err := validateInteractionURL(ps.InteractionURL); err != nil {
+			return fmt.Errorf("aauth.person_server.interaction_url %w", err)
+		}
+		if err := validateDisplayURIs("aauth.person_server", ps.display()); err != nil {
+			return err
 		}
 	}
 
@@ -1644,7 +1718,7 @@ var envMapping = map[string]string{
 	// rows). The private-endpoint relaxation is for local development only.
 	"ZEROID_FEDERATION_ISSUER_STORE": "federation.issuer_store",
 
-	// AAuth Agent Provider (internal/aauth). Off by default.
+	// AAuth Agent Provider (internal/aauth/agentprovider). Off by default.
 	"ZEROID_AAUTH_AGENT_PROVIDER_ENABLED":                   "aauth.agent_provider.enabled",
 	"ZEROID_AAUTH_AGENT_PROVIDER_SIGNING_KEY_PATH":          "aauth.agent_provider.signing_key_path",
 	"ZEROID_AAUTH_AGENT_PROVIDER_SIGNING_KEY_ID":            "aauth.agent_provider.signing_key_id",
@@ -1662,7 +1736,24 @@ var envMapping = map[string]string{
 	"ZEROID_AAUTH_AGENT_PROVIDER_DOCUMENTATION_URI":         "aauth.agent_provider.documentation_uri",
 	"ZEROID_AAUTH_AGENT_PROVIDER_TOS_URI":                   "aauth.agent_provider.tos_uri",
 	"ZEROID_AAUTH_AGENT_PROVIDER_POLICY_URI":                "aauth.agent_provider.policy_uri",
-	"ZEROID_FEDERATION_ALLOW_PRIVATE_ENDPOINTS":             "federation.allow_private_endpoints",
+	// AAuth Person Server (internal/aauth/personserver). Off by default.
+	"ZEROID_AAUTH_PERSON_SERVER_ENABLED":                   "aauth.person_server.enabled",
+	"ZEROID_AAUTH_PERSON_SERVER_ISSUER":                    "aauth.person_server.issuer",
+	"ZEROID_AAUTH_PERSON_SERVER_SIGNING_KEY_PATH":          "aauth.person_server.signing_key_path",
+	"ZEROID_AAUTH_PERSON_SERVER_SIGNING_KEY_ID":            "aauth.person_server.signing_key_id",
+	"ZEROID_AAUTH_PERSON_SERVER_RETIRED_SIGNING_KEY_PATHS": "aauth.person_server.retired_signing_key_paths",
+	"ZEROID_AAUTH_PERSON_SERVER_SUBJECT_SECRET":            "aauth.person_server.subject_secret",
+	"ZEROID_AAUTH_PERSON_SERVER_CONSENT_TTL_SECONDS":       "aauth.person_server.consent_ttl_seconds",
+	"ZEROID_AAUTH_PERSON_SERVER_INTERACTION_URL":           "aauth.person_server.interaction_url",
+	"ZEROID_AAUTH_PERSON_SERVER_REQUESTS_PER_MINUTE":       "aauth.person_server.requests_per_minute",
+	"ZEROID_AAUTH_PERSON_SERVER_NAME":                      "aauth.person_server.name",
+	"ZEROID_AAUTH_PERSON_SERVER_DESCRIPTION":               "aauth.person_server.description",
+	"ZEROID_AAUTH_PERSON_SERVER_LOGO_URI":                  "aauth.person_server.logo_uri",
+	"ZEROID_AAUTH_PERSON_SERVER_LOGO_DARK_URI":             "aauth.person_server.logo_dark_uri",
+	"ZEROID_AAUTH_PERSON_SERVER_DOCUMENTATION_URI":         "aauth.person_server.documentation_uri",
+	"ZEROID_AAUTH_PERSON_SERVER_TOS_URI":                   "aauth.person_server.tos_uri",
+	"ZEROID_AAUTH_PERSON_SERVER_POLICY_URI":                "aauth.person_server.policy_uri",
+	"ZEROID_FEDERATION_ALLOW_PRIVATE_ENDPOINTS":            "federation.allow_private_endpoints",
 	// First-contact bounds.
 	"ZEROID_FEDERATION_FIRST_CONTACT_RATE_PER_MINUTE":            "federation.first_contact.rate_per_minute",
 	"ZEROID_FEDERATION_FIRST_CONTACT_MAX_DISCOVERED_PER_ACCOUNT": "federation.first_contact.max_discovered_per_account",
@@ -1728,9 +1819,10 @@ func loadEnvVars(k *koanf.Koanf) error {
 			}
 		case strings.HasSuffix(configPath, ".retired_signing_key_paths") ||
 			strings.HasSuffix(configPath, ".retired_signing_key_ids"):
-			// Comma-separated, paired by position: an empty kid (a,,c) means
-			// that key's thumbprint. Empty entries are kept so the pairing
-			// holds; Validate refuses an empty path. An empty value is no list.
+			// Comma-separated. Empty entries are kept so Validate refuses a
+			// stray comma in the paths. An empty value is no list. (The
+			// Agent Provider's retired_signing_key_ids is read only to be
+			// refused.)
 			var parts []string
 			if strings.TrimSpace(value) != "" {
 				for _, part := range strings.Split(value, ",") {
@@ -1768,6 +1860,69 @@ func buildDatabaseURL(db *DatabaseConfig) string {
 		url += "?sslmode=" + db.SSLMode
 	}
 	return url
+}
+
+// validateAAuthKeys checks an AAuth role's signing key settings; section
+// names the role in errors.
+func validateAAuthKeys(section, path string, retiredPaths []string) error {
+	if path == "" {
+		return fmt.Errorf("%s.signing_key_path is required when %s.enabled is true", section, section)
+	}
+	if slices.Contains(retiredPaths, "") {
+		return fmt.Errorf("%s.retired_signing_key_paths has an empty entry", section)
+	}
+	return nil
+}
+
+// validateDisplayURIs requires each display URL a role sets to be https:
+// logo_uri, logo_dark_uri, documentation_uri, tos_uri, policy_uri, in that
+// order.
+func validateDisplayURIs(section string, d aauth.DisplayMetadata) error {
+	for _, f := range []struct{ name, v string }{
+		{"logo_uri", d.LogoURI}, {"logo_dark_uri", d.LogoDarkURI}, {"documentation_uri", d.DocumentationURI},
+		{"tos_uri", d.TOSURI}, {"policy_uri", d.PolicyURI},
+	} {
+		if u, err := url.Parse(f.v); f.v != "" && (err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil) {
+			return fmt.Errorf("%s.%s must be an https URL, got %q", section, f.name, f.v)
+		}
+	}
+	return nil
+}
+
+// display is the Person Server's metadata display members.
+func (c AAuthPersonServerConfig) display() aauth.DisplayMetadata {
+	return aauth.DisplayMetadata{Name: c.Name, Description: c.Description, LogoURI: c.LogoURI, LogoDarkURI: c.LogoDarkURI,
+		DocumentationURI: c.DocumentationURI, TOSURI: c.TOSURI, PolicyURI: c.PolicyURI}
+}
+
+// display is the Agent Provider's metadata display members.
+func (c AAuthAgentProviderConfig) display() aauth.DisplayMetadata {
+	return aauth.DisplayMetadata{Name: c.Name, Description: c.Description, LogoURI: c.LogoURI, LogoDarkURI: c.LogoDarkURI,
+		DocumentationURI: c.DocumentationURI, TOSURI: c.TOSURI, PolicyURI: c.PolicyURI}
+}
+
+// validateInteractionURL accepts an empty URL or an https URL without
+// userinfo or fragment. It is the deployer's own consent page, which may sit
+// on an internal network; draft -12's refusal of private interaction URLs
+// is for the ones a resource supplies (auth tokens).
+func validateInteractionURL(v string) error {
+	if v == "" {
+		return nil
+	}
+	u, err := url.Parse(v)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
+		return fmt.Errorf("must be an https URL without userinfo or fragment, got %q", v)
+	}
+	return nil
+}
+
+// AAuthPersonServerIssuer is the Person Server's issuer: its own, else the
+// Agent Provider's.
+func (c *Config) AAuthPersonServerIssuer() string {
+	if c.AAuth.PersonServer.Issuer != "" {
+		return c.AAuth.PersonServer.Issuer
+	}
+	return c.AAuthAgentProviderIssuer()
 }
 
 // AAuthAgentProviderIssuer is the Agent Provider's issuer: aauth.agent_provider.issuer, else
