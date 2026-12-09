@@ -21,7 +21,6 @@ import (
 const (
 	wagTyp          = "oauth-wag+jwt"
 	wagGrantProfile = "urn:ietf:params:oauth:grant-profile:wag"
-	jwtBearerGrant  = "urn:ietf:params:oauth:grant-type:jwt-bearer"
 )
 
 // newWAGFed is a db-mode ZeroID trusting the mock cluster as a WIP, with one
@@ -78,7 +77,7 @@ func mintWAG(t *testing.T, f *dbFederation, sub string, overrides map[string]any
 func redeemWAG(t *testing.T, f *dbFederation, assertion string, extra map[string]any) tokenResponse {
 	t.Helper()
 	return postFederation(t, f.http.URL, merged(map[string]any{
-		"grant_type": jwtBearerGrant,
+		"grant_type": fcJWTBearer,
 		"assertion":  assertion,
 	}, extra))
 }
@@ -103,13 +102,16 @@ func TestWorkloadAuthorizationGrant(t *testing.T) {
 		assert.NotContains(t, raw, "refresh_token", "§5.2: no refresh token for this grant")
 	})
 
-	t.Run("the token does not outlive the assertion", func(t *testing.T) {
+	t.Run("the token outlives the assertion by at most five minutes", func(t *testing.T) {
 		// The mock mints five-minute tokens; the policy allows an hour and
-		// the federated default is fifteen minutes.
+		// the federated default is fifteen minutes, so the assertion's five
+		// minutes plus the five-minute grace decide.
 		resp := redeemWAG(t, w.f, mintWAG(t, w.f, w.sub, nil), nil)
 		require.Equal(t, http.StatusOK, resp.StatusCode, "body=%s", resp.RawBody)
 		claims := decodeJWTPayload(t, resp.AccessToken)
-		assert.LessOrEqual(t, claims["exp"].(float64)-claims["iat"].(float64), float64(300))
+		lifetime := claims["exp"].(float64) - claims["iat"].(float64)
+		assert.LessOrEqual(t, lifetime, float64(600))
+		assert.Greater(t, lifetime, float64(300))
 	})
 
 	t.Run("a WAG is single use", func(t *testing.T) {
@@ -196,7 +198,7 @@ func TestWorkloadAuthorizationGrant(t *testing.T) {
 		var md map[string]any
 		require.NoError(t, json.NewDecoder(resp.Body).Decode(&md))
 		assert.Contains(t, md["authorization_grant_profiles_supported"], wagGrantProfile)
-		assert.Contains(t, md["grant_types_supported"], jwtBearerGrant, "§7: the profile needs the jwt-bearer grant listed")
+		assert.Contains(t, md["grant_types_supported"], fcJWTBearer, "§7: the profile needs the jwt-bearer grant listed")
 	})
 }
 

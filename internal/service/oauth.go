@@ -1146,15 +1146,15 @@ func (s *OAuthService) jwtBearer(ctx context.Context, req TokenRequest) (*domain
 	// work so the two validation modes stay cleanly separate (D2: the branch
 	// must be unambiguous). Every other (non-ID-JAG) assertion keeps the exact
 	// NHI self-signed behavior below.
-	if isIDJAGAssertion(req.Assertion) {
-		return s.idJAGBearer(ctx, req)
-	}
-	// Workload Authorization Grant: an assertion typed oauth-wag+jwt was
-	// signed by a platform's Workload Identity Provider for one workload, and
-	// is verified against that WIP's workload issuer row, never this path's
-	// registered-per-identity key (oauth_wag.go).
-	if isWAGAssertion(req.Assertion) {
-		return s.wagBearer(ctx, req)
+	// A Workload Authorization Grant (typ oauth-wag+jwt) is likewise verified
+	// against its WIP's workload issuer row, not this path's key (oauth_wag.go).
+	if hdr, ok := decodeJWTHeader(req.Assertion); ok {
+		switch hdr.Typ {
+		case idJAGTyp:
+			return s.idJAGBearer(ctx, req)
+		case WAGTyp:
+			return s.wagBearer(ctx, req)
+		}
 	}
 
 	// `resource` is honoured on the ID-JAG profile only, where it narrows the

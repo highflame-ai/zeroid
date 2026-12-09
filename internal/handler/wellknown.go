@@ -227,7 +227,7 @@ func pruneEmptyClaims(body map[string]any) map[string]any {
 // require of any document that names them.
 func (a *API) authorizationGrantProfiles() []string {
 	profiles := []string{"urn:ietf:params:oauth:grant-profile:id-jag"}
-	if a.oauthSvc != nil && a.oauthSvc.AcceptsWorkloadAuthorizationGrants() {
+	if a.oauthSvc.AcceptsWorkloadAuthorizationGrants() {
 		profiles = append(profiles, service.WAGGrantProfile)
 	}
 	return profiles
@@ -291,10 +291,6 @@ func (a *API) buildASMetadata() map[string]any {
 		// (presented via the jwt-bearer grant above). Distinct from
 		// grant_types_supported — the profile names *how* the jwt-bearer grant
 		// is used, not a new grant_type.
-		//
-		// The Workload Authorization Grant profile (draft-carleton-workload-
-		// authz-grant §7) joins it only where it can be redeemed; see
-		// authorizationGrantProfiles.
 		"authorization_grant_profiles_supported": a.authorizationGrantProfiles(),
 		"jwks_uri":                               a.issuer + "/.well-known/jwks.json",
 		"introspection_endpoint":                 a.issuer + "/oauth2/token/introspect",

@@ -8,13 +8,12 @@ import (
 	"slices"
 	"strings"
 	"time"
-	"unicode"
+	"unicode/utf8"
 
 	"github.com/rs/zerolog/log"
 
 	"github.com/highflame-ai/zeroid/domain"
 	"github.com/highflame-ai/zeroid/internal/oautherror"
-	"github.com/highflame-ai/zeroid/pkg/dpop"
 )
 
 // The Workload Authorization Grant (WAG, draft-carleton-workload-authz-grant):
@@ -74,6 +73,11 @@ const (
 	// which names the issuer, goes to the log.
 	wagUnavailable = "the workload authorization grant cannot be verified right now; retry"
 
+	// wagAccessTokenGrace is how far, in seconds, an access token minted from
+	// a WAG may outlive the assertion. Five minutes is the shortest lifetime
+	// a client such as Claude caches a token for.
+	wagAccessTokenGrace = 300
+
 	// maxWAGNicknameLength is the longest nickname (§5.1, SHOULD be 64
 	// characters or fewer) first contact takes as an agent's name.
 	maxWAGNicknameLength = 64
@@ -123,7 +127,7 @@ func (s *OAuthService) wagBearer(ctx context.Context, req TokenRequest) (*domain
 	}
 	// VerifyWorkloadAssertion keys a token with no jti on its claims, for
 	// platforms that issue none. A WAG must carry one (§5.1).
-	if wa.JWTID == "" {
+	if jti, _ := wa.Claims["jti"].(string); jti == "" {
 		return nil, oauthBadRequest(oautherror.InvalidGrant, "assertion missing required jti claim")
 	}
 	// Checked before the assertion is spent: it reads only the assertion and
@@ -133,28 +137,12 @@ func (s *OAuthService) wagBearer(ctx context.Context, req TokenRequest) (*domain
 		return nil, err
 	}
 
-	// Single use, spent once the assertion has passed every check and before
-	// the binding is read, so a captured assertion cannot replay the binding
-	// and adoption refusals (and their events). The store is the one the
-	// federated client_credentials grant and /ap/token spend in.
-	if err := s.SpendSingleUse(ctx, wa.ReplayKey, wa.ExpiresAt); err != nil {
-		if errors.Is(err, dpop.ErrReplay) {
-			return nil, oauthBadRequest(oautherror.InvalidGrant, "assertion has already been used (replay)")
-		}
-		var oe *OAuthError
-		if errors.As(err, &oe) {
-			return nil, err
-		}
-		return nil, oauthServerError("workload authorization grant replay check failed", err)
-	}
-
-	accessToken, err := s.mintWAG(ctx, req, wa, requestedScope)
-	if err != nil && federatedServerFailure(err) {
-		// Nothing was minted and the caller was told to retry: release the
-		// jti so the retry is not refused as a replay. Refusals keep it spent.
-		s.ReleaseWorkloadAssertion(ctx, wa)
-	}
-	return accessToken, err
+	// The store is the one the federated client_credentials grant and
+	// /ap/token spend in.
+	return s.redeemWorkloadAssertion(ctx, wa,
+		oauthBadRequest(oautherror.InvalidGrant, "assertion has already been used (replay)"),
+		"workload authorization grant replay check failed",
+		func() (*domain.AccessToken, error) { return s.mintWAG(ctx, req, wa, requestedScope) })
 }
 
 // mintWAG resolves the agent a verified, spent WAG names and mints its token.
@@ -223,14 +211,11 @@ func wagRequestedScope(claims map[string]any, requestScope string) (string, erro
 		asserted = strings.Fields(s)
 	}
 	requested := strings.Fields(requestScope)
-	if len(requested) == 0 || len(asserted) == 0 {
-		if len(requested) == 0 {
-			return strings.Join(asserted, " "), nil
-		}
-		return strings.Join(requested, " "), nil
+	if len(requested) == 0 {
+		return strings.Join(asserted, " "), nil
 	}
 	for _, scope := range requested {
-		if !slices.Contains(asserted, scope) {
+		if len(asserted) > 0 && !slices.Contains(asserted, scope) {
 			return "", oauthBadRequest(oautherror.InvalidScope,
 				fmt.Sprintf("scope %q is not in the workload authorization grant's scope claim", scope))
 		}
@@ -238,18 +223,22 @@ func wagRequestedScope(claims map[string]any, requestScope string) (string, erro
 	return strings.Join(requested, " "), nil
 }
 
-// wagAccessTokenTTL holds an access token minted from a WAG to the time the
-// assertion has left: the AS should not issue tokens that outlive the
-// assertion by a significant period (§5.2, RFC 7521 §4.1). ttl is the
-// lifetime the workload's policy allows. An assertion with no time left is
+// wagAccessTokenTTL is the lifetime of an access token minted from a WAG:
+// the lifetime the workload's policy allows (ttl), held to the time the
+// assertion has left plus wagAccessTokenGrace. The AS should not issue tokens
+// that outlive the assertion by a significant period (§5.2, RFC 7521 §4.1),
+// but a platform's grants are deliberately short (Claude Managed Agents signs
+// them for 45 seconds) and it signs a fresh one to renew, so a strict cap
+// would mint tokens too short to cache. An assertion with no time left is
 // expired, whatever clock skew let it verify.
 func wagAccessTokenTTL(ttl int, assertionExp, now time.Time) (int, error) {
 	remaining := int(assertionExp.Sub(now) / time.Second)
 	if remaining <= 0 {
 		return 0, oauthBadRequest(oautherror.InvalidGrant, "assertion has expired")
 	}
-	if ttl <= 0 || remaining < ttl {
-		return remaining, nil
+	limit := remaining + wagAccessTokenGrace
+	if ttl <= 0 || limit < ttl {
+		return limit, nil
 	}
 	return ttl, nil
 }
@@ -265,14 +254,13 @@ func wagRefusal(err error) error {
 		return err
 	}
 	if oe.HTTPStatus >= http.StatusInternalServerError {
-		log.Warn().Err(err).Msg("workload authorization grant could not be verified")
 		return &OAuthError{Code: oe.Code, Description: wagUnavailable, HTTPStatus: oe.HTTPStatus, err: err}
 	}
 	description := oe.Description
 	if description == unverifiedWorkloadDescription {
 		description = wagNotAccepted
 	}
-	return &OAuthError{Code: oautherror.InvalidGrant, Description: description, HTTPStatus: http.StatusBadRequest, err: err}
+	return oauthBadRequestCause(oautherror.InvalidGrant, description, err)
 }
 
 // wagNickname returns a WAG's nickname claim (§5.1) when it is one first
@@ -282,8 +270,10 @@ func wagRefusal(err error) error {
 func wagNickname(claims map[string]any) string {
 	nickname, _ := claims["nickname"].(string)
 	nickname = strings.TrimSpace(nickname)
-	if nickname == "" || len([]rune(nickname)) > maxWAGNicknameLength || strings.ContainsFunc(nickname, unicode.IsControl) {
+	if utf8.RuneCountInString(nickname) > maxWAGNicknameLength {
 		return ""
 	}
-	return nickname
+	// The name column holds 255 bytes; control and format characters
+	// (bidi overrides, zero-width) are dropped as for any display attribute.
+	return sanitizePrincipalAttribute(nickname, 255)
 }

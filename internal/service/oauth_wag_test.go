@@ -89,9 +89,10 @@ func TestWAGRequestedScope(t *testing.T) {
 	}
 }
 
-// The access token never outlives the assertion (§5.2), and an assertion
-// with no time left is refused rather than minting a token of the policy's
-// default lifetime (a TTL of 0 means "default" to IssueCredential).
+// The access token outlives the assertion by at most wagAccessTokenGrace
+// (§5.2), and an assertion with no time left is refused rather than minting a
+// token of the policy's default lifetime (a TTL of 0 means "default" to
+// IssueCredential).
 func TestWAGAccessTokenTTL(t *testing.T) {
 	now := time.Unix(1_000_000, 0)
 	cases := []struct {
@@ -102,7 +103,9 @@ func TestWAGAccessTokenTTL(t *testing.T) {
 		code string
 	}{
 		{"the policy's lifetime when the assertion outlasts it", 900, now.Add(time.Hour), 900, ""},
-		{"the assertion's remaining time when shorter", 900, now.Add(120 * time.Second), 120, ""},
+		{"the policy's lifetime when the grace covers it", 300, now.Add(45 * time.Second), 300, ""},
+		{"the assertion's remaining time plus grace when shorter", 900, now.Add(45 * time.Second), 345, ""},
+		{"no policy lifetime takes the assertion's limit", 0, now.Add(45 * time.Second), 345, ""},
 		{"an expired assertion is refused", 900, now.Add(-time.Second), 0, oautherror.InvalidGrant},
 		{"less than a second left is refused", 900, now.Add(500 * time.Millisecond), 0, oautherror.InvalidGrant},
 	}

@@ -56,7 +56,7 @@ The token is an ordinary ZeroID access token for the bound identity:
 | `scope` / `scopes` | The WAG's `scope` claim, narrowed by a `scope` parameter if one is sent, then narrowed to the identity's ceilings. The draft allows the AS to grant a subset |
 | `aud`, `resource` | The `resource` parameter, if one is sent |
 
-- **Lifetime:** the shorter of the identity's policy lifetime (15 minutes at most, as on every federated grant) and the time left on the assertion. The draft says the token should not outlive the assertion by a significant period.
+- **Lifetime:** the shorter of the identity's policy lifetime (15 minutes at most, as on every federated grant) and the time left on the assertion plus five minutes. The draft says the token should not outlive the assertion by a significant period. Platforms sign deliberately short grants (Claude Managed Agents: 45 seconds) and sign a fresh one to renew, so a strict cap would mint tokens too short for a client to cache; Claude caches a token only when `expires_in` is at least 300 seconds.
 - **No refresh token** is issued for this grant.
 - **DPoP:** a DPoP proof on the request sender-constrains the token (RFC 9449). The draft leaves proof of possession open.
 - **Credential policy:** the identity's policy must list `jwt_bearer` in `allowed_grant_types`.

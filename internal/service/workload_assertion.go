@@ -43,9 +43,6 @@ type WorkloadAssertion struct {
 	// (iss, sub, jti), because a Kubernetes subject repeats across clusters,
 	// so the subject alone does not name one client.
 	ReplayKey string
-	// JWTID is the assertion's jti, empty when it carries none (ReplayKey is
-	// then keyed on its signed claims).
-	JWTID string
 	// WAG is true when the assertion's signed JWS typ marks it as a Workload
 	// Authorization Grant (oauth-wag+jwt). The AAuth Agent Provider reads it
 	// to keep such an enrollment from outliving the platform's grant.
@@ -187,7 +184,6 @@ func (s *OAuthService) VerifyWorkloadAssertion(ctx context.Context, assertion st
 	// string from the same claims without the key, and the base64 of a part
 	// can be spelled more than one way. A token is spent once either way.
 	jti, ok := verified.JwtID()
-	tokenJTI := jti // the token's own jti, before a claims key replaces it
 	if !ok || jti == "" {
 		msg, err := jws.Parse([]byte(assertion))
 		if err != nil {
@@ -206,7 +202,6 @@ func (s *OAuthService) VerifyWorkloadAssertion(ctx context.Context, assertion st
 		ExpiresAt: exp,
 		Claims:    tokenClaimsAsMap(verified),
 		ReplayKey: clientAssertionReplayKey("federated\x00"+row.Issuer+"\x00"+sub, jti),
-		JWTID:     tokenJTI,
 		WAG:       isWAGAssertion(assertion),
 	}, nil
 }
