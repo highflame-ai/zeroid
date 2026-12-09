@@ -1262,7 +1262,15 @@ AWS, and Azure follow the same configuration shape.
 > still cannot be used as an authorization signal: any tenant principal may
 > request any value, so a relying party **MUST NOT** treat a matching `aud` as
 > evidence that the token was minted for it. Authorize on the `resource` claim,
-> the scopes, and the principal. The `audience` parameter is a separate
+> the scopes, and the principal.
+>
+> A credential policy can restrict that choice. When its `allowed_resources`
+> lists resources, every token issued under it (as the identity's policy or the
+> API key's) must be bound to resources from the list, compared byte for byte:
+> a request naming another resource, or none, is refused with `invalid_target`,
+> because an unbound token is honoured everywhere. The list must be within the
+> identity policy's when an API key's policy sets one. Empty means no
+> restriction. The `audience` parameter is a separate
 > scope-profile mechanism, exposed only on the trusted external-principal
 > exchange and mutually exclusive with `resource`.
 

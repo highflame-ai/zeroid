@@ -92,6 +92,7 @@ func clonePolicy(p *domain.CredentialPolicy) *domain.CredentialPolicy {
 	c.AllowedGrantTypes = slices.Clone(p.AllowedGrantTypes)
 	c.AllowedScopes = slices.Clone(p.AllowedScopes)
 	c.UserGrantScopes = slices.Clone(p.UserGrantScopes)
+	c.AllowedResources = slices.Clone(p.AllowedResources)
 	if p.ExpiresAt != nil {
 		t := *p.ExpiresAt
 		c.ExpiresAt = &t
