@@ -893,6 +893,7 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 			DelegationDepth:  req.DelegationDepth,
 			PrincipalType:    principal.Type,
 			UserGrantBounded: req.UserGrantBounded,
+			Resources:        boundResources(req.CustomClaims),
 		}
 
 		// Identity policy — governance ceiling.
@@ -1881,4 +1882,12 @@ func clampDefaultTTLToPolicy(ttl int, requested bool, policy *domain.CredentialP
 // answer "revoked" because the database blinked (the AAuth endpoints).
 func (s *CredentialService) CredentialByJTI(ctx context.Context, jti string) (*domain.IssuedCredential, error) {
 	return s.repo.GetByJTI(ctx, jti)
+}
+
+// boundResources returns the RFC 8707 resource binding a token will carry:
+// its reserved `resource` claim, set by bindResourceOnIssue or the ID-JAG
+// grant. Nil when the token is unbound.
+func boundResources(claims map[string]any) []string {
+	r, _ := claims["resource"].([]string)
+	return r
 }

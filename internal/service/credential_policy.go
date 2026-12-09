@@ -30,6 +30,21 @@ type policyScopeViolation struct{ err error }
 func (e policyScopeViolation) Error() string { return e.err.Error() }
 func (e policyScopeViolation) Unwrap() error { return e.err }
 
+// policyResourceViolation marks a policy refusal on its resource axis, which
+// the token endpoint answers with invalid_target (RFC 8707 §2) rather than
+// policy_violation. Its text and errors.Is are the wrapped error's.
+type policyResourceViolation struct{ err error }
+
+func (e policyResourceViolation) Error() string { return e.err.Error() }
+func (e policyResourceViolation) Unwrap() error { return e.err }
+
+// IsPolicyResourceViolation reports whether err is a policy refusal on its
+// resource axis.
+func IsPolicyResourceViolation(err error) bool {
+	var v policyResourceViolation
+	return errors.As(err, &v)
+}
+
 // isPolicyScopeViolation reports whether err is a policy refusal on its scope
 // axis.
 func isPolicyScopeViolation(err error) bool {
@@ -169,6 +184,9 @@ type CreatePolicyRequest struct {
 	RequiredPrincipalType string
 	// UserGrantScopes caps what the identity may hold for a person.
 	UserGrantScopes []string
+	// AllowedResources lists the resources a token may be bound to; empty
+	// means no restriction.
+	AllowedResources []string
 	// AAuthPersonServer is the AAuth person server of the agents the policy
 	// governs: an AAuth server identifier, or empty for none.
 	AAuthPersonServer string
@@ -207,6 +225,10 @@ func (s *CredentialPolicyService) CreatePolicy(ctx context.Context, req CreatePo
 	if err := validateAAuthPersonServer(req.AAuthPersonServer); err != nil {
 		return nil, err
 	}
+	allowedResources, err := validateAllowedResources(req.AllowedResources)
+	if err != nil {
+		return nil, err
+	}
 
 	policy := &domain.CredentialPolicy{
 		ID:                    uuid.New().String(),
@@ -227,6 +249,7 @@ func (s *CredentialPolicyService) CreatePolicy(ctx context.Context, req CreatePo
 		JWTTyp:                req.JWTTyp,
 		RequiredPrincipalType: req.RequiredPrincipalType,
 		UserGrantScopes:       req.UserGrantScopes,
+		AllowedResources:      allowedResources,
 		AAuthPersonServer:     req.AAuthPersonServer,
 		CreatedAt:             time.Now(),
 		UpdatedAt:             time.Now(),
@@ -319,6 +342,8 @@ type UpdatePolicyRequest struct {
 	RequiredPrincipalType *string
 	// UserGrantScopes: nil leaves it unchanged; an empty list clears it.
 	UserGrantScopes []string
+	// AllowedResources: nil leaves it unchanged; an empty list clears it.
+	AllowedResources []string
 	// AAuthPersonServer: nil leaves it unchanged; "" clears it.
 	AAuthPersonServer *string
 }
@@ -391,6 +416,13 @@ func (s *CredentialPolicyService) UpdatePolicy(ctx context.Context, id, accountI
 	if req.UserGrantScopes != nil {
 		policy.UserGrantScopes = req.UserGrantScopes
 	}
+	if req.AllowedResources != nil {
+		allowed, err := validateAllowedResources(req.AllowedResources)
+		if err != nil {
+			return nil, err
+		}
+		policy.AllowedResources = allowed
+	}
 	if req.IsActive != nil {
 		policy.IsActive = *req.IsActive
 	}
@@ -451,7 +483,7 @@ func policyDeleteError(err error) error {
 	}
 }
 
-// EnforcePolicy checks all six credential policy constraints against an issuance request.
+// EnforcePolicy checks every credential policy constraint against an issuance request.
 // Returns nil if the request passes all checks or if no policy is assigned.
 func (s *CredentialPolicyService) EnforcePolicy(ctx context.Context, policy *domain.CredentialPolicy, req EnforcePolicyRequest) error {
 	if policy == nil {
@@ -498,6 +530,20 @@ func (s *CredentialPolicyService) EnforcePolicy(ctx context.Context, policy *dom
 		for _, requested := range req.Scopes {
 			if !policyScopes[requested] {
 				return policyScopeViolation{fmt.Errorf("%w: scope %q is not permitted by the policy's %s", ErrPolicyViolation, requested, field)}
+			}
+		}
+	}
+
+	// 3b. Resource binding drawn from policy.allowed_resources (if it lists
+	// any). A token with no binding is accepted by every resource server, so a
+	// policy that lists resources requires one.
+	if len(policy.AllowedResources) > 0 {
+		if len(req.Resources) == 0 {
+			return policyResourceViolation{fmt.Errorf("%w: policy %q requires a resource: name one of its allowed_resources", ErrPolicyViolation, policy.Name)}
+		}
+		for _, r := range req.Resources {
+			if !slices.Contains(policy.AllowedResources, r) {
+				return policyResourceViolation{fmt.Errorf("%w: resource %q is not permitted by the policy's allowed_resources", ErrPolicyViolation, r)}
 			}
 		}
 	}
@@ -580,6 +626,16 @@ func (s *CredentialPolicyService) EnforceSubset(narrower, wider *domain.Credenti
 		}
 	}
 
+	// Resource ceiling: same shape as scopes. Empty wider means no
+	// restriction; otherwise every resource narrower allows must be one wider
+	// allows. An empty narrower adds no restriction of its own, and the wider
+	// list still applies at issuance.
+	for _, r := range narrower.AllowedResources {
+		if len(wider.AllowedResources) > 0 && !slices.Contains(wider.AllowedResources, r) {
+			return fmt.Errorf("%w: resource %q permitted by credential policy but not by identity policy", ErrPolicySubsetViolation, r)
+		}
+	}
+
 	// Grant-type ceiling. Note the inverted empty-list semantic vs. scopes:
 	// at runtime EnforcePolicy rejects any grant type not in the policy's
 	// allowed_grant_types list, so an empty list there means "no grants
@@ -643,6 +699,9 @@ type EnforcePolicyRequest struct {
 	DelegationDepth  int
 	// PrincipalType is the type of the principal the token's chain acts for.
 	PrincipalType domain.PrincipalType
+	// Resources is the token's RFC 8707 resource binding: the `resource`
+	// claim it will carry. Empty when it is unbound.
+	Resources []string
 	// UserGrantBounded selects the split ceiling (D10): when the principal is
 	// a user and the person's grant is itself bounded, scopes are capped by
 	// user_grant_scopes rather than allowed_scopes. See
@@ -658,6 +717,37 @@ func scopeCeiling(policy *domain.CredentialPolicy, req EnforcePolicyRequest) []s
 		return policy.UserGrantScopes
 	}
 	return policy.AllowedScopes
+}
+
+// maxAllowedResources caps a policy's allowed_resources. A request binds at
+// most maxResourceIndicators of them; the list itself names every server the
+// identity may reach.
+const maxAllowedResources = 100
+
+// validateAllowedResources checks each of a policy's allowed_resources with
+// the rules the token endpoint applies to a `resource` parameter, so every
+// entry is a value a request could bind, and returns them de-duplicated.
+func validateAllowedResources(resources []string) ([]string, error) {
+	if resources == nil {
+		return nil, nil
+	}
+	if len(resources) > maxAllowedResources {
+		return nil, fmt.Errorf("%w: allowed_resources lists more than %d resources", ErrInvalidPolicyField, maxAllowedResources)
+	}
+	out := make([]string, 0, len(resources))
+	for _, r := range resources {
+		if _, err := validateResourceIndicators([]string{r}); err != nil {
+			var oe *OAuthError
+			if errors.As(err, &oe) {
+				return nil, fmt.Errorf("%w: allowed_resources: %s", ErrInvalidPolicyField, oe.Description)
+			}
+			return nil, fmt.Errorf("%w: allowed_resources: %v", ErrInvalidPolicyField, err)
+		}
+		if !slices.Contains(out, r) {
+			out = append(out, r)
+		}
+	}
+	return out, nil
 }
 
 // validateAAuthPersonServer accepts an AAuth server identifier or empty. The

@@ -254,6 +254,10 @@ func extractOAuthError(err error) (code, description string, status int) {
 		return oauthErr.Code, oauthErr.Description, oauthErr.HTTPStatus
 	}
 	// Sentinel errors from deeper service layers (credential, policy).
+	// A policy's resource refusal is RFC 8707's invalid_target.
+	if service.IsPolicyResourceViolation(err) {
+		return oautherror.InvalidTarget, err.Error(), http.StatusBadRequest
+	}
 	if errors.Is(err, service.ErrPolicyViolation) {
 		return "policy_violation", err.Error(), http.StatusBadRequest
 	}
