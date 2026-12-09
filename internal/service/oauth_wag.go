@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -131,6 +132,13 @@ func (s *OAuthService) wagBearer(ctx context.Context, req TokenRequest) (*domain
 	if err != nil {
 		return nil, err
 	}
+	// A WAG token is always bound to a resource its policy lists (see
+	// mintWAG), so a request that names none is refused here, before the
+	// grant is spent.
+	if len(req.Resource) == 0 {
+		return nil, oauthBadRequest(oautherror.InvalidTarget,
+			"a workload authorization grant must name a resource: its token is bound to one its credential policy lists")
+	}
 
 	// The store is the one the federated client_credentials grant and
 	// /ap/token spend in.
@@ -160,6 +168,22 @@ func (s *OAuthService) mintWAG(ctx context.Context, req TokenRequest, wa *Worklo
 	grant, err := s.ResolveWorkloadGrant(ctx, identity, requestedScope)
 	if err != nil {
 		return nil, err
+	}
+	// Federating identity is not federating entitlement. Trusting a platform
+	// to say which agent is calling does not let that agent reach every
+	// resource: a WAG is redeemed only under a policy that lists the
+	// resources its agents may reach. Elsewhere an empty allowed_resources
+	// means no restriction; here it means none. EnforcePolicy then refuses a
+	// resource the list does not name.
+	if len(grant.Policy.AllowedResources) == 0 {
+		log.Warn().
+			Str("identity_id", identity.ID).
+			Str("policy_id", grant.Policy.ID).
+			Str("issuer", wa.Entry.Row.Issuer).
+			Strs("resource", req.Resource).
+			Msg("workload authorization grant refused: the agent's credential policy lists no allowed_resources")
+		return nil, policyResourceRefusal(fmt.Sprintf(
+			"credential policy %q lists no allowed_resources, which a workload authorization grant requires", grant.Policy.Name))
 	}
 	ttl, err := wagAccessTokenTTL(grant.TTL, wa.ExpiresAt, time.Now())
 	if err != nil {

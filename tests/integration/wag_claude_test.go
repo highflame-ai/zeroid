@@ -162,9 +162,10 @@ func TestWorkloadAuthorizationGrant_ClaudeTag(t *testing.T) {
 		assert.Equal(t, w.wimse, decodeJWTPayload(t, resp.AccessToken)["sub"])
 	})
 
-	t.Run("resource and scope are optional", func(t *testing.T) {
+	t.Run("scope is optional, resource is not", func(t *testing.T) {
 		resp := redeemWAG(t, w.f, grant(nil), nil)
 		assert.Equal(t, http.StatusOK, resp.StatusCode, "body=%s", resp.RawBody)
+		requireRefused(t, redeemWAG(t, w.f, grant(nil), map[string]any{"resource": nil}), "invalid_target")
 	})
 
 	t.Run("another organization on the shared issuer is refused", func(t *testing.T) {

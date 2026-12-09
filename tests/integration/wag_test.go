@@ -21,6 +21,9 @@ import (
 const (
 	wagTyp          = "oauth-wag+jwt"
 	wagGrantProfile = "urn:ietf:params:oauth:grant-profile:wag"
+	// wagResource is the MCP server the test agents' policies list. A WAG is
+	// redeemed only for a resource its agent's policy lists.
+	wagResource = "https://mcp.example.com/mcp"
 )
 
 // newWAGFed is a db-mode ZeroID trusting the mock cluster as a WIP, with one
@@ -39,6 +42,7 @@ func newWAGFedFor(t *testing.T, issuer func(*mockidp.IdP) string, sub string) *w
 		"name":                uid("wag-policy"),
 		"allowed_grant_types": []string{"jwt_bearer", "client_credentials"},
 		"allowed_scopes":      []string{"tools:read", "tools:write"},
+		"allowed_resources":   []string{wagResource},
 		"max_ttl_seconds":     3600,
 	}, w.tn.headers)
 	resp := post(t, adminPath("/identities"), map[string]any{
@@ -78,12 +82,21 @@ func mintWAG(t *testing.T, f *dbFederation, sub string, overrides map[string]any
 	return tok
 }
 
+// redeemWAG presents assertion on the jwt-bearer grant for wagResource, then
+// applies extra (nil removes a parameter).
 func redeemWAG(t *testing.T, f *dbFederation, assertion string, extra map[string]any) tokenResponse {
 	t.Helper()
-	return postFederation(t, f.http.URL, merged(map[string]any{
+	body := merged(map[string]any{
 		"grant_type": fcJWTBearer,
 		"assertion":  assertion,
-	}, extra))
+		"resource":   wagResource,
+	}, extra)
+	for k, v := range body {
+		if v == nil {
+			delete(body, k)
+		}
+	}
+	return postFederation(t, f.http.URL, body)
 }
 
 func TestWorkloadAuthorizationGrant(t *testing.T) {
@@ -152,10 +165,22 @@ func TestWorkloadAuthorizationGrant(t *testing.T) {
 	})
 
 	t.Run("resource binds the token's audience", func(t *testing.T) {
-		resp := redeemWAG(t, w.f, mintWAG(t, w.f, w.sub, nil), map[string]any{"resource": "https://mcp.example.com"})
+		resp := redeemWAG(t, w.f, mintWAG(t, w.f, w.sub, nil), nil)
 		require.Equal(t, http.StatusOK, resp.StatusCode, "body=%s", resp.RawBody)
 		claims := decodeJWTPayload(t, resp.AccessToken)
-		assert.Equal(t, []any{"https://mcp.example.com"}, claims["resource"])
+		assert.Equal(t, []any{wagResource}, claims["resource"])
+	})
+
+	t.Run("a grant naming no resource is invalid_target and is not spent", func(t *testing.T) {
+		grant := mintWAG(t, w.f, w.sub, nil)
+		requireRefused(t, redeemWAG(t, w.f, grant, map[string]any{"resource": nil}), "invalid_target")
+		resp := redeemWAG(t, w.f, grant, nil)
+		assert.Equal(t, http.StatusOK, resp.StatusCode, "the refusal read only the request: body=%s", resp.RawBody)
+	})
+
+	t.Run("a resource the agent's policy does not list is invalid_target", func(t *testing.T) {
+		requireRefused(t, redeemWAG(t, w.f, mintWAG(t, w.f, w.sub, nil),
+			map[string]any{"resource": "https://hr.example.com/mcp"}), "invalid_target")
 	})
 
 	t.Run("client authentication is refused", func(t *testing.T) {
@@ -188,7 +213,7 @@ func TestWorkloadAuthorizationGrant(t *testing.T) {
 		// Untyped, it authenticates on client_credentials; the same claims
 		// typed as a WAG share its replay key.
 		jti := uid("jti")
-		resp := w.clientCredentials(t, w.assertion(t, map[string]any{"jti": jti}), nil)
+		resp := w.clientCredentials(t, w.assertion(t, map[string]any{"jti": jti}), map[string]any{"resource": wagResource})
 		require.Equal(t, http.StatusOK, resp.StatusCode, "body=%s", resp.RawBody)
 		replay := redeemWAG(t, w.f, mintWAG(t, w.f, w.sub, map[string]any{"jti": jti}), nil)
 		assert.Equal(t, http.StatusBadRequest, replay.StatusCode, "body=%s", replay.RawBody)
@@ -206,12 +231,34 @@ func TestWorkloadAuthorizationGrant(t *testing.T) {
 	})
 }
 
+// Federating identity is not federating entitlement: under a policy that
+// lists no allowed_resources, which elsewhere means no restriction, a WAG is
+// refused whatever resource it names.
+func TestWorkloadAuthorizationGrant_RequiresAResourceAllowlist(t *testing.T) {
+	w := newWAGFed(t)
+	resp := doRequest(t, http.MethodPatch, adminPath("/credential-policies/"+w.policy),
+		map[string]any{"allowed_resources": []string{}}, w.tn.headers)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	_ = resp.Body.Close()
+
+	refused := redeemWAG(t, w.f, mintWAG(t, w.f, w.sub, nil), nil)
+	requireRefused(t, refused, "invalid_target")
+	assert.Contains(t, string(refused.RawBody), "allowed_resources")
+}
+
 // An agent the platform vouches for is served on its first WAG when the row
 // adopts on first contact (§5.2: the AS does not reject a workload it has not
 // seen), and takes the WAG's nickname as its display name.
 func TestWorkloadAuthorizationGrant_FirstContact(t *testing.T) {
 	w := newFCWorkload(t, zeroid.FirstContactConfig{}, nil)
-	w.set(t, adoptSettings(w.tn))
+	policy := createRichCredentialPolicy(t, map[string]any{
+		"name":                uid("wag-fc"),
+		"allowed_grant_types": []string{"jwt_bearer"},
+		"allowed_scopes":      []string{"tools:read"},
+		"allowed_resources":   []string{wagResource},
+		"max_ttl_seconds":     3600,
+	}, w.tn.mappedHeaders)
+	w.set(t, merged(adoptSettings(w.tn), map[string]any{"first_contact_credential_policy_id": policy}))
 	sub := newSA()
 
 	resp := redeemWAG(t, w.f, mintWAG(t, w.f, sub, map[string]any{"nickname": "Billing reconciler"}), nil)
