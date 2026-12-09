@@ -6,7 +6,8 @@
 // remembers that consent for a while. It trusts the co-hosted Agent
 // Provider's agents and those of remote Agent Providers a tenant trusts
 // (issuer rows of kind aauth_agent_provider); each agent is bound to its
-// identity's owner. It issues no auth tokens yet.
+// identity's owner. It issues auth tokens for the scope a resource asks for
+// (three-party), once that person approves it.
 package personserver
 
 import (
@@ -23,7 +24,9 @@ import (
 
 	"github.com/highflame-ai/zeroid/domain"
 	"github.com/highflame-ai/zeroid/internal/aauth"
+	"github.com/highflame-ai/zeroid/internal/attestation"
 	"github.com/highflame-ai/zeroid/internal/service"
+	"github.com/highflame-ai/zeroid/pkg/jwks"
 )
 
 // Paths the Person Server serves: aauth-go's personserver defaults, so
@@ -57,8 +60,9 @@ type Config struct {
 	ConsentTTL time.Duration
 	// InteractionURL is the deployer's consent page, or empty.
 	InteractionURL string
-	// RequestsPerMinute bounds one agent's /ps/person requests, and one
-	// pending request's polls at twice that, shared by every replica.
+	// RequestsPerMinute bounds one agent's /ps/person and /ps/token
+	// requests, and one pending request's polls at twice that, shared by
+	// every replica.
 	// Zero means aauth.DefaultRequestsPerMinute.
 	RequestsPerMinute int
 	// Display are the optional display members of the metadata document,
@@ -77,6 +81,11 @@ type Deps struct {
 	// Agent Provider is trusted.
 	Issuers *service.ExternalIssuerRegistry
 	OAuth   *service.OAuthService
+	// HTTPClient reaches resources, for their metadata and keys: the
+	// SSRF-guarded client unless the embedder supplies its own.
+	// AllowHTTPResources lets their jwks_uri be plain http (tests).
+	HTTPClient         *http.Client
+	AllowHTTPResources bool
 }
 
 // AgentProvider is what the Person Server uses of the co-hosted Agent
@@ -102,9 +111,15 @@ type Prompt struct {
 	PersonUserID    string
 	Agent           string // the agent identifier, verified
 	AgentIdentityID string
-	Resource        string // verified as a server identifier, not that it asked
-	Justification   string // the agent's own words, unverified
-	ExpiresAt       time.Time
+	// Kind is person (a person token) or auth (an auth token for Scope).
+	Kind string
+	// Resource and Scope are the resource's own: verified as a server
+	// identifier for a person token, from its signed resource token for an
+	// auth token.
+	Resource      string
+	Scope         string
+	Justification string // the agent's own words, unverified
+	ExpiresAt     time.Time
 }
 
 // Notifier prompts a person out of band (email, chat, push, the product).
@@ -123,6 +138,7 @@ type Server struct {
 	oauth      *service.OAuthService
 	limits     *sharedLimiter
 	polls      *sharedLimiter
+	resources  *resourceKeys
 	now        func() time.Time
 
 	mu     sync.RWMutex
@@ -156,7 +172,18 @@ func New(cfg Config, ap AgentProvider, deps Deps) (*Server, error) {
 	}
 	s.limits = &sharedLimiter{db: deps.DB, perMinute: perMinute}
 	s.polls = &sharedLimiter{db: deps.DB, perMinute: 2 * perMinute}
+	client := deps.HTTPClient
+	if client == nil {
+		client = attestation.NewSSRFGuardedHTTPClient(false)
+	}
+	s.resources = &resourceKeys{client: client, allowHTTP: deps.AllowHTTPResources, jwksURIs: map[string]string{},
+		sets: service.NewClientJWKSCache(maxResources, jwks.WithHTTPClient(client), jwks.WithRequestTimeout(5*time.Second))}
 	return s, nil
+}
+
+// Close stops the background refresh of the resource key sets it holds.
+func (s *Server) Close() {
+	s.resources.sets.Close()
 }
 
 // SetNotifier sets the consent notifier; nil removes it. With none and no
@@ -200,16 +227,6 @@ func (s *Server) handleMetadata(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleJWKS(w http.ResponseWriter, _ *http.Request) {
 	aauth.WriteCacheableJSON(w, s.key.JWKS())
-}
-
-// handleAuthToken is POST /ps/token.
-//
-// ponytail: authenticates, then refuses with 501 until auth tokens land.
-func (s *Server) handleAuthToken(w http.ResponseWriter, r *http.Request) {
-	if _, _, ok := s.authenticate(w, r); !ok {
-		return
-	}
-	aauth.WriteError(w, r, http.StatusNotImplemented, "server_error", "this Person Server does not issue auth tokens yet")
 }
 
 // agent is an authenticated agent: its verified token, that token's

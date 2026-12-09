@@ -114,6 +114,11 @@ type CredentialPolicy struct {
 	// a person's approval of an agent this policy governs, for a resource.
 	// Zero means the Person Server's default (aauth.person_server).
 	AAuthConsentTTLSeconds int `bun:"aauth_consent_ttl_seconds,nullzero" json:"aauth_consent_ttl_seconds,omitempty"`
+	// AAuthPreapprovedScopes are the resource scopes the ZeroID Person
+	// Server issues the agents this policy governs an auth token for with
+	// no prompt, at a resource their person has approved them for (the
+	// person token they present proves it). Empty means every scope asks.
+	AAuthPreapprovedScopes []string `bun:"aauth_preapproved_scopes,array" json:"aauth_preapproved_scopes,omitempty"`
 	// AAuthAllowedResources are the resources (AAuth server identifiers)
 	// the ZeroID Person Server may ask a person about for the agents this
 	// policy governs. A request for any other is refused before anyone is
