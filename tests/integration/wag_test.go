@@ -27,6 +27,13 @@ const (
 // agent bound to a service account under a policy that allows jwt_bearer.
 func newWAGFed(t *testing.T) *workloadFed {
 	t.Helper()
+	return newWAGFedFor(t, (*mockidp.IdP).K8sIssuer, "system:serviceaccount:agents:"+uid("sa"))
+}
+
+// newWAGFedFor is newWAGFed trusting issuer of the federation's mock IdP as
+// the WIP, with the agent bound to sub.
+func newWAGFedFor(t *testing.T, issuer func(*mockidp.IdP) string, sub string) *workloadFed {
+	t.Helper()
 	w := &workloadFed{f: newDBFederation(t), tn: newTITenant(t)}
 	w.policy = createRichCredentialPolicy(t, map[string]any{
 		"name":                uid("wag-policy"),
@@ -47,13 +54,13 @@ func newWAGFed(t *testing.T) *workloadFed {
 	w.agent, w.wimse = got["id"].(string), got["wimse_uri"].(string)
 
 	status, body := w.f.call(t, http.MethodPost, "/external-issuers", map[string]any{
-		"kind": "workload", "display_name": "Mock WIP", "issuer": w.f.idp.K8sIssuer(),
+		"kind": "workload", "display_name": "Mock WIP", "issuer": issuer(w.f.idp),
 		"audiences": []string{federationIssuer},
 	}, w.tn.headers)
 	require.Equal(t, http.StatusCreated, status, "create workload row: %v", body)
 	w.rowID = body["id"].(string)
 
-	w.sub = "system:serviceaccount:agents:" + uid("sa")
+	w.sub = sub
 	status, body = w.f.bind(t, w.tn, w.rowID, w.sub, w.agent, false)
 	require.Equal(t, http.StatusCreated, status, "bind: %v", body)
 	return w
@@ -64,10 +71,7 @@ func newWAGFed(t *testing.T) *workloadFed {
 // claim).
 func mintWAG(t *testing.T, f *dbFederation, sub string, overrides map[string]any) string {
 	t.Helper()
-	claims := map[string]any{"sub": sub, "aud": federationIssuer, "jti": uid("jti"), "scope": "tools:read"}
-	for k, v := range overrides {
-		claims[k] = v
-	}
+	claims := merged(map[string]any{"sub": sub, "aud": federationIssuer, "jti": uid("jti"), "scope": "tools:read"}, overrides)
 	typ := wagTyp
 	tok, _, err := f.idp.Mint(mockidp.MintRequest{Profile: mockidp.ProfileK8sServiceAccount, Claims: claims, HeaderTyp: &typ})
 	require.NoError(t, err)
