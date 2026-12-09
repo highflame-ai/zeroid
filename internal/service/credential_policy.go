@@ -12,6 +12,7 @@ import (
 
 	"github.com/highflame-ai/zeroid/domain"
 	"github.com/highflame-ai/zeroid/internal/middleware"
+	"github.com/highflame-ai/zeroid/internal/oautherror"
 	"github.com/highflame-ai/zeroid/internal/store/postgres"
 )
 
@@ -29,21 +30,6 @@ type policyScopeViolation struct{ err error }
 
 func (e policyScopeViolation) Error() string { return e.err.Error() }
 func (e policyScopeViolation) Unwrap() error { return e.err }
-
-// policyResourceViolation marks a policy refusal on its resource axis, which
-// the token endpoint answers with invalid_target (RFC 8707 §2) rather than
-// policy_violation. Its text and errors.Is are the wrapped error's.
-type policyResourceViolation struct{ err error }
-
-func (e policyResourceViolation) Error() string { return e.err.Error() }
-func (e policyResourceViolation) Unwrap() error { return e.err }
-
-// IsPolicyResourceViolation reports whether err is a policy refusal on its
-// resource axis.
-func IsPolicyResourceViolation(err error) bool {
-	var v policyResourceViolation
-	return errors.As(err, &v)
-}
 
 // isPolicyScopeViolation reports whether err is a policy refusal on its scope
 // axis.
@@ -539,11 +525,11 @@ func (s *CredentialPolicyService) EnforcePolicy(ctx context.Context, policy *dom
 	// policy that lists resources requires one.
 	if len(policy.AllowedResources) > 0 {
 		if len(req.Resources) == 0 {
-			return policyResourceViolation{fmt.Errorf("%w: policy %q requires a resource: name one of its allowed_resources", ErrPolicyViolation, policy.Name)}
+			return policyResourceRefusal(fmt.Sprintf("policy %q requires a resource: name one of its allowed_resources", policy.Name))
 		}
 		for _, r := range req.Resources {
 			if !slices.Contains(policy.AllowedResources, r) {
-				return policyResourceViolation{fmt.Errorf("%w: resource %q is not permitted by the policy's allowed_resources", ErrPolicyViolation, r)}
+				return policyResourceRefusal(fmt.Sprintf("resource %q is not permitted by the policy's allowed_resources", r))
 			}
 		}
 	}
@@ -626,13 +612,12 @@ func (s *CredentialPolicyService) EnforceSubset(narrower, wider *domain.Credenti
 		}
 	}
 
-	// Resource ceiling: same shape as scopes. Empty wider means no
-	// restriction; otherwise every resource narrower allows must be one wider
-	// allows. An empty narrower adds no restriction of its own, and the wider
-	// list still applies at issuance.
-	for _, r := range narrower.AllowedResources {
-		if len(wider.AllowedResources) > 0 && !slices.Contains(wider.AllowedResources, r) {
-			return fmt.Errorf("%w: resource %q permitted by credential policy but not by identity policy", ErrPolicySubsetViolation, r)
+	// Resource ceiling: same shape as scopes.
+	if len(wider.AllowedResources) > 0 {
+		for _, r := range narrower.AllowedResources {
+			if !slices.Contains(wider.AllowedResources, r) {
+				return fmt.Errorf("%w: resource %q permitted by credential policy but not by identity policy", ErrPolicySubsetViolation, r)
+			}
 		}
 	}
 
@@ -719,6 +704,12 @@ func scopeCeiling(policy *domain.CredentialPolicy, req EnforcePolicyRequest) []s
 	return policy.AllowedScopes
 }
 
+// policyResourceRefusal is a policy refusal on its resource axis: RFC 8707
+// §2's invalid_target, still errors.Is ErrPolicyViolation.
+func policyResourceRefusal(reason string) error {
+	return oauthBadRequestCause(oautherror.InvalidTarget, reason, fmt.Errorf("%w: %s", ErrPolicyViolation, reason))
+}
+
 // maxAllowedResources caps a policy's allowed_resources. A request binds at
 // most maxResourceIndicators of them; the list itself names every server the
 // identity may reach.
@@ -738,10 +729,8 @@ func validateAllowedResources(resources []string) ([]string, error) {
 	for _, r := range resources {
 		if _, err := validateResourceIndicators([]string{r}); err != nil {
 			var oe *OAuthError
-			if errors.As(err, &oe) {
-				return nil, fmt.Errorf("%w: allowed_resources: %s", ErrInvalidPolicyField, oe.Description)
-			}
-			return nil, fmt.Errorf("%w: allowed_resources: %v", ErrInvalidPolicyField, err)
+			errors.As(err, &oe) // validateResourceIndicators returns only *OAuthError
+			return nil, fmt.Errorf("%w: allowed_resources: %s", ErrInvalidPolicyField, oe.Description)
 		}
 		if !slices.Contains(out, r) {
 			out = append(out, r)

@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/highflame-ai/zeroid/domain"
+	"github.com/highflame-ai/zeroid/internal/oautherror"
 )
 
 const (
@@ -43,7 +44,9 @@ func TestEnforcePolicy_AllowedResources(t *testing.T) {
 			err := svc.EnforcePolicy(t.Context(), policy, r)
 			require.Error(t, err)
 			assert.True(t, errors.Is(err, ErrPolicyViolation), "still a policy violation: %v", err)
-			assert.True(t, IsPolicyResourceViolation(err), "marked as a resource refusal: %v", err)
+			var oe *OAuthError
+			require.ErrorAs(t, err, &oe)
+			assert.Equal(t, oautherror.InvalidTarget, oe.Code)
 			assert.False(t, isPolicyScopeViolation(err))
 		})
 	}
@@ -58,7 +61,8 @@ func TestEnforcePolicy_AllowedResources(t *testing.T) {
 	ttl.TTL = 7200
 	err := svc.EnforcePolicy(t.Context(), policy, ttl)
 	require.True(t, errors.Is(err, ErrPolicyViolation))
-	assert.False(t, IsPolicyResourceViolation(err))
+	var oe *OAuthError
+	assert.False(t, errors.As(err, &oe), "not an invalid_target refusal")
 }
 
 // EnforceSubset: an API key's policy may allow only resources its identity's

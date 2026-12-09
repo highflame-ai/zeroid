@@ -8,6 +8,7 @@
 package integration_test
 
 import (
+	"maps"
 	"net/http"
 	"testing"
 
@@ -60,10 +61,7 @@ func toAnySlice(ss []string) []any {
 
 func tokenWithResource(t *testing.T, body map[string]any, resource string) (int, map[string]any) {
 	t.Helper()
-	b := make(map[string]any, len(body)+1)
-	for k, v := range body {
-		b[k] = v
-	}
+	b := maps.Clone(body)
 	if resource != "" {
 		b["resource"] = resource
 	}
