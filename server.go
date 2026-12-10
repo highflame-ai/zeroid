@@ -991,6 +991,11 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if s.clientJWKSCache != nil {
 		s.clientJWKSCache.Close()
 	}
+	// Once no request can start a revocation: the delayed revocation sweeps
+	// must not run against a closed database.
+	if s.credentialSvc != nil {
+		s.credentialSvc.StopSweeps()
+	}
 	if err := s.db.Close(); err != nil && firstErr == nil {
 		firstErr = err
 	}
@@ -2314,13 +2319,20 @@ func slicesEqual(a, b []string) bool {
 // Internal helpers
 // ──────────────────────────────────────────────────────────────────────────────
 
+// callerLogging adds the caller to the global logger once per process: a
+// process may build several servers (tests, embedders), and reassigning
+// log.Logger on each would stack a caller hook per server and race any
+// goroutine still logging (zerolog's level is set atomically; the logger
+// is not).
+var callerLogging sync.Once
+
 func initLogging(logLevel string) {
 	level, err := zerolog.ParseLevel(logLevel)
 	if err != nil {
 		level = zerolog.InfoLevel
 	}
 	zerolog.SetGlobalLevel(level)
-	log.Logger = log.With().Caller().Logger()
+	callerLogging.Do(func() { log.Logger = log.With().Caller().Logger() })
 }
 
 func initDatabase(databaseURL string, maxOpenConns, maxIdleConns int) (*bun.DB, error) {
