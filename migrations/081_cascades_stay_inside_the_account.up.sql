@@ -1,4 +1,4 @@
--- 080_cascades_stay_inside_the_account.up.sql
+-- 081_cascades_stay_inside_the_account.up.sql
 -- Holds the account boundary in the descendant walk of every remaining
 -- recursive revocation cascade, as 079 did for the per-principal one.
 --
@@ -34,8 +34,8 @@
 -- cascades carry no such settings, by design, and get none here.
 --
 -- Catalog-only: no table is read or rewritten, nothing locks, and re-running
--- it is harmless. A failed run leaves (80, dirty): recover with
--- `migrate force 79`.
+-- it is harmless. A failed run leaves (81, dirty): recover with
+-- `migrate force 80`.
 
 CREATE OR REPLACE FUNCTION revoke_credentials_cascade(
     p_identity_id UUID,
