@@ -250,8 +250,9 @@ func (a *API) deletePolicyOp(ctx context.Context, input *PolicyIDInput) (*struct
 		if errors.Is(err, service.ErrPolicyInUse) {
 			// Safe to surface: the detail names only the kind of reference
 			// (keys, a first-contact mapping, identities), never a count or
-			// an id. Tenant-scoped queries mean no cross-tenant information
-			// leaks.
+			// an id. The policy is found in the caller's tenant first, so a
+			// 409 only ever says that something still names the caller's own
+			// policy.
 			return nil, huma.Error409Conflict(policyInUseDetail(err))
 		}
 		if errors.Is(err, service.ErrPolicyNotFound) {
@@ -275,5 +276,8 @@ func policyInUseDetail(err error) string {
 		return "credential policy is still in use by one or more identities (credential_policy_id); " +
 			"assign them another policy first"
 	}
-	return "credential policy is still in use by one or more service keys"
+	// A revoked key does not hold the policy, and an expired one does until it
+	// is revoked: its state is still active.
+	return "credential policy is still in use by one or more active service keys (credential_policy_id), " +
+		"expired ones included; revoke them first"
 }
