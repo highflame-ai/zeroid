@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math/big"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -231,11 +232,14 @@ func validatePublicClientJWKS(raw json.RawMessage) (json.RawMessage, []string, e
 	}
 
 	// Checked on the raw members, before jwk.Parse: a parser that kept a
-	// private member would otherwise have it stored with the client.
+	// private member would otherwise have it stored with the client. In any
+	// letter case: JSON member names are case-sensitive, but a consumer that
+	// is not (or a later parser change) must never meet a "D" as a private
+	// scalar.
 	for _, k := range doc.Keys {
-		for _, m := range privateJWKMembers {
-			if _, ok := k[m]; ok {
-				return nil, nil, fmt.Errorf("%w: key carries private or symmetric key material (%q)", ErrClientKeysInvalid, m)
+		for name := range k {
+			if slices.Contains(privateJWKMembers, strings.ToLower(name)) {
+				return nil, nil, fmt.Errorf("%w: key carries private or symmetric key material (%q)", ErrClientKeysInvalid, name)
 			}
 		}
 	}

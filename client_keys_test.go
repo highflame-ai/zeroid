@@ -91,8 +91,11 @@ func TestValidatePublicClientJWKS(t *testing.T) {
 		"no kid":         setOf(t, func() map[string]any { k := pubJWK(t, "x"); delete(k, "kid"); return k }()),
 		"repeated kid":   setOf(t, pubJWK(t, "a"), pubJWK(t, "a")),
 		"private member": setOf(t, func() map[string]any { k := pubJWK(t, "x"); k["d"] = "AAAA"; return k }()),
-		"symmetric key":  setOf(t, map[string]any{"kty": "oct", "kid": "s", "k": "c2VjcmV0"}),
-		"enc use":        setOf(t, func() map[string]any { k := pubJWK(t, "x"); k["use"] = "enc"; return k }()),
+		// N7: in any letter case.
+		"private member, upper case": setOf(t, func() map[string]any { k := pubJWK(t, "x"); k["D"] = "AAAA"; return k }()),
+		"symmetric member, mixed":    setOf(t, func() map[string]any { k := pubJWK(t, "x"); k["Qi"] = "AAAA"; return k }()),
+		"symmetric key":              setOf(t, map[string]any{"kty": "oct", "kid": "s", "k": "c2VjcmV0"}),
+		"enc use":                    setOf(t, func() map[string]any { k := pubJWK(t, "x"); k["use"] = "enc"; return k }()),
 	}
 
 	for name, raw := range refused {
