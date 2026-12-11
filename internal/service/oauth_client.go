@@ -28,6 +28,11 @@ import (
 // ErrOAuthClientNotFound is returned when a client lookup fails.
 var ErrOAuthClientNotFound = errors.New("oauth client not found")
 
+// ErrOAuthClientConflict is returned when a client changed between a caller's
+// read and its credential write (a concurrent re-key or secret rotation). The
+// write did not happen; the caller may read again and retry.
+var ErrOAuthClientConflict = errors.New("oauth client changed concurrently")
+
 // ErrOAuthClientAlreadyExists is returned when a client with the same client_id already exists.
 var ErrOAuthClientAlreadyExists = errors.New("oauth client already exists")
 
@@ -586,14 +591,24 @@ func (s *OAuthClientService) RotateSecret(ctx context.Context, id string) (*doma
 	if err != nil {
 		return nil, "", err
 	}
+	read := client.UpdatedAt
 	client.ClientSecret = hashed
 	client.UpdatedAt = time.Now()
-	if err := s.repo.Update(ctx, client); err != nil {
-		// Deleted since it was read: the new secret was never stored.
-		if errors.Is(err, sql.ErrNoRows) {
+	// Conditional on the row being unchanged since it was read: a re-key that
+	// landed in between (SetIdentityClientKeys: private_key_jwt, secret
+	// deleted) must not be overwritten by this full-row write, which would put
+	// the client back on a secret.
+	written, err := s.repo.UpdateIfUnmodified(ctx, client, read)
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to update client secret: %w", err)
+	}
+	if !written {
+		// Deleted, or changed by a concurrent write, since it was read: the
+		// new secret was never stored.
+		if _, gerr := s.clientByID(ctx, id); errors.Is(gerr, ErrOAuthClientNotFound) {
 			return nil, "", ErrOAuthClientNotFound
 		}
-		return nil, "", fmt.Errorf("failed to update client secret: %w", err)
+		return nil, "", ErrOAuthClientConflict
 	}
 
 	return client, plainSecret, nil
@@ -609,6 +624,15 @@ func (s *OAuthClientService) RotateSecret(ctx context.Context, id string) (*doma
 // cannot also carry a secret" true at the ROOT, rather than at two of the three
 // callers of that write.
 func (s *OAuthClientService) UpdateClient(ctx context.Context, client *domain.OAuthClient) error {
+	if err := s.validateClientUpdate(client); err != nil {
+		return err
+	}
+	return s.repo.Update(ctx, client)
+}
+
+// validateClientUpdate is UpdateClient's validation and normalisation,
+// shared with UpdateClientIfUnmodified.
+func (s *OAuthClientService) validateClientUpdate(client *domain.OAuthClient) error {
 	if client == nil {
 		return fmt.Errorf("%w: client is nil", ErrInvalidClientMetadata)
 	}
@@ -631,7 +655,25 @@ func (s *OAuthClientService) UpdateClient(ctx context.Context, client *domain.OA
 	if client.TokenEndpointAuthMethod == clientAuthMethodPrivateKeyJWT {
 		client.ClientType = "confidential"
 	}
-	return s.repo.Update(ctx, client)
+	return nil
+}
+
+// UpdateClientIfUnmodified is UpdateClient for a read-modify-write that
+// rewrites a client's credentials: it validates the same way and writes only
+// while the row still carries unmodified as its updated_at (the value the
+// caller read). ErrOAuthClientConflict if the row changed or is gone.
+func (s *OAuthClientService) UpdateClientIfUnmodified(ctx context.Context, client *domain.OAuthClient, unmodified time.Time) error {
+	if err := s.validateClientUpdate(client); err != nil {
+		return err
+	}
+	written, err := s.repo.UpdateIfUnmodified(ctx, client, unmodified)
+	if err != nil {
+		return err
+	}
+	if !written {
+		return ErrOAuthClientConflict
+	}
+	return nil
 }
 
 // DeleteClient removes an OAuth2 client. A client registered by a trusted
