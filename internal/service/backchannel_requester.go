@@ -309,6 +309,7 @@ func (s *BackchannelService) requestingChainIssue(ctx context.Context, row *doma
 			// applies to a person's chain.
 			PrincipalType:    p.Type,
 			UserGrantBounded: userGrant,
+			Resources:        boundResources(req.CustomClaims),
 		}); perr != nil {
 			return true, oauthBadRequestCause(oautherror.AccessDenied, "the requesting identity's credential policy refused issuance", perr)
 		}
@@ -406,6 +407,7 @@ func (s *BackchannelService) boundAnchorGates(ctx context.Context, req *IssueReq
 		DelegationDepth:  req.DelegationDepth,
 		PrincipalType:    req.PrincipalType,
 		UserGrantBounded: req.UserGrantBounded,
+		Resources:        boundResources(req.CustomClaims),
 	}
 	trace.ceiling(policyCeilingName(ownerBoundIdentity, req.UserGrantBounded && req.PrincipalType == domain.PrincipalUser), scopeCeiling(policy, enforce))
 	if err := requireScopesWithin(req.Scopes, scopeCeiling(policy, enforce), "the bound identity's credential policy"); err != nil {
