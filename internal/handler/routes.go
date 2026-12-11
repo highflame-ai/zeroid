@@ -54,9 +54,17 @@ type API struct {
 	// externalIssuerSvc backs /external-issuers. Set with
 	// SetExternalIssuerService; the routes are registered only when non-nil.
 	externalIssuerSvc *service.ExternalIssuerService
-	db                *bun.DB
-	issuer            string
-	startTime         time.Time
+	// cimdAdmissionSvc backs /cimd-admission and the per-account check that
+	// /oauth2/authorize runs after sign-in for a CIMD client. Set with
+	// SetCIMDAdmissionService; the routes are registered only when non-nil,
+	// and a nil service admits every client.
+	cimdAdmissionSvc *service.CIMDAdmissionService
+	// cimdDeploymentRestricted reports whether cimd.allowed_domains names any
+	// host. Shown beside the account's policy; enforcement is CIMDService's.
+	cimdDeploymentRestricted bool
+	db                       *bun.DB
+	issuer                   string
+	startTime                time.Time
 
 	// cimdEnabled advertises CIMD support in the OAuth 2.0 Authorization Server
 	// Metadata document (client_id_metadata_document_supported). Set via
@@ -478,6 +486,9 @@ func (a *API) RegisterAdmin(api huma.API, router chi.Router) {
 	a.registerObservedResourceRoutes(api)
 	if a.externalIssuerSvc != nil {
 		a.registerExternalIssuerRoutes(api)
+	}
+	if a.cimdAdmissionSvc != nil {
+		a.registerCIMDAdmissionRoutes(api)
 	}
 }
 
