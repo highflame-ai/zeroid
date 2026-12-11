@@ -1,6 +1,6 @@
--- 080_cascades_stay_inside_the_account.down.sql
+-- 081_cascades_stay_inside_the_account.down.sql
 -- Restores the three cascades as 031 and 043 left them: the descendant walk
--- follows parent_jti into any account again. Only run this to go back to 079;
+-- follows parent_jti into any account again. Only run this to go back to 080;
 -- the boundary it drops is the point of 081. Dropping the functions instead
 -- would break every caller, so this replaces their bodies. 060's plan pin is
 -- repeated after revoke_credential_cascade, which CREATE OR REPLACE would

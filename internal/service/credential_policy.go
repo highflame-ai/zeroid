@@ -42,8 +42,9 @@ func isPolicyScopeViolation(err error) bool {
 var ErrPolicyNameConflict = errors.New("credential policy with this name already exists")
 
 // ErrPolicyInUse is returned by DeletePolicy when the policy is still
-// referenced by one or more service keys, by the first-contact mapping of an
-// issuer row, or by one or more identities. Maps to 409 Conflict at the HTTP
+// referenced by one or more active service keys (expired or not; a revoked
+// key does not hold its policy), by the first-contact mapping of an issuer
+// row, or by one or more identities. Maps to 409 Conflict at the HTTP
 // boundary — the delete is refused, the policy is left intact.
 var ErrPolicyInUse = errors.New("credential policy is still in use")
 
@@ -435,10 +436,12 @@ func (s *CredentialPolicyService) UpdatePolicy(ctx context.Context, id, accountI
 }
 
 // DeletePolicy deletes a credential policy if nothing references it: no
-// service key, no adopt issuer row's first-contact mapping, and no identity.
-// It translates the store-layer sentinels into the service-layer sentinels the
-// handler maps to HTTP status codes:
-//   - ErrPolicyInUse     → still referenced by at least one service key, or
+// active service key, no adopt issuer row's first-contact mapping, and no
+// identity. A revoked key that names the policy keeps its row: the delete
+// clears the key's policy, and the key's audit trail records the policy it
+// had and the caller who deleted it. It translates the store-layer sentinels
+// into the service-layer sentinels the handler maps to HTTP status codes:
+//   - ErrPolicyInUse     → still referenced by at least one active service key, or
 //     (also wrapping ErrPolicyInUseByFirstContact) by the first-contact
 //     mapping of an issuer row, or (also wrapping ErrPolicyInUseByIdentity)
 //     by at least one identity (409)

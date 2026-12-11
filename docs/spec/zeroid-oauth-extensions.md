@@ -1520,8 +1520,8 @@ overrides the document.
   publishers it otherwise does not. Loopback `http://` and private-use schemes are
   exempt — they resolve on the caller's own device, not at a published host. With
   an empty allow-list (open mode) this check does not run and any `https://`
-  destination is accepted; that is the open-redirect surface Section 12.5
-  describes.
+  destination is accepted at resolution. The account's admission policy
+  (Section 12.9) applies the same host rule per account after sign-in.
 - `response_types`, when present, **MUST** include `code`.
 - Outer-shape validation only, by default. Per-type schema validation is opt-in
   through the `RegisterAuthorizationDetailValidator`-style hook pattern.
@@ -1533,26 +1533,33 @@ arrays (Section 11.1) applies to *registered* public clients only.
 ### 12.5 Error reporting and redirects for CIMD clients
 
 RFC 6749 §4.1.2.1 requires most authorization-endpoint failures to be reported by
-redirecting to the client's `redirect_uri`. ZeroID does that for registered and
-CIMD clients alike, on GET, once the client and `redirect_uri` have been
-validated (step 3.5 of `/oauth2/authorize`). The interactive-authentication
-redirect (`ErrPrincipalInteractionRequired`, GET only) follows the same rule, and
-so does the `access_denied` redirect for a resource owner's explicit denial
-(`ErrPrincipalAccessDenied`), which is the one error also redirected on POST.
-Everything else is answered with an RFC 6749 §5.2 JSON body: the two §4.1.2.1
-exemptions (a `client_id` that does not resolve, a `redirect_uri` that is missing
-or not registered for the client), and every other failure on POST.
+redirecting to the client's `redirect_uri`. ZeroID does that for registered
+clients on GET, once the client and `redirect_uri` have been validated (step 3.5
+of `/oauth2/authorize`). The interactive-authentication redirect
+(`ErrPrincipalInteractionRequired`, GET only) goes to the deployer's own login
+surface, and so applies to every client. The `access_denied` redirect for a
+resource owner's explicit denial (`ErrPrincipalAccessDenied`) is the one error
+also redirected on POST. Everything else is answered with an RFC 6749 §5.2 JSON
+body: the two §4.1.2.1 exemptions (a `client_id` that does not resolve, a
+`redirect_uri` that is missing or not registered for the client), and every
+other failure on POST.
 
-`cimd.allowed_domains` (Section 12.7) is enforced in exactly one place: document
-resolution. A host that is not listed never resolves, so a CIMD client that reaches
-a redirect has already been admitted by the deployer's policy; gating the redirect
-again would ask the same question twice.
+A CIMD client differs in one way. Until the resource owner's account has
+admitted the client (Section 12.9) in the request, an error is **not**
+redirected to a remote `https://` `redirect_uri`; ZeroID answers with the JSON
+body instead. Loopback `http://` and private-use `redirect_uri`s, which deliver
+to the resource owner's own device, are redirected as for any client. After
+admission, errors are redirected as for any client.
 
-What the open-ecosystem default gives up: with an empty allow-list, any public
-https host may publish a document naming any destination, so an unauthenticated
-caller can make `/oauth2/authorize` emit a §4.1.2.1 error redirect to a host they
-chose. That is the open-redirect surface an open ecosystem has. A deployer who
-does not want it sets `cimd.allowed_domains`.
+The reason: a CIMD client's `redirect_uris` are chosen by whoever published the
+document. Before sign-in the only check that has run is `cimd.allowed_domains`,
+which is empty by default, so redirecting then would let an unauthenticated
+caller make `/oauth2/authorize` send a browser to a host they chose. The
+explicit-denial redirect is not held: it follows a consent decision by the
+resource owner, not an automatic error.
+
+A refusal by the account's admission policy is never redirected
+(draft-03 §6.1).
 
 ### 12.6 Caching
 
@@ -1608,6 +1615,44 @@ actually serve the `authorization_code` flow. It is omitted otherwise: a
 discovery document that names a flow the endpoint cannot complete is worse than
 one that stays silent, since a CIMD-aware client gates its whole onboarding path
 on reading this field.
+
+### 12.9 Per-account admission
+
+A deployment that serves many accounts lets each account decide which CIMD
+clients its resource owners may authorize. The policy is checked once the
+account is known, because a CIMD client carries no account and an account named
+in the request is chosen by the caller.
+
+- **Policy.** `mode` is `any` (the default, and the value when an account has
+  stored no policy) or `listed`. `domains` holds at most 100 entries, each a
+  host or a `*.`-prefixed wildcard. A wildcard matches every host below its
+  domain, at any depth, and not the domain itself. ZeroID refuses an entry with
+  a scheme, port, path or IP address, a single-label name, a `*` anywhere other
+  than the first label, and a wildcard whose domain is a public suffix or
+  is covered by a wildcard rule of the Public Suffix List (draft-03 §10.8
+  names `*.example.com` allow-lists; a wildcard on a public suffix would
+  admit every registrant below it).
+- **Rule in `listed` mode.** The `client_id` host **MUST** match an entry. Every
+  `https://` `redirect_uri` in the request **MUST** be on the `client_id` host or
+  match an entry (draft-03 §4.4, §10.2). Loopback `http://` and private-use
+  schemes are exempt. With no entries, no client is admitted.
+- **Order.** `cimd.allowed_domains` (Section 12.7) runs first, before the fetch.
+  A client must pass both.
+- **`/oauth2/authorize`.** Checked after the principal resolver returns the
+  resource owner and before a code is issued. A refusal is HTTP 403
+  `unauthorized_client`, answered with the JSON body and never redirected
+  (draft-03 §6.1). A policy that cannot be read is HTTP 503 `server_error`,
+  also not redirected.
+- **`refresh_token` grant.** Checked against the refresh token's account. A
+  refusal is HTTP 401 `invalid_client`. The token is not revoked (draft-03 §6.1
+  allows but does not require it), so it works again if the account admits the
+  client again.
+- **Administration.** `GET` and `PUT /cimd-admission` read and replace the
+  caller's tenant account's policy on the admin router. `POST
+  /cimd-admission/check` evaluates a `client_id` and `redirect_uri` without a
+  fetch, so a consent screen can explain a refusal before the resource owner
+  approves. ZeroID does not decide who may change a policy; the deployer's admin
+  authorization does. See `docs/cimd.md` for request and response shapes.
 
 ## 13. Security Considerations
 
