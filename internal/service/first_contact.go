@@ -422,7 +422,7 @@ func firstContactRegistration(a firstContactArrival, fresh *domain.ExternalIssue
 		AccountID:    a.row.AccountID,
 		ProjectID:    fresh.FirstContactProjectID,
 		ExternalID:   externalID,
-		Name:         firstContactName(a.subjectKey),
+		Name:         firstContactArrivalName(a),
 		IdentityType: domain.IdentityTypeAgent,
 		TrustLevel:   domain.TrustLevelUnverified,
 		Origin:       domain.OriginFirstContact,
@@ -720,6 +720,19 @@ func firstContactExternalID(issuerID, subjectKey string) string {
 
 func spiffeSegmentByte(c byte) bool {
 	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '-' || c == '_'
+}
+
+// firstContactArrivalName is the name of the identity first contact registers
+// for a: a Workload Authorization Grant's nickname when it carries a usable one
+// (display only; the agent is still identified by its binding's subject key),
+// else the subject key.
+func firstContactArrivalName(a firstContactArrival) string {
+	if a.grant == federatedGrantWAG {
+		if nickname := wagNickname(a.claims); nickname != "" {
+			return nickname
+		}
+	}
+	return firstContactName(a.subjectKey)
 }
 
 // firstContactName is the registered identity's name: the subject key, cut

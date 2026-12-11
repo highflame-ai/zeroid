@@ -60,6 +60,12 @@ func (s *OAuthService) federatedClientCredentials(ctx context.Context, req Token
 	if req.ClientSecret != "" {
 		return nil, refuseUnverifiedWorkload(row, "client_secret sent with a client_assertion", nil)
 	}
+	// A Workload Authorization Grant is an authorization grant, redeemed on
+	// the jwt-bearer grant; its explicit type keeps it from being read as
+	// client authentication (RFC 8725 §3.11).
+	if isWAGAssertion(req.ClientAssertion) {
+		return nil, refuseUnverifiedWorkload(row, "a workload authorization grant (typ oauth-wag+jwt) is not a client assertion", nil)
+	}
 
 	var clientID string
 	wa, err := s.VerifyWorkloadAssertion(ctx, req.ClientAssertion, entry, "client_assertion", func(sub string) error {
@@ -79,27 +85,38 @@ func (s *OAuthService) federatedClientCredentials(ctx context.Context, req Token
 	// Single use, spent once the assertion itself has passed every check and
 	// before the binding is read, so a captured assertion cannot replay the
 	// binding and adoption refusals (and their events) over and over.
+	return s.redeemWorkloadAssertion(ctx, wa,
+		oauthUnauthorized("client_assertion has already been used (replay)", nil),
+		"client assertion replay check failed",
+		func() (*domain.AccessToken, error) {
+			return s.mintFederatedClientCredentials(ctx, req, row, wa.Subject, clientID, wa.Claims)
+		})
+}
+
+// redeemWorkloadAssertion spends a verified workload assertion in the shared
+// single-use store, then mints with it. A replay is answered with replayErr;
+// a store failure is a server error described by failure.
+//
+// When minting fails server-side nothing was minted and the caller was told
+// to retry. The assertion is single use, and a Kubernetes or STS token can't
+// be re-signed on demand, so a spent jti would turn that retry into "replay"
+// until the platform token rotates: it is released. Releasing it still mints
+// at most one token per assertion. Refusals (4xx) keep it spent.
+func (s *OAuthService) redeemWorkloadAssertion(ctx context.Context, wa *WorkloadAssertion, replayErr *OAuthError, failure string, mint func() (*domain.AccessToken, error)) (*domain.AccessToken, error) {
 	if err := s.SpendSingleUse(ctx, wa.ReplayKey, wa.ExpiresAt); err != nil {
 		if errors.Is(err, dpop.ErrReplay) {
-			return nil, oauthUnauthorized("client_assertion has already been used (replay)", nil)
+			return nil, replayErr
 		}
 		var oe *OAuthError
 		if errors.As(err, &oe) {
 			return nil, err
 		}
-		return nil, oauthServerError("client assertion replay check failed", err)
+		return nil, oauthServerError(failure, err)
 	}
-
-	accessToken, err := s.mintFederatedClientCredentials(ctx, req, row, wa.Subject, clientID, wa.Claims)
+	accessToken, err := mint()
 	if err != nil && federatedServerFailure(err) {
-		// Nothing was minted, and the caller was told to retry. The assertion
-		// is single use, and a Kubernetes or STS token can't be re-signed on
-		// demand, so a spent jti would turn that retry into "replay" until the
-		// platform token rotates. Releasing it still mints at most one token
-		// per assertion. Refusals (4xx) keep it spent, as above.
 		s.ReleaseWorkloadAssertion(ctx, wa)
 	}
-
 	return accessToken, err
 }
 

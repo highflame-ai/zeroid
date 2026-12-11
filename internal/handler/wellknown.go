@@ -275,12 +275,10 @@ func (a *API) buildASMetadata() map[string]any {
 		// (presented via the jwt-bearer grant above). Distinct from
 		// grant_types_supported — the profile names *how* the jwt-bearer grant
 		// is used, not a new grant_type.
-		"authorization_grant_profiles_supported": []string{
-			"urn:ietf:params:oauth:grant-profile:id-jag",
-		},
-		"jwks_uri":               a.issuer + "/.well-known/jwks.json",
-		"introspection_endpoint": a.issuer + "/oauth2/token/introspect",
-		"revocation_endpoint":    a.issuer + "/oauth2/token/revoke",
+		"authorization_grant_profiles_supported": a.oauthSvc.AuthorizationGrantProfiles(),
+		"jwks_uri":                               a.issuer + "/.well-known/jwks.json",
+		"introspection_endpoint":                 a.issuer + "/oauth2/token/introspect",
+		"revocation_endpoint":                    a.issuer + "/oauth2/token/revoke",
 		// RFC 8414 — client auth methods accepted by the introspection and
 		// revocation endpoints (client_secret_basic via Authorization header,
 		// client_secret_post via body fields). "none" is included because

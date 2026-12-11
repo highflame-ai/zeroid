@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/lestrrat-go/jwx/v4/jwa"
 	"github.com/lestrrat-go/jwx/v4/jwk"
 	"github.com/lestrrat-go/jwx/v4/jws"
 	"github.com/lestrrat-go/jwx/v4/jwt"
@@ -92,6 +93,33 @@ func TestMockIdP(t *testing.T) {
 		act, err := jwt.Get[map[string]any](parsed, "act")
 		if err != nil || act["sub"] != "0oaAGENT" {
 			t.Fatalf("act %v %v", act, err)
+		}
+	})
+	t.Run("a WAG is typed oauth-wag+jwt and verifies ES256 against the WIP's keys", func(t *testing.T) {
+		tok, status := mint(MintRequest{Profile: ProfileWAG, Claims: map[string]any{"aud": "https://zeroid"}})
+		if status != http.StatusOK {
+			t.Fatalf("status %d", status)
+		}
+		msg, err := jws.Parse([]byte(tok))
+		if err != nil {
+			t.Fatal(err)
+		}
+		hdr := msg.Signatures()[0].ProtectedHeaders()
+		if typ, _ := hdr.Type(); typ != "oauth-wag+jwt" {
+			t.Fatalf("typ %s", typ)
+		}
+		if alg, _ := hdr.Algorithm(); alg != jwa.ES256() {
+			t.Fatalf("alg %s", alg)
+		}
+		parsed, err := jwt.Parse([]byte(tok), jwt.WithKeySet(fetchKeys(idp.WIPJWKSURI())))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if iss, _ := parsed.Issuer(); iss != idp.WIPIssuer() {
+			t.Fatalf("iss %s", iss)
+		}
+		if jti, _ := parsed.JwtID(); jti == "" {
+			t.Fatal("a WAG carries a jti")
 		}
 	})
 	t.Run("claims override and null removes", func(t *testing.T) {

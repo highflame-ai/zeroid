@@ -29,19 +29,6 @@ const idJAGTyp = "oauth-id-jag+jwt"
 // the AS metadata's authorization_grant_profiles_supported field.
 const idJAGGrantProfile = "urn:ietf:params:oauth:grant-profile:id-jag"
 
-// isIDJAGAssertion reports whether the compact JWS in assertion carries the
-// ID-JAG typ header. An unreadable header returns false — such an assertion
-// falls through to the NHI self-signed jwt-bearer path, which then rejects it
-// during its own parse/validate (fail closed; never silently treated as
-// external).
-func isIDJAGAssertion(assertion string) bool {
-	hdr, ok := decodeJWTHeader(assertion)
-	if !ok {
-		return false
-	}
-	return hdr.Typ == idJAGTyp
-}
-
 // buildIDJAGCustomClaims assembles the custom claim set for an ID-JAG-minted
 // access token. Extracted from idJAGBearer so the claim set — notably the
 // RFC 8707 resource binding, which is security-load-bearing — is unit-testable

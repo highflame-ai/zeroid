@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -732,43 +733,27 @@ type openIDConfiguration struct {
 }
 
 // discover fetches iss's OpenID discovery document through the SSRF-guarded
-// client, refusing redirects and bodies over maxDiscoveryBytes. The
-// document's issuer must equal iss exactly (OpenID Connect Discovery §4.3),
-// so a document served elsewhere cannot vouch for it, and its jwks_uri must
-// be usable. The other endpoints are returned unchecked; a caller that uses
-// one validates it.
+// client, refusing redirects and bodies over maxDiscoveryBytes. An issuer
+// that publishes none may publish RFC 8414 authorization server metadata
+// instead, as a Workload Identity Provider that is an OAuth server but not an
+// OpenID Provider does (draft-carleton-workload-authz-grant §6): that is read
+// when the OpenID document cannot be. Either way the document's issuer must
+// equal iss exactly (OpenID Connect Discovery §4.3, RFC 8414 §3.3), so a
+// document served elsewhere cannot vouch for it, and its jwks_uri must be
+// usable. The other endpoints are returned unchecked; a caller that uses one
+// validates it.
 func (s *ExternalIssuerService) discover(ctx context.Context, iss string) (*openIDConfiguration, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	unreachable := issuerErr(http.StatusUnprocessableEntity, "discovery_unreachable",
 		"the issuer's OpenID discovery document could not be fetched")
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(iss, "/")+"/.well-known/openid-configuration", nil)
-	if err != nil {
-		return nil, unreachable
-	}
-	req.Header.Set("Accept", "application/json")
-	// Discovery is served at the issuer itself (Entra and Okta do not
-	// redirect), so a redirect is refused rather than followed.
-	noRedirect := *s.httpClient
-	noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	resp, err := noRedirect.Do(req)
-	if err != nil {
-		// A private address is reported as unreachable: a distinct answer
-		// would let an admin probe internal DNS. The log keeps the reason.
-		reason := "unreachable"
-		if errors.Is(err, attestation.ErrPrivateAttestationEndpoint) {
-			reason = "private_address"
+	body, ok := s.fetchDiscovery(ctx, iss, strings.TrimRight(iss, "/")+"/.well-known/openid-configuration")
+	if !ok {
+		if metadataURL, err := oauthServerMetadataURL(iss); err == nil {
+			body, ok = s.fetchDiscovery(ctx, iss, metadataURL)
 		}
-		log.Info().Err(err).Str("issuer", iss).Str("reason", reason).Msg("issuer discovery failed")
-		return nil, unreachable
 	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		log.Info().Str("issuer", iss).Int("status", resp.StatusCode).Msg("issuer discovery failed")
-		return nil, unreachable
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDiscoveryBytes+1))
-	if err != nil || len(body) > maxDiscoveryBytes {
+	if !ok {
 		return nil, unreachable
 	}
 	var doc openIDConfiguration
@@ -785,6 +770,57 @@ func (s *ExternalIssuerService) discover(ctx context.Context, iss string) (*open
 			"the issuer's discovery document names an unusable jwks_uri")
 	}
 	return &doc, nil
+}
+
+// oauthServerMetadataURL is where RFC 8414 §3.1 publishes iss's authorization
+// server metadata: the well-known path inserted between the host and any path
+// the issuer has.
+func oauthServerMetadataURL(iss string) (string, error) {
+	u, err := url.Parse(iss)
+	if err != nil || u.Host == "" {
+		return "", fmt.Errorf("issuer %q is not an absolute URL", iss)
+	}
+	u.Path = "/.well-known/oauth-authorization-server" + strings.TrimRight(u.Path, "/")
+	u.RawPath = ""
+	u.RawQuery, u.Fragment = "", ""
+	return u.String(), nil
+}
+
+// fetchDiscovery GETs one discovery document for iss, without following
+// redirects, and returns its body when it answered 200 within
+// maxDiscoveryBytes. Every failure is logged and reported only as !ok: a
+// distinct answer would let an admin probe internal DNS.
+func (s *ExternalIssuerService) fetchDiscovery(ctx context.Context, iss, documentURL string) ([]byte, bool) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, documentURL, nil)
+	if err != nil {
+		return nil, false
+	}
+	req.Header.Set("Accept", "application/json")
+	// Discovery is served at the issuer itself (Entra and Okta do not
+	// redirect), so a redirect is refused rather than followed.
+	noRedirect := *s.httpClient
+	noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := noRedirect.Do(req)
+	if err != nil {
+		// A private address is reported as unreachable: a distinct answer
+		// would let an admin probe internal DNS. The log keeps the reason.
+		reason := "unreachable"
+		if errors.Is(err, attestation.ErrPrivateAttestationEndpoint) {
+			reason = "private_address"
+		}
+		log.Info().Err(err).Str("issuer", iss).Str("document", documentURL).Str("reason", reason).Msg("issuer discovery failed")
+		return nil, false
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		log.Info().Str("issuer", iss).Str("document", documentURL).Int("status", resp.StatusCode).Msg("issuer discovery failed")
+		return nil, false
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDiscoveryBytes+1))
+	if err != nil || len(body) > maxDiscoveryBytes {
+		return nil, false
+	}
+	return body, true
 }
 
 // requireJWKS probes and turns an unusable key set into a 422.
