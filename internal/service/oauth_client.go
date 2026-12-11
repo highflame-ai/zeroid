@@ -813,7 +813,15 @@ func validateKeyMaterial(jwks json.RawMessage, jwksURI string, requireKeys bool,
 	// Reject an inline JWKS that is not a parseable key set NOW rather than at
 	// first authentication. The parse is cheap and the failure is the client
 	// developer's to fix.
+	//
+	// The key-material check runs FIRST, on the raw members: a set carrying a
+	// private exponent or a symmetric secret must never be stored, and whether
+	// the parser keeps or drops such a member is not something to depend on.
+	// The stored value is the raw document, not a re-encoding of the parse.
 	if hasInline {
+		if err := validatePublicSigningJWKS(jwks); err != nil {
+			return err
+		}
 		set, err := jwk.Parse(jwks)
 		if err != nil {
 			return fmt.Errorf("jwks is not a valid JWK Set: %v", err)
@@ -858,7 +866,12 @@ func validateDCRSubmittedFields(grantTypes []string, authMethod string, jwks jso
 		// client_secret_post; we conform to the published spec for
 		// interoperability with standards-compliant clients that omit
 		// the field expecting the spec default.
-		return "client_secret_basic", nil
+		//
+		// Applied and then validated like any other value — NOT returned
+		// early. The submitted jwks/jwks_uri are stored whatever the method,
+		// so returning here stored an unchecked key set, private key
+		// material included, for every request that omitted the field.
+		authMethod = "client_secret_basic"
 	}
 	if !dcrAllowedAuthMethods[authMethod] {
 		return "", fmt.Errorf("token_endpoint_auth_method %q is not permitted for dynamically-registered clients", authMethod)
