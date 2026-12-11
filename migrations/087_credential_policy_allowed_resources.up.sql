@@ -1,4 +1,4 @@
--- 085_credential_policy_allowed_resources.up.sql
+-- 087_credential_policy_allowed_resources.up.sql
 -- Resource eligibility on credential policies.
 --
 -- A token's `resource` (RFC 8707) binding says where it may be used, but the
