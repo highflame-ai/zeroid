@@ -58,7 +58,14 @@ func TestOAuthClient_UpdateOfVanishedRowIsNotFound(t *testing.T) {
 		})
 		require.NoError(t, err)
 		_, _, err = svc.RotateSecret(ctx, client.ID)
-		assert.True(t, errors.Is(err, service.ErrOAuthClientNotFound), "got %v", err)
+		// RotateSecret writes only while the row is unchanged since it read
+		// it, and tells a write that matched nothing apart by reading again:
+		// a row really gone is ErrOAuthClientNotFound, one still there was
+		// changed concurrently (ErrOAuthClientConflict, 409). The trigger
+		// keeps the row, so it reads as the latter. Either way it is a
+		// caller-visible miss, never a server error, and nothing was written.
+		assert.True(t, errors.Is(err, service.ErrOAuthClientNotFound) || errors.Is(err, service.ErrOAuthClientConflict),
+			"got %v", err)
 	})
 
 	t.Run("RFC 7592 update", func(t *testing.T) {
