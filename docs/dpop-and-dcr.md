@@ -345,6 +345,7 @@ Validated by `validateDCRClientMetadata`:
   - `authorization_code` — no interactive consent flow exists for self-registered clients.
   - `urn:ietf:params:oauth:grant-type:token-exchange` — DCR clients have no `IdentityID` binding and so cannot legitimately act as a delegation actor. Re-enable once that binding exists.
 - `token_endpoint_auth_method` is `client_secret_post`, `client_secret_basic`, `private_key_jwt`, or empty (defaults to `client_secret_basic` per RFC 7591 §2). `"none"` is explicitly rejected — this server requires client authentication. `private_key_jwt` additionally requires exactly one of `jwks` / `jwks_uri` (RFC 7591 §2 forbids both), and suppresses `client_secret` in the registration response.
+- An inline `jwks`, on any registration path (admin, DCR, operator seeding, CIMD), must hold only public EC or RSA signing keys: a key carrying private or symmetric members (`d`, `p`, `q`, `dp`, `dq`, `qi`, `oth`, `k`) or of any other `kty` is refused, EC keys must be on P-256, P-384 or P-521, RSA moduli must be at least 2048 bits, an `alg` must be one the key can produce and the assertion verifier accepts, and a `use` must be `sig`. A set fetched from a `jwks_uri` that carries private or symmetric members, or a key that is not EC or RSA, is refused as a whole, and the keys previously cached from that endpoint are dropped.
 - `redirect_uris` is accepted for spec compliance but ignored.
 
 #### On the registration_access_token

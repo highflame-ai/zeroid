@@ -5,9 +5,12 @@ import (
 	"container/list"
 	"context"
 	"encoding/json"
+	"errors"
+	"slices"
 	"sync"
 
 	"github.com/lestrrat-go/jwx/v4/jwk"
+	"github.com/rs/zerolog/log"
 
 	"github.com/highflame-ai/zeroid/domain"
 	"github.com/highflame-ai/zeroid/pkg/jwks"
@@ -84,7 +87,23 @@ func (c *ClientJWKSCache) get(clientID, jwksURI string) (*jwks.Client, error) {
 	}
 	c.mu.Unlock()
 
-	client, err := jwks.New(jwksURI, c.opts...)
+	// Every set fetched for a client is checked on its raw bytes before it is
+	// parsed, so a jwks_uri (or a CIMD document's) that publishes private or
+	// symmetric key material, or a key type the verifier does not support, is
+	// refused as a whole. Appended last so no caller-supplied option can
+	// replace it.
+	opts := append(slices.Clone(c.opts), jwks.WithKeySetValidator(func(raw []byte) error {
+		if err := refusePrivateJWKSMaterial(raw); err != nil {
+			// Key material never reaches the log: the error names a member or
+			// a type, not a value.
+			log.Warn().Str("client_id", clientID).Str("jwks_uri", jwksURI).Str("reason", err.Error()).
+				Msg("refusing a fetched client JWKS that carries private, symmetric or unsupported key material")
+			return err
+		}
+		return nil
+	}))
+
+	client, err := jwks.New(jwksURI, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -179,6 +198,15 @@ func (s *OAuthService) clientVerificationKeys(ctx context.Context, client *domai
 			"client registration carries both jwks and jwks_uri; exactly one is required for private_key_jwt", nil)
 
 	case hasInline:
+		// Registration refuses private or symmetric key material, so a stored
+		// row carrying it predates that check or was written directly. Its
+		// secret has been sitting in the database; refuse rather than keep
+		// authenticating with keys that may be known to someone else.
+		if err := refusePrivateJWKSMaterial(client.JWKS); err != nil {
+			log.Warn().Str("client_id", client.ClientID).Str("reason", err.Error()).
+				Msg("refusing a stored client jwks that carries private, symmetric or unsupported key material")
+			return nil, oauthUnauthorized("client jwks carries key material this server does not accept", nil)
+		}
 		set, err := jwk.Parse(client.JWKS)
 		if err != nil {
 			return nil, oauthUnauthorized("client jwks is not a valid JWK Set", err)
@@ -201,6 +229,13 @@ func (s *OAuthService) clientVerificationKeys(ctx context.Context, client *domai
 		// failed warm-up) must not fail merely because the fetch has not
 		// happened yet.
 		if err := jwksClient.EnsureLoaded(ctx); err != nil {
+			// The endpoint answered, but with a set this server refuses — the
+			// publisher's fault whatever the registration source, so 401 rather
+			// than a server error. The cache has already dropped every key
+			// from that endpoint (pkg/jwks WithKeySetValidator).
+			if errors.Is(err, jwks.ErrKeySetRejected) {
+				return nil, oauthUnauthorized("the client's jwks_uri publishes key material this server does not accept", nil)
+			}
 			// WHOSE fault the unreachable endpoint is decides the status, and it
 			// differs by how the client got here.
 			//
