@@ -2,9 +2,11 @@ package zeroid
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/url"
 	"strings"
 	"time"
@@ -49,6 +51,10 @@ var (
 	// channel-trusted or reserved client, an inactive client, or the
 	// deployer's Check).
 	ErrClientKeysRefused = errors.New("client may not be re-keyed")
+	// ErrClientKeysConflict: the client changed between this call's read and
+	// its write (a concurrent re-key or secret rotation). Nothing was
+	// written; the caller may retry.
+	ErrClientKeysConflict = errors.New("client changed concurrently")
 )
 
 // SetIdentityClientKeys switches the one OAuth client linked to an identity to
@@ -127,6 +133,8 @@ func (s *Server) SetIdentityClientKeys(ctx context.Context, req IdentityClientKe
 		}
 	}
 
+	read := client.UpdatedAt
+
 	client.TokenEndpointAuthMethod = "private_key_jwt"
 	client.JWKS = jwks
 	client.JWKSURI = ""
@@ -134,12 +142,30 @@ func (s *Server) SetIdentityClientKeys(ctx context.Context, req IdentityClientKe
 	client.ClientSecretExpiresAt = nil
 	client.UpdatedAt = time.Now()
 
-	if err := s.oauthClientSvc.UpdateClient(ctx, client); err != nil {
+	// Written only if the row is as it was read: a full-row write racing
+	// another re-key or a secret rotation would otherwise let the later one
+	// put back what the earlier replaced (a deleted secret, an old key set).
+	if err := s.oauthClientSvc.UpdateClientIfUnmodified(ctx, client, read); err != nil {
+		if errors.Is(err, service.ErrOAuthClientConflict) {
+			return nil, fmt.Errorf("%w: retry", ErrClientKeysConflict)
+		}
+
 		return nil, fmt.Errorf("update client: %w", err)
 	}
 
+	// Tokens the client got with its previous credential stop working now,
+	// not at their expiry: the point of a re-key is often that the old
+	// credential may be in someone else's hands. The keys are already
+	// written, so a failure here is logged, not returned: the re-key itself
+	// happened, and a caller retrying it would only re-key again.
+	revoked, err := s.credentialSvc.RevokeAllActiveForIdentity(ctx, identity.ID, "client_rekeyed")
+	if err != nil {
+		log.Error().Err(err).Str("client_id", client.ClientID).Str("identity_id", identity.ID).
+			Msg("client re-keyed, but revoking its outstanding tokens failed; they last until they expire")
+	}
+
 	log.Info().Str("client_id", client.ClientID).Str("identity_id", identity.ID).
-		Strs("kids", kids).Msg("client re-keyed to private_key_jwt")
+		Strs("kids", kids).Int64("tokens_revoked", revoked).Msg("client re-keyed to private_key_jwt")
 
 	return client, nil
 }
@@ -229,10 +255,8 @@ func validatePublicClientJWKS(raw json.RawMessage) (json.RawMessage, []string, e
 	for i := range set.Len() {
 		key, _ := set.Key(i)
 
-		switch key.KeyType().String() {
-		case "EC", "RSA":
-		default:
-			return nil, nil, fmt.Errorf("%w: key type %q is not accepted", ErrClientKeysInvalid, key.KeyType().String())
+		if err := acceptedPublicSigningKey(key, doc.Keys[i]); err != nil {
+			return nil, nil, fmt.Errorf("%w: %v", ErrClientKeysInvalid, err)
 		}
 
 		kid, ok := key.KeyID()
@@ -259,4 +283,62 @@ func validatePublicClientJWKS(raw json.RawMessage) (json.RawMessage, []string, e
 	}
 
 	return out, kids, nil
+}
+
+// minRSAKeyBits is the smallest RSA modulus accepted (NIST SP 800-131A).
+const minRSAKeyBits = 2048
+
+// acceptedPublicSigningKey admits only the keys a client assertion is
+// verified with, by explicit allowlist: EC on P-256 or P-384, or RSA of at
+// least minRSAKeyBits. A present alg must name a signature algorithm for that
+// key (ES256 for P-256, ES384 for P-384, RS or PS 256/384/512 for RSA), so a
+// key cannot be stored with an alg that would be verified another way. raw
+// is the key's members as sent; the RSA size is read from n there because
+// that is what the verifier will use.
+func acceptedPublicSigningKey(key jwk.Key, raw map[string]json.RawMessage) error {
+	alg := ""
+	if a, ok := key.Algorithm(); ok {
+		alg = a.String()
+	}
+
+	switch key.KeyType().String() {
+	case "EC":
+		var crv string
+		if err := json.Unmarshal(raw["crv"], &crv); err != nil {
+			return errors.New("EC key has no crv")
+		}
+
+		want := map[string]string{"P-256": "ES256", "P-384": "ES384"}[crv]
+		if want == "" {
+			return fmt.Errorf("EC curve %q is not accepted (P-256 or P-384)", crv)
+		}
+
+		if alg != "" && alg != want {
+			return fmt.Errorf("alg %q does not match an EC %s key (%s)", alg, crv, want)
+		}
+	case "RSA":
+		var n string
+		if err := json.Unmarshal(raw["n"], &n); err != nil {
+			return errors.New("RSA key has no modulus")
+		}
+
+		mod, err := base64.RawURLEncoding.DecodeString(n)
+		if err != nil || len(mod) == 0 {
+			return errors.New("RSA modulus is not base64url")
+		}
+
+		if bits := new(big.Int).SetBytes(mod).BitLen(); bits < minRSAKeyBits {
+			return fmt.Errorf("RSA key of %d bits is below %d", bits, minRSAKeyBits)
+		}
+
+		switch alg {
+		case "", "RS256", "RS384", "RS512", "PS256", "PS384", "PS512":
+		default:
+			return fmt.Errorf("alg %q is not an RSA signature algorithm", alg)
+		}
+	default:
+		return fmt.Errorf("key type %q is not accepted (EC or RSA)", key.KeyType().String())
+	}
+
+	return nil
 }

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/uptrace/bun"
 
@@ -164,6 +165,24 @@ func (r *OAuthClientRepository) Update(ctx context.Context, client *domain.OAuth
 		return fmt.Errorf("failed to update oauth client: %w", sql.ErrNoRows)
 	}
 	return nil
+}
+
+// UpdateIfUnmodified persists changes to an OAuth2 client only while its row
+// still carries the updated_at the caller read (unmodified), and reports
+// whether it wrote. It is the optimistic lock of a read-modify-write that
+// rewrites a client's credentials (a re-key, a secret rotation): two of those
+// racing on full rows would otherwise let the later write resurrect what the
+// earlier one replaced, such as a secret a re-key had just deleted.
+func (r *OAuthClientRepository) UpdateIfUnmodified(ctx context.Context, client *domain.OAuthClient, unmodified time.Time) (bool, error) {
+	res, err := r.db.NewUpdate().Model(client).
+		Where("id = ?", client.ID).
+		Where("updated_at = ?", unmodified).
+		Exec(ctx)
+	if err != nil {
+		return false, fmt.Errorf("failed to update oauth client: %w", err)
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
 }
 
 // UpgradeSecretHash swaps a client's stored secret hash from oldHash to

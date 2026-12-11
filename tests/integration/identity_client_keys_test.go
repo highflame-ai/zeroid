@@ -226,3 +226,79 @@ func TestSetIdentityClientKeys(t *testing.T) {
 		assert.NotEmpty(t, clientRowByClientID(t, ec.clientID).ClientSecret)
 	})
 }
+
+// Light slice 3b review (L1, ZeroID token revocation): a re-key is atomic
+// against a concurrent credential write, and tokens issued with the previous
+// credential stop working at once.
+func TestSetIdentityClientKeys_ConcurrencyAndRevocation(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("tokens issued with the previous credential are revoked", func(t *testing.T) {
+		ec := newEdgeClient(t)
+		status, before := ccToken(t, map[string]any{
+			"grant_type": "client_credentials", "client_id": ec.clientID, "client_secret": ec.secret, "scope": "data:read",
+		})
+		require.Equal(t, http.StatusOK, status, "%v", before)
+		old := before["access_token"].(string)
+		require.True(t, introspect(t, old)["active"].(bool), "precondition: the secret's token is active")
+
+		_, err := testZeroIDServer.SetIdentityClientKeys(ctx, zeroid.IdentityClientKeys{
+			AccountID: ec.acct, WIMSEURI: ec.identity.WIMSEURI, JWKS: keySet(t, map[string]*ecdsa.PrivateKey{"k1": generateKey(t)}),
+		})
+		require.NoError(t, err)
+
+		assert.False(t, introspect(t, old)["active"].(bool), "a token minted with the deleted secret must be revoked")
+	})
+
+	t.Run("a secret rotation between the read and the write wins; the re-key is refused, not merged", func(t *testing.T) {
+		ec := newEdgeClient(t)
+		row := clientRowByClientID(t, ec.clientID)
+
+		var rotated string
+		_, err := testZeroIDServer.SetIdentityClientKeys(ctx, zeroid.IdentityClientKeys{
+			AccountID: ec.acct, WIMSEURI: ec.identity.WIMSEURI, JWKS: keySet(t, map[string]*ecdsa.PrivateKey{"k1": generateKey(t)}),
+			// Check runs after the client is read and before it is written:
+			// the one window a concurrent rotation can land in.
+			Check: func(*domain.Identity, *domain.OAuthClient) error {
+				resp := post(t, adminPath("/oauth/clients/"+row.ID+"/rotate-secret"), nil, tenantHeaders(ec.acct, ec.proj))
+				require.Equal(t, http.StatusOK, resp.StatusCode)
+				rotated = decode(t, resp)["client_secret"].(string)
+				return nil
+			},
+		})
+		require.True(t, errors.Is(err, zeroid.ErrClientKeysConflict), "got %v", err)
+
+		after := clientRowByClientID(t, ec.clientID)
+		assert.Equal(t, "client_secret_post", after.TokenEndpointAuthMethod, "the re-key must not have been written over the rotation")
+		status, body := ccToken(t, map[string]any{
+			"grant_type": "client_credentials", "client_id": ec.clientID, "client_secret": rotated, "scope": "data:read",
+		})
+		assert.Equal(t, http.StatusOK, status, "the rotated secret is the client's credential: %v", body)
+
+		// A retry, now that nothing races it, re-keys.
+		_, err = testZeroIDServer.SetIdentityClientKeys(ctx, zeroid.IdentityClientKeys{
+			AccountID: ec.acct, WIMSEURI: ec.identity.WIMSEURI, JWKS: keySet(t, map[string]*ecdsa.PrivateKey{"k1": generateKey(t)}),
+		})
+		require.NoError(t, err)
+		assert.Empty(t, clientRowByClientID(t, ec.clientID).ClientSecret)
+	})
+
+	t.Run("a secret rotation of a client re-keyed since it was read is refused, not resurrected", func(t *testing.T) {
+		ec := newEdgeClient(t)
+		row := clientRowByClientID(t, ec.clientID)
+
+		_, err := testZeroIDServer.SetIdentityClientKeys(ctx, zeroid.IdentityClientKeys{
+			AccountID: ec.acct, WIMSEURI: ec.identity.WIMSEURI, JWKS: keySet(t, map[string]*ecdsa.PrivateKey{"k1": generateKey(t)}),
+		})
+		require.NoError(t, err)
+
+		// The route reads the client again, sees private_key_jwt and refuses;
+		// what matters is that no secret is ever written back.
+		resp := post(t, adminPath("/oauth/clients/"+row.ID+"/rotate-secret"), nil, tenantHeaders(ec.acct, ec.proj))
+		_ = resp.Body.Close()
+		assert.NotEqual(t, http.StatusOK, resp.StatusCode)
+		after := clientRowByClientID(t, ec.clientID)
+		assert.Empty(t, after.ClientSecret)
+		assert.Equal(t, "private_key_jwt", after.TokenEndpointAuthMethod)
+	})
+}
