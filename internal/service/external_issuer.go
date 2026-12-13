@@ -95,6 +95,12 @@ type ExternalIssuerServiceConfig struct {
 	// first-contact mapping names (*postgres.CredentialPolicyRepository);
 	// nil refuses a write that names one.
 	CredentialPolicies IssuerPolicyReader
+	// IdentityForShare reads a binding's identity in the binding's
+	// transaction and holds a share lock on it until the transaction ends
+	// (*postgres.IdentityRepository.GetByIDInAccountForShare), so the OAuth
+	// client the binding creates or links copies the key the identity has
+	// when it commits. Nil uses the identity as read before the transaction.
+	IdentityForShare func(ctx context.Context, id, accountID string) (*domain.Identity, error)
 }
 
 // IssuerPolicyReader reads the credential policy an issuer row's first-contact
@@ -973,7 +979,11 @@ func (s *ExternalIssuerService) CreateBinding(ctx context.Context, accountID, is
 			return bindingWriteError(err)
 		}
 		if in.Client != nil {
-			res, err := s.ensurePresentingClient(ctx, identity, in.Client, in.SubjectKey)
+			current, err := s.identityForClient(ctx, identity)
+			if err != nil {
+				return err
+			}
+			res, err := s.ensurePresentingClient(ctx, current, in.Client, in.SubjectKey)
 			if err != nil {
 				return err
 			}
@@ -1002,7 +1012,10 @@ func bindingWriteError(err error) error {
 
 // ensurePresentingClient creates, or confirms, the OAuth client an agent
 // presents on P1b/P1c: private_key_jwt with the identity's registered key,
-// linked to the identity, allowed token-exchange and jwt-bearer.
+// linked to the identity, allowed token-exchange and jwt-bearer. The client it
+// creates uses its identity's key (domain.OAuthClient.UsesIdentityKey): it
+// authenticates with the key the identity has at that moment, not the one it
+// had when the client was created.
 func (s *ExternalIssuerService) ensurePresentingClient(ctx context.Context, identity *domain.Identity, in *BindingClientInput, subjectKey string) (*BindingClientResult, error) {
 	clientID := strings.TrimSpace(in.ClientID)
 	if clientID == "" {
@@ -1020,6 +1033,12 @@ func (s *ExternalIssuerService) ensurePresentingClient(ctx context.Context, iden
 	switch {
 	case err == nil:
 		if existing.IdentityID != nil && *existing.IdentityID == identity.ID && existing.TokenEndpointAuthMethod == clientAuthMethodPrivateKeyJWT {
+			// Linking again leaves no copy of a replaced key behind: the
+			// clients that use the identity's key are given its current
+			// key. A client registered with keys of its own keeps them.
+			if err := s.syncIdentityKeyCopies(ctx, identity); err != nil {
+				return nil, err
+			}
 			return &BindingClientResult{ClientID: clientID}, nil
 		}
 		return nil, issuerErr(http.StatusConflict, "client_conflict",
@@ -1041,6 +1060,7 @@ func (s *ExternalIssuerService) ensurePresentingClient(ctx context.Context, iden
 		IdentityID:              identity.ID,
 		IdentityAccountID:       identity.AccountID,
 		IdentityProjectID:       identity.ProjectID,
+		UsesIdentityKey:         true,
 	})
 	if err != nil {
 		if errors.Is(err, ErrOAuthClientAlreadyExists) {
@@ -1054,27 +1074,37 @@ func (s *ExternalIssuerService) ensurePresentingClient(ctx context.Context, iden
 	return &BindingClientResult{ClientID: clientID, Created: true}, nil
 }
 
-// identityJWKS renders an identity's registered public key as a JWK Set.
-func identityJWKS(identity *domain.Identity) (json.RawMessage, error) {
-	if identity.PublicKeyPEM == "" {
-		return nil, errors.New("no public key")
-	}
-	pub, err := parseECPublicKeyPEM(identity.PublicKeyPEM)
+// syncIdentityKeyCopies gives the clients that use identity's key a copy of
+// its current key. An identity with no usable key is left alone: such a
+// client authenticates with nothing until the identity has one.
+func (s *ExternalIssuerService) syncIdentityKeyCopies(ctx context.Context, identity *domain.Identity) error {
+	jwks, err := identityJWKS(identity)
 	if err != nil {
-		return nil, err
+		if !errors.Is(err, errIdentityHasNoKey) {
+			log.Warn().Err(err).Str("identity_id", identity.ID).
+				Msg("the identity's public key is not a valid EC P-256 key; its clients authenticate with nothing")
+		}
+		return nil
 	}
-	key, err := jwk.Import[jwk.Key](pub)
+	_, err = s.oauthClientSvc.SyncIdentityKeyCopies(ctx, identity.ID, jwks)
+	return err
+}
+
+// identityForClient reads identity again for the presenting client, inside
+// the binding's transaction and under a share lock that holds until it ends.
+// The client copies the identity's key, and the lock keeps a key change from
+// committing between that read and the client write: the change commits first
+// and is read here, or it waits and then rewrites the copy.
+func (s *ExternalIssuerService) identityForClient(ctx context.Context, identity *domain.Identity) (*domain.Identity, error) {
+	if s.cfg.IdentityForShare == nil {
+		return identity, nil
+	}
+	locked, err := s.cfg.IdentityForShare(ctx, identity.ID, identity.AccountID)
 	if err != nil {
-		return nil, err
+		return nil, notFoundOr(err, issuerErr(http.StatusUnprocessableEntity, "identity_not_found",
+			"identity_id names no identity in this account"))
 	}
-	_ = key.Set(jwk.KeyIDKey, identity.ID)
-	_ = key.Set(jwk.AlgorithmKey, jwa.ES256())
-	_ = key.Set(jwk.KeyUsageKey, jwk.ForSignature)
-	set := jwk.NewSet()
-	if err := set.AddKey(key); err != nil {
-		return nil, err
-	}
-	return json.Marshal(set)
+	return locked, nil
 }
 
 // ListBindings returns an issuer's bindings, or only identityID's when it

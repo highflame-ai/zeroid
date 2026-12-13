@@ -220,6 +220,12 @@ type RegisterClientRequest struct {
 	// is refused (ErrLinkedIdentityNotInTenant) if it has moved since.
 	IdentityAccountID string
 	IdentityProjectID string
+	// UsesIdentityKey registers a client with no key of its own: it
+	// authenticates with the current public key of the identity IdentityID
+	// names, and JWKS is a copy of that key (domain.OAuthClient
+	// UsesIdentityKey). Requires IdentityID, private_key_jwt and no JWKSURI.
+	// Only a credential binding sets it.
+	UsesIdentityKey bool
 
 	// CIBA ping/push endpoint. Must be HTTPS when non-empty; validated at registration.
 	ClientNotificationEndpoint string
@@ -377,6 +383,11 @@ func (s *OAuthClientService) RegisterClient(ctx context.Context, req RegisterCli
 				"issued and the client could never authenticate",
 			ErrInvalidClientMetadata, authMethod)
 	}
+	if req.UsesIdentityKey {
+		if err := validateUsesIdentityKey(req.IdentityID != "", authMethod, req.JWKSURI); err != nil {
+			return nil, "", err
+		}
+	}
 
 	grantTypes := req.GrantTypes
 	if len(grantTypes) == 0 {
@@ -432,6 +443,7 @@ func (s *OAuthClientService) RegisterClient(ctx context.Context, req RegisterCli
 		Contacts:                     contacts,
 		Metadata:                     req.Metadata,
 		IdentityID:                   identityID,
+		UsesIdentityKey:              req.UsesIdentityKey,
 		ClientNotificationEndpoint:   req.ClientNotificationEndpoint,
 		BackchannelTokenDeliveryMode: deliveryMode,
 		RegistrationSource:           source,
@@ -618,6 +630,12 @@ func (s *OAuthClientService) UpdateClient(ctx context.Context, client *domain.OA
 	if client.TokenEndpointAuthMethod == clientAuthMethodPrivateKeyJWT && client.ClientSecret != "" {
 		return fmt.Errorf(
 			"%w: a private_key_jwt client cannot also carry a client_secret", ErrInvalidClientMetadata)
+	}
+	if client.UsesIdentityKey {
+		hasIdentity := client.IdentityID != nil && *client.IdentityID != ""
+		if err := validateUsesIdentityKey(hasIdentity, client.TokenEndpointAuthMethod, client.JWKSURI); err != nil {
+			return err
+		}
 	}
 	// Same convergence RegisterClient applies, for the same reason (RFC 6749
 	// §2.1: a key holder maintains the confidentiality of its credentials).
