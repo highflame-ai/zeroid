@@ -230,7 +230,7 @@ func TestFirstContactPolicy_IssuerAPI(t *testing.T) {
 }
 
 // A credential policy an adopt row names cannot be deleted while the row
-// names it, as a policy a service key holds cannot.
+// names it, as a policy an active service key holds cannot.
 func TestFirstContactPolicy_DeleteGuard(t *testing.T) {
 	w := newFCWorkload(t, zeroid.FirstContactConfig{}, nil)
 	policy := w.tn.adoptPolicy(t, nil)
@@ -251,6 +251,15 @@ func TestFirstContactPolicy_DeleteGuard(t *testing.T) {
 	t.Run("another tenant's delete is a 404, as before", func(t *testing.T) {
 		status, _ := deletePolicy(t, policy, w.tn.headers)
 		assert.Equal(t, http.StatusNotFound, status)
+		assert.True(t, policyExists(t, policy))
+	})
+
+	// A revoked key no longer holds a policy (#536); the mapping still does.
+	t.Run("a revoked key under the policy does not free it", func(t *testing.T) {
+		revokeAPIKey(t, createPolicyKey(t, policy, "", w.tn.mappedHeaders), w.tn.mappedHeaders)
+		status, body := deletePolicy(t, policy, w.tn.mappedHeaders)
+		assert.Equal(t, http.StatusConflict, status, "%v", body)
+		assert.Contains(t, body["detail"], "first-contact mapping")
 		assert.True(t, policyExists(t, policy))
 	})
 

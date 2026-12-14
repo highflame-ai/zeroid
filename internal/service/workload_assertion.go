@@ -43,6 +43,20 @@ type WorkloadAssertion struct {
 	// (iss, sub, jti), because a Kubernetes subject repeats across clusters,
 	// so the subject alone does not name one client.
 	ReplayKey string
+	// WAG is true when the assertion's signed JWS typ marks it as a Workload
+	// Authorization Grant (oauth-wag+jwt). The AAuth Agent Provider reads it
+	// to keep such an enrollment from outliving the platform's grant.
+	WAG bool
+}
+
+// errUnverifiedWorkload marks the generic refusal of a workload assertion
+// before its signature has verified, which answers in client_credentials'
+// terms. A caller with its own generic answer recognizes it with errors.Is.
+var errUnverifiedWorkload = errors.New("workload assertion refused before verification")
+
+// unverifiedWorkload is that refusal.
+func unverifiedWorkload(cause error) error {
+	return oauthUnauthorized("invalid client credentials", errors.Join(errUnverifiedWorkload, cause))
 }
 
 // LookupWorkloadIssuer and the pre-verification refusals keep the
@@ -85,7 +99,7 @@ func (s *OAuthService) LookupWorkloadIssuer(ctx context.Context, assertion strin
 		// gets: a distinct answer would tell an unsigned probe which issuers,
 		// and which claim values, an account trusts. The reason goes to the log.
 		log.Info().Str("issuer", iss).Err(err).Msg("federated client assertion refused before verification")
-		return nil, false, oauthUnauthorized("invalid client credentials", err)
+		return nil, false, unverifiedWorkload(err)
 	}
 }
 
@@ -193,6 +207,7 @@ func (s *OAuthService) VerifyWorkloadAssertion(ctx context.Context, assertion st
 		ExpiresAt: exp,
 		Claims:    tokenClaimsAsMap(verified),
 		ReplayKey: clientAssertionReplayKey("federated\x00"+row.Issuer+"\x00"+sub, jti),
+		WAG:       isWAGAssertion(assertion),
 	}, nil
 }
 
@@ -203,7 +218,7 @@ func (s *OAuthService) VerifyWorkloadAssertion(ctx context.Context, assertion st
 func refuseUnverifiedWorkload(row *domain.ExternalIssuer, reason string, cause error) error {
 	log.Info().Str("issuer", row.Issuer).Str("reason", reason).Err(cause).
 		Msg("federated client assertion refused before verification")
-	return oauthUnauthorized("invalid client credentials", cause)
+	return unverifiedWorkload(cause)
 }
 
 // ReleaseWorkloadAssertion forgets a spent assertion after a server-side

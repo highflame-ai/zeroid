@@ -1,4 +1,4 @@
--- 082_revoke_cascade_children_in_flight.up.sql
+-- 092_revoke_cascade_children_in_flight.up.sql
 -- A child token issued while its parent is being revoked must not outlive
 -- it. Issuance locks the parent row FOR SHARE while it inserts the child and
 -- refuses a revoked parent (CredentialRepository.Create); this redefinition

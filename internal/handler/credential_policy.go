@@ -30,6 +30,7 @@ type CreatePolicyInput struct {
 		SourceKey             string     `json:"source_key,omitempty" doc:"Stable dedup identity within the source; when set, create is idempotent by (source, source_key)"`
 		ExpiresAt             *time.Time `json:"expires_at,omitempty" doc:"RFC3339 timestamp after which the policy is no longer valid"`
 		UserGrantScopes       []string   `json:"user_grant_scopes,omitempty" doc:"Caps what this identity may hold for a person (tokens acting for a user). allowed_scopes keeps capping its own authority. Omit for no extra cap: the person's own grant bounds the chain."`
+		AllowedResources      []string   `json:"allowed_resources,omitempty" doc:"Resource servers (RFC 8707 resource indicators: absolute URIs, no fragment, compared byte for byte) a token governed by this policy may be bound to. When set, every token request must name a resource from the list, or it is refused with invalid_target. Omit for no restriction."`
 		AAuthPersonServer     string     `json:"aauth_person_server,omitempty" doc:"AAuth person server of the agents this policy governs: the ps claim of their agent tokens, and where ZeroID revokes those tokens. An https URL with host only; omit for none."`
 		AAuthConsentTTL       int        `json:"aauth_consent_ttl_seconds,omitempty" doc:"How long ZeroID's AAuth Person Server remembers a person's approval of an agent this policy governs, for one resource: 60 to 7776000 (90 days). Omit for the server default (7 days)."`
 		AAuthAllowedResources []string   `json:"aauth_allowed_resources,omitempty" doc:"Resources (AAuth server identifiers) ZeroID's AAuth Person Server may ask a person about for the agents this policy governs; a request for any other is refused before anyone is asked. Omit for any resource."`
@@ -70,6 +71,7 @@ type UpdatePolicyInput struct {
 		ExpiresAt *string `json:"expires_at,omitempty" doc:"RFC3339 expiry, or empty string to clear"`
 		// JWTTyp: omit to leave unchanged, "" to reset to the profile default.
 		UserGrantScopes       []string `json:"user_grant_scopes,omitempty" doc:"Caps what this identity may hold for a person; an empty list clears the cap"`
+		AllowedResources      []string `json:"allowed_resources,omitempty" doc:"Resource servers a token may be bound to; an empty list clears the restriction"`
 		AAuthPersonServer     *string  `json:"aauth_person_server,omitempty" doc:"AAuth person server (https, host only), or empty string to clear"`
 		AAuthConsentTTL       *int     `json:"aauth_consent_ttl_seconds,omitempty" doc:"How long a person's AAuth approval is remembered (60 to 7776000), or 0 for the server default"`
 		AAuthAllowedResources []string `json:"aauth_allowed_resources,omitempty" doc:"Resources the AAuth Person Server may ask a person about for this policy's agents; an empty list allows any"`
@@ -147,6 +149,7 @@ func (a *API) createPolicyOp(ctx context.Context, input *CreatePolicyInput) (*Po
 		JWTTyp:                input.Body.JWTTyp,
 		RequiredPrincipalType: input.Body.RequiredPrincipalType,
 		UserGrantScopes:       input.Body.UserGrantScopes,
+		AllowedResources:      input.Body.AllowedResources,
 		AAuthPersonServer:     input.Body.AAuthPersonServer,
 		AAuthConsentTTL:       input.Body.AAuthConsentTTL,
 		AAuthAllowedResources: input.Body.AAuthAllowedResources,
@@ -223,6 +226,7 @@ func (a *API) updatePolicyOp(ctx context.Context, input *UpdatePolicyInput) (*Po
 		JWTTyp:                input.Body.JWTTyp,
 		RequiredPrincipalType: input.Body.RequiredPrincipalType,
 		UserGrantScopes:       input.Body.UserGrantScopes,
+		AllowedResources:      input.Body.AllowedResources,
 		AAuthPersonServer:     input.Body.AAuthPersonServer,
 		AAuthConsentTTL:       input.Body.AAuthConsentTTL,
 		AAuthAllowedResources: input.Body.AAuthAllowedResources,
@@ -254,8 +258,9 @@ func (a *API) deletePolicyOp(ctx context.Context, input *PolicyIDInput) (*struct
 		if errors.Is(err, service.ErrPolicyInUse) {
 			// Safe to surface: the detail names only the kind of reference
 			// (keys, a first-contact mapping, identities), never a count or
-			// an id. Tenant-scoped queries mean no cross-tenant information
-			// leaks.
+			// an id. The policy is found in the caller's tenant first, so a
+			// 409 only ever says that something still names the caller's own
+			// policy.
 			return nil, huma.Error409Conflict(policyInUseDetail(err))
 		}
 		if errors.Is(err, service.ErrPolicyNotFound) {
@@ -279,5 +284,8 @@ func policyInUseDetail(err error) string {
 		return "credential policy is still in use by one or more identities (credential_policy_id); " +
 			"assign them another policy first"
 	}
-	return "credential policy is still in use by one or more service keys"
+	// A revoked key does not hold the policy, and an expired one does until it
+	// is revoked: its state is still active.
+	return "credential policy is still in use by one or more active service keys (credential_policy_id), " +
+		"expired ones included; revoke them first"
 }

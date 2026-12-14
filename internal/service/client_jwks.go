@@ -158,7 +158,8 @@ func HasInlineJWKS(raw json.RawMessage) bool {
 
 // clientVerificationKeys resolves the public keys a client's assertions are
 // verified against: its inline `jwks` document, or the JWKS fetched from its
-// registered `jwks_uri`.
+// registered `jwks_uri`, or, for a client that uses its identity's key, the
+// key that identity has now.
 //
 // Every failure is invalid_client (401) rather than a server error, with one
 // exception: an unreachable jwks_uri is an operational fault on OUR side of the
@@ -166,6 +167,11 @@ func HasInlineJWKS(raw json.RawMessage) bool {
 // unloadable issuer JWKS. A client cannot distinguish the two from the response,
 // but the server's own metrics can.
 func (s *OAuthService) clientVerificationKeys(ctx context.Context, client *domain.OAuthClient) (jwk.Set, error) {
+	// A client with no key of its own: its identity's key as it is now, not
+	// the copy in its jwks column (client_identity_key.go).
+	if client.UsesIdentityKey {
+		return s.identityKeySet(ctx, client)
+	}
 	hasInline := HasInlineJWKS(client.JWKS)
 	hasURI := client.JWKSURI != ""
 

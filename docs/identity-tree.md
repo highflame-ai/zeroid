@@ -188,7 +188,7 @@ caller's, or set its expiry beyond the caller's bound.
 
 A named credential policy must be within the caller's own policy, and within
 its presented API key's policy when the key names one, on every axis, not only scopes: grant types, `max_ttl_seconds`,
-`max_delegation_depth`, `required_principal_type`, `required_trust_level`,
+`max_delegation_depth`, `allowed_resources`, `required_principal_type`, `required_trust_level`,
 `required_attestation` (the full `EnforceSubset` check API keys get), and it
 may not expire later than the caller's policy. A violation is a `400` naming
 the axis, for example
