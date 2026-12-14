@@ -115,6 +115,10 @@ type OAuthService struct {
 	// jwks_uri client then fails closed with a server error rather than
 	// skipping verification.
 	clientJWKS *ClientJWKSCache
+	// identityKeyLookup loads the identity whose key verifies a client that
+	// uses its identity's key (identityKeySet). Nil reads it from the
+	// identity store; a test sets it to stand one in.
+	identityKeyLookup func(ctx context.Context, identityID string) (*domain.Identity, error)
 	// requireTokenInspectionAuth, when true, makes the introspection (RFC 7662)
 	// and revocation (RFC 7009) endpoints reject anonymous callers — a caller
 	// MUST present client credentials. When false the endpoints accept-and-
