@@ -255,16 +255,18 @@ func (r *CredentialPolicyRepository) Delete(ctx context.Context, id, accountID, 
 	// A key inserted concurrently that names the policy holds a key-share lock
 	// on the policy row (the foreign key's check), which the FOR UPDATE above
 	// waits for, so this count sees that key once its writer commits.
-	count, err := db.NewSelect().
+	// Only whether some key holds the policy matters, so the check stops at
+	// the first one.
+	keyHeld, err := db.NewSelect().
 		Model((*domain.APIKey)(nil)).
 		Where("credential_policy_id = ?", id).
 		Where("state = ?", domain.APIKeyStateActive).
-		Count(ctx)
+		Exists(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to check policy references: %w", err)
 	}
-	if count > 0 {
-		return fmt.Errorf("%w: referenced by %d active service key(s)", ErrCredentialPolicyInUse, count)
+	if keyHeld {
+		return fmt.Errorf("%w: referenced by an active service key", ErrCredentialPolicyInUse)
 	}
 
 	// An adopt issuer row assigns its first-contact policy to every agent it
@@ -297,23 +299,19 @@ func (r *CredentialPolicyRepository) Delete(ctx context.Context, id, accountID, 
 	// holds a key-share lock on the policy row, which the FOR UPDATE above
 	// waits for, so this count sees that writer's row once it commits.
 	//
-	// The count is not narrowed to the policy's tenant, as the key count above
-	// is not. Every identity names a policy of its own tenant (create and
-	// update resolve it there), but the foreign key moves an identity in any
-	// tenant onto its default if the policy goes: one elsewhere that names the
-	// policy is reported here as a 409 and keeps it. A policy id belongs to
-	// the caller's tenant (locked above), and only whether some identity holds
-	// it is reported, never which.
-	held, err := db.NewSelect().
+	// Not narrowed to the policy's tenant, for the reasons given at the key
+	// check above: the foreign key would move an identity in any tenant onto
+	// its default.
+	identityHeld, err := db.NewSelect().
 		Model((*domain.Identity)(nil)).
 		Where("credential_policy_id = ?", id).
-		Count(ctx)
+		Exists(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to check policy references: %w", err)
 	}
-	if held > 0 {
-		return fmt.Errorf("%w: %w: the identity policy of %d identit(ies)",
-			ErrCredentialPolicyInUse, ErrCredentialPolicyIdentityReference, held)
+	if identityHeld {
+		return fmt.Errorf("%w: %w: the identity policy of an identity",
+			ErrCredentialPolicyInUse, ErrCredentialPolicyIdentityReference)
 	}
 
 	if err := clearRevokedKeyPolicies(ctx, db, id); err != nil {
