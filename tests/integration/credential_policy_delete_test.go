@@ -260,12 +260,10 @@ func TestDeleteCredentialPolicy_CrossTenant_NotFound(t *testing.T) {
 }
 
 // TestDeleteCredentialPolicy_IdentityHolds_Returns409 covers the identity
-// reference. identities.credential_policy_id is ON DELETE SET NULL (009), and
-// an identity with no policy is governed by the tenant default policy, so a
-// delete would silently move the identity onto the default. The delete is
-// refused while any identity in the tenant names the policy, a deactivated
-// one too (it can be activated again), and goes through once the identity is
-// assigned another policy.
+// reference. The foreign key (090) refuses the delete too; the API answers
+// with a 409 first. The delete is refused while any identity in the tenant
+// names the policy, a deactivated one too (it can be activated again), and
+// goes through once the identity is assigned another policy.
 func TestDeleteCredentialPolicy_IdentityHolds_Returns409(t *testing.T) {
 	ctx := context.Background()
 	headers := tenantHeaders(uid("acct-del-ident"), uid("proj-del-ident"))
@@ -457,9 +455,8 @@ func TestDeleteCredentialPolicy_ActiveKeyInAnotherTenantHolds(t *testing.T) {
 // TestDeleteCredentialPolicy_IdentityInAnotherTenantHolds: the count of
 // identities covers every tenant, as the count of active keys does. No API
 // makes an identity name another tenant's policy, but a row written directly
-// can, and identities.credential_policy_id is ON DELETE SET NULL (009): a
-// delete would move that identity onto its own tenant's default policy with
-// no error. It is reported as holding the policy (409), with the same detail
+// can, and the foreign key (090) would refuse the delete with an error rather
+// than a 409. It is reported as holding the policy (409), with the same detail
 // as an identity in the policy's tenant, which names nothing of the other
 // tenant, and the identity keeps the policy. Once it names its own tenant's
 // policy again, the policy deletes.
