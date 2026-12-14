@@ -173,6 +173,8 @@ func requireIDToken(raw string, verified jwt.Token) error {
 			return oauthBadRequest(oautherror.InvalidGrant, "subject_token is an access token (typ at+jwt), not an ID token")
 		case idJAGTyp:
 			return oauthBadRequest(oautherror.InvalidGrant, "subject_token is an ID-JAG; redeem it with the jwt-bearer grant")
+		case WAGTyp:
+			return oauthBadRequest(oautherror.InvalidGrant, "subject_token is a workload authorization grant; redeem it with the jwt-bearer grant")
 		}
 	}
 	for _, claim := range []string{"iss", "sub", "aud", "exp", "iat"} {

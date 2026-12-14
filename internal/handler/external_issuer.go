@@ -185,7 +185,7 @@ type BindingCreateBody struct {
 	Enabled     *bool  `json:"enabled,omitempty" doc:"Default true. A binding for an identity that is not active is created disabled."`
 	OAuthClient *struct {
 		ClientID string `json:"client_id,omitempty" doc:"Default subject_key."`
-	} `json:"oauth_client,omitempty" doc:"Also create (or confirm) the OAuth client the agent presents: private_key_jwt with the identity's registered key, linked to the identity."`
+	} `json:"oauth_client,omitempty" doc:"Also create (or confirm) the OAuth client the agent presents: private_key_jwt with the identity's registered key, linked to the identity. The client authenticates with the key the identity has at that moment, so a replaced key stops authenticating it at once. Confirming an existing client brings its copy of the key up to date; a client registered with keys of its own keeps them."`
 }
 
 // BindingView is a binding, with the presenting client when one was created

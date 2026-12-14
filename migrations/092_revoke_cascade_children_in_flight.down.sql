@@ -1,4 +1,4 @@
--- 082_revoke_cascade_children_in_flight.down.sql
+-- 092_revoke_cascade_children_in_flight.down.sql
 -- The revoke cascade without the second pass: migration 081's, account
 -- boundary included, with 060's pin.
 CREATE OR REPLACE FUNCTION revoke_credential_cascade(

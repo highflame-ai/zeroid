@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -12,7 +13,8 @@ import (
 	"github.com/highflame-ai/zeroid/internal/service"
 )
 
-// Self-asserted clients are redirected like any other.
+// Self-asserted clients are redirected like any other, once the person's
+// account has admitted them.
 //
 // RFC 6749 §4.1.2.1 says report most authorize failures by redirecting to the
 // client's registered redirect_uri. There used to be a carve-out here: a
@@ -26,13 +28,15 @@ import (
 // was a deployment where a desktop client worked and a hosted one could not
 // reach the consent screen at all.
 //
-// cimd.allowed_domains is now enforced in one place, document resolution. A
-// client that reached this code has already been admitted by whatever policy the
-// deployer set, so asking again here asked the same question twice and answered
-// it differently.
+// cimd.allowed_domains is now enforced in one place, document resolution. What
+// replaced the carve-out is narrower: before the person's account has admitted
+// the client (authorize step 4.5), an automatic error is not redirected to a
+// CIMD client's remote https callback. The login hop still goes ahead, because
+// it goes to the deployer's own surface, so a hosted client reaches the consent
+// screen.
 //
-// These tests drive failAuthorize and redirectToInteractiveLogin directly — they
-// touch no service.
+// These tests drive failAuthorize, denyAuthorize and redirectToInteractiveLogin
+// directly — they touch no service.
 
 const (
 	saRedirectURI = "https://app.example.test/callback"
@@ -68,10 +72,12 @@ func saRequest() *service.AuthorizeRequest {
 }
 
 // TestSelfAsserted_ErrorIsRedirectedLikeAnyClient pins the rule that replaced the
-// carve-out: provenance does not change the §4.1.2.1 response.
+// carve-out: once the account has admitted it, provenance does not change the
+// §4.1.2.1 response.
 func TestSelfAsserted_ErrorIsRedirectedLikeAnyClient(t *testing.T) {
 	api := &API{issuer: "https://as.example.test"}
-	get := httptest.NewRequest(http.MethodGet, "/oauth2/authorize", nil)
+	admitted := httptest.NewRequest(http.MethodGet, "/oauth2/authorize", nil)
+	admitted = admitted.WithContext(withCIMDAdmitted(admitted.Context()))
 
 	for name, client := range map[string]*domain.OAuthClient{
 		"registered":    registeredClient(),
@@ -79,7 +85,7 @@ func TestSelfAsserted_ErrorIsRedirectedLikeAnyClient(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
-			api.failAuthorize(rec, get, saRequest(), client,
+			api.failAuthorize(rec, admitted, saRequest(), client,
 				http.StatusUnauthorized, oautherror.InvalidClient, oautherror.AccessDenied, "no credential")
 
 			if rec.Code != http.StatusFound {
@@ -95,6 +101,92 @@ func TestSelfAsserted_ErrorIsRedirectedLikeAnyClient(t *testing.T) {
 				t.Errorf("error = %q, want access_denied", loc.Query().Get("error"))
 			}
 		})
+	}
+}
+
+// TestSelfAsserted_ErrorBeforeAdmissionIsNotRedirected is the open-redirect
+// guard. Before sign-in nothing but the deployment list has vetted a CIMD
+// client's remote callback, so the error is answered here.
+func TestSelfAsserted_ErrorBeforeAdmissionIsNotRedirected(t *testing.T) {
+	api := &API{issuer: "https://as.example.test"}
+	get := httptest.NewRequest(http.MethodGet, "/oauth2/authorize", nil)
+
+	rec := httptest.NewRecorder()
+	api.failAuthorize(rec, get, saRequest(), cimdClient(),
+		http.StatusUnauthorized, oautherror.InvalidClient, oautherror.AccessDenied, "no credential")
+
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want the JSON 401", rec.Code)
+	}
+	if loc := rec.Header().Get("Location"); loc != "" {
+		t.Fatalf("Location = %q, want none before admission", loc)
+	}
+	if !strings.Contains(rec.Body.String(), oautherror.InvalidClient) {
+		t.Errorf("body = %s, want the JSON error code", rec.Body.String())
+	}
+
+	// A registered client in the same position is still redirected.
+	rec = httptest.NewRecorder()
+	api.failAuthorize(rec, get, saRequest(), registeredClient(),
+		http.StatusUnauthorized, oautherror.InvalidClient, oautherror.AccessDenied, "no credential")
+	if rec.Code != http.StatusFound {
+		t.Fatalf("registered client: status = %d, want 302", rec.Code)
+	}
+}
+
+// TestSelfAsserted_LocalCallbackIsRedirectedBeforeAdmission keeps the native and
+// MCP client shape working: a loopback or private-use callback delivers to the
+// person's own device, so it is not held.
+func TestSelfAsserted_LocalCallbackIsRedirectedBeforeAdmission(t *testing.T) {
+	api := &API{issuer: "https://as.example.test"}
+	get := httptest.NewRequest(http.MethodGet, "/oauth2/authorize", nil)
+
+	for _, ru := range []string{"http://127.0.0.1:9000/cb", "com.example.app:/oauth/cb"} {
+		t.Run(ru, func(t *testing.T) {
+			client := cimdClient()
+			client.RedirectURIs = []string{ru}
+			req := saRequest()
+			req.RedirectURI = ru
+
+			rec := httptest.NewRecorder()
+			api.failAuthorize(rec, get, req, client,
+				http.StatusUnauthorized, oautherror.InvalidClient, oautherror.AccessDenied, "no credential")
+
+			if rec.Code != http.StatusFound {
+				t.Fatalf("status = %d, want 302 to the local callback", rec.Code)
+			}
+		})
+	}
+}
+
+// TestSelfAsserted_PostErrorStaysJSON: POST never redirected an error, and the
+// admission hold does not change that.
+func TestSelfAsserted_PostErrorStaysJSON(t *testing.T) {
+	api := &API{issuer: "https://as.example.test"}
+	post := httptest.NewRequest(http.MethodPost, "/oauth2/authorize", nil)
+	post = post.WithContext(withCIMDAdmitted(context.Background()))
+
+	rec := httptest.NewRecorder()
+	api.failAuthorize(rec, post, saRequest(), cimdClient(),
+		http.StatusUnauthorized, oautherror.InvalidClient, oautherror.AccessDenied, "no credential")
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", rec.Code)
+	}
+}
+
+// TestSelfAsserted_DenialIsRedirected: a denial the person chose on a consent
+// screen is not an automatic error, so the hold does not apply to it.
+func TestSelfAsserted_DenialIsRedirected(t *testing.T) {
+	api := &API{issuer: "https://as.example.test"}
+
+	rec := httptest.NewRecorder()
+	api.denyAuthorize(rec, saRequest(), cimdClient())
+	if rec.Code != http.StatusFound {
+		t.Fatalf("status = %d, want 302", rec.Code)
+	}
+	loc, err := url.Parse(rec.Header().Get("Location"))
+	if err != nil || loc.Query().Get("error") != oautherror.AccessDenied {
+		t.Fatalf("Location = %q, want error=access_denied", rec.Header().Get("Location"))
 	}
 }
 
