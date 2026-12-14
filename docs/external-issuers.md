@@ -732,6 +732,10 @@ One issuer's bindings; takes the same `?identity_id=` filter.
 `oauth_client` also creates the OAuth client the agent presents on P1b/P1c, unless it exists already linked to this identity with `private_key_jwt`:
 `client_id` as given, `token_endpoint_auth_method: private_key_jwt`, `jwks` built from the identity's registered EC P-256 public key (kid = the identity id), grant types `token-exchange` and `jwt-bearer`, and `identity_id` = the agent.
 It is created in the same transaction as the binding.
+The client has no key of its own: it authenticates with the identity's public key as that key is when the client authenticates, and it reads `uses_identity_key: true`.
+A new key for the identity (`POST /agents/self/public-key`, or `public_key_pem` on `PATCH /agents/registry/{id}` or `PATCH /identities/{id}`) takes effect at once on both grants: the new key authenticates the client, and the replaced key is `invalid_client`.
+The client's `jwks` is a copy of the key, which authentication does not read; each key change rewrites it in the same transaction.
+When the client exists already, `oauth_client` confirms it and brings that copy up to date; a client registered with keys of its own keeps them.
 On P1c the client id is the subject key; on Okta P1b the ID-JAG's `client_id` claim must equal the authenticated client, so set `client_id` to that value when it differs from `act.sub`.
 
 ```json
@@ -790,6 +794,7 @@ Clients that an older release left unlinked when their identity was hard-deleted
 The tables are migration 056. The first-contact columns and their CHECK constraint are migration 069; `first_contact_updated_by`, `first_contact_updated_at` and the binding index the rate limit reads are migration 070; `first_contact_credential_policy_id`, the CHECK that allows it on `adopt` rows only, and its place in the issuer audit documents are migration 075.
 Migration 055 (the refresh-token family, PRs #421 to #423) must be applied before it: golang-migrate never applies a version below the database's current one, so a database that reached 056 first would silently skip 055.
 If this change merges before 055, renumber it at merge.
+Migration 088 adds `oauth_clients.uses_identity_key` and marks the clients bindings created before it, including any whose copy of the key is already out of date: from then on they authenticate with the identity's current key, and the copy is rewritten at the identity's next key change or when `oauth_client` confirms the client.
 
 ## Audit
 

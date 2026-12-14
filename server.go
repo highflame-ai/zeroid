@@ -399,6 +399,9 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	attestationPolicySvc := attestation.NewPolicyService(attestationPolicyRepo, attestationVerifiers).SetAllowPrivate(cfg.Attestation.AllowPrivateIssuerEndpoints)
 	attestationSvc := service.NewAttestationService(attestationRepo, credentialSvc, identitySvc, attestationVerifiers, attestationPolicySvc, db, cfg.Attestation.AllowUnsafeDevStub)
 	oauthClientSvc := service.NewOAuthClientService(oauthClientRepo)
+	// A change of an identity's key rewrites, in the same transaction, the
+	// copy of it held by the OAuth clients that authenticate with that key.
+	identitySvc.SetIdentityKeyCopies(oauthClientRepo)
 	apiKeySvc := service.NewAPIKeyService(apiKeyRepo, credentialPolicySvc, identitySvc)
 	reservedScopes := &service.ReservedScopes{}
 	apiKeySvc.SetReservedScopes(reservedScopes)
@@ -659,6 +662,7 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 			HTTPClient:            options.externalIssuerHTTPClient,
 			Registry:              externalIssuerRegistry, // VerifyIDToken needs db mode; EntryForRow refuses a static registry
 			CredentialPolicies:    credentialPolicyRepo,   // an adopt row's first-contact credential policy
+			IdentityForShare:      identityRepo.GetByIDInAccountForShare,
 		}))
 	// Per-account CIMD admission: each account decides which client_id hosts
 	// its members may authorize, after the deployment allow-list above. The
