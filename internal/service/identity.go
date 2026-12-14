@@ -55,6 +55,48 @@ type IdentityService struct {
 	// reserved are the deployer's reserved scopes, which never pass to a
 	// child identity (SetReservedScopes). Nil-safe.
 	reserved *ReservedScopes
+	// keyCopies rewrites the copy of an identity's key held by the OAuth
+	// clients that authenticate with that key, in the transaction that
+	// changes it (SetIdentityKeyCopies). Nil leaves the copies as they are;
+	// such a client is still verified against the identity's current key.
+	keyCopies identityKeyCopies
+}
+
+// identityKeyCopies rewrites the copy of an identity's public key held by the
+// OAuth clients that authenticate with it (*postgres.OAuthClientRepository).
+type identityKeyCopies interface {
+	SyncIdentityKeyCopies(ctx context.Context, identityID string, jwks json.RawMessage) (int64, error)
+}
+
+// SetIdentityKeyCopies wires the store that rewrites, with every change of an
+// identity's public key, the copy of the key held by the OAuth clients that
+// authenticate with it.
+func (s *IdentityService) SetIdentityKeyCopies(c identityKeyCopies) {
+	s.keyCopies = c
+}
+
+// updateWithKey writes identity, whose public key the caller set, and in the
+// same transaction rewrites the copy of that key held by the OAuth clients
+// that authenticate with it, so no client row is left holding a key the
+// identity no longer has. A ctx that carries a transaction is joined.
+func (s *IdentityService) updateWithKey(ctx context.Context, identity *domain.Identity, upd postgres.IdentityUpdate) error {
+	if s.keyCopies == nil {
+		return s.repo.Update(ctx, identity, upd)
+	}
+	jwks, err := identityJWKS(identity)
+	if err != nil {
+		// The key was validated before it was set, so this is not the caller's.
+		return fmt.Errorf("render the identity's public key as a JWK Set: %w", err)
+	}
+	return s.repo.RunInTx(ctx, func(ctx context.Context) error {
+		if err := s.repo.Update(ctx, identity, upd); err != nil {
+			return err
+		}
+		if _, err := s.keyCopies.SyncIdentityKeyCopies(ctx, identity.ID, jwks); err != nil {
+			return err
+		}
+		return nil
+	})
 }
 
 // NewIdentityService creates a new IdentityService. policySvc must be non-nil —
@@ -1029,7 +1071,7 @@ func (s *IdentityService) SetPublicKey(ctx context.Context, id, accountID, proje
 	identity.PublicKeyChannelTrusted = TrustedApprovalChannelWrite(ctx)
 	// Written only if the row is still what the trust check above read: a
 	// concurrent trusted write that made it an approval channel wins.
-	if err := s.repo.Update(ctx, identity, postgres.IdentityUpdate{PriorStatus: identity.Status, PriorSubType: identity.SubType}); err != nil {
+	if err := s.updateWithKey(ctx, identity, postgres.IdentityUpdate{PriorStatus: identity.Status, PriorSubType: identity.SubType}); err != nil {
 		return nil, treeStoreError(err)
 	}
 	return identity, nil
@@ -1417,7 +1459,11 @@ func (s *IdentityService) UpdateIdentity(ctx context.Context, id, accountID, pro
 		upd.MarkCascadePending = retiredStatus(identity.Status) && !retiredStatus(priorStatus)
 	}
 	identity.UpdatedAt = time.Now()
-	if err := s.repo.Update(ctx, identity, upd); err != nil {
+	write := s.repo.Update
+	if req.PublicKeyPEM != "" {
+		write = s.updateWithKey
+	}
+	if err := write(ctx, identity, upd); err != nil {
 		return nil, treeStoreError(discoveredRowConflict(err))
 	}
 

@@ -399,6 +399,9 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	attestationPolicySvc := attestation.NewPolicyService(attestationPolicyRepo, attestationVerifiers).SetAllowPrivate(cfg.Attestation.AllowPrivateIssuerEndpoints)
 	attestationSvc := service.NewAttestationService(attestationRepo, credentialSvc, identitySvc, attestationVerifiers, attestationPolicySvc, db, cfg.Attestation.AllowUnsafeDevStub)
 	oauthClientSvc := service.NewOAuthClientService(oauthClientRepo)
+	// A change of an identity's key rewrites, in the same transaction, the
+	// copy of it held by the OAuth clients that authenticate with that key.
+	identitySvc.SetIdentityKeyCopies(oauthClientRepo)
 	apiKeySvc := service.NewAPIKeyService(apiKeyRepo, credentialPolicySvc, identitySvc)
 	reservedScopes := &service.ReservedScopes{}
 	apiKeySvc.SetReservedScopes(reservedScopes)
@@ -485,8 +488,9 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 		// somebody says so at boot.
 		if effectiveDomains == 0 {
 			log.Warn().Msg("CIMD: cimd.allowed_domains is empty — any public HTTPS host may publish a client_id metadata document. " +
-				"Set an allowlist to run CIMD as a closed ecosystem. Until then CIMD clients also get no error redirect and no " +
-				"interactive-login redirect (RFC 6749 4.1.2.1 carve-out), so a browser-driven CIMD client cannot sign a user in.")
+				"Set an allowlist to run CIMD as a closed ecosystem, or have each account set a CIMD admission policy " +
+				"(PUT /cimd-admission). Until an account admits a CIMD client, an error on its remote https redirect_uri " +
+				"is answered here and not redirected (RFC 6749 4.1.2.1).")
 		}
 	}
 
@@ -658,11 +662,16 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 			HTTPClient:            options.externalIssuerHTTPClient,
 			Registry:              externalIssuerRegistry, // VerifyIDToken needs db mode; EntryForRow refuses a static registry
 			CredentialPolicies:    credentialPolicyRepo,   // an adopt row's first-contact credential policy
+			IdentityForShare:      identityRepo.GetByIDInAccountForShare,
 		}))
-	// An allow-list is the deployer vetting which hosts may publish a metadata
-	// document, which is what lets a CIMD client be redirected to at all. The
-	// EFFECTIVE count, for the same reason the startup log uses it: the raw
-	// slice counts entries the service already dropped.
+	// Per-account CIMD admission: each account decides which client_id hosts
+	// its members may authorize, after the deployment allow-list above. The
+	// authorize endpoint checks it once the user is known, and the
+	// refresh_token grant checks it again. deployment_restricted reports the
+	// EFFECTIVE allow-list count, for the same reason the startup log uses it.
+	cimdAdmissionSvc := service.NewCIMDAdmissionService(postgres.NewCIMDAdmissionRepository(db))
+	oauthSvc.SetCIMDAdmissionService(cimdAdmissionSvc)
+	apiHandler.SetCIMDAdmissionService(cimdAdmissionSvc, cimdSvc.AllowedDomainCount() > 0)
 
 	// Shared middleware state — closures reference these holders; the actual functions
 	// are set after NewServer returns (before Start) via setter methods.

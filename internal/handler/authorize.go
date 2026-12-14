@@ -17,6 +17,7 @@ package handler
 // /oauth2/token.
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -438,6 +439,46 @@ func (a *API) authorizeHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// ── Step 4.5: the account's CIMD admission policy ────────────────
+	// A CIMD client carries no tenant, so the account's own policy can only be
+	// read now, from the resolved principal. The deployment-wide
+	// cimd.allowed_domains list already ran at step 3.5, before the fetch.
+	//
+	// A refusal is answered here, never redirected: the account has not
+	// admitted this client, so its redirect_uri is not a destination this
+	// server vouches for (draft-ietf-oauth-client-id-metadata-document-03
+	// §6.1: "MUST NOT redirect the user agent to the client" when a document
+	// is rejected on trust grounds, and "SHOULD inform the user"). A policy
+	// that cannot be read fails closed, also without a redirect.
+	if oauthClient.SelfAsserted() {
+		decision, admitErr := a.cimdAdmissionSvc.Check(r.Context(), principal.AccountID, req.ClientID, req.RedirectURI)
+		if admitErr != nil {
+			log.Error().Err(admitErr).
+				Str("client_id", req.ClientID).
+				Str("account_id", principal.AccountID).
+				Msg("CIMD admission policy could not be read; refusing")
+			writeAuthorizeError(w, http.StatusServiceUnavailable, oautherror.ServerError,
+				"the account's client admission policy could not be read; try again")
+
+			return
+		}
+		if !decision.Admitted {
+			log.Warn().
+				Str("resolver", resolverName).
+				Str("client_id", req.ClientID).
+				Str("account_id", principal.AccountID).
+				Str("reason", decision.Reason).
+				Str("refused_host", decision.RefusedHost).
+				Msg("CIMD client refused by the account's admission policy")
+			writeAuthorizeError(w, http.StatusForbidden, oautherror.UnauthorizedClient, decision.Description())
+
+			return
+		}
+		// From here on the account has vouched for this client and its
+		// redirect_uri, so failAuthorize may report errors by redirect again.
+		r = r.WithContext(withCIMDAdmitted(r.Context()))
+	}
+
 	// ── Step 5: caller-requested ∩ resolver-narrowed scope ───────────
 	// The service layer (IssueAuthCode) does the final intersection
 	// against the client's registered scope set. Here we just combine
@@ -546,8 +587,9 @@ func (a *API) authorizeHandler(w http.ResponseWriter, r *http.Request) {
 //   - No target configured. The deployment has no login surface, so there is
 //     nowhere to go.
 //   - refusesRedirectTo declines the client (no resolvable client). A CIMD
-//     client is not refused here: cimd.allowed_domains is enforced when its
-//     document resolves, so a client that reached this point was admitted.
+//     client is not refused here: the target is the deployer's own login
+//     surface, not the client, and the account's admission policy runs once
+//     the person has signed in (step 4.5).
 //
 // The return_to it appends is rebuilt from the VALIDATED protocol parameters, not
 // copied from the inbound URL. That is deliberate: the inbound query is
@@ -661,11 +703,10 @@ func (a *API) redirectToInteractiveLogin(
 // v1. Redirecting those would break them for no benefit, and there is no user
 // agent in that exchange to redirect anyway.
 //
-// The GET redirect applies to CIMD clients exactly as to registered ones:
-// cimd.allowed_domains is enforced once, when the document resolves, and a
-// client that got this far was admitted. The cost of the open default (empty
-// allow-list) is that anyone can publish a document whose redirect_uri this
-// redirects to; docs/spec/zeroid-oauth-extensions.md §12.5 records that trade.
+// A CIMD client with a remote callback is the exception on GET: until the
+// principal's account has admitted it (step 4.5), the error is answered here
+// rather than redirected — see holdsCIMDErrorRedirect. After admission it is
+// redirected like any other client.
 //
 // jsonCode vs redirectCode: the wire code sometimes has to differ between the
 // two shapes. A failed resolver is invalid_client to a programmatic POST caller
@@ -682,11 +723,47 @@ func (a *API) failAuthorize(
 	w http.ResponseWriter, r *http.Request, req *service.AuthorizeRequest,
 	client *domain.OAuthClient, status int, jsonCode, redirectCode, description string,
 ) {
-	if r.Method == http.MethodGet && a.redirectAuthorizeError(w, req, client, redirectCode, description) {
+	if r.Method == http.MethodGet && !holdsCIMDErrorRedirect(r.Context(), req, client) &&
+		a.redirectAuthorizeError(w, req, client, redirectCode, description) {
 		return
 	}
 
 	writeAuthorizeError(w, status, jsonCode, description)
+}
+
+// cimdAdmittedKey marks a request whose CIMD client the principal's account
+// has admitted (step 4.5).
+type cimdAdmittedKey struct{}
+
+func withCIMDAdmitted(ctx context.Context) context.Context {
+	return context.WithValue(ctx, cimdAdmittedKey{}, true)
+}
+
+func cimdAdmitted(ctx context.Context) bool {
+	ok, _ := ctx.Value(cimdAdmittedKey{}).(bool)
+
+	return ok
+}
+
+// holdsCIMDErrorRedirect reports whether an automatic §4.1.2.1 error redirect
+// must wait, because the destination is a CIMD client's remote callback that
+// no account has admitted yet in this request.
+//
+// A CIMD client's redirect_uris are chosen by whoever published the document.
+// Before the person signs in, the only list that applied is the deployment's,
+// which is often empty (open ecosystem). Redirecting then would let anyone make
+// this endpoint send a browser, from this server's origin, to a host they
+// chose. So until the principal's account has admitted the client (step 4.5),
+// the error is answered here instead. Loopback and private-use callbacks
+// deliver only to the person's own device and are not held
+// (RedirectDeliversLocally).
+//
+// Two redirects are deliberately not covered. The interactive-login redirect
+// goes to the deployer's own login surface, not to the client. A denial the
+// person chose (denyAuthorize) follows a consent screen that showed them the
+// destination, so it is not automatic.
+func holdsCIMDErrorRedirect(ctx context.Context, req *service.AuthorizeRequest, client *domain.OAuthClient) bool {
+	return client.SelfAsserted() && !service.RedirectDeliversLocally(req.RedirectURI) && !cimdAdmitted(ctx)
 }
 
 // accessDeniedDescription is the error_description sent when a resolver reports
@@ -712,9 +789,9 @@ const accessDeniedDescription = "the resource owner denied the request"
 // refusesRedirectTo still governs, identically to failAuthorize: where it
 // refuses the destination, the answer is a JSON access_denied body instead of a
 // Location. 403 rather than 401 on that path because nothing failed to
-// authenticate — the owner was identified and said no. cimd.allowed_domains is
-// not a redirect gate here: it is enforced once, at document resolution, so a
-// self-asserted client that reached a resolver has already been admitted.
+// authenticate — the owner was identified and said no. holdsCIMDErrorRedirect
+// does not apply: the owner chose this outcome on a consent screen that showed
+// the destination, so the redirect is not automatic.
 func (a *API) denyAuthorize(w http.ResponseWriter, req *service.AuthorizeRequest, client *domain.OAuthClient) {
 	if a.redirectAuthorizeError(w, req, client, oautherror.AccessDenied, accessDeniedDescription) {
 		return

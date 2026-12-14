@@ -497,13 +497,15 @@ type CIMDConfig struct {
 	//   cimd:
 	//     allowed_domains: ["client.example.com", "apps.acme.dev"]
 	//
-	// It is enforced only when a document resolves; there is no second gate at
-	// redirect time. A CIMD client that resolved is redirected to (code, RFC 6749
-	// §4.1.2.1 error, interactive-login and access_denied redirects) exactly
-	// like a registered client. With this empty, any public host may publish a
-	// document naming any https destination, so an unauthenticated caller can
-	// make /oauth2/authorize emit an error redirect to a host of their choosing
-	// — the open-redirect surface of an open ecosystem. Set this to close it.
+	// This list is the deployment's limit. Each account can narrow it further
+	// with its own CIMD admission policy (PUT /cimd-admission), which the
+	// authorize endpoint checks once the user is known and the refresh_token
+	// grant checks again. Before an account admits the client, an RFC 6749
+	// §4.1.2.1 error for a CIMD client whose redirect_uri is a remote https
+	// URL is answered by ZeroID and not redirected, so an unauthenticated
+	// caller cannot use a published document to make /oauth2/authorize
+	// redirect to a host of their choosing. Loopback and private-use
+	// redirect_uris still get the error redirect.
 	//
 	// Listing a host asserts that you vet who publishes there, and ZeroID holds
 	// the destination to the same bar: an https redirect_uri must be on the

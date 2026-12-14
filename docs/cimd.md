@@ -105,8 +105,10 @@ usually the better one:
    `ErrPrincipalInteractionRequired` from the resolver when there is no session
    and register the surface with `Server.SetInteractiveLoginURL`. See the
    resolver bullet below for what that does and does not do. A CIMD client is
-   offered this hop like any other; `cimd.allowed_domains` decides who may
-   publish a document at all, and a client that resolved has already passed it.
+   offered this hop like any other: it goes to your own login surface, never to
+   the client. `cimd.allowed_domains` decides who may publish a document at all,
+   and a client that resolved has already passed it. The person's account then
+   applies its own [admission policy](#per-account-admission) after sign-in.
 2. **Front the browser leg above ZeroID and hand off over POST.** Your own
    surface owns the redirect, authenticates the human however you already do,
    and then POSTs to `/oauth2/authorize` with a credential a form-based resolver
@@ -283,7 +285,7 @@ Each successful exchange, for any client, is logged as `authorization code redee
 
 ### 4. Refresh, introspect, revoke
 
-When the document's `grant_types` includes `refresh_token`, the exchange also returns a rotating refresh token. On `grant_type=refresh_token` ZeroID re-resolves the document before rotating — which gives CIMD its lifecycle story: **a client that unpublishes its metadata document can no longer rotate** (the presented token is not consumed on resolution failure, so a transient outage doesn't brick the session). The two token-inspection endpoints treat a CIMD `client_id` differently:
+When the document's `grant_types` includes `refresh_token`, the exchange also returns a rotating refresh token. On `grant_type=refresh_token` ZeroID re-resolves the document before rotating — which gives CIMD its lifecycle story: **a client that unpublishes its metadata document can no longer rotate** (the presented token is not consumed on resolution failure, so a transient outage doesn't brick the session). It also checks the refresh token's account against that account's [admission policy](#per-account-admission): if the account no longer admits the client, the grant is refused with `401 invalid_client` and the presented token is kept, so it works again if the account admits the client again. The two token-inspection endpoints treat a CIMD `client_id` differently:
 
 - **Revocation** (`POST /oauth2/token/revoke`) accepts a CIMD client, authenticated as its document declares. A document declaring `none` is a public client and identifies itself with its `client_id` alone (RFC 7009 §2.1), so stock OAuth libraries that attach `client_id` to the call work unmodified. A document declaring `private_key_jwt` is a confidential client and must present a `client_assertion` (RFC 7523 §2.2) signed by a key its document publishes; `client_id` may be omitted, in which case the assertion's `iss` identifies the client. The client is resolved and authenticated exactly as on the token endpoint: registry first, then the document, under the same `allowed_domains` policy and cache, with the same assertion rules (accepted `aud` is this server's issuer identifier or its token endpoint URL, as for registered clients; `jti` single-use; same `alg` allow-list and `exp` bounds). Either way, the token — access or refresh — is revoked **only if it was issued to that same `client_id`**: for an access token, compared against the signed `client_id` claim in the token; for a refresh token, against the client the refresh token was issued to. Revoking the client's own refresh token ends the grant: its whole rotation family and the access tokens issued from it are revoked, as for any client. A token issued to anyone else is left untouched and the response is still `200` (RFC 7009 §2.2), so the endpoint does not reveal whose token it was. That constraint is what makes accepting a self-published identity safe here: anyone can publish a document, keys included, at a URL they control, so being that URL only ever reaches tokens that URL's client already holds. Refused with `401 invalid_client`: a `client_id` whose document does not resolve (disallowed domain, fetch failure, invalid document); a `private_key_jwt` client with no assertion or an assertion that does not verify; and a `none` client that presents an assertion. A failure on the server's side to look up or revoke the token is `500 server_error`, never a `200` the endpoint did not earn.
 - **Introspection** (`POST /oauth2/token/introspect`) does **not** accept a CIMD client, with or without a valid assertion. Introspection answers questions about any token presented, and authenticating as a CIMD client proves only control of a URL, so admitting it would turn introspection into a token oracle for anyone with a web server. It accepts registered clients only.
@@ -300,7 +302,7 @@ Implemented in [`internal/service/cimd.go`](../internal/service/cimd.go); wired 
    Two of these carry their own weight beyond conformance. Userinfo is the phishing shape — `https://legit.example.com@evil.example/client.json` resolves to `evil.example` while *reading* as `legit.example.com` on a consent screen or in an audit log. Dot segments would give one document many spellings, splitting the resolution cache and handing one client several identities the §4 self-reference check cannot distinguish.
 
    ZeroID also rejects a **query string**, where the draft says only SHOULD NOT. That is deliberate and stricter than required: the `client_id` a client presents must stay byte-identical to the URL the document was fetched from, which is exactly what the self-reference check compares.
-3. **Domain policy.** If `cimd.allowed_domains` is configured, the host must be in it (exact, case-insensitive). Empty allowlist ⇒ any public HTTPS host — which is the **default**, and ZeroID warns at startup when CIMD is enabled without one. Note what this control can and cannot do: it constrains *which hosts may publish*, at domain granularity — and, through the `redirect_uris` host check in step 5, *where documents from those hosts may send a user*. This is the only place the allowlist is enforced: there is no second gate at redirect time. A CIMD client that resolved has been admitted, and ZeroID sends the user agent to its validated `redirect_uri` — the code redirect, the RFC 6749 §4.1.2.1 error redirect, the interactive-login redirect and the `access_denied` redirect — exactly as for a registered client. With an empty allowlist that means an unauthenticated caller can publish a document and make `/oauth2/authorize` emit an error redirect to a host of their choosing; that is the open-redirect surface of an open ecosystem, and setting `allowed_domains` is how a deployer closes it. **Only list hosts whose publishing you control.** On a host where anyone can serve a path — user content, a raw-file CDN, a broadly writable bucket — allow-listing hands that party admission, and with it ZeroID's redirects. It does not establish that the party presenting a `client_id` controls that document — CIMD has no proof of possession, so any client may present any published URL, and for a native client whose document lists a loopback `redirect_uri` the code is delivered to the presenter's own listener. Treat the allowlist as ecosystem scoping, not client authentication.
+3. **Domain policy.** If `cimd.allowed_domains` is configured, the host must be in it (exact, case-insensitive). Empty allowlist ⇒ any public HTTPS host — which is the **default**, and ZeroID warns at startup when CIMD is enabled without one. Note what this control can and cannot do: it constrains *which hosts may publish*, at domain granularity — and, through the `redirect_uris` host check in step 5, *where documents from those hosts may send a user*. This is the deployment's limit, and the only place it is enforced. After the person signs in, their account's own [admission policy](#per-account-admission) applies too. Until that account admits the client, ZeroID sends no automatic RFC 6749 §4.1.2.1 error redirect to a remote `https` `redirect_uri`: it answers with the error itself, so an unauthenticated caller cannot publish a document and make `/oauth2/authorize` redirect to a host of their choosing. Loopback and private-use `redirect_uri`s still get the error redirect. After admission, ZeroID sends the user agent to the validated `redirect_uri` — the code redirect, the error redirect and the `access_denied` redirect — exactly as for a registered client. **Only list hosts whose publishing you control.** On a host where anyone can serve a path — user content, a raw-file CDN, a broadly writable bucket — allow-listing hands that party admission, and with it ZeroID's redirects. It does not establish that the party presenting a `client_id` controls that document — CIMD has no proof of possession, so any client may present any published URL, and for a native client whose document lists a loopback `redirect_uri` the code is delivered to the presenter's own listener. Treat the allowlist as ecosystem scoping, not client authentication.
 4. **Fetch (SSRF-guarded, no redirects).** `GET` via the same DNS-rebinding-safe client the OIDC attestation verifier and CIBA dispatch use ([`attestation.NewSSRFGuardedHTTPClient`](../internal/attestation/oidc.go)): the host is resolved once, every answer is checked against the private/loopback/link-local/multicast/CGN/reserved blocklist, and the connection is pinned to the validated IP. TLS still verifies against the original hostname. Response is size-capped (5 KiB default) and timeout-bounded (5 s). **HTTP redirects are not followed** — the `client_id` is a canonical location; a 3xx is a resolution failure.
 5. **Validate the document.**
    - **Self-reference** (draft §4): the document's `client_id` field MUST equal the URL it was fetched from. This is what stops a document from claiming someone else's identity.
@@ -327,6 +329,9 @@ Implemented in [`internal/service/cimd.go`](../internal/service/cimd.go); wired 
 | Host not in `allowed_domains` | `invalid_client` | 401 |
 | Document could not be fetched (network, non-200, SSRF block, timeout) | `invalid_client` | 401 |
 | CIMD disabled but a URL `client_id` reached resolution | `invalid_client` | 401 |
+| `/oauth2/authorize`: the person's account does not admit the client or its `redirect_uri` host ([per-account admission](#per-account-admission)); never redirected | `unauthorized_client` | 403 |
+| `/oauth2/authorize`: the account's admission policy could not be read; never redirected | `server_error` | 503 |
+| `refresh_token` grant: the refresh token's account no longer admits the client | `invalid_client` | 401 |
 
 Fetch-failure causes are logged server-side but never echoed to the client (they can reveal the server's DNS view / internal topology).
 
@@ -366,6 +371,40 @@ Guidance:
 - **Turning CIMD off entirely:** `enabled: false` — `https://` `client_id` values then fall through to the registry (and miss, since CIMD clients are never persisted).
 
 `allow_private_metadata_endpoints: true` disables the SSRF blocklist so documents can be served from `localhost` / a private network in single-tenant dev/test. **Production MUST keep it `false`.**
+
+### Per-account admission
+
+`allowed_domains` is one list for the whole deployment, and it runs before anyone signs in. A deployment that serves many accounts also needs each account to decide which CIMD clients its own people may authorize. A CIMD client carries no account, and an account named in the request is chosen by the caller, so this check runs once the person is known.
+
+Each account has one policy:
+
+| `mode` | Effect |
+|---|---|
+| `any` (default; also when the account never stored a policy) | Every client that passed `allowed_domains` is admitted. |
+| `listed` | Only clients whose `client_id` host matches an entry in `domains`. With no entries, no client. |
+
+In `listed` mode, every `https` `redirect_uri` in the request must also be on the `client_id`'s own host or match an entry. Loopback `http` and private-use schemes are exempt, as in [step 5](#how-zeroid-resolves--validates-a-document).
+
+An entry is a host (`app.example.com`) or a wildcard (`*.example.com`). A wildcard matches every host below the domain, at any depth, and not the domain itself; list both to admit both. Matching is case-insensitive. ZeroID refuses an entry with a scheme, port, path or IP address, a single-label name, a `*` anywhere other than the first label, and a wildcard on a public suffix (`*.com`, `*.co.uk`, `*.github.io`) from the [Public Suffix List](https://publicsuffix.org/), or on a domain where every name one label below is a public suffix (`*.r.appspot.com`): there, anyone can register a name below it. Non-ASCII names must be written in punycode (`xn--...`). An account may list at most 100 entries.
+
+**Where it is checked.**
+
+- `/oauth2/authorize`, after the principal resolver returns the person and before a code is issued. A refusal is `403 unauthorized_client`, answered by ZeroID and never redirected to the client (draft-03 §6.1). A policy that cannot be read is `503 server_error`, also not redirected.
+- The `refresh_token` grant, against the refresh token's account. A refusal is `401 invalid_client`. The token is not revoked (draft-03 §6.1 allows but does not require that), so it works again if the account admits the client again.
+
+`allowed_domains` still applies first. A client that the deployment refuses is never fetched, whatever an account lists.
+
+**Admin API.** These routes are on the admin router and act on the caller's tenant account (`X-Account-ID`).
+
+| Route | Purpose |
+|---|---|
+| `GET /cimd-admission` | The account's policy, plus `cimd_enabled` and `deployment_restricted` (whether `allowed_domains` names any host). |
+| `PUT /cimd-admission` | Replace the policy: `{"mode": "listed", "domains": ["app.example.com", "*.example.net"]}`. Entries are normalized, deduplicated and sorted; the response holds the stored form. A refused entry is `400` with `code` `invalid_domain`, `invalid_mode` or `too_many_domains`. |
+| `POST /cimd-admission/check` | `{"client_id": "...", "redirect_uri": "..."}` → `{"admitted": false, "reason": "client_id_host_not_listed", "refused_host": "...", "description": "..."}`. Evaluates the policy as `/oauth2/authorize` does, without fetching the document, so a consent screen can explain a refusal before the person approves. |
+
+`reason` is one of `client_id_invalid`, `no_domains_listed`, `client_id_host_not_listed`, `redirect_host_not_listed` and `redirect_uri_invalid`.
+
+ZeroID does not decide who may change a policy. Put these routes behind the same admin authorization as the rest of the admin router.
 
 ---
 
@@ -438,6 +477,7 @@ A shared cache (Redis) would fix the fan-out and make replicas *consistently* st
 - **SSRF.** The document fetch cannot be turned into a probe of internal/metadata addresses — the guard is the same audited implementation used elsewhere in ZeroID, applied at dial time against the *resolved* IP (DNS-rebinding-safe).
 - **Localhost redirects.** Loopback `redirect_uris` are matched port-agnostically (RFC 8252) so native/CLI callbacks work, but any process on the user's machine can bind a loopback port. Treat localhost CIMD clients with the same caution as any native public client.
 - **DNS / TLS trust.** CIMD's integrity rests on the same DNS + TLS + certificate-transparency assumptions as any HTTPS-based trust model. **`allowed_domains` is the hard boundary** — see [Production hardening](#production-hardening--set-allowed_domains).
+- **Error redirects before admission.** An unauthenticated caller can publish a document naming any `https` callback. Until the person's account admits the client, ZeroID answers an RFC 6749 §4.1.2.1 error itself instead of redirecting to a remote callback, so the endpoint cannot be used as an open redirector. See [Per-account admission](#per-account-admission).
 - **No persistence, no secret.** CIMD clients are ephemeral and hold no symmetric secret at the broker — there is nothing to leak from ZeroID's side.
 - **Fetch abuse.** The resolution surface is unauthenticated (`/oauth2/authorize` is public, and client resolution runs *before* the principal chain), so a request-supplied `client_id` triggers an outbound fetch. It is deliberately hard to abuse — concurrent resolutions of the same `client_id` are **coalesced into one fetch** (singleflight), plus a bounded cache (1000 entries), negative caching of failures (10 s fetch / 60 s validation), 5 KiB response cap, 5 s timeout, no redirect following, and the SSRF blocklist.
 
@@ -457,6 +497,7 @@ A shared cache (Redis) would fix the fan-out and make replicas *consistently* st
 | Concern | File |
 |---|---|
 | CIMD service (detect / fetch / validate / synthesize / cache) | [`internal/service/cimd.go`](../internal/service/cimd.go) |
+| Per-account admission (policy, entry rules, evaluation) | [`internal/service/cimd_admission.go`](../internal/service/cimd_admission.go), [`internal/handler/cimd_admission.go`](../internal/handler/cimd_admission.go), [`internal/handler/authorize.go`](../internal/handler/authorize.go) (step 4.5, `holdsCIMDErrorRedirect`) |
 | Auth-code flow integration | [`internal/service/oauth.go`](../internal/service/oauth.go) (`IssueAuthCode`, `authorizationCode`, `cimdOAuthError`) |
 | SSRF-guarded HTTP client (shared) | [`internal/attestation/oidc.go`](../internal/attestation/oidc.go) (`NewSSRFGuardedHTTPClient`) |
 | Discovery advertisement | [`internal/handler/wellknown.go`](../internal/handler/wellknown.go) (`oauthMetadataOp`) |
