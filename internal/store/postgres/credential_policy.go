@@ -184,7 +184,7 @@ func (r *CredentialPolicyRepository) GetDefaultByTenant(ctx context.Context, acc
 // first_contact_credential_policy_id of a live adopt issuer row in the
 // policy's tenant, the row's account and first_contact_project_id (wrapped
 // with ErrCredentialPolicyFirstContactReference too), or as the
-// credential_policy_id of any identity in the tenant, whatever its status
+// credential_policy_id of any identity, in any tenant, whatever its status
 // (wrapped with ErrCredentialPolicyIdentityReference too). A revoked key does
 // not hold the policy: before the policy goes, the delete clears the
 // credential_policy_id of every revoked key that names it, keeps the keys,
@@ -296,11 +296,17 @@ func (r *CredentialPolicyRepository) Delete(ctx context.Context, id, accountID, 
 	// against a concurrent writer: an insert or update that names the policy
 	// holds a key-share lock on the policy row, which the FOR UPDATE above
 	// waits for, so this count sees that writer's row once it commits.
+	//
+	// The count is not narrowed to the policy's tenant, as the key count above
+	// is not. Every identity names a policy of its own tenant (create and
+	// update resolve it there), but the foreign key moves an identity in any
+	// tenant onto its default if the policy goes: one elsewhere that names the
+	// policy is reported here as a 409 and keeps it. A policy id belongs to
+	// the caller's tenant (locked above), and only whether some identity holds
+	// it is reported, never which.
 	held, err := db.NewSelect().
 		Model((*domain.Identity)(nil)).
 		Where("credential_policy_id = ?", id).
-		Where("account_id = ?", accountID).
-		Where("project_id = ?", projectID).
 		Count(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to check policy references: %w", err)
