@@ -132,10 +132,9 @@ var ErrAncestorNotActive = errors.New("an identity above this one in the registr
 // Repeating the deactivation finishes it. Handlers map it to 409.
 var ErrCascadeStillPending = errors.New("the deactivation of the identities below this one has not finished; repeat the deactivation, then reactivate")
 
-// ErrIdentityChanged is returned when an identity's status (or sub_type, or,
-// for a change of its public key, the key) changed between the read and the
-// write of an update, which was therefore not applied. Handlers map it to
-// 409; the request can be repeated.
+// ErrIdentityChanged is the store's ErrIdentityChanged: the identity changed
+// between the read and the write of an update, which was not applied.
+// Handlers map it to 409; the request can be repeated.
 var ErrIdentityChanged = errors.New("the identity changed while the request was applied; repeat it")
 
 // ErrOwnerWriteNotTrusted is returned when a request changes the owner of an

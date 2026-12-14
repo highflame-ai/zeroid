@@ -28,15 +28,23 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/uptrace/bun"
 
 	"github.com/highflame-ai/zeroid/domain"
 	"github.com/highflame-ai/zeroid/internal/store/postgres"
 )
 
-// holdIdentityWrite runs query, a write to an identity row, in a transaction
-// it leaves open. The returned function commits it once another session
-// waits on the row's lock.
-func holdIdentityWrite(t *testing.T, query string, args ...any) (commitWhenWaitedOn func()) {
+// SQL for the writes the tests hold open.
+const (
+	sqlReplaceKey        = "UPDATE identities SET public_key_pem = ? WHERE id = ?"
+	sqlReplaceTrustedKey = "UPDATE identities SET public_key_pem = ?, public_key_channel_trusted = true WHERE id = ?"
+	sqlNarrowAndEdit     = "UPDATE identities SET allowed_scopes = ARRAY['data:read'], description = 'edited' WHERE id = ?"
+)
+
+// holdRowWrite runs write in a transaction it leaves open, so the rows it
+// wrote stay locked. The returned function commits it once another session
+// waits on one of those locks.
+func holdRowWrite(t *testing.T, write func(ctx context.Context, tx bun.Tx) error) (commitWhenWaitedOn func()) {
 	t.Helper()
 	ctx := context.Background()
 	tx, err := testDB.BeginTx(ctx, nil)
@@ -44,8 +52,7 @@ func holdIdentityWrite(t *testing.T, query string, args ...any) (commitWhenWaite
 	t.Cleanup(func() { _ = tx.Rollback() })
 	var pid int
 	require.NoError(t, tx.NewRaw("SELECT pg_backend_pid()").Scan(ctx, &pid))
-	_, err = tx.ExecContext(ctx, query, args...)
-	require.NoError(t, err)
+	require.NoError(t, write(ctx, tx))
 	return func() {
 		t.Helper()
 		waitBlockedBy(t, pid)
@@ -53,28 +60,40 @@ func holdIdentityWrite(t *testing.T, query string, args ...any) (commitWhenWaite
 	}
 }
 
-// sendWhileHeld sends req from another goroutine, commits the held write once
-// the request waits on it, and returns the request's response.
-func sendWhileHeld(t *testing.T, commit func(), req *http.Request) *http.Response {
+// holdSQL is holdRowWrite for one SQL statement.
+func holdSQL(t *testing.T, query string, args ...any) (commitWhenWaitedOn func()) {
 	t.Helper()
-	type result struct {
-		resp *http.Response
-		err  error
-	}
-	done := make(chan result, 1)
-	go func() {
-		resp, err := http.DefaultClient.Do(req)
-		done <- result{resp, err}
-	}()
+	return holdRowWrite(t, func(ctx context.Context, tx bun.Tx) error {
+		_, err := tx.ExecContext(ctx, query, args...)
+		return err
+	})
+}
+
+// whileHeld runs work in another goroutine, commits the held write once work
+// waits on it, and returns work's error.
+func whileHeld(t *testing.T, commit func(), work func() error) error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- work() }()
 	commit()
 	select {
-	case r := <-done:
-		require.NoError(t, r.err)
-		return r.resp
+	case err := <-done:
+		return err
 	case <-time.After(10 * time.Second):
-		t.Fatal("the request did not finish after the held write committed")
+		t.Fatal("the waiting write did not finish after the held write committed")
 		return nil
 	}
+}
+
+// sendWhileHeld is whileHeld for an HTTP request; it returns the response.
+func sendWhileHeld(t *testing.T, commit func(), req *http.Request) *http.Response {
+	t.Helper()
+	var resp *http.Response
+	require.NoError(t, whileHeld(t, commit, func() (err error) {
+		resp, err = http.DefaultClient.Do(req) //nolint:bodyclose // decode closes it
+		return err
+	}))
+	return resp
 }
 
 // storedIdentity reads the identity as the store holds it.
@@ -106,15 +125,20 @@ func ownToken(t *testing.T, key *ecdsa.PrivateKey, wimse string) string {
 	return token
 }
 
-// rotationRequest is a self-service rotation from current to next on the
-// identity's own token, with a proof of each key.
+// rotationRequest is a self-service change of the key to next on the
+// identity's own token: a rotation from current, with a proof of each key, or
+// a first enrollment when current is nil.
 func rotationRequest(t *testing.T, token, wimse string, current, next *ecdsa.PrivateKey) *http.Request {
 	t.Helper()
-	return newRequest(t, http.MethodPost, "/agents/self/public-key", map[string]any{
+	body := map[string]any{
 		"new_public_key_pem": ecPublicKeyPEM(t, next),
 		"new_key_proof":      selfKeyProof(t, next, wimse, nil),
-		"current_key_proof":  selfKeyProof(t, current, wimse, next),
-	}, map[string]string{"Authorization": "Bearer " + token})
+	}
+	if current != nil {
+		body["current_key_proof"] = selfKeyProof(t, current, wimse, next)
+	}
+	return newRequest(t, http.MethodPost, "/agents/self/public-key", body,
+		map[string]string{"Authorization": "Bearer " + token})
 }
 
 // TestIdentityWriteRacingAKeyChangeKeepsTheNewerKey: an update that does not
@@ -125,9 +149,7 @@ func TestIdentityWriteRacingAKeyChangeKeepsTheNewerKey(t *testing.T) {
 	// and its write.
 	replaceKey := func(t *testing.T, id string, key *ecdsa.PrivateKey) func() {
 		t.Helper()
-		return holdIdentityWrite(t,
-			"UPDATE identities SET public_key_pem = ?, public_key_channel_trusted = true WHERE id = ?",
-			ecPublicKeyPEM(t, key), id)
+		return holdSQL(t, sqlReplaceTrustedKey, ecPublicKeyPEM(t, key), id)
 	}
 
 	t.Run("an edit", func(t *testing.T) {
@@ -179,11 +201,11 @@ func TestPublicKeyChangeRacingAnEditKeepsTheEdit(t *testing.T) {
 	agent := registerIdentity(t, uid("key-race-rotate"), []string{"data:read", "data:write"}, ecPublicKeyPEM(t, old))
 	token := ownToken(t, old, agent.WIMSEURI)
 
-	edit := holdIdentityWrite(t,
-		"UPDATE identities SET allowed_scopes = ARRAY['data:read'], description = 'edited' WHERE id = ?", agent.ID)
+	edit := holdSQL(t, sqlNarrowAndEdit, agent.ID)
 	resp := sendWhileHeld(t, edit, rotationRequest(t, token, agent.WIMSEURI, old, next))
 	body := decode(t, resp)
 	require.Equal(t, http.StatusOK, resp.StatusCode, "%v", body)
+	assert.Equal(t, "edited", body["description"], "the response shows the stored row, edit included")
 
 	stored := storedIdentity(t, agent.ID)
 	assert.Equal(t, ecPublicKeyPEM(t, next), stored.PublicKeyPEM, "the rotation is written")
@@ -202,8 +224,7 @@ func TestSelfServiceRotationRefusedWhenTheKeyWasReplaced(t *testing.T) {
 		agent := registerIdentity(t, uid("key-race-replaced"), nil, ecPublicKeyPEM(t, old))
 		token := ownToken(t, old, agent.WIMSEURI)
 
-		replace := holdIdentityWrite(t, "UPDATE identities SET public_key_pem = ? WHERE id = ?",
-			ecPublicKeyPEM(t, replacement), agent.ID)
+		replace := holdSQL(t, sqlReplaceKey, ecPublicKeyPEM(t, replacement), agent.ID)
 		resp := sendWhileHeld(t, replace, rotationRequest(t, token, agent.WIMSEURI, old, next))
 		body := decode(t, resp)
 		require.Equal(t, http.StatusConflict, resp.StatusCode, "%v", body)
@@ -222,74 +243,11 @@ func TestSelfServiceRotationRefusedWhenTheKeyWasReplaced(t *testing.T) {
 		wimse := storedIdentity(t, agent.AgentID).WIMSEURI
 		replacement, next := generateKey(t), generateKey(t)
 
-		replace := holdIdentityWrite(t, "UPDATE identities SET public_key_pem = ? WHERE id = ?",
-			ecPublicKeyPEM(t, replacement), agent.AgentID)
-		resp = sendWhileHeld(t, replace, newRequest(t, http.MethodPost, "/agents/self/public-key", map[string]any{
-			"new_public_key_pem": ecPublicKeyPEM(t, next),
-			"new_key_proof":      selfKeyProof(t, next, wimse, nil),
-		}, map[string]string{"Authorization": "Bearer " + token}))
+		replace := holdSQL(t, sqlReplaceKey, ecPublicKeyPEM(t, replacement), agent.AgentID)
+		resp = sendWhileHeld(t, replace, rotationRequest(t, token, wimse, nil, next))
 		body = decode(t, resp)
 		require.Equal(t, http.StatusConflict, resp.StatusCode, "%v", body)
 
 		assert.Equal(t, ecPublicKeyPEM(t, replacement), storedIdentity(t, agent.AgentID).PublicKeyPEM, "the key written in between stays")
 	})
-}
-
-// TestIdentityStaleWriteLeavesThePublicKey: a repository write of an identity
-// that does not set the public key leaves the stored key, and returns it,
-// instead of writing back the key it read. It is the write an edit, a status
-// change and a discovery sync make after their unlocked read.
-func TestIdentityStaleWriteLeavesThePublicKey(t *testing.T) {
-	ctx := context.Background()
-	repo := postgres.NewIdentityRepository(testDB)
-	old, next := generateKey(t), generateKey(t)
-	agent := registerIdentity(t, uid("key-stale-write"), nil, ecPublicKeyPEM(t, old))
-
-	stale, err := repo.GetByID(ctx, agent.ID, testAccountID, testProjectID)
-	require.NoError(t, err)
-	_, err = testDB.ExecContext(ctx, "UPDATE identities SET public_key_pem = ?, public_key_channel_trusted = true WHERE id = ?",
-		ecPublicKeyPEM(t, next), agent.ID)
-	require.NoError(t, err)
-
-	stale.Description = "stale"
-	require.NoError(t, repo.Update(ctx, stale, postgres.IdentityUpdate{PriorStatus: stale.Status, PriorSubType: stale.SubType}))
-
-	stored := storedIdentity(t, agent.ID)
-	assert.Equal(t, "stale", stored.Description, "the write goes through")
-	assert.Equal(t, ecPublicKeyPEM(t, next), stored.PublicKeyPEM, "and leaves the stored key")
-	assert.True(t, stored.PublicKeyChannelTrusted)
-	assert.Equal(t, ecPublicKeyPEM(t, next), stale.PublicKeyPEM, "the written identity carries the stored key")
-	assert.True(t, stale.PublicKeyChannelTrusted)
-}
-
-// TestReplacePublicKeyWritesOnlyTheKey: the repository's key replacement
-// writes the key columns and nothing else, and only while the identity still
-// has the key the caller read.
-func TestReplacePublicKeyWritesOnlyTheKey(t *testing.T) {
-	ctx := context.Background()
-	repo := postgres.NewIdentityRepository(testDB)
-	old, next, other := generateKey(t), generateKey(t), generateKey(t)
-	agent := registerIdentity(t, uid("key-replace"), []string{"data:read", "data:write"}, ecPublicKeyPEM(t, old))
-
-	stale, err := repo.GetByID(ctx, agent.ID, testAccountID, testProjectID)
-	require.NoError(t, err)
-	_, err = testDB.ExecContext(ctx,
-		"UPDATE identities SET allowed_scopes = ARRAY['data:read'], description = 'edited' WHERE id = ?", agent.ID)
-	require.NoError(t, err)
-
-	stale.PublicKeyPEM = ecPublicKeyPEM(t, next)
-	stale.PublicKeyChannelTrusted = true
-	require.NoError(t, repo.ReplacePublicKey(ctx, stale, stale.Status, stale.SubType, ecPublicKeyPEM(t, old)))
-	stored := storedIdentity(t, agent.ID)
-	assert.Equal(t, ecPublicKeyPEM(t, next), stored.PublicKeyPEM, "the key is written")
-	assert.True(t, stored.PublicKeyChannelTrusted, "with its record of how it was written")
-	assert.Equal(t, []string{"data:read"}, stored.AllowedScopes, "the edit's scopes stay")
-	assert.Equal(t, "edited", stored.Description, "and its description")
-	assert.Equal(t, []string{"data:read"}, stale.AllowedScopes, "the written identity is the stored row")
-
-	// The key is no longer the one this identity value was read with.
-	stale.PublicKeyPEM = ecPublicKeyPEM(t, other)
-	err = repo.ReplacePublicKey(ctx, stale, stale.Status, stale.SubType, ecPublicKeyPEM(t, old))
-	require.ErrorIs(t, err, postgres.ErrIdentityChanged)
-	assert.Equal(t, ecPublicKeyPEM(t, next), storedIdentity(t, agent.ID).PublicKeyPEM, "nothing is written")
 }

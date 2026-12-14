@@ -419,26 +419,20 @@ func (r *IdentityRepository) Update(ctx context.Context, identity *domain.Identi
 	})
 }
 
-// ReplacePublicKey writes identity's public key columns (identityKeyColumns)
-// and modified_by, and no other column, provided the row still has status
-// priorStatus, sub_type priorSubType (NULL and empty are the same) and the
-// public key priorKeyPEM (empty for none); otherwise it returns
-// ErrIdentityChanged and writes nothing. Conditional on the key, so a change
-// made against one key never replaces another written since, and
-// column-scoped, so it never puts back another column, such as
-// allowed_scopes, that a concurrent write changed after the caller read the
-// row. identity is refreshed from the row as written. Joins the caller's
-// transaction when ctx carries one.
-func (r *IdentityRepository) ReplacePublicKey(ctx context.Context, identity *domain.Identity, priorStatus domain.IdentityStatus, priorSubType domain.SubType, priorKeyPEM string) error {
-	if priorStatus == "" {
-		return errors.New("failed to replace the identity's public key: the prior status is required")
-	}
+// ReplacePublicKey writes identity's key columns (identityKeyColumns) and
+// modified_by, and no other column, so a concurrent edit of another column
+// stays. It writes only while the row still has identity's status and
+// sub_type and the key priorKeyPEM ("" for none), so a key change checked
+// against one key never replaces a key written since; otherwise it returns
+// ErrIdentityChanged and writes nothing. identity is refreshed from the row.
+// Joins the caller's transaction when ctx carries one.
+func (r *IdentityRepository) ReplacePublicKey(ctx context.Context, identity *domain.Identity, priorKeyPEM string) error {
 	identity.ModifiedBy = middleware.GetCallerName(ctx)
 	res, err := dbOrTx(ctx, r.db).NewUpdate().Model(identity).
 		Column(append([]string{"modified_by"}, identityKeyColumns...)...).
 		Where("id = ? AND account_id = ? AND project_id = ?", identity.ID, identity.AccountID, identity.ProjectID).
-		Where("status = ?", string(priorStatus)).
-		Where("COALESCE(sub_type, '') = ?", string(priorSubType)).
+		Where("status = ?", string(identity.Status)).
+		Where("COALESCE(sub_type, '') = ?", string(identity.SubType)).
 		Where("COALESCE(public_key_pem, '') = ?", priorKeyPEM).
 		Returning("*").
 		Exec(ctx)

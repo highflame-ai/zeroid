@@ -1049,40 +1049,31 @@ func (s *IdentityService) GetIdentitiesByIDs(ctx context.Context, ids []string, 
 	return s.repo.GetByIDs(ctx, ids, accountID, projectID)
 }
 
-// SetPublicKey replaces the identity's EC actor-assertion public key (the key
-// used to verify its self-signed assertion on the jwt_bearer and token_exchange
-// grants), current, with publicKeyPEM. current is the key the caller checked
-// the change against ("" when the identity had none); if the identity's key
-// is no longer current, nothing is written and ErrIdentityChanged is returned.
-// The PEM is validated as an SPKI EC P-256 key. Only the key is written, so
-// no other field is put back as this call read it, and the AFTER UPDATE audit
-// trigger records the change with the caller as modified_by. Authorization —
-// proof-of-possession of current for a self-service rotation — is the
-// caller's responsibility; this method only validates and persists. Returns
-// the updated identity.
-func (s *IdentityService) SetPublicKey(ctx context.Context, id, accountID, projectID, current, publicKeyPEM string) (*domain.Identity, error) {
+// SetPublicKey replaces the EC actor-assertion public key (the key that
+// verifies the identity's self-signed assertion on the jwt_bearer and
+// token_exchange grants) of identity, as the caller read it, with
+// publicKeyPEM, validated as an SPKI EC P-256 key. The write is the store's
+// ReplacePublicKey against the key identity holds, so a key written since the
+// caller's read makes it ErrIdentityChanged. The AFTER UPDATE audit trigger
+// records the caller as modified_by. Authorization, such as proof of
+// possession of the current key, is the caller's; this method validates and
+// persists. Returns the updated identity; identity itself is not changed.
+func (s *IdentityService) SetPublicKey(ctx context.Context, identity *domain.Identity, publicKeyPEM string) (*domain.Identity, error) {
 	if err := validateECPublicKeyPEM(publicKeyPEM); err != nil {
-		return nil, err
-	}
-	identity, err := s.repo.GetByID(ctx, id, accountID, projectID)
-	if err != nil {
 		return nil, err
 	}
 	if err := s.RequireTrustedCredentialWrite(ctx, identity); err != nil {
 		return nil, err
 	}
-	priorStatus, priorSubType := identity.Status, identity.SubType
-	identity.PublicKeyPEM = publicKeyPEM
-	identity.PublicKeyChannelTrusted = TrustedApprovalChannelWrite(ctx)
-	// Written only if the row is still what the trust check above read (a
-	// concurrent trusted write that made it an approval channel wins) and its
-	// key is still current.
-	if err := s.updateWithKey(ctx, identity, func(ctx context.Context) error {
-		return s.repo.ReplacePublicKey(ctx, identity, priorStatus, priorSubType, current)
+	updated := *identity
+	updated.PublicKeyPEM = publicKeyPEM
+	updated.PublicKeyChannelTrusted = TrustedApprovalChannelWrite(ctx)
+	if err := s.updateWithKey(ctx, &updated, func(ctx context.Context) error {
+		return s.repo.ReplacePublicKey(ctx, &updated, identity.PublicKeyPEM)
 	}); err != nil {
 		return nil, treeStoreError(err)
 	}
-	return identity, nil
+	return &updated, nil
 }
 
 // GetIdentityByExternalID retrieves an identity by its external_id within a tenant.
