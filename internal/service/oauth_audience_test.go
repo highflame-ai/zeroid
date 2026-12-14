@@ -48,13 +48,14 @@ func TestResolveAudienceScopeProfiles(t *testing.T) {
 		require.Error(t, err)
 	})
 
-	t.Run("a config that still grants the retired agent-sandbox profile fails startup", func(t *testing.T) {
-		// nhi:manage is no longer a profile scope. A deployment must drop the
-		// agent-sandbox entry from its config before it takes this release, or
-		// the server refuses to start; this pins that the refusal is loud.
-		_, err := ResolveAudienceScopeProfiles(map[string][]string{"agent-sandbox": {"nhi:manage"}})
+	t.Run("a profile cannot grant a resource server's scope (fails startup)", func(t *testing.T) {
+		// A profile's scopes are minted on every exchange that names its
+		// audience, without being requested, so they are limited to the
+		// server's own. A downstream API's scope such as orders:read is not one
+		// of them: a config that grants it must refuse to start, loudly.
+		_, err := ResolveAudienceScopeProfiles(map[string][]string{"orders-api": {"orders:read"}})
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "nhi:manage")
+		assert.Contains(t, err.Error(), "orders:read")
 	})
 
 	t.Run("an empty scope LIST is rejected (would silently neuter a profile)", func(t *testing.T) {
