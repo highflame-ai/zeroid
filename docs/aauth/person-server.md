@@ -11,6 +11,8 @@ The Person Server is being built in stages. Today it:
 
 It runs beside ZeroID's [Agent Provider](agent-provider.md) and trusts that Agent Provider's agents, and the agents of [remote Agent Providers](#remote-agent-providers) a tenant trusts. Each agent's person is its identity's owner (`owner_user_id`).
 
+To see it in action, run the [Person Server example](../../examples/aauth/person-server/README.md).
+
 The baseline is `draft-hardt-oauth-aauth-protocol-11`. Interop is tested against [aauth-go](https://github.com/aauth-dev/aauth-go), the reference implementation: its client gets person and auth tokens from ZeroID, and its resource guard accepts them.
 
 ---

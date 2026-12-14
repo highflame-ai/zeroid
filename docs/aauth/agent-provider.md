@@ -2,7 +2,7 @@
 
 ZeroID can act as an [AAuth](https://aauth.dev) **Agent Provider**: it turns a workload's platform identity token (a Kubernetes service account token, an AWS STS web identity token, a Google Cloud ID token, a SPIFFE JWT-SVID) into an AAuth agent token bound to a key the workload holds. No API key or client secret is stored or shipped. Resources that speak AAuth verify the agent token against ZeroID's published keys; resources that speak only OAuth get a DPoP-bound access token through the bridge grant.
 
-The baseline is `draft-hardt-oauth-aauth-protocol-11` and its bootstrap draft. Interop is tested against [aauth-go](https://github.com/aauth-dev/aauth-go), the reference implementation. For a hands-on walkthrough, see [`examples/aauth`](../../examples/aauth/README.md).
+The baseline is `draft-hardt-oauth-aauth-protocol-11` and its bootstrap draft. Interop is tested against [aauth-go](https://github.com/aauth-dev/aauth-go), the reference implementation. For a hands-on walkthrough, see [the Agent Provider example](../../examples/aauth/agent-provider/README.md).
 
 ---
 
@@ -50,7 +50,7 @@ Every token ZeroID issues here is an ordinary `issued_credentials` row, so crede
 | Valid for | Any resource; nobody registers the agent in advance | One resource (`aud`), scopes narrowed to the agent's credential policy |
 | Needed when | Always | Only for OAuth-only resources |
 
-**The agent doesn't need to know which path a resource takes.** The resource's response decides. The agent's HTTP client sends every request signed with the agent token. An AAuth resource accepts it. An OAuth-only resource answers `401` with a `WWW-Authenticate` challenge naming its RFC 9728 metadata, which MCP servers already publish. The client then bridges for that resource and retries, so agent code just makes ordinary HTTP calls. Only a top-level agent can bridge: a sub-agent's token is refused at the bridge, and its parent obtains OAuth tokens on its behalf. [`examples/aauth`](../../examples/aauth/README.md) shows this: `demo.AutoTransport` wraps aauth-go's transport, and the demo agent calls both kinds of resource with one client.
+**The agent doesn't need to know which path a resource takes.** The resource's response decides. The agent's HTTP client sends every request signed with the agent token. An AAuth resource accepts it. An OAuth-only resource answers `401` with a `WWW-Authenticate` challenge naming its RFC 9728 metadata, which MCP servers already publish. The client then bridges for that resource and retries, so agent code just makes ordinary HTTP calls. Only a top-level agent can bridge: a sub-agent's token is refused at the bridge, and its parent obtains OAuth tokens on its behalf. [The Agent Provider example](../../examples/aauth/agent-provider/README.md) shows this: `demo.AutoTransport` wraps aauth-go's transport, and the demo agent calls both kinds of resource with one client.
 
 **Why not go straight from the platform token to OAuth?** ZeroID can do that too, with the federated `client_credentials` grant ([`external-issuers.md`](../external-issuers.md)). The AAuth step adds what a plain OAuth token can't carry: an agent identity other domains can verify without registering it first, sub-agents, key-based refresh with no new platform token, and the person-server link (`ps`), so that revoking the agent also revokes it at that person's server.
 
@@ -149,7 +149,7 @@ scope=<optional>
 
 `resource` is required and names exactly one resource (otherwise `invalid_target`). `subject_token_type`, when sent, must be `urn:highflame:params:oauth:token-type:aauth-agent`. Requested scopes are narrowed to the identity's ceilings, and the identity or its credential policy must set `allowed_scopes`: with no ceiling the grant answers `invalid_scope`. A sub-agent token is refused (`invalid_grant`); its parent bridges for it. The issued token is DPoP-bound to the same key (never a bearer token), names the agent in an `aauth_agent` claim, carries the identity's WIMSE URI as `sub`, and is revoked when its agent token is.
 
-A resource that answers `401` with a `WWW-Authenticate` challenge naming its RFC 9728 metadata tells an agent to bridge: [`examples/aauth`](../../examples/aauth/README.md) includes a client transport that tries AAuth first and bridges on that challenge.
+A resource that answers `401` with a `WWW-Authenticate` challenge naming its RFC 9728 metadata tells an agent to bridge: [the Agent Provider example](../../examples/aauth/agent-provider/README.md) includes a client transport that tries AAuth first and bridges on that challenge.
 
 ---
 

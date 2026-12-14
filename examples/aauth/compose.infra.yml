@@ -1,10 +1,10 @@
-# ZeroID as an AAuth Agent Provider and Person Server, end to end, on one
-# machine and with nothing leaving it. See README.md.
-#
-#   docker compose up --build --abort-on-container-exit demo-agent
+# What both AAuth examples run on, on one machine and with nothing leaving
+# it: ZeroID (Agent Provider and Person Server), Postgres, Caddy for TLS at
+# the demo hosts, a mock Kubernetes cluster issuer, the one-time admin
+# setup, and the demo API. Each example's docker-compose.yml includes this
+# file (agent-provider/, person-server/).
 #
 # Build context is the repository root (two levels up).
-name: zeroid-aauth-demo
 
 x-demo-image: &demo-image
   image: zeroid-aauth-demo:local
@@ -86,7 +86,7 @@ services:
       - caddy-data:/data
     networks:
       default:
-        aliases: [auth.zeroid.test, resource.zeroid.test]
+        aliases: [auth.zeroid.test, resource.zeroid.test, partner.zeroid.test]
 
   mockidp:
     <<: *demo-image
@@ -110,23 +110,6 @@ services:
     volumes:
       - caddy-data:/caddy:ro
 
-  demo-agent:
-    <<: *demo-image
-    command: ["demo-agent"]
-    depends_on:
-      demo-setup: { condition: service_completed_successfully }
-      demo-resource: { condition: service_started }
-    environment:
-      <<: *trust-caddy
-      PLATFORM: mockidp
-      KEY_FILE: /pod/agent.key
-      # The stand-in for your product approves through the admin API.
-      ZEROID_ADMIN_URL: http://zeroid:8899
-    volumes:
-      - caddy-data:/caddy:ro
-      - pod:/pod
-
 volumes:
   keys:
   caddy-data:
-  pod:
