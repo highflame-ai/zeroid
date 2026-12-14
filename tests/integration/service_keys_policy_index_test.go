@@ -16,10 +16,10 @@ const serviceKeysPolicyIndex = "idx_service_keys_credential_policy_id"
 // it does not exist.
 func serviceKeysPolicyIndexDef(t *testing.T, ctx context.Context, db bun.IDB) string {
 	t.Helper()
-	var def []string
-	require.NoError(t, db.NewRaw(`SELECT indexdef FROM pg_indexes
-		WHERE tablename = 'service_keys' AND indexname = ?`, serviceKeysPolicyIndex).Scan(ctx, &def))
-	return strings.Join(def, "")
+	var def string
+	require.NoError(t, db.NewRaw(`SELECT coalesce(pg_get_indexdef(to_regclass(?)), '')`,
+		serviceKeysPolicyIndex).Scan(ctx, &def))
+	return def
 }
 
 // TestMigration089_PolicyDeleteFindsKeysByIndex checks the planner can answer
@@ -44,19 +44,19 @@ func TestMigration089_PolicyDeleteFindsKeysByIndex(t *testing.T) {
 	require.NoError(t, err)
 
 	const policyID = "00000000-0000-4000-8000-000000000089"
-	for name, query := range map[string]string{
-		"count of active keys": `EXPLAIN SELECT count(*) FROM service_keys
-			WHERE credential_policy_id = '` + policyID + `' AND state = 'active'`,
-		"clear of revoked keys": `EXPLAIN UPDATE service_keys SET credential_policy_id = NULL
-			WHERE credential_policy_id = '` + policyID + `' AND state <> 'active'`,
-		"foreign key check": `EXPLAIN SELECT 1 FROM ONLY service_keys x
-			WHERE credential_policy_id = '` + policyID + `' FOR KEY SHARE OF x`,
+	for _, read := range []struct{ name, stmt string }{
+		{"count of active keys", `SELECT count(*) FROM service_keys
+			WHERE credential_policy_id = ? AND state = 'active'`},
+		{"clear of revoked keys", `UPDATE service_keys SET credential_policy_id = NULL
+			WHERE credential_policy_id = ? AND state <> 'active'`},
+		{"foreign key check", `SELECT 1 FROM ONLY service_keys x
+			WHERE credential_policy_id = ? FOR KEY SHARE OF x`},
 	} {
 		var plan []string
-		require.NoError(t, tx.NewRaw(query).Scan(ctx, &plan), name)
+		require.NoError(t, tx.NewRaw("EXPLAIN "+read.stmt, policyID).Scan(ctx, &plan), read.name)
 		joined := strings.Join(plan, "\n")
-		assert.Contains(t, joined, serviceKeysPolicyIndex, "%s:\n%s", name, joined)
-		assert.NotContains(t, joined, "Seq Scan", "%s:\n%s", name, joined)
+		assert.Contains(t, joined, serviceKeysPolicyIndex, "%s:\n%s", read.name, joined)
+		assert.NotContains(t, joined, "Seq Scan", "%s:\n%s", read.name, joined)
 	}
 }
 
