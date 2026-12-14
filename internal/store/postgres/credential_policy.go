@@ -192,10 +192,11 @@ func (r *CredentialPolicyRepository) GetDefaultByTenant(ctx context.Context, acc
 // it had (clearRevokedKeyPolicies). It reports ErrCredentialPolicyNotFound
 // when no policy matches the id within the tenant.
 //
-// The foreign key from service_keys.credential_policy_id (migration 006, no
-// ON DELETE action) stays as the backstop: if any key still names the policy
-// when its row goes, PostgreSQL refuses the delete, and Delete returns that
-// error rather than succeeding.
+// The foreign keys from service_keys.credential_policy_id (migration 006) and
+// identities.credential_policy_id (090), neither with an ON DELETE action,
+// stay as the backstop: if any key or identity still names the policy when
+// its row goes, PostgreSQL refuses the delete, and Delete returns that error
+// rather than succeeding.
 //
 // The policy is locked before the references are counted, in a transaction
 // of its own when the caller has none. An issuer row's first-contact mapping
@@ -288,20 +289,16 @@ func (r *CredentialPolicyRepository) Delete(ctx context.Context, id, accountID, 
 			ErrCredentialPolicyInUse, ErrCredentialPolicyFirstContactReference, rows)
 	}
 
-	// identities.credential_policy_id is ON DELETE SET NULL (009), and an
-	// identity with no policy is governed by the tenant default policy. A
-	// delete would so move every identity that names this policy onto the
-	// default, which is permissive unless the tenant narrowed it: a silent
-	// widening of their authority. Refuse it, as for an active service key.
-	// Every status counts: a deactivated identity can be activated again, and
-	// it would come back on the default. The foreign key also makes this safe
-	// against a concurrent writer: an insert or update that names the policy
-	// holds a key-share lock on the policy row, which the FOR UPDATE above
-	// waits for, so this count sees that writer's row once it commits.
+	// An identity that names this policy holds it, whatever its status: a
+	// deactivated identity can be activated again. The foreign key (090)
+	// refuses the delete too; this check answers with a 409 rather than a
+	// failure. A concurrent insert or update that names the policy holds a
+	// key-share lock on the policy row (the foreign key's check), which the
+	// FOR UPDATE above waits for, so this check sees that writer's row once
+	// it commits.
 	//
 	// Not narrowed to the policy's tenant, for the reasons given at the key
-	// check above: the foreign key would move an identity in any tenant onto
-	// its default.
+	// check above.
 	identityHeld, err := db.NewSelect().
 		Model((*domain.Identity)(nil)).
 		Where("credential_policy_id = ?", id).
@@ -318,13 +315,14 @@ func (r *CredentialPolicyRepository) Delete(ctx context.Context, id, accountID, 
 		return err
 	}
 
-	// The foreign key from service_keys (006) is the backstop. After the count
-	// and the clear above no key names the policy, and none can start to while
-	// the FOR UPDATE lock is held. A revoke racing this delete cannot leave
-	// one either: a key the count saw active was refused there, and a revoked
-	// key never becomes active again. Were a key to name the policy all the
-	// same, PostgreSQL refuses this delete, and the error is returned: the
-	// policy is never removed from under a key.
+	// The foreign keys from service_keys (006) and identities (090) are the
+	// backstop. After the checks and the clear above no key or identity names
+	// the policy, and none can start to while the FOR UPDATE lock is held. A
+	// revoke racing this delete cannot leave a key either: a key the check
+	// saw active was refused there, and a revoked key never becomes active
+	// again. Were a key or an identity to name the policy all the same,
+	// PostgreSQL refuses this delete, and the error is returned: the policy
+	// is never removed from under either.
 	res, err := db.NewDelete().
 		Model((*domain.CredentialPolicy)(nil)).
 		Where("id = ?", id).
