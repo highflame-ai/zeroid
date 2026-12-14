@@ -193,15 +193,15 @@ func TestApprovalChannelCredentialsRequireTrustedContext(t *testing.T) {
 
 		ch := registerChannel(t)
 		pub := ecPublicKeyPEM(t, generateKey(t))
-		_, err := svc.SetPublicKey(ctx, ch.ID, testAccountID, testProjectID, pub)
+		_, err := svc.SetPublicKey(ctx, ch.ID, testAccountID, testProjectID, "", pub)
 		require.ErrorIs(t, err, service.ErrApprovalChannelWriteNotTrusted)
 
-		updated, err := svc.SetPublicKey(service.WithTrustedApprovalChannelWrite(ctx), ch.ID, testAccountID, testProjectID, pub)
+		updated, err := svc.SetPublicKey(service.WithTrustedApprovalChannelWrite(ctx), ch.ID, testAccountID, testProjectID, "", pub)
 		require.NoError(t, err)
 		require.True(t, updated.PublicKeyChannelTrusted)
 
 		plain := registerPlainServiceIdentity(t)
-		updated, err = svc.SetPublicKey(ctx, plain.ID, testAccountID, testProjectID, pub)
+		updated, err = svc.SetPublicKey(ctx, plain.ID, testAccountID, testProjectID, "", pub)
 		require.NoError(t, err)
 		require.False(t, updated.PublicKeyChannelTrusted)
 	})

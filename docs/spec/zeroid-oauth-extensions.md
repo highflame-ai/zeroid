@@ -582,7 +582,11 @@ control. Rotation of an already-enrolled key additionally **REQUIRES** a
 `current_key_proof` signed by the *incumbent* key, carrying an `nkt` claim
 (base64url SHA-256 thumbprint of the new key's SPKI DER) binding old key to
 new — so possession of a stolen access token alone cannot swap an enrolled
-key.
+key. Either change is applied only while the identity still has the key the
+request was checked against (no key, for a first enrollment). If another key
+was written after the request read the identity, by an administrator for
+instance, the request is refused with `409`, writes nothing, and the other key
+stays.
 
 An administrator can also supply the key as `public_key_pem` on
 `POST /agents/register`, `POST /identities`, `PATCH /agents/registry/{id}`

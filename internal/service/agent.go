@@ -467,7 +467,10 @@ func (s *AgentService) SetPublicKey(ctx context.Context, identityID, accountID, 
 		}
 	}
 
-	updated, err := s.identitySvc.SetPublicKey(ctx, identityID, accountID, projectID, req.NewPublicKeyPEM)
+	// Stored only while the identity's key is still the one checked above: a
+	// key written since (an admin force-set, say) is never replaced by a
+	// change checked against the key before it.
+	updated, err := s.identitySvc.SetPublicKey(ctx, identityID, accountID, projectID, identity.PublicKeyPEM, req.NewPublicKeyPEM)
 	if err != nil {
 		return nil, err
 	}

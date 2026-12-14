@@ -85,7 +85,7 @@ func TestRegisterAndUpdateIdentity_RejectBadPublicKeyBeforeStore(t *testing.T) {
 			})
 			require.True(t, errors.Is(err, ErrInvalidIdentityField), "UpdateIdentity: %v", err)
 
-			_, err = svc.SetPublicKey(context.Background(), "id-1", "acct", "proj", tc.pem)
+			_, err = svc.SetPublicKey(context.Background(), "id-1", "acct", "proj", "", tc.pem)
 			require.True(t, errors.Is(err, ErrInvalidIdentityField), "SetPublicKey: %v", err)
 			require.Equal(t, 1, strings.Count(err.Error(), ErrInvalidIdentityField.Error()), "sentinel must not be wrapped twice: %v", err)
 		})
