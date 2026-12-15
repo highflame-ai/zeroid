@@ -390,7 +390,13 @@ func (c *Client) refreshLoop(ctx context.Context) {
 			return
 		case <-ticker.C:
 			if err := c.refresh(ctx); err != nil {
-				c.logger.Warn().Err(err).Msg("background JWKS refresh failed, using cached keys")
+				// A rejected document has already dropped the cached keys
+				// (WithKeySetValidator); only an ordinary failure keeps them.
+				if errors.Is(err, ErrKeySetRejected) {
+					c.logger.Warn().Err(err).Msg("background JWKS refresh rejected the document; cached keys dropped")
+				} else {
+					c.logger.Warn().Err(err).Msg("background JWKS refresh failed, using cached keys")
+				}
 			}
 		}
 	}
