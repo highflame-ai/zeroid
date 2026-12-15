@@ -2,6 +2,7 @@ package jwks
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -53,9 +54,18 @@ type Client struct {
 	lastOnDemand     time.Time
 	onDemandInterval time.Duration
 
+	// validate, when set, inspects the raw fetched document before it is
+	// parsed. See WithKeySetValidator.
+	validate func(raw []byte) error
+
 	cancel context.CancelFunc
 	done   chan struct{}
 }
+
+// ErrKeySetRejected wraps the error a WithKeySetValidator function returned for
+// a fetched document. Callers match it with errors.Is to tell "the endpoint
+// published something we refuse" apart from "the endpoint was unreachable".
+var ErrKeySetRejected = errors.New("JWKS document rejected")
 
 // fetchResult is the broadcast handle for an in-flight cold-cache fetch.
 // The leader runs the fetch with its own fresh context; followers wait on
@@ -101,6 +111,25 @@ func WithRequestTimeout(d time.Duration) Option {
 func WithHTTPClient(client *http.Client) Option {
 	return func(c *Client) {
 		c.httpClient = client
+	}
+}
+
+// WithKeySetValidator installs a check that runs on the RAW bytes of every
+// fetched document, before jwk.Parse sees them. Checking the raw JSON rather
+// than the parsed set matters for members a parser may drop or keep in ways the
+// caller cannot see, such as private-key members on a key set that is supposed
+// to be public.
+//
+// A rejected document is refused as a whole, and the client fails closed: the
+// previously cached key set is DISCARDED rather than kept. A published set that
+// suddenly carries private key material has exposed that material, so the keys
+// it describes can no longer be trusted, and serving the old copy would keep
+// them authenticating. The refresh returns an error wrapping ErrKeySetRejected.
+// The validator's error is logged and returned, so it must not include key
+// material.
+func WithKeySetValidator(fn func(raw []byte) error) Option {
+	return func(c *Client) {
+		c.validate = fn
 	}
 }
 
@@ -305,6 +334,16 @@ func (c *Client) refresh(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("read JWKS body: %w", err)
 	}
+	if c.validate != nil {
+		if verr := c.validate(body); verr != nil {
+			c.mu.Lock()
+			c.keySet = nil
+			c.kids = make(map[string]struct{})
+			c.mu.Unlock()
+			return fmt.Errorf("%w: %w", ErrKeySetRejected, verr)
+		}
+	}
+
 	set, err := jwk.Parse(body)
 	if err != nil {
 		return fmt.Errorf("parse JWKS: %w", err)
