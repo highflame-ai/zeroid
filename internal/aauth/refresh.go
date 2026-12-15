@@ -352,6 +352,15 @@ func (p *Provider) enroll(ctx context.Context, jkt string, wa *service.WorkloadA
 			Msg("aauth: not enrolling a key for refresh from a workload authorization grant")
 		return
 	}
+	// A token for the row's accepted_audience was not minted for this server:
+	// it is the workload's credential on its own platform, and a key enrolled
+	// from it would outlive it. The agent comes back with a fresh platform
+	// token when its agent token expires.
+	if wa.PlatformAudience {
+		log.Debug().Str("identity_id", identity.ID).
+			Msg("aauth: not enrolling a key for refresh from a token for the row's accepted audience")
+		return
+	}
 	claims, err := json.Marshal(wa.Claims)
 	if err != nil {
 		log.Warn().Err(err).Str("identity_id", identity.ID).Msg("aauth: could not record the enrollment; this key cannot refresh")

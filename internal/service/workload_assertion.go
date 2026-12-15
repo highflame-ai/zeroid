@@ -47,6 +47,10 @@ type WorkloadAssertion struct {
 	// Authorization Grant (oauth-wag+jwt). The AAuth Agent Provider reads it
 	// to keep such an enrollment from outliving the platform's grant.
 	WAG bool
+	// PlatformAudience is true when aud was the row's accepted_audience, not
+	// a name of this server: the token is the workload's own credential on
+	// its platform. The AAuth Agent Provider enrolls no refresh key from it.
+	PlatformAudience bool
 }
 
 // errUnverifiedWorkload marks the generic refusal of a workload assertion
@@ -221,6 +225,8 @@ func (s *OAuthService) VerifyWorkloadAssertion(ctx context.Context, assertion st
 		Claims:    tokenClaimsAsMap(verified),
 		ReplayKey: clientAssertionReplayKey("federated\x00"+row.Issuer+"\x00"+sub, jti),
 		WAG:       isWAGAssertion(assertion),
+
+		PlatformAudience: rowAccepts,
 	}, nil
 }
 

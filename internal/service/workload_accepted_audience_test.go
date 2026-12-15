@@ -70,10 +70,12 @@ func TestVerifyWorkloadAssertion_AcceptedAudience(t *testing.T) {
 		wa, err := f.verify(t, withIt, f.token(t, acceptedAudValue))
 		require.NoError(t, err)
 		require.Equal(t, "app-1", wa.Subject)
+		require.True(t, wa.PlatformAudience)
 	})
 	t.Run("this server's issuer still", func(t *testing.T) {
-		_, err := f.verify(t, withIt, f.token(t, acceptedAudSelf))
+		wa, err := f.verify(t, withIt, f.token(t, acceptedAudSelf))
 		require.NoError(t, err)
+		require.False(t, wa.PlatformAudience)
 	})
 	t.Run("this server's token endpoint still", func(t *testing.T) {
 		_, err := f.verify(t, withIt, f.token(t, acceptedAudSelf+"/oauth2/token"))
