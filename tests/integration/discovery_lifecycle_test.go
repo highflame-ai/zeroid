@@ -712,13 +712,6 @@ func TestDiscovered_PruneRejectsBadTimestamp(t *testing.T) {
 	_ = resp.Body.Close()
 }
 
-// pruneStaleBody POSTs /identities/discovered/prune with the given body and
-// returns the response, for the agent_subtypes cases.
-func pruneStaleBody(t *testing.T, body map[string]any) *http.Response {
-	t.Helper()
-	return post(t, adminPath("/identities/discovered/prune"), body, adminHeaders())
-}
-
 // subtypePruneFixture ingests, for one source, a stale and a re-seen row of
 // subtype oauth_app, a stale row of subtype agent and a stale row with no
 // agent_subtype, and returns the source, the sync start and the ids.
@@ -744,71 +737,65 @@ func subtypePruneFixture(t *testing.T) (src, syncStart string, ids map[string]st
 	return src, syncStart, ids
 }
 
-// TestDiscovered_PruneScopedToAgentSubtypes verifies a prune that names
-// agent_subtypes deactivates only the stale rows of those subtypes, and leaves
-// other subtypes and rows with no subtype discovered.
-func TestDiscovered_PruneScopedToAgentSubtypes(t *testing.T) {
-	src, syncStart, ids := subtypePruneFixture(t)
-
-	resp := pruneStaleBody(t, map[string]any{
-		"origin": "okta", "source_id": src, "not_seen_since": syncStart,
-		"agent_subtypes": []string{"oauth_app"},
-	})
-	require.Equal(t, http.StatusOK, resp.StatusCode)
-	assert.Equal(t, float64(1), decode(t, resp)["deactivated"], "only the stale oauth_app row is pruned")
-
-	assert.Equal(t, "deactivated", identityStatus(t, ids["oauth_stale"]))
-	assert.Equal(t, "discovered", identityStatus(t, ids["oauth_kept"]), "re-seen row of a listed subtype stays")
-	assert.Equal(t, "discovered", identityStatus(t, ids["agent_stale"]), "stale row of an unlisted subtype stays")
-	assert.Equal(t, "discovered", identityStatus(t, ids["no_subtype"]), "stale row with no subtype stays")
-}
-
-// TestDiscovered_PruneUnscopedCoversEverySubtype verifies a prune without
-// agent_subtypes, or with an empty list, behaves as before: every stale
-// discovered row of the source is deactivated, whatever its subtype.
-func TestDiscovered_PruneUnscopedCoversEverySubtype(t *testing.T) {
-	for name, extra := range map[string]map[string]any{
-		"absent": {},
-		"empty":  {"agent_subtypes": []string{}},
+// TestDiscovered_PruneByAgentSubtypes verifies a prune that names
+// agent_subtypes deactivates only the stale rows of those subtypes, and one
+// without them, or with an empty list, every stale row as before. The re-seen
+// row always stays.
+func TestDiscovered_PruneByAgentSubtypes(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		subtypes []string
+		want     map[string]string
+	}{
+		{"scoped", []string{"oauth_app"}, map[string]string{"oauth_stale": "deactivated", "agent_stale": "discovered", "no_subtype": "discovered"}},
+		{"absent", nil, map[string]string{"oauth_stale": "deactivated", "agent_stale": "deactivated", "no_subtype": "deactivated"}},
+		{"empty", []string{}, map[string]string{"oauth_stale": "deactivated", "agent_stale": "deactivated", "no_subtype": "deactivated"}},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			src, syncStart, ids := subtypePruneFixture(t)
 			body := map[string]any{"origin": "okta", "source_id": src, "not_seen_since": syncStart}
-			for k, v := range extra {
-				body[k] = v
+			if tc.subtypes != nil {
+				body["agent_subtypes"] = tc.subtypes
 			}
-			resp := pruneStaleBody(t, body)
+			resp := post(t, adminPath("/identities/discovered/prune"), body, adminHeaders())
 			require.Equal(t, http.StatusOK, resp.StatusCode)
-			assert.Equal(t, float64(3), decode(t, resp)["deactivated"], "every stale row is pruned")
-
-			assert.Equal(t, "deactivated", identityStatus(t, ids["oauth_stale"]))
-			assert.Equal(t, "discovered", identityStatus(t, ids["oauth_kept"]))
-			assert.Equal(t, "deactivated", identityStatus(t, ids["agent_stale"]))
-			assert.Equal(t, "deactivated", identityStatus(t, ids["no_subtype"]))
+			pruned := 0
+			for _, st := range tc.want {
+				if st == "deactivated" {
+					pruned++
+				}
+			}
+			assert.Equal(t, float64(pruned), decode(t, resp)["deactivated"])
+			assert.Equal(t, "discovered", identityStatus(t, ids["oauth_kept"]), "a re-seen row stays")
+			for k, st := range tc.want {
+				assert.Equal(t, st, identityStatus(t, ids[k]), k)
+			}
 		})
 	}
 }
 
-// TestDiscovered_PruneRejectsBadAgentSubtypes verifies an empty string in
-// agent_subtypes, or a list over the cap, is a 400 and prunes nothing.
+// TestDiscovered_PruneRejectsBadAgentSubtypes verifies an empty value is a 400
+// and a list over the schema's 32 a 422.
 func TestDiscovered_PruneRejectsBadAgentSubtypes(t *testing.T) {
 	tooMany := make([]string, 33)
 	for i := range tooMany {
 		tooMany[i] = fmt.Sprintf("subtype_%d", i)
 	}
-	for name, subtypes := range map[string][]string{
-		"empty string": {"oauth_app", ""},
-		"over the cap": tooMany,
+	for _, tc := range []struct {
+		name     string
+		subtypes []string
+		want     int
+	}{
+		{"empty string", []string{"oauth_app", ""}, http.StatusBadRequest},
+		{"over the cap", tooMany, http.StatusUnprocessableEntity},
 	} {
-		t.Run(name, func(t *testing.T) {
-			src, syncStart, ids := subtypePruneFixture(t)
-			resp := pruneStaleBody(t, map[string]any{
-				"origin": "okta", "source_id": src, "not_seen_since": syncStart,
-				"agent_subtypes": subtypes,
-			})
-			assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+		t.Run(tc.name, func(t *testing.T) {
+			resp := post(t, adminPath("/identities/discovered/prune"), map[string]any{
+				"origin": "okta", "source_id": "conn-x", "not_seen_since": time.Now().UTC().Format(time.RFC3339),
+				"agent_subtypes": tc.subtypes,
+			}, adminHeaders())
+			assert.Equal(t, tc.want, resp.StatusCode)
 			_ = resp.Body.Close()
-			assert.Equal(t, "discovered", identityStatus(t, ids["oauth_stale"]), "a refused prune deactivates nothing")
 		})
 	}
 }

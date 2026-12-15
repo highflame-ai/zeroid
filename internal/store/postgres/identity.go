@@ -791,8 +791,9 @@ const notApprovalChannel = `identities.sub_type IS DISTINCT FROM 'approval_chann
 // caller_name on the context stamps modified_by so the audit trigger records who
 // pruned. Scoped by source_id so one connector's sweep never touches another's
 // agents of the same origin. A non-empty agentSubtypes further limits it to
-// rows whose metadata.agent_subtype is one of those values; a row without that
-// key yields NULL and is left alone. Returns the number of rows deactivated.
+// rows whose metadata.agent_subtype is one of those values, matched as the
+// metadata filters match; a row without that key is left alone. Returns the
+// number of rows deactivated.
 func (r *IdentityRepository) DeactivateStaleDiscovered(ctx context.Context, accountID, origin, sourceID string, notSeenSince time.Time, agentSubtypes []string) (int, error) {
 	db := dbOrTx(ctx, r.db)
 	q := db.NewUpdate().
@@ -810,7 +811,8 @@ func (r *IdentityRepository) DeactivateStaleDiscovered(ctx context.Context, acco
 		Where("updated_at < ?", notSeenSince).
 		Where(notApprovalChannel)
 	if len(agentSubtypes) > 0 {
-		q = q.Where("identities.metadata->>'agent_subtype' IN (?)", bun.List(agentSubtypes))
+		const key = "agent_subtype"
+		q = q.Where(metadataKeyMatchSQL, key, key, key, pgdialect.Array(agentSubtypes))
 	}
 	res, err := q.Exec(ctx)
 	if err != nil {

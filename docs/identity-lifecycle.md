@@ -234,7 +234,7 @@ project, still only `discovered` ones: an older caller that names an old project
 miss rows already moved. `source_id` is one connector's own id, so the widening reaches no
 other connector's rows.
 
-A prune may also name `agent_subtypes`, a list of up to 32 non-empty strings. It then
+A prune may also name `agent_subtypes`, up to 32 non-empty strings. It then
 deactivates only rows whose `metadata.agent_subtype` is one of them, so a connector that
 read one surface (Okta OAuth apps, say) and failed another can still prune the surface it
 read. A row with no `agent_subtype` is left alone by a scoped prune. Without the list, or
