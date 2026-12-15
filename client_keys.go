@@ -32,6 +32,8 @@ type IdentityClientKeys struct {
 	// ZeroID's own checks and before anything is written. A non-nil error
 	// refuses the change and is returned wrapped in ErrClientKeysRefused.
 	// It is where a deployer narrows which clients may be re-keyed this way.
+	// It must only read its arguments: the client it is given is the row
+	// that is then written, so a change made here would be stored too.
 	Check func(identity *domain.Identity, client *domain.OAuthClient) error
 }
 
