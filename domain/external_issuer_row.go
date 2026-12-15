@@ -480,8 +480,8 @@ func (e *ExternalIssuer) validateAcceptedAudience() error {
 	if len(a) > MaxAcceptedAudienceBytes {
 		return issuerInvalid("invalid_accepted_audience", "accepted_audience is at most %d bytes", MaxAcceptedAudienceBytes)
 	}
-	if !utf8.ValidString(a) || strings.ContainsFunc(a, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
-		return issuerInvalid("invalid_accepted_audience", "accepted_audience must not contain whitespace or control characters")
+	if !utf8.ValidString(a) || strings.ContainsFunc(a, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) }) {
+		return issuerInvalid("invalid_accepted_audience", "accepted_audience must not contain whitespace, control or format characters")
 	}
 	if strings.ContainsAny(a, "*?") {
 		return issuerInvalid("invalid_accepted_audience", "accepted_audience is one exact value; it takes no wildcard (* or ?)")

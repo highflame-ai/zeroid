@@ -648,6 +648,7 @@ func TestExternalIssuerValidate_AcceptedAudience(t *testing.T) {
 		{"a newline", IssuerKindWorkload, "tenant\n42", "invalid_accepted_audience"},
 		{"a NUL byte", IssuerKindWorkload, "tenant\x0042", "invalid_accepted_audience"},
 		{"a non-breaking space", IssuerKindWorkload, "tenant 42", "invalid_accepted_audience"},
+		{"a zero-width space", IssuerKindWorkload, "tenant\u200b42", "invalid_accepted_audience"},
 		{"invalid UTF-8", IssuerKindWorkload, "tenant\xff", "invalid_accepted_audience"},
 		{"a star", IssuerKindWorkload, "*", "invalid_accepted_audience"},
 		{"a trailing star", IssuerKindWorkload, "https://platform.example/*", "invalid_accepted_audience"},

@@ -342,23 +342,14 @@ func (p *Provider) enroll(ctx context.Context, jkt string, wa *service.WorkloadA
 	if policy == nil || root == nil || !slices.Contains(policy.AllowedGrantTypes, string(domain.GrantTypeAAuthRefresh)) {
 		return
 	}
-	// A Workload Authorization Grant bounds how long the platform's say-so
-	// lasts: no refresh, and nothing that outlives the grant by much
-	// (draft-carleton-workload-authz-grant §5.2). A key enrolled from one
-	// would refresh for enrollment_ttl_seconds on it, so it is not enrolled:
-	// the agent comes back with a fresh grant when its agent token expires.
-	if wa.WAG {
-		log.Debug().Str("identity_id", identity.ID).
-			Msg("aauth: not enrolling a key for refresh from a workload authorization grant")
-		return
-	}
-	// A token for the row's accepted_audience was not minted for this server:
-	// it is the workload's credential on its own platform, and a key enrolled
-	// from it would outlive it. The agent comes back with a fresh platform
-	// token when its agent token expires.
-	if wa.PlatformAudience {
-		log.Debug().Str("identity_id", identity.ID).
-			Msg("aauth: not enrolling a key for refresh from a token for the row's accepted audience")
+	// An enrollment refreshes for enrollment_ttl_seconds, outliving the token
+	// it came from. Not from a Workload Authorization Grant, whose draft
+	// forbids refresh (draft-carleton-workload-authz-grant §5.2), nor from a
+	// token for the row's accepted_audience, the workload's credential on its
+	// own platform. The agent comes back with a fresh token instead.
+	if wa.WAG || wa.PlatformAudience {
+		log.Debug().Str("identity_id", identity.ID).Bool("wag", wa.WAG).
+			Msg("aauth: not enrolling a key for refresh from this platform token")
 		return
 	}
 	claims, err := json.Marshal(wa.Claims)

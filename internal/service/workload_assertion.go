@@ -71,9 +71,6 @@ func unverifiedWorkload(cause error) error {
 // The accepted audiences are this server's issuer and token endpoint at every
 // caller: platforms mint for "ZeroID", not for one of its endpoints, and the
 // shared single-use namespace is what stops one token being redeemed at two.
-// A row's accepted_audience adds one value, for that row only, at every
-// caller alike: a platform that cannot mint for a chosen audience (its token
-// names the platform tenant instead) means the same thing at each endpoint.
 
 // LookupWorkloadIssuer reports whether assertion was issued by an enabled
 // workload issuer row, and returns its entry. An assertion whose iss names no
@@ -130,9 +127,7 @@ func (s *OAuthService) VerifyWorkloadAssertion(ctx context.Context, assertion st
 	}
 	row := entry.Row
 
-	// A platform that cannot mint for a chosen audience puts its own value
-	// in aud (a workspace id, say). The row that names that value accepts it
-	// at both audience checks below; no other row does.
+	// The row's accepted_audience passes both audience checks below.
 	rowAudiences := s.serverAudienceAliases(entry.Config.AudienceList())
 	if row.AcceptedAudience != "" {
 		rowAudiences = append(rowAudiences, row.AcceptedAudience)
@@ -219,13 +214,12 @@ func (s *OAuthService) VerifyWorkloadAssertion(ctx context.Context, assertion st
 	}
 
 	return &WorkloadAssertion{
-		Entry:     entry,
-		Subject:   sub,
-		ExpiresAt: exp,
-		Claims:    tokenClaimsAsMap(verified),
-		ReplayKey: clientAssertionReplayKey("federated\x00"+row.Issuer+"\x00"+sub, jti),
-		WAG:       isWAGAssertion(assertion),
-
+		Entry:            entry,
+		Subject:          sub,
+		ExpiresAt:        exp,
+		Claims:           tokenClaimsAsMap(verified),
+		ReplayKey:        clientAssertionReplayKey("federated\x00"+row.Issuer+"\x00"+sub, jti),
+		WAG:              isWAGAssertion(assertion),
 		PlatformAudience: rowAccepts,
 	}, nil
 }

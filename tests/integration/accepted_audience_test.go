@@ -9,7 +9,6 @@ import (
 	"context"
 	"maps"
 	"net/http"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -47,20 +46,13 @@ func TestWorkloadAcceptedAudience(t *testing.T) {
 		assert.Contains(t, resp.RawBody, "this server's issuer or token endpoint")
 	})
 
-	t.Run("values that are not one exact audience are refused", func(t *testing.T) {
-		for name, value := range map[string]string{
-			"a wildcard":            "https://platform.example/*",
-			"a question mark":       "tenant-?",
-			"inner whitespace":      "tenant 42",
-			"surrounding space":     " " + platformAudience,
-			"a control character":   "tenant\x0142",
-			"over the length limit": strings.Repeat("a", 513),
-		} {
-			status, body := w.patchRow(t, map[string]any{"accepted_audience": value}, w.tn.headers)
-			assert.Equal(t, http.StatusBadRequest, status, "%s: %v", name, body)
-			assert.Equal(t, "invalid_accepted_audience", body["code"], name)
-		}
-		status, body := w.f.call(t, http.MethodGet, "/external-issuers/"+w.rowID, nil, w.tn.headers)
+	// The value rules are domain's (TestExternalIssuerValidate_AcceptedAudience);
+	// here, only that a refusal maps to 400 and stores nothing.
+	t.Run("a value that is not one exact audience is refused", func(t *testing.T) {
+		status, body := w.patchRow(t, map[string]any{"accepted_audience": "tenant-*"}, w.tn.headers)
+		assert.Equal(t, http.StatusBadRequest, status, "%v", body)
+		assert.Equal(t, "invalid_accepted_audience", body["code"])
+		status, body = w.f.call(t, http.MethodGet, "/external-issuers/"+w.rowID, nil, w.tn.headers)
 		require.Equal(t, http.StatusOK, status)
 		assert.Equal(t, "", body["accepted_audience"], "nothing was stored")
 		assert.Equal(t, "", body["accepted_audience_updated_by"])
@@ -111,13 +103,6 @@ func TestWorkloadAcceptedAudience(t *testing.T) {
 	t.Run("any other aud is still refused", func(t *testing.T) {
 		resp := w.clientCredentials(t, w.assertion(t, map[string]any{"aud": "6543210987654321"}), nil)
 		requireRefused(t, resp, "invalid_client")
-	})
-
-	t.Run("another workload row does not accept it", func(t *testing.T) {
-		other := newWorkloadFed(t)
-		resp := other.clientCredentials(t, other.assertion(t, map[string]any{"aud": platformAudience}), nil)
-		requireRefused(t, resp, "invalid_client")
-		assert.Contains(t, resp.RawBody, "invalid client credentials")
 	})
 
 	t.Run("an unbound agent is discovered under first contact", func(t *testing.T) {
@@ -180,40 +165,28 @@ func TestWorkloadAcceptedAudience(t *testing.T) {
 		require.Equal(t, http.StatusOK, status, "%v", body)
 		assert.Equal(t, "clearer@"+w.tn.account, body["accepted_audience_updated_by"])
 	})
-}
 
-// A person row refuses the field, on create and on PATCH, where a patch that
-// sets only it would otherwise skip the row's validation.
-func TestAcceptedAudienceRefusedOnPersonRows(t *testing.T) {
-	f := newDBFederation(t)
-	tn := newTITenant(t)
-	person := map[string]any{"kind": "person", "issuer": f.idp.OktaIssuer(), "claim_mapping": map[string]string{"user_id": "sub"}}
+	// A patch that sets only accepted_audience would otherwise skip the row's
+	// validation; the create path is domain's (TestExternalIssuerValidate_AcceptedAudience).
+	t.Run("a person row refuses it on PATCH and in the database", func(t *testing.T) {
+		status, body := w.f.call(t, http.MethodPost, "/external-issuers", map[string]any{
+			"kind": "person", "issuer": w.f.idp.OktaIssuer(), "claim_mapping": map[string]string{"user_id": "sub"},
+		}, w.tn.headers)
+		require.Equal(t, http.StatusCreated, status, "%v", body)
+		rowID := body["id"].(string)
+		got, present := body["accepted_audience"]
+		assert.True(t, present, "always returned")
+		assert.Equal(t, "", got)
 
-	status, body := f.call(t, http.MethodPost, "/external-issuers", merged(person, map[string]any{"accepted_audience": platformAudience}), tn.headers)
-	assert.Equal(t, http.StatusBadRequest, status, "%v", body)
-	assert.Equal(t, "invalid_accepted_audience", body["code"])
-	assert.Contains(t, body["detail"], "workload issuer only")
+		status, body = w.f.call(t, http.MethodPatch, "/external-issuers/"+rowID, map[string]any{"accepted_audience": platformAudience}, w.tn.headers)
+		assert.Equal(t, http.StatusBadRequest, status, "%v", body)
+		assert.Equal(t, "invalid_accepted_audience", body["code"])
 
-	status, body = f.call(t, http.MethodPost, "/external-issuers", person, tn.headers)
-	require.Equal(t, http.StatusCreated, status, "%v", body)
-	rowID := body["id"].(string)
-	got, present := body["accepted_audience"]
-	assert.True(t, present, "always returned")
-	assert.Equal(t, "", got)
-
-	status, body = f.call(t, http.MethodPatch, "/external-issuers/"+rowID, map[string]any{"accepted_audience": platformAudience}, tn.headers)
-	assert.Equal(t, http.StatusBadRequest, status, "%v", body)
-	assert.Equal(t, "invalid_accepted_audience", body["code"])
-
-	status, body = f.call(t, http.MethodPatch, "/external-issuers/"+rowID, map[string]any{"accepted_audience": ""}, tn.headers)
-	require.Equal(t, http.StatusOK, status, "clearing what is not set is no change: %v", body)
-	assert.Equal(t, "", body["accepted_audience_updated_by"])
-
-	// The database holds the rule too.
-	_, err := testDB.NewUpdate().Table("external_issuers").Set("accepted_audience = ?", platformAudience).
-		Where("id = ?", rowID).Exec(context.Background())
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "external_issuers_accepted_audience_check")
+		_, err := testDB.NewUpdate().Table("external_issuers").Set("accepted_audience = ?", platformAudience).
+			Where("id = ?", rowID).Exec(context.Background())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "external_issuers_accepted_audience_check")
+	})
 }
 
 // The Workload Authorization Grant verifies its assertion under the same

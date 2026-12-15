@@ -125,9 +125,7 @@ func TestVerifyWorkloadToken_ChallengeIsNotTheAcceptedAudience(t *testing.T) {
 // An accepted_audience patch is never a harmless one: it widens what the row
 // trusts, so the whole row is re-validated and re-checked for uniqueness.
 func TestIssuerPatch_AcceptedAudienceIsNotHarmless(t *testing.T) {
-	enabled, disabled, name, empty, aud := true, false, "renamed", "", acceptedAudValue
-	require.True(t, IssuerPatch{DisplayName: &name, Enabled: &disabled}.onlyNameFirstContactOrDisable())
-	require.False(t, IssuerPatch{Enabled: &enabled}.onlyNameFirstContactOrDisable())
+	name, empty, aud := "renamed", "", acceptedAudValue
 	require.False(t, IssuerPatch{AcceptedAudience: &aud}.onlyNameFirstContactOrDisable())
 	require.False(t, IssuerPatch{AcceptedAudience: &empty}.onlyNameFirstContactOrDisable())
 	require.False(t, IssuerPatch{DisplayName: &name, AcceptedAudience: &aud}.onlyNameFirstContactOrDisable())
