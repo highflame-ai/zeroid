@@ -790,8 +790,10 @@ const notApprovalChannel = `identities.sub_type IS DISTINCT FROM 'approval_chann
 // status flip (discovered rows hold no credential, so nothing to cascade); the
 // caller_name on the context stamps modified_by so the audit trigger records who
 // pruned. Scoped by source_id so one connector's sweep never touches another's
-// agents of the same origin. Returns the number of rows deactivated.
-func (r *IdentityRepository) DeactivateStaleDiscovered(ctx context.Context, accountID, origin, sourceID string, notSeenSince time.Time) (int, error) {
+// agents of the same origin. A non-empty agentSubtypes further limits it to
+// rows whose metadata.agent_subtype is one of those values; a row without that
+// key yields NULL and is left alone. Returns the number of rows deactivated.
+func (r *IdentityRepository) DeactivateStaleDiscovered(ctx context.Context, accountID, origin, sourceID string, notSeenSince time.Time, agentSubtypes []string) (int, error) {
 	db := dbOrTx(ctx, r.db)
 	q := db.NewUpdate().
 		TableExpr("identities").
@@ -800,14 +802,17 @@ func (r *IdentityRepository) DeactivateStaleDiscovered(ctx context.Context, acco
 	if callerID := middleware.GetCallerName(ctx); callerID != "" {
 		q = q.Set("modified_by = ?", callerID)
 	}
-	res, err := q.
+	q = q.
 		Where("account_id = ?", accountID).
 		Where("origin = ?", origin).
 		Where("source_id = ?", sourceID).
 		Where("status = ?", string(domain.IdentityStatusDiscovered)).
 		Where("updated_at < ?", notSeenSince).
-		Where(notApprovalChannel).
-		Exec(ctx)
+		Where(notApprovalChannel)
+	if len(agentSubtypes) > 0 {
+		q = q.Where("identities.metadata->>'agent_subtype' IN (?)", bun.List(agentSubtypes))
+	}
+	res, err := q.Exec(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("deactivate stale discovered: %w", err)
 	}

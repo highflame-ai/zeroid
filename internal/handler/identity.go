@@ -326,7 +326,7 @@ func (a *API) registerIdentityRoutes(api huma.API) {
 		Method:      http.MethodPost,
 		Path:        "/identities/discovered/prune",
 		Summary:     "Deactivate discovered identities a sync no longer sees (offboarding)",
-		Description: "Scoped to one (origin, source_id), in every project of the account: deactivates only still-`discovered` rows last seen before `not_seen_since`. Never touches adopted/active identities, and never another connector's rows. The offboarding half of a connector reconcile.",
+		Description: "Scoped to one (origin, source_id), in every project of the account: deactivates only still-`discovered` rows last seen before `not_seen_since`. Never touches adopted/active identities, and never another connector's rows. With `agent_subtypes`, only rows whose `metadata.agent_subtype` is one of the listed values are pruned, so a connector can prune the surfaces it read fully when another surface failed. The offboarding half of a connector reconcile.",
 		Tags:        []string{"Identities"},
 	}, a.pruneStaleDiscoveredOp)
 
@@ -1048,9 +1048,10 @@ func (a *API) ingestDiscoveredBatchOp(ctx context.Context, input *BatchDiscovere
 
 type PruneDiscoveredInput struct {
 	Body struct {
-		Origin       string `json:"origin" required:"true" minLength:"1" doc:"External ecosystem to prune within (e.g. okta)"`
-		SourceID     string `json:"source_id" required:"true" minLength:"1" doc:"Discovery source instance (connector) whose sweep this is — scopes the prune to one source"`
-		NotSeenSince string `json:"not_seen_since" required:"true" doc:"RFC3339 timestamp (the sync start). Still-discovered rows of this source last updated before this are deactivated."`
+		Origin        string   `json:"origin" required:"true" minLength:"1" doc:"External ecosystem to prune within (e.g. okta)"`
+		SourceID      string   `json:"source_id" required:"true" minLength:"1" doc:"Discovery source instance (connector) whose sweep this is — scopes the prune to one source"`
+		NotSeenSince  string   `json:"not_seen_since" required:"true" doc:"RFC3339 timestamp (the sync start). Still-discovered rows of this source last updated before this are deactivated."`
+		AgentSubtypes []string `json:"agent_subtypes,omitempty" required:"false" doc:"Optional. Limits the prune to rows whose metadata.agent_subtype is one of these values (e.g. oauth_app), for a sync that read some of the connector's surfaces and failed others. A row with no agent_subtype is left alone by a scoped prune. Absent or empty prunes every subtype. At most 32 values; an empty string is 400."`
 	}
 }
 
@@ -1074,7 +1075,7 @@ func (a *API) pruneStaleDiscoveredOp(ctx context.Context, input *PruneDiscovered
 		return nil, huma.Error400BadRequest("invalid not_seen_since: must be an RFC3339 timestamp")
 	}
 
-	n, err := a.identitySvc.PruneStaleDiscovered(ctx, tenant.AccountID, domain.Origin(input.Body.Origin), input.Body.SourceID, notSeenSince)
+	n, err := a.identitySvc.PruneStaleDiscovered(ctx, tenant.AccountID, domain.Origin(input.Body.Origin), input.Body.SourceID, notSeenSince, input.Body.AgentSubtypes)
 	if err != nil {
 		if errors.Is(err, service.ErrInvalidIdentityField) {
 			return nil, huma.Error400BadRequest(err.Error())

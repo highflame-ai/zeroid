@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
@@ -865,6 +866,10 @@ type BulkDiscoveredResult struct {
 // unbounded. A connector with more agents pages across multiple batches.
 const MaxDiscoveredBatchSize = 1000
 
+// MaxPruneAgentSubtypes caps the agent_subtypes list of one prune. A connector
+// has a handful of surfaces, so a longer list is a caller bug.
+const MaxPruneAgentSubtypes = 32
+
 // BulkUpsertDiscoveredIdentities ingests many discovered identities in one call
 // — the connector-sync write path. Each agent goes through the same idempotent
 // UpsertDiscoveredIdentity, so the no-clobber-native guard and create-vs-
@@ -911,7 +916,15 @@ func (s *IdentityService) BulkUpsertDiscoveredIdentities(ctx context.Context, re
 // connector's own id, so the widening reaches no other connector's rows. Discovered rows hold no credential, so
 // this is a plain bulk status flip (no cascade revoke). Returns the count
 // deactivated.
-func (s *IdentityService) PruneStaleDiscovered(ctx context.Context, accountID string, origin domain.Origin, sourceID string, notSeenSince time.Time) (int, error) {
+//
+// agentSubtypes, when non-empty, narrows the prune to rows whose
+// metadata.agent_subtype is one of the listed values. A connector with several
+// surfaces (Okta agents and OAuth apps, say) that read one surface fully and
+// failed another can then prune the surface it read without deactivating the
+// rows of the one it could not see. A row with no agent_subtype is never
+// touched by a scoped prune: when unsure, it leans toward not pruning. Empty
+// means every subtype, as before.
+func (s *IdentityService) PruneStaleDiscovered(ctx context.Context, accountID string, origin domain.Origin, sourceID string, notSeenSince time.Time, agentSubtypes []string) (int, error) {
 	if !origin.IsExternal() {
 		return 0, fmt.Errorf("%w: prune requires an external origin (got %q)", ErrInvalidIdentityField, origin)
 	}
@@ -928,13 +941,24 @@ func (s *IdentityService) PruneStaleDiscovered(ctx context.Context, accountID st
 	if notSeenSince.After(time.Now()) {
 		return 0, fmt.Errorf("%w: not_seen_since must not be in the future (got %s)", ErrInvalidIdentityField, notSeenSince.UTC().Format(time.RFC3339))
 	}
+	if len(agentSubtypes) > MaxPruneAgentSubtypes {
+		return 0, fmt.Errorf("%w: agent_subtypes has %d values, at most %d are allowed", ErrInvalidIdentityField, len(agentSubtypes), MaxPruneAgentSubtypes)
+	}
+	for _, st := range agentSubtypes {
+		// An empty value would match no row, so a caller that sent one has a
+		// bug; a NUL byte or invalid UTF-8 would fail in Postgres as a 500.
+		if st == "" || strings.ContainsRune(st, 0) || !utf8.ValidString(st) {
+			return 0, fmt.Errorf("%w: agent_subtypes values must be non-empty UTF-8 strings without NUL bytes", ErrInvalidIdentityField)
+		}
+	}
 	ctx = middleware.SetCallerName(ctx, middleware.SystemCallerPrefix+"discovery_prune")
-	n, err := s.repo.DeactivateStaleDiscovered(ctx, accountID, string(origin), sourceID, notSeenSince)
+	n, err := s.repo.DeactivateStaleDiscovered(ctx, accountID, string(origin), sourceID, notSeenSince, agentSubtypes)
 	if err != nil {
 		return 0, fmt.Errorf("prune stale discovered: %w", err)
 	}
 	if n > 0 {
 		log.Info().Int("count", n).Str("origin", string(origin)).Str("source_id", sourceID).
+			Strs("agent_subtypes", agentSubtypes).
 			Msg("discovery prune: deactivated stale discovered identities")
 	}
 	return n, nil
