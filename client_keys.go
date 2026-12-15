@@ -2,16 +2,12 @@ package zeroid
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/big"
 	"slices"
-	"strings"
 	"time"
 
-	"github.com/lestrrat-go/jwx/v4/jwk"
 	"github.com/rs/zerolog/log"
 
 	"github.com/highflame-ai/zeroid/domain"
@@ -72,7 +68,9 @@ var (
 // Calling it again replaces the key set, which is how a key is rotated: the
 // set {current, next}, then {next}. The keys must be public: a set carrying
 // private or symmetric key material is refused, and so is a key without a
-// kid, a repeated kid, or more than MaxIdentityClientKeys keys.
+// kid, a repeated kid, a kid equal to the identity's id, or more than
+// MaxIdentityClientKeys keys. The key checks are the ones every client key set
+// gets (service.ValidatePrivateKeyJWTSet).
 //
 // Only a client registered through the admin path (registration source
 // "internal") and linked to an active identity in AccountID is re-keyed. A
@@ -84,7 +82,8 @@ func (s *Server) SetIdentityClientKeys(ctx context.Context, req IdentityClientKe
 		return nil, fmt.Errorf("%w: account and WIMSE URI are required", ErrClientKeysNotFound)
 	}
 
-	jwks, kids, err := validatePublicClientJWKS(req.JWKS)
+	// Checked before anything is looked up or Check runs.
+	kids, err := checkClientKeySet(req.JWKS)
 	if err != nil {
 		return nil, err
 	}
@@ -105,6 +104,15 @@ func (s *Server) SetIdentityClientKeys(ctx context.Context, req IdentityClientKe
 
 	if identity.AccountID != req.AccountID || identity.Status != domain.IdentityStatusActive {
 		return nil, fmt.Errorf("%w: identity is not active in the account", ErrClientKeysNotFound)
+	}
+
+	// A key set of one P-256 key whose kid is the identity's id is the shape
+	// of a credential binding's client, and the identity key sync adopts an
+	// unmarked client of that shape and overwrites its keys
+	// (postgres.bindingClientShapeSQL). Refused for any set, so no key
+	// written here is ever taken for the identity's.
+	if slices.Contains(kids, identity.ID) {
+		return nil, fmt.Errorf("%w: a kid may not be the identity's id", ErrClientKeysInvalid)
 	}
 
 	clients, err := s.oauthClientSvc.ListClientsForIdentity(ctx, identity.ID)
@@ -136,7 +144,7 @@ func (s *Server) SetIdentityClientKeys(ctx context.Context, req IdentityClientKe
 	read := client.UpdatedAt
 
 	client.TokenEndpointAuthMethod = "private_key_jwt"
-	client.JWKS = jwks
+	client.JWKS = req.JWKS
 	client.JWKSURI = ""
 	client.ClientSecret = ""
 	client.ClientSecretExpiresAt = nil
@@ -196,142 +204,45 @@ func (s *Server) rekeyableClient(c *domain.OAuthClient) error {
 	return nil
 }
 
-// privateJWKMembers are the JWK members that carry private or symmetric key
-// material (RFC 7518 §6.2.2, §6.3.2, §6.4.1).
-var privateJWKMembers = []string{"d", "p", "q", "dp", "dq", "qi", "oth", "k"}
+// maxClientKeyIDLen bounds a kid in a SetIdentityClientKeys key set.
+const maxClientKeyIDLen = 128
 
-// validatePublicClientJWKS checks raw is a JWK Set of 1 to
-// MaxIdentityClientKeys public EC or RSA signing keys, each with a distinct
-// kid, and returns it re-encoded as parsed (so nothing the parser dropped is
-// stored) with the kids.
-func validatePublicClientJWKS(raw json.RawMessage) (json.RawMessage, []string, error) {
+// checkClientKeySet applies the key checks every client key set gets
+// (service.ValidatePrivateKeyJWTSet: public EC or RSA signing keys only), then
+// SetIdentityClientKeys' own: a set of 1 to MaxIdentityClientKeys keys, each
+// with a distinct kid of at most maxClientKeyIDLen characters. It returns the
+// kids.
+func checkClientKeySet(raw json.RawMessage) ([]string, error) {
+	if err := service.ValidatePrivateKeyJWTSet(raw); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrClientKeysInvalid, err)
+	}
+
 	var doc struct {
-		Keys []map[string]json.RawMessage `json:"keys"`
+		Keys []struct {
+			KID *string `json:"kid"`
+		} `json:"keys"`
 	}
 
 	if err := json.Unmarshal(raw, &doc); err != nil {
-		return nil, nil, fmt.Errorf("%w: not a JWK Set", ErrClientKeysInvalid)
+		return nil, fmt.Errorf("%w: not a JWK Set", ErrClientKeysInvalid)
 	}
 
 	if len(doc.Keys) == 0 || len(doc.Keys) > MaxIdentityClientKeys {
-		return nil, nil, fmt.Errorf("%w: a set of 1 to %d keys is required", ErrClientKeysInvalid, MaxIdentityClientKeys)
+		return nil, fmt.Errorf("%w: a set of 1 to %d keys is required", ErrClientKeysInvalid, MaxIdentityClientKeys)
 	}
 
-	// Checked on the raw members, before jwk.Parse: a parser that kept a
-	// private member would otherwise have it stored with the client. In any
-	// letter case: JSON member names are case-sensitive, but a consumer that
-	// is not (or a later parser change) must never meet a "D" as a private
-	// scalar.
+	kids := make([]string, 0, len(doc.Keys))
+
 	for _, k := range doc.Keys {
-		for name := range k {
-			if slices.Contains(privateJWKMembers, strings.ToLower(name)) {
-				return nil, nil, fmt.Errorf("%w: key carries private or symmetric key material (%q)", ErrClientKeysInvalid, name)
-			}
+		switch {
+		case k.KID == nil || *k.KID == "" || len(*k.KID) > maxClientKeyIDLen:
+			return nil, fmt.Errorf("%w: every key needs a kid of at most %d characters", ErrClientKeysInvalid, maxClientKeyIDLen)
+		case slices.Contains(kids, *k.KID):
+			return nil, fmt.Errorf("%w: kid %q is repeated", ErrClientKeysInvalid, *k.KID)
 		}
+
+		kids = append(kids, *k.KID)
 	}
 
-	set, err := jwk.Parse(raw)
-	if err != nil {
-		return nil, nil, fmt.Errorf("%w: %v", ErrClientKeysInvalid, err)
-	}
-
-	if set.Len() != len(doc.Keys) {
-		return nil, nil, fmt.Errorf("%w: a key could not be parsed", ErrClientKeysInvalid)
-	}
-
-	kids := make([]string, 0, set.Len())
-	seen := map[string]bool{}
-
-	for i := range set.Len() {
-		key, _ := set.Key(i)
-
-		if err := acceptedPublicSigningKey(key, doc.Keys[i]); err != nil {
-			return nil, nil, fmt.Errorf("%w: %v", ErrClientKeysInvalid, err)
-		}
-
-		kid, ok := key.KeyID()
-		if !ok || kid == "" || len(kid) > 128 {
-			return nil, nil, fmt.Errorf("%w: every key needs a kid of at most 128 characters", ErrClientKeysInvalid)
-		}
-
-		if seen[kid] {
-			return nil, nil, fmt.Errorf("%w: kid %q is repeated", ErrClientKeysInvalid, kid)
-		}
-
-		seen[kid] = true
-
-		if use, ok := key.KeyUsage(); ok && use != "" && use != "sig" {
-			return nil, nil, fmt.Errorf("%w: key use must be sig", ErrClientKeysInvalid)
-		}
-
-		kids = append(kids, kid)
-	}
-
-	out, err := json.Marshal(set)
-	if err != nil {
-		return nil, nil, fmt.Errorf("%w: %v", ErrClientKeysInvalid, err)
-	}
-
-	return out, kids, nil
-}
-
-// ecCurveAlg maps each accepted EC curve to the one alg a key on it signs with.
-var ecCurveAlg = map[string]string{"P-256": "ES256", "P-384": "ES384"}
-
-// minRSAKeyBits is the smallest RSA modulus accepted (NIST SP 800-131A).
-const minRSAKeyBits = 2048
-
-// acceptedPublicSigningKey admits only the keys a client assertion is
-// verified with, by explicit allowlist: EC on P-256 or P-384, or RSA of at
-// least minRSAKeyBits. A present alg must name a signature algorithm for that
-// key (ES256 for P-256, ES384 for P-384, RS or PS 256/384/512 for RSA), so a
-// key cannot be stored with an alg that would be verified another way. raw
-// is the key's members as sent; the RSA size is read from n there because
-// that is what the verifier will use.
-func acceptedPublicSigningKey(key jwk.Key, raw map[string]json.RawMessage) error {
-	alg := ""
-	if a, ok := key.Algorithm(); ok {
-		alg = a.String()
-	}
-
-	switch key.KeyType().String() {
-	case "EC":
-		var crv string
-		if err := json.Unmarshal(raw["crv"], &crv); err != nil {
-			return errors.New("EC key has no crv")
-		}
-
-		want := ecCurveAlg[crv]
-		if want == "" {
-			return fmt.Errorf("EC curve %q is not accepted (P-256 or P-384)", crv)
-		}
-
-		if alg != "" && alg != want {
-			return fmt.Errorf("alg %q does not match an EC %s key (%s)", alg, crv, want)
-		}
-	case "RSA":
-		var n string
-		if err := json.Unmarshal(raw["n"], &n); err != nil {
-			return errors.New("RSA key has no modulus")
-		}
-
-		mod, err := base64.RawURLEncoding.DecodeString(n)
-		if err != nil || len(mod) == 0 {
-			return errors.New("RSA modulus is not base64url")
-		}
-
-		if bits := new(big.Int).SetBytes(mod).BitLen(); bits < minRSAKeyBits {
-			return fmt.Errorf("RSA key of %d bits is below %d", bits, minRSAKeyBits)
-		}
-
-		switch alg {
-		case "", "RS256", "RS384", "RS512", "PS256", "PS384", "PS512":
-		default:
-			return fmt.Errorf("alg %q is not an RSA signature algorithm", alg)
-		}
-	default:
-		return fmt.Errorf("key type %q is not accepted (EC or RSA)", key.KeyType().String())
-	}
-
-	return nil
+	return kids, nil
 }

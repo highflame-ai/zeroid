@@ -225,6 +225,16 @@ func TestSetIdentityClientKeys(t *testing.T) {
 		assert.True(t, marked, "nothing may change")
 	})
 
+	t.Run("a kid equal to the identity's id is refused", func(t *testing.T) {
+		// One P-256 key under the identity's id is the shape of a credential
+		// binding's client: the identity key sync would adopt the client and
+		// overwrite its keys.
+		ec := newEdgeClient(t)
+		_, err := ec.rekey(t, map[string]*ecdsa.PrivateKey{ec.identity.ID: generateKey(t)})
+		assert.True(t, errors.Is(err, zeroid.ErrClientKeysInvalid), "got %v", err)
+		assert.NotEmpty(t, clientRowByClientID(t, ec.clientID).ClientSecret, "nothing may change")
+	})
+
 	t.Run("private key material is refused", func(t *testing.T) {
 		ec := newEdgeClient(t)
 		priv, err := jwk.Import[jwk.Key](generateKey(t))

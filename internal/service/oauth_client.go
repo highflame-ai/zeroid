@@ -791,6 +791,16 @@ func validateClientAuthMethod(authMethod string, jwks json.RawMessage, jwksURI s
 	return nil
 }
 
+// ValidatePrivateKeyJWTSet applies the registration-time checks for an inline
+// private_key_jwt key set (validateKeyMaterial) to jwks, so a caller can refuse
+// one before doing anything else. Errors wrap ErrInvalidClientMetadata.
+func ValidatePrivateKeyJWTSet(jwks json.RawMessage) error {
+	if err := validateKeyMaterial(jwks, "", true, keyMaterialRules{}); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidClientMetadata, err)
+	}
+	return nil
+}
+
 // keyMaterialRules parameterises the policy differences between the paths that
 // accept client key material. The RULES differ; the CHECKS must not, which is
 // why they live in validateKeyMaterial rather than being written out twice. Any

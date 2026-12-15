@@ -64,13 +64,13 @@ func setOf(t *testing.T, keys ...map[string]any) json.RawMessage {
 	return raw
 }
 
-func TestValidatePublicClientJWKS(t *testing.T) {
+func TestCheckClientKeySet(t *testing.T) {
 	t.Run("one and two public keys are accepted", func(t *testing.T) {
-		_, kids, err := validatePublicClientJWKS(setOf(t, p256(t, "a")))
+		kids, err := checkClientKeySet(setOf(t, p256(t, "a")))
 		require.NoError(t, err)
 		assert.Equal(t, []string{"a"}, kids)
 
-		_, kids, err = validatePublicClientJWKS(setOf(t, p256(t, "a"), p256(t, "b")))
+		kids, err = checkClientKeySet(setOf(t, p256(t, "a"), p256(t, "b")))
 		require.NoError(t, err)
 		assert.ElementsMatch(t, []string{"a", "b"}, kids)
 	})
@@ -91,33 +91,33 @@ func TestValidatePublicClientJWKS(t *testing.T) {
 
 	for name, raw := range refused {
 		t.Run(name+" is refused", func(t *testing.T) {
-			_, _, err := validatePublicClientJWKS(raw)
+			_, err := checkClientKeySet(raw)
 			assert.True(t, errors.Is(err, ErrClientKeysInvalid), "got %v", err)
 		})
 	}
 }
 
 // I2 (light slice 3b review): only the keys a client assertion is verified
-// with, by explicit allowlist, and an alg that matches the key.
-func TestValidatePublicClientJWKS_KeyAllowlist(t *testing.T) {
+// with (the shared client key checks), and an alg that matches the key.
+func TestCheckClientKeySet_KeyAllowlist(t *testing.T) {
 	accepted := map[string]json.RawMessage{
 		"EC P-256":              setOf(t, ecJWK(t, elliptic.P256(), "a")),
 		"EC P-384":              setOf(t, ecJWK(t, elliptic.P384(), "a")),
 		"RSA 2048":              setOf(t, rsaJWK(t, 2048, "a")),
 		"EC P-256 alg ES256":    setOf(t, with(ecJWK(t, elliptic.P256(), "a"), "alg", "ES256")),
 		"EC P-384 alg ES384":    setOf(t, with(ecJWK(t, elliptic.P384(), "a"), "alg", "ES384")),
+		"EC P-521":              setOf(t, ecJWK(t, elliptic.P521(), "a")),
 		"RSA alg PS256":         setOf(t, with(rsaJWK(t, 2048, "a"), "alg", "PS256")),
 		"RSA alg RS256 use sig": setOf(t, with(with(rsaJWK(t, 2048, "a"), "alg", "RS256"), "use", "sig")),
 	}
 	for name, raw := range accepted {
 		t.Run(name+" is accepted", func(t *testing.T) {
-			_, _, err := validatePublicClientJWKS(raw)
+			_, err := checkClientKeySet(raw)
 			require.NoError(t, err)
 		})
 	}
 
 	refused := map[string]json.RawMessage{
-		"EC P-521":               setOf(t, ecJWK(t, elliptic.P521(), "a")),
 		"EC P-224":               setOf(t, with(ecJWK(t, elliptic.P256(), "a"), "crv", "P-224")),
 		"RSA 1024":               setOf(t, rsaJWK(t, 1024, "a")),
 		"OKP":                    setOf(t, map[string]any{"kty": "OKP", "crv": "Ed25519", "kid": "a", "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}),
@@ -129,7 +129,7 @@ func TestValidatePublicClientJWKS_KeyAllowlist(t *testing.T) {
 	}
 	for name, raw := range refused {
 		t.Run(name+" is refused", func(t *testing.T) {
-			_, _, err := validatePublicClientJWKS(raw)
+			_, err := checkClientKeySet(raw)
 			assert.True(t, errors.Is(err, ErrClientKeysInvalid), "got %v", err)
 		})
 	}
