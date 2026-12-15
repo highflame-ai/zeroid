@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
-	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -90,9 +89,9 @@ func (s *Server) SetIdentityClientKeys(ctx context.Context, req IdentityClientKe
 		return nil, err
 	}
 
-	project, err := wimseProject(req.WIMSEURI, req.AccountID)
+	project, err := domain.WIMSEURIProject(req.WIMSEURI, req.AccountID)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", ErrClientKeysNotFound, err)
 	}
 
 	identity, err := s.identitySvc.GetIdentityByWIMSEURI(ctx, req.WIMSEURI, req.AccountID, project)
@@ -113,11 +112,11 @@ func (s *Server) SetIdentityClientKeys(ctx context.Context, req IdentityClientKe
 		return nil, fmt.Errorf("list the identity's clients: %w", err)
 	}
 
-	switch len(clients) {
-	case 0:
+	if len(clients) == 0 {
 		return nil, fmt.Errorf("%w: the identity has no linked client", ErrClientKeysNotFound)
-	case 1:
-	default:
+	}
+
+	if len(clients) > 1 {
 		// Which one would be meant is a guess; refusing keeps a second client
 		// (and its secret) from surviving a re-key the caller thinks is total.
 		return nil, fmt.Errorf("%w: the identity has %d linked clients", ErrClientKeysRefused, len(clients))
@@ -151,6 +150,10 @@ func (s *Server) SetIdentityClientKeys(ctx context.Context, req IdentityClientKe
 			return nil, fmt.Errorf("%w: retry", ErrClientKeysConflict)
 		}
 
+		if errors.Is(err, service.ErrOAuthClientNotFound) {
+			return nil, fmt.Errorf("%w: the client was deleted", ErrClientKeysNotFound)
+		}
+
 		return nil, fmt.Errorf("update client: %w", err)
 	}
 
@@ -176,7 +179,7 @@ func (s *Server) rekeyableClient(c *domain.OAuthClient) error {
 	switch {
 	case !c.IsActive:
 		return fmt.Errorf("%w: the client is not active", ErrClientKeysRefused)
-	case c.RegistrationSource != "internal":
+	case c.RegistrationSource != domain.RegistrationSourceInternal:
 		return fmt.Errorf("%w: the client was registered as %q, not through the admin path",
 			ErrClientKeysRefused, c.RegistrationSource)
 	case c.ChannelTrusted:
@@ -186,28 +189,6 @@ func (s *Server) rekeyableClient(c *domain.OAuthClient) error {
 	}
 
 	return nil
-}
-
-// wimseProject returns the project segment of a WIMSE URI
-// (spiffe://{domain}/{account}/{project}/{type}/{external_id}), checking its
-// account segment is account. The store lookup that follows is scoped to both
-// anyway; this only finds the project to scope it by.
-func wimseProject(uri, account string) (string, error) {
-	if err := domain.ValidateWIMSEURI(uri); err != nil {
-		return "", fmt.Errorf("%w: %v", ErrClientKeysNotFound, err)
-	}
-
-	u, err := url.Parse(uri)
-	if err != nil {
-		return "", fmt.Errorf("%w: %v", ErrClientKeysNotFound, err)
-	}
-
-	segs := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
-	if len(segs) != 4 || segs[0] != account {
-		return "", fmt.Errorf("%w: the WIMSE URI does not name an identity of the account", ErrClientKeysNotFound)
-	}
-
-	return segs[1], nil
 }
 
 // privateJWKMembers are the JWK members that carry private or symmetric key
@@ -289,6 +270,9 @@ func validatePublicClientJWKS(raw json.RawMessage) (json.RawMessage, []string, e
 	return out, kids, nil
 }
 
+// ecCurveAlg maps each accepted EC curve to the one alg a key on it signs with.
+var ecCurveAlg = map[string]string{"P-256": "ES256", "P-384": "ES384"}
+
 // minRSAKeyBits is the smallest RSA modulus accepted (NIST SP 800-131A).
 const minRSAKeyBits = 2048
 
@@ -312,7 +296,7 @@ func acceptedPublicSigningKey(key jwk.Key, raw map[string]json.RawMessage) error
 			return errors.New("EC key has no crv")
 		}
 
-		want := map[string]string{"P-256": "ES256", "P-384": "ES384"}[crv]
+		want := ecCurveAlg[crv]
 		if want == "" {
 			return fmt.Errorf("EC curve %q is not accepted (P-256 or P-384)", crv)
 		}

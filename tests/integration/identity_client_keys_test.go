@@ -78,6 +78,28 @@ func newEdgeClient(t *testing.T) edgeClient {
 	return edgeClient{clientID: clientID, secret: secret, identity: full, acct: acct, proj: proj}
 }
 
+// rekey enrolls keys (kid -> key) on ec's client.
+func (ec edgeClient) rekey(t *testing.T, keys map[string]*ecdsa.PrivateKey) (*domain.OAuthClient, error) {
+	t.Helper()
+	return testZeroIDServer.SetIdentityClientKeys(context.Background(), zeroid.IdentityClientKeys{
+		AccountID: ec.acct, WIMSEURI: ec.identity.WIMSEURI, JWKS: keySet(t, keys),
+	})
+}
+
+// assertionToken asks for a client_credentials token authenticating with a
+// client assertion signed by key and naming kid; scope may be empty.
+func (ec edgeClient) assertionToken(t *testing.T, key *ecdsa.PrivateKey, kid, scope string) (int, map[string]any) {
+	t.Helper()
+	body := map[string]any{
+		"grant_type": "client_credentials", "client_id": ec.clientID,
+		"client_assertion": assertionWithKid(t, key, kid, ec.clientID), "client_assertion_type": clientAssertionType,
+	}
+	if scope != "" {
+		body["scope"] = scope
+	}
+	return ccToken(t, body)
+}
+
 func TestSetIdentityClientKeys(t *testing.T) {
 	ctx := context.Background()
 
@@ -90,9 +112,7 @@ func TestSetIdentityClientKeys(t *testing.T) {
 		require.Equal(t, http.StatusOK, status, "%v", before)
 
 		k1 := generateKey(t)
-		client, err := testZeroIDServer.SetIdentityClientKeys(ctx, zeroid.IdentityClientKeys{
-			AccountID: ec.acct, WIMSEURI: ec.identity.WIMSEURI, JWKS: keySet(t, map[string]*ecdsa.PrivateKey{"k1": k1}),
-		})
+		client, err := ec.rekey(t, map[string]*ecdsa.PrivateKey{"k1": k1})
 		require.NoError(t, err)
 		assert.Equal(t, "private_key_jwt", client.TokenEndpointAuthMethod)
 
@@ -105,10 +125,7 @@ func TestSetIdentityClientKeys(t *testing.T) {
 		})
 		assert.Equal(t, http.StatusUnauthorized, status, "the old secret must stop working: %v", body)
 
-		status, after := ccToken(t, map[string]any{
-			"grant_type": "client_credentials", "client_id": ec.clientID, "scope": "data:read",
-			"client_assertion": assertionWithKid(t, k1, "k1", ec.clientID), "client_assertion_type": clientAssertionType,
-		})
+		status, after := ec.assertionToken(t, k1, "k1", "data:read")
 		require.Equal(t, http.StatusOK, status, "%v", after)
 
 		b := decodeIssuedTokenClaims(t, before["access_token"].(string))
@@ -119,38 +136,24 @@ func TestSetIdentityClientKeys(t *testing.T) {
 		assert.Equal(t, ec.identity.WIMSEURI, a["sub"])
 
 		t.Run("an assertion from an unregistered key is refused", func(t *testing.T) {
-			status, body := ccToken(t, map[string]any{
-				"grant_type": "client_credentials", "client_id": ec.clientID,
-				"client_assertion": assertionWithKid(t, generateKey(t), "k1", ec.clientID), "client_assertion_type": clientAssertionType,
-			})
+			status, body := ec.assertionToken(t, generateKey(t), "k1", "")
 			assert.Equal(t, http.StatusUnauthorized, status, "%v", body)
 		})
 
 		t.Run("rotation: current and next both work, then only next", func(t *testing.T) {
 			k2 := generateKey(t)
-			_, err := testZeroIDServer.SetIdentityClientKeys(ctx, zeroid.IdentityClientKeys{
-				AccountID: ec.acct, WIMSEURI: ec.identity.WIMSEURI,
-				JWKS: keySet(t, map[string]*ecdsa.PrivateKey{"k1": k1, "k2": k2}),
-			})
+			_, err := ec.rekey(t, map[string]*ecdsa.PrivateKey{"k1": k1, "k2": k2})
 			require.NoError(t, err)
 
 			for kid, k := range map[string]*ecdsa.PrivateKey{"k1": k1, "k2": k2} {
-				status, body := ccToken(t, map[string]any{
-					"grant_type": "client_credentials", "client_id": ec.clientID,
-					"client_assertion": assertionWithKid(t, k, kid, ec.clientID), "client_assertion_type": clientAssertionType,
-				})
+				status, body := ec.assertionToken(t, k, kid, "")
 				assert.Equal(t, http.StatusOK, status, "%s: %v", kid, body)
 			}
 
-			_, err = testZeroIDServer.SetIdentityClientKeys(ctx, zeroid.IdentityClientKeys{
-				AccountID: ec.acct, WIMSEURI: ec.identity.WIMSEURI, JWKS: keySet(t, map[string]*ecdsa.PrivateKey{"k2": k2}),
-			})
+			_, err = ec.rekey(t, map[string]*ecdsa.PrivateKey{"k2": k2})
 			require.NoError(t, err)
 
-			status, body := ccToken(t, map[string]any{
-				"grant_type": "client_credentials", "client_id": ec.clientID,
-				"client_assertion": assertionWithKid(t, k1, "k1", ec.clientID), "client_assertion_type": clientAssertionType,
-			})
+			status, body := ec.assertionToken(t, k1, "k1", "")
 			assert.Equal(t, http.StatusUnauthorized, status, "the retired key must stop working: %v", body)
 		})
 	})
@@ -187,10 +190,7 @@ func TestSetIdentityClientKeys(t *testing.T) {
 		}, tenantHeaders(ec.acct, ec.proj))
 		require.Equal(t, http.StatusCreated, resp.StatusCode)
 
-		_, err := testZeroIDServer.SetIdentityClientKeys(ctx, zeroid.IdentityClientKeys{
-			AccountID: ec.acct, WIMSEURI: ec.identity.WIMSEURI,
-			JWKS: keySet(t, map[string]*ecdsa.PrivateKey{"k1": generateKey(t)}),
-		})
+		_, err := ec.rekey(t, map[string]*ecdsa.PrivateKey{"k1": generateKey(t)})
 		assert.True(t, errors.Is(err, zeroid.ErrClientKeysRefused), "got %v", err)
 	})
 
@@ -242,9 +242,7 @@ func TestSetIdentityClientKeys_ConcurrencyAndRevocation(t *testing.T) {
 		old := before["access_token"].(string)
 		require.True(t, introspect(t, old)["active"].(bool), "precondition: the secret's token is active")
 
-		_, err := testZeroIDServer.SetIdentityClientKeys(ctx, zeroid.IdentityClientKeys{
-			AccountID: ec.acct, WIMSEURI: ec.identity.WIMSEURI, JWKS: keySet(t, map[string]*ecdsa.PrivateKey{"k1": generateKey(t)}),
-		})
+		_, err := ec.rekey(t, map[string]*ecdsa.PrivateKey{"k1": generateKey(t)})
 		require.NoError(t, err)
 
 		assert.False(t, introspect(t, old)["active"].(bool), "a token minted with the deleted secret must be revoked")
@@ -276,20 +274,33 @@ func TestSetIdentityClientKeys_ConcurrencyAndRevocation(t *testing.T) {
 		assert.Equal(t, http.StatusOK, status, "the rotated secret is the client's credential: %v", body)
 
 		// A retry, now that nothing races it, re-keys.
-		_, err = testZeroIDServer.SetIdentityClientKeys(ctx, zeroid.IdentityClientKeys{
-			AccountID: ec.acct, WIMSEURI: ec.identity.WIMSEURI, JWKS: keySet(t, map[string]*ecdsa.PrivateKey{"k1": generateKey(t)}),
-		})
+		_, err = ec.rekey(t, map[string]*ecdsa.PrivateKey{"k1": generateKey(t)})
 		require.NoError(t, err)
 		assert.Empty(t, clientRowByClientID(t, ec.clientID).ClientSecret)
+	})
+
+	t.Run("a client deleted between the read and the write is not found, not a conflict", func(t *testing.T) {
+		ec := newEdgeClient(t)
+		row := clientRowByClientID(t, ec.clientID)
+
+		_, err := testZeroIDServer.SetIdentityClientKeys(ctx, zeroid.IdentityClientKeys{
+			AccountID: ec.acct, WIMSEURI: ec.identity.WIMSEURI, JWKS: keySet(t, map[string]*ecdsa.PrivateKey{"k1": generateKey(t)}),
+			Check: func(*domain.Identity, *domain.OAuthClient) error {
+				resp, err := doRaw(t, http.MethodDelete, adminPath("/oauth/clients/"+row.ID), nil, tenantHeaders(ec.acct, ec.proj))
+				require.NoError(t, err)
+				_ = resp.Body.Close()
+				require.Equal(t, http.StatusOK, resp.StatusCode)
+				return nil
+			},
+		})
+		assert.True(t, errors.Is(err, zeroid.ErrClientKeysNotFound), "got %v", err)
 	})
 
 	t.Run("a secret rotation of a client re-keyed since it was read is refused, not resurrected", func(t *testing.T) {
 		ec := newEdgeClient(t)
 		row := clientRowByClientID(t, ec.clientID)
 
-		_, err := testZeroIDServer.SetIdentityClientKeys(ctx, zeroid.IdentityClientKeys{
-			AccountID: ec.acct, WIMSEURI: ec.identity.WIMSEURI, JWKS: keySet(t, map[string]*ecdsa.PrivateKey{"k1": generateKey(t)}),
-		})
+		_, err := ec.rekey(t, map[string]*ecdsa.PrivateKey{"k1": generateKey(t)})
 		require.NoError(t, err)
 
 		// The route reads the client again, sees private_key_jwt and refuses;
