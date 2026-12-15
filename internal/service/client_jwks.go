@@ -93,7 +93,15 @@ func (c *ClientJWKSCache) get(clientID, jwksURI string) (*jwks.Client, error) {
 	// refused as a whole. Appended last so no caller-supplied option can
 	// replace it.
 	opts := append(slices.Clone(c.opts), jwks.WithKeySetValidator(func(raw []byte) error {
-		if err := refusePrivateJWKSMaterial(raw); err != nil {
+		err := refusePrivateJWKSMaterial(raw)
+		if errors.Is(err, errNotJWKSet) {
+			// A body that is not a key set at all (an HTML error page served
+			// as 200, a truncated read) exposes no key material. Left to the
+			// parser, it fails like any other unreachable endpoint and the
+			// keys cached before keep working, instead of being dropped.
+			return nil
+		}
+		if err != nil {
 			// Key material never reaches the log: the error names a member or
 			// a type, not a value.
 			log.Warn().Str("client_id", clientID).Str("jwks_uri", jwksURI).Str("reason", err.Error()).

@@ -368,6 +368,47 @@ func TestFetchedClientJWKSWithPrivateMaterialIsRefused(t *testing.T) {
 	})
 }
 
+// A fetched body that is not a key set at all exposes no key material: it is
+// a failed refresh like an unreachable endpoint, so the keys cached before
+// keep working rather than being dropped, and the parser (not the private
+// material check) refuses it.
+func TestFetchedClientJWKSThatIsNotAKeySetKeepsCachedKeys(t *testing.T) {
+	f := newJWKFixtures(t)
+	ctx := context.Background()
+	pubSet := setJSON(t, with(f.ecPub, "kid", "test-key"))
+
+	for name, body := range map[string]string{
+		"HTML error page": "<html>bad gateway</html>",
+		"truncated":       string(pubSet[:len(pubSet)/2]),
+		"keys not array":  `{"keys":"nope"}`,
+		"top-level array": `[` + string(mustJSON(t, f.oct)) + `]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			var serveBad atomic.Bool
+			origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if serveBad.Load() {
+					_, _ = w.Write([]byte(body))
+					return
+				}
+				_, _ = w.Write(pubSet)
+			}))
+			t.Cleanup(origin.Close)
+
+			cache := NewClientJWKSCache(8, authjwt.WithHTTPClient(origin.Client()))
+			t.Cleanup(cache.Close)
+			jc, err := cache.get("flaky", origin.URL+"/jwks")
+			require.NoError(t, err)
+			require.NoError(t, jc.EnsureLoaded(ctx))
+
+			serveBad.Store(true)
+			assert.False(t, jc.RefreshIfMissing(ctx, "unknown-kid"))
+			require.NotNil(t, jc.KeySet())
+			assert.Equal(t, 1, jc.KeySet().Len(), "a failed refresh must not drop the cached keys")
+		})
+	}
+}
+
 func mustJSON(t *testing.T, v any) json.RawMessage {
 	t.Helper()
 	b, err := json.Marshal(v)

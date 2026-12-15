@@ -35,6 +35,10 @@ var clientRSAAlgs = map[string]bool{
 	"PS256": true, "PS384": true, "PS512": true,
 }
 
+// errNotJWKSet: the document does not decode as a JWK Set (or a bare JWK) at
+// all, so there are no key members to judge.
+var errNotJWKSet = errors.New("jwks is not a JWK Set")
+
 // rawJWKSKeys decodes raw as a JWK Set and returns each key's members still as
 // raw JSON. Reading the members ourselves, rather than through jwk.Parse, is
 // the point: a parser may keep a private member on a key that is supposed to be
@@ -48,7 +52,7 @@ var clientRSAAlgs = map[string]bool{
 func rawJWKSKeys(raw []byte) ([]map[string]json.RawMessage, error) {
 	var doc map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &doc); err != nil {
-		return nil, errors.New("jwks is not a JWK Set")
+		return nil, errNotJWKSet
 	}
 
 	keysRaw, ok := doc["keys"]
@@ -58,7 +62,7 @@ func rawJWKSKeys(raw []byte) ([]map[string]json.RawMessage, error) {
 
 	var keys []map[string]json.RawMessage
 	if err := json.Unmarshal(keysRaw, &keys); err != nil {
-		return nil, errors.New("jwks keys must be an array of JWK objects")
+		return nil, fmt.Errorf("%w: keys must be an array of JWK objects", errNotJWKSet)
 	}
 
 	return keys, nil
