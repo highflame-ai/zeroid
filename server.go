@@ -399,6 +399,9 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	attestationPolicySvc := attestation.NewPolicyService(attestationPolicyRepo, attestationVerifiers).SetAllowPrivate(cfg.Attestation.AllowPrivateIssuerEndpoints)
 	attestationSvc := service.NewAttestationService(attestationRepo, credentialSvc, identitySvc, attestationVerifiers, attestationPolicySvc, db, cfg.Attestation.AllowUnsafeDevStub)
 	oauthClientSvc := service.NewOAuthClientService(oauthClientRepo)
+	// A change of an identity's key rewrites, in the same transaction, the
+	// copy of it held by the OAuth clients that authenticate with that key.
+	identitySvc.SetIdentityKeyCopies(oauthClientRepo)
 	apiKeySvc := service.NewAPIKeyService(apiKeyRepo, credentialPolicySvc, identitySvc)
 	reservedScopes := &service.ReservedScopes{}
 	apiKeySvc.SetReservedScopes(reservedScopes)
@@ -659,6 +662,7 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 			HTTPClient:            options.externalIssuerHTTPClient,
 			Registry:              externalIssuerRegistry, // VerifyIDToken needs db mode; EntryForRow refuses a static registry
 			CredentialPolicies:    credentialPolicyRepo,   // an adopt row's first-contact credential policy
+			IdentityForShare:      identityRepo.GetByIDInAccountForShare,
 		}))
 	// Per-account CIMD admission: each account decides which client_id hosts
 	// its members may authorize, after the deployment allow-list above. The
@@ -995,6 +999,11 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	// out and spawn a refresh goroutine that nothing will ever close.
 	if s.clientJWKSCache != nil {
 		s.clientJWKSCache.Close()
+	}
+	// Once no request can start a revocation: the delayed revocation sweeps
+	// must not run against a closed database.
+	if s.credentialSvc != nil {
+		s.credentialSvc.StopSweeps()
 	}
 	if err := s.db.Close(); err != nil && firstErr == nil {
 		firstErr = err
@@ -2319,13 +2328,20 @@ func slicesEqual(a, b []string) bool {
 // Internal helpers
 // ──────────────────────────────────────────────────────────────────────────────
 
+// callerLogging adds the caller to the global logger once per process: a
+// process may build several servers (tests, embedders), and reassigning
+// log.Logger on each would stack a caller hook per server and race any
+// goroutine still logging (zerolog's level is set atomically; the logger
+// is not).
+var callerLogging sync.Once
+
 func initLogging(logLevel string) {
 	level, err := zerolog.ParseLevel(logLevel)
 	if err != nil {
 		level = zerolog.InfoLevel
 	}
 	zerolog.SetGlobalLevel(level)
-	log.Logger = log.With().Caller().Logger()
+	callerLogging.Do(func() { log.Logger = log.With().Caller().Logger() })
 }
 
 func initDatabase(databaseURL string, maxOpenConns, maxIdleConns int) (*bun.DB, error) {
