@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/uptrace/bun"
 )
@@ -126,6 +128,15 @@ type ExternalIssuer struct {
 	CreatedAt                      time.Time        `bun:"created_at,notnull,default:current_timestamp" json:"created_at"`
 	UpdatedAt                      time.Time        `bun:"updated_at,notnull,default:current_timestamp" json:"updated_at"`
 	DeletedAt                      *time.Time       `bun:"deleted_at"                                json:"-"`
+	// AcceptedAudience is one further aud value a workload assertion verified
+	// under this row may carry in place of ZeroID's issuer or token endpoint:
+	// for a platform that cannot mint a token for a chosen audience. Empty
+	// (the default) accepts none. Workload rows only. Only this row accepts
+	// it. AcceptedAudienceUpdatedBy and AcceptedAudienceUpdatedAt say who last
+	// changed it, and when (empty and nil until then).
+	AcceptedAudience          string     `bun:"accepted_audience,notnull"            json:"accepted_audience"`
+	AcceptedAudienceUpdatedBy string     `bun:"accepted_audience_updated_by,notnull" json:"accepted_audience_updated_by"`
+	AcceptedAudienceUpdatedAt *time.Time `bun:"accepted_audience_updated_at"         json:"accepted_audience_updated_at,omitempty"`
 }
 
 // IssuerBinding maps a credential's runtime subject key, under one issuer
@@ -159,6 +170,9 @@ const (
 	maxClaimValues      = 50
 	maxConstraintClaims = 20
 	maxAudiences        = 50
+	// MaxAcceptedAudienceBytes caps accepted_audience. A platform's own
+	// audience is a short id or URL (a workspace id, a cluster's API server).
+	MaxAcceptedAudienceBytes = 512
 )
 
 // IssuerValidationError is a refused issuer write. Code is the stable
@@ -353,6 +367,9 @@ func (e *ExternalIssuer) Validate(v IssuerValidation) error {
 	if len(e.Audiences) > maxAudiences || slices.ContainsFunc(e.Audiences, func(a string) bool { return len(a) > MaxIssuerURLBytes }) {
 		return issuerInvalid("invalid_audiences", "at most %d audiences of at most %d bytes", maxAudiences, MaxIssuerURLBytes)
 	}
+	if err := e.validateAcceptedAudience(); err != nil {
+		return err
+	}
 	for _, alg := range e.Algorithms {
 		if !ExternalIssuerAlgorithmAllowed(alg) {
 			return issuerInvalid("invalid_algorithms", "algorithm %q is not supported (allowed: RS256, ES256, ES384, PS256)", alg)
@@ -446,6 +463,30 @@ func (e *ExternalIssuer) Validate(v IssuerValidation) error {
 		return issuerInvalid("invalid_request", "display_name and source_ref are at most 255 characters")
 	}
 	return e.ValidateFirstContact()
+}
+
+// validateAcceptedAudience checks accepted_audience: on a workload row only,
+// and one exact value. It is compared with a token's aud byte for byte, so a
+// value with a wildcard, whitespace or a control character would only look
+// like it matched more, or matched what an admin read.
+func (e *ExternalIssuer) validateAcceptedAudience() error {
+	a := e.AcceptedAudience
+	if a == "" {
+		return nil
+	}
+	if e.Kind != IssuerKindWorkload {
+		return issuerInvalid("invalid_accepted_audience", "accepted_audience applies to a workload issuer only")
+	}
+	if len(a) > MaxAcceptedAudienceBytes {
+		return issuerInvalid("invalid_accepted_audience", "accepted_audience is at most %d bytes", MaxAcceptedAudienceBytes)
+	}
+	if !utf8.ValidString(a) || strings.ContainsFunc(a, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+		return issuerInvalid("invalid_accepted_audience", "accepted_audience must not contain whitespace or control characters")
+	}
+	if strings.ContainsAny(a, "*?") {
+		return issuerInvalid("invalid_accepted_audience", "accepted_audience is one exact value; it takes no wildcard (* or ?)")
+	}
+	return nil
 }
 
 // UniquenessKey is the constraints_key column: empty for a customer-unique

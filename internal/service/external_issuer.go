@@ -173,6 +173,9 @@ type IssuerInput struct {
 	MaxTokenAge      int
 	JWKSCacheTTL     int
 	TrustEmail       bool
+	// AcceptedAudience is a workload row's one further accepted aud. Empty
+	// accepts none.
+	AcceptedAudience string
 	Source           domain.IssuerSource
 	SourceRef        string
 	Enabled          *bool
@@ -196,6 +199,9 @@ type IssuerPatch struct {
 	MaxTokenAge      *int
 	JWKSCacheTTL     *int
 	TrustEmail       *bool
+	// AcceptedAudience replaces the row's accepted audience. An empty string
+	// clears it.
+	AcceptedAudience *string
 	Enabled          *bool
 	// FirstContact and its mapping. An empty string clears a mapping field.
 	// Setting FirstContact to anything but adopt also clears the credential
@@ -230,6 +236,7 @@ func (s *ExternalIssuerService) Create(ctx context.Context, accountID, actor str
 		MaxTokenAgeSeconds:  in.MaxTokenAge,
 		JWKSCacheTTLSeconds: in.JWKSCacheTTL,
 		TrustEmail:          in.TrustEmail,
+		AcceptedAudience:    in.AcceptedAudience,
 		Source:              in.Source,
 		SourceRef:           in.SourceRef,
 		Enabled:             in.Enabled == nil || *in.Enabled,
@@ -248,6 +255,7 @@ func (s *ExternalIssuerService) Create(ctx context.Context, accountID, actor str
 	row.Normalize()
 	row.MarkHeld(time.Now())
 	stampFirstContact(row, nil, actor)
+	stampAcceptedAudience(row, nil, actor)
 	// Trusting ZeroID's own issuer would let its tokens (or ID-JAGs it might
 	// be tricked into signing) federate back in as an external person.
 	if s.cfg.SelfIssuer != "" && domain.CanonicalIssuer(row.Issuer) == domain.CanonicalIssuer(s.cfg.SelfIssuer) {
@@ -486,6 +494,7 @@ func (s *ExternalIssuerService) Update(ctx context.Context, accountID, id, actor
 		r.Normalize()
 		r.MarkHeld(time.Now())
 		stampFirstContact(r, &before, actor)
+		stampAcceptedAudience(r, &before, actor)
 		// A rename, a disable or a first-contact change touches nothing
 		// uniqueness or the token checks decide on. Skipping both keeps such
 		// rows manageable when the deployment's rules moved under them (an
@@ -533,11 +542,29 @@ func (s *ExternalIssuerService) Update(ctx context.Context, accountID, id, actor
 // onlyNameFirstContactOrDisable reports whether p changes nothing but
 // display_name and the first-contact settings and, at most, disables the
 // row. An enable is re-checked: re-enabling a row stranded in conflict would
-// make grants for both accounts ambiguous.
+// make grants for both accounts ambiguous. So is any accepted_audience: it
+// widens what the row trusts.
 func (p IssuerPatch) onlyNameFirstContactOrDisable() bool {
 	return p.Audiences == nil && p.Algorithms == nil && p.ClaimMapping == nil && p.PropagateClaims == nil &&
 		p.ClaimConstraints == nil && p.MaxTokenAge == nil && p.JWKSCacheTTL == nil && p.TrustEmail == nil &&
-		(p.Enabled == nil || !*p.Enabled)
+		p.AcceptedAudience == nil && (p.Enabled == nil || !*p.Enabled)
+}
+
+// stampAcceptedAudience names actor as the last to change r's accepted
+// audience, when the write changes it from before (a new row is compared with
+// none, before == nil). Accepting a platform's own audience widens what the
+// row trusts, so who did it is kept on the row as well as in the audit log.
+func stampAcceptedAudience(r, before *domain.ExternalIssuer, actor string) {
+	prev := ""
+	if before != nil {
+		prev = before.AcceptedAudience
+	}
+	if r.AcceptedAudience == prev {
+		return
+	}
+	now := time.Now().UTC()
+	r.AcceptedAudienceUpdatedBy = actor
+	r.AcceptedAudienceUpdatedAt = &now
 }
 
 // stampFirstContact names actor as the last to change r's first-contact mode
@@ -633,6 +660,9 @@ func applyIssuerPatch(r *domain.ExternalIssuer, p IssuerPatch) {
 	}
 	if p.TrustEmail != nil {
 		r.TrustEmail = *p.TrustEmail
+	}
+	if p.AcceptedAudience != nil {
+		r.AcceptedAudience = *p.AcceptedAudience
 	}
 	if p.Enabled != nil {
 		r.Enabled = *p.Enabled

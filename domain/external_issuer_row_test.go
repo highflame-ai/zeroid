@@ -627,3 +627,45 @@ func TestConstraintsMatchRequiresThePin(t *testing.T) {
 		t.Fatal("an unshared issuer's row with no constraints must match")
 	}
 }
+
+func TestExternalIssuerValidate_AcceptedAudience(t *testing.T) {
+	cases := []struct {
+		name     string
+		kind     IssuerKind
+		accepted string
+		code     string
+	}{
+		{"a workload row with none", IssuerKindWorkload, "", ""},
+		{"a person row with none", IssuerKindPerson, "", ""},
+		{"a workspace id", IssuerKindWorkload, "1234567890123456", ""},
+		{"a URL", IssuerKindWorkload, "https://platform.example/tenant/42", ""},
+		{"at the length cap", IssuerKindWorkload, strings.Repeat("a", MaxAcceptedAudienceBytes), ""},
+		{"on a person row", IssuerKindPerson, "1234567890123456", "invalid_accepted_audience"},
+		{"over the length cap", IssuerKindWorkload, strings.Repeat("a", MaxAcceptedAudienceBytes+1), "invalid_accepted_audience"},
+		{"surrounding space", IssuerKindWorkload, " 1234567890123456", "invalid_accepted_audience"},
+		{"inner space", IssuerKindWorkload, "tenant 42", "invalid_accepted_audience"},
+		{"a tab", IssuerKindWorkload, "tenant\t42", "invalid_accepted_audience"},
+		{"a newline", IssuerKindWorkload, "tenant\n42", "invalid_accepted_audience"},
+		{"a NUL byte", IssuerKindWorkload, "tenant\x0042", "invalid_accepted_audience"},
+		{"a non-breaking space", IssuerKindWorkload, "tenant 42", "invalid_accepted_audience"},
+		{"invalid UTF-8", IssuerKindWorkload, "tenant\xff", "invalid_accepted_audience"},
+		{"a star", IssuerKindWorkload, "*", "invalid_accepted_audience"},
+		{"a trailing star", IssuerKindWorkload, "https://platform.example/*", "invalid_accepted_audience"},
+		{"a question mark", IssuerKindWorkload, "tenant-?", "invalid_accepted_audience"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := validRow()
+			e.Kind = tc.kind
+			e.AcceptedAudience = tc.accepted
+			e.Normalize()
+			if e.AcceptedAudience != tc.accepted {
+				t.Fatalf("Normalize changed accepted_audience to %q: it is refused, never trimmed", e.AcceptedAudience)
+			}
+			err := e.Validate(IssuerValidation{})
+			if got := issuerCode(err); got != tc.code {
+				t.Fatalf("code = %q (%v), want %q", got, err, tc.code)
+			}
+		})
+	}
+}

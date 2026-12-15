@@ -94,7 +94,7 @@ func (s *ExternalIssuerService) verifyWorkloadTokenForRow(ctx context.Context, r
 	}
 	// A challenge equal to an audience the row or this server accepts would
 	// let an ordinary P2 assertion, captured in transit, stand in for proof.
-	if slices.Contains(row.Audiences, in.Audience) ||
+	if slices.Contains(row.Audiences, in.Audience) || (row.AcceptedAudience != "" && in.Audience == row.AcceptedAudience) ||
 		(s.cfg.SelfIssuer != "" && domain.CanonicalIssuer(in.Audience) == domain.CanonicalIssuer(s.cfg.SelfIssuer)) {
 		return nil, issuerErr(http.StatusUnprocessableEntity, "audience_not_a_challenge",
 			"audience must be a one-time challenge, not an audience the issuer or this server accepts")

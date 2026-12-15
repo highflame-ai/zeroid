@@ -67,6 +67,7 @@ type ExternalIssuerCreateBody struct {
 	ClaimConstraints               map[string][]string `json:"claim_constraints,omitempty" doc:"claim to accepted values; every listed claim must match. Required for a shared issuer."`
 	MaxTokenAgeSeconds             int                 `json:"max_token_age_seconds,omitempty" doc:"1-3600, default 600."`
 	JWKSCacheTTLSeconds            int                 `json:"jwks_cache_ttl_seconds,omitempty" doc:"30-86400, default 300."`
+	AcceptedAudience               string              `json:"accepted_audience,omitempty" doc:"Workload issuers only (invalid_accepted_audience otherwise). One exact aud value a workload token verified under this row may carry in place of ZeroID's issuer or token endpoint, for a platform that cannot mint a token for a chosen audience. aud must still be a single value. At most 512 bytes, no whitespace, control characters or wildcards. Accepting it trusts every token the issuer mints for that audience: set it only for an issuer whose tokens are already bound to one tenant. Default none."`
 	TrustEmail                     bool                `json:"trust_email,omitempty" doc:"Person issuers only. The issuer vouches for its own email claim: a token with an email and no email_verified claim counts as verified (an explicit false stays false). For an organization's own directory, whose ID tokens leave email_verified to the UserInfo endpoint (OIDC Core 5.4). Default false."`
 	Source                         string              `json:"source,omitempty" enum:"admin,connector" doc:"Default admin."`
 	SourceRef                      string              `json:"source_ref,omitempty" doc:"The connector that created the row; only with source connector."`
@@ -89,6 +90,7 @@ type ExternalIssuerPatchBody struct {
 	MaxTokenAgeSeconds             *int                 `json:"max_token_age_seconds,omitempty"`
 	JWKSCacheTTLSeconds            *int                 `json:"jwks_cache_ttl_seconds,omitempty"`
 	TrustEmail                     *bool                `json:"trust_email,omitempty"`
+	AcceptedAudience               *string              `json:"accepted_audience,omitempty" doc:"See the create body. An empty string clears it. A patch that sets it re-validates the whole row."`
 	Enabled                        *bool                `json:"enabled,omitempty"`
 	FirstContact                   *string              `json:"first_contact,omitempty" enum:"off,discover,adopt" doc:"See the create body. Validated with the stored mapping fields this patch leaves unchanged. off or discover also clears first_contact_credential_policy_id."`
 	FirstContactProjectID          *string              `json:"first_contact_project_id,omitempty" doc:"See the create body. An empty string clears it. A row that keeps a first_contact_credential_policy_id moves only to a project that policy belongs to (first_contact_policy_invalid): name one from the new project in the same patch."`
@@ -114,6 +116,9 @@ type ExternalIssuerView struct {
 	MaxTokenAgeSeconds             int                 `json:"max_token_age_seconds"`
 	JWKSCacheTTLSeconds            int                 `json:"jwks_cache_ttl_seconds"`
 	TrustEmail                     bool                `json:"trust_email"`
+	AcceptedAudience               string              `json:"accepted_audience" doc:"A workload row's one further accepted aud value. Empty when the row accepts none."`
+	AcceptedAudienceUpdatedBy      string              `json:"accepted_audience_updated_by" doc:"Who last changed accepted_audience. Read-only."`
+	AcceptedAudienceUpdatedAt      *time.Time          `json:"accepted_audience_updated_at,omitempty" doc:"When accepted_audience last changed. Read-only."`
 	Source                         string              `json:"source"`
 	SourceRef                      string              `json:"source_ref"`
 	Enabled                        bool                `json:"enabled"`
@@ -140,6 +145,7 @@ func issuerView(r *domain.ExternalIssuer, check *service.JWKSCheck) ExternalIssu
 		FirstContact: string(r.FirstContact), FirstContactProjectID: r.FirstContactProjectID,
 		FirstContactOwnerUserID: r.FirstContactOwnerUserID, FirstContactCredentialPolicyID: r.FirstContactCredentialPolicyID,
 		FirstContactUpdatedBy: r.FirstContactUpdatedBy, FirstContactUpdatedAt: r.FirstContactUpdatedAt,
+		AcceptedAudience: r.AcceptedAudience, AcceptedAudienceUpdatedBy: r.AcceptedAudienceUpdatedBy, AcceptedAudienceUpdatedAt: r.AcceptedAudienceUpdatedAt,
 		CreatedBy: r.CreatedBy, UpdatedBy: r.UpdatedBy, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt,
 		JWKSCheck: check,
 	}
@@ -314,7 +320,7 @@ func (a *API) createExternalIssuerOp(ctx context.Context, input *struct {
 		Audiences: b.Audiences, Algorithms: b.Algorithms, ClaimMapping: b.ClaimMapping,
 		PropagateClaims: b.PropagateClaims, ClaimConstraints: b.ClaimConstraints,
 		MaxTokenAge: b.MaxTokenAgeSeconds, JWKSCacheTTL: b.JWKSCacheTTLSeconds, TrustEmail: b.TrustEmail,
-		Source: domain.IssuerSource(b.Source), SourceRef: b.SourceRef, Enabled: b.Enabled,
+		Source: domain.IssuerSource(b.Source), SourceRef: b.SourceRef, Enabled: b.Enabled, AcceptedAudience: b.AcceptedAudience,
 		FirstContact: domain.FirstContactMode(b.FirstContact), FirstContactProjectID: b.FirstContactProjectID,
 		FirstContactOwnerUserID: b.FirstContactOwnerUserID, FirstContactCredentialPolicyID: b.FirstContactCredentialPolicyID,
 	})
@@ -360,7 +366,7 @@ func (a *API) updateExternalIssuerOp(ctx context.Context, input *struct {
 		DisplayName: b.DisplayName, Audiences: b.Audiences, Algorithms: b.Algorithms,
 		ClaimMapping: b.ClaimMapping, PropagateClaims: b.PropagateClaims, ClaimConstraints: b.ClaimConstraints,
 		MaxTokenAge: b.MaxTokenAgeSeconds, JWKSCacheTTL: b.JWKSCacheTTLSeconds, TrustEmail: b.TrustEmail,
-		Enabled: b.Enabled, IfUpdatedAt: b.IfUpdatedAt,
+		AcceptedAudience: b.AcceptedAudience, Enabled: b.Enabled, IfUpdatedAt: b.IfUpdatedAt,
 		FirstContact: (*domain.FirstContactMode)(b.FirstContact), FirstContactProjectID: b.FirstContactProjectID,
 		FirstContactOwnerUserID: b.FirstContactOwnerUserID, FirstContactCredentialPolicyID: b.FirstContactCredentialPolicyID,
 	})

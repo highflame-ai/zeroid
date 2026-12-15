@@ -45,6 +45,8 @@ A row (`external_issuers`, migration 056) belongs to one account and holds:
 | `propagate_claims` | A subset of `auth_time`, `acr`, `amr`. |
 | `claim_constraints` | Claim to accepted values. Every listed claim must be present and equal one of its values (for an array claim, contain one). Required on a shared issuer. |
 | `max_token_age_seconds` | 1 to 3600, default 600. |
+| `accepted_audience` | Workload rows only, optional. One exact further `aud` value that a token verified under this row may carry in place of ZeroID's issuer or token endpoint, for a platform that cannot mint a token for a chosen audience. Empty (the default, and always returned) accepts none. See [Accepted audience](#accepted-audience) before setting it. |
+| `accepted_audience_updated_by`, `accepted_audience_updated_at` | Read-only: who last changed `accepted_audience`, and when (on create or PATCH; empty until one is set). |
 | `trust_email` | Person rows only, default false. The issuer vouches for its own email claim: a token that carries an email and **no** `email_verified` claim counts as verified. An explicit `email_verified: false` is never overridden. See [Trusting a directory's emails](#trusting-a-directorys-emails). |
 | `jwks_cache_ttl_seconds` | 30 to 86400, default 300. |
 | `source`, `source_ref` | `admin`, or `connector` with the connector that created the row. |
@@ -170,17 +172,17 @@ resource=https://gateway.example (optional, RFC 8707)
 
 Before an agent can use it:
 
-- The row's `audiences` must include ZeroID's issuer or its token endpoint (`<issuer>/oauth2/token`), whichever the platform puts in `aud`. Step 4 below requires `aud` to be both one of these and listed on the row.
+- The row's `audiences` must include ZeroID's issuer or its token endpoint (`<issuer>/oauth2/token`), whichever the platform puts in `aud`. Step 4 below requires `aud` to be both one of these and listed on the row. A platform that cannot set `aud` at all needs the row's [`accepted_audience`](#accepted-audience) instead.
 - The bound identity's credential policy must allow `client_credentials` in `allowed_grant_types`, or the grant is refused after the binding is read.
 
 When the assertion's `iss` names a `workload` row in database mode, ZeroID takes this path instead of looking for a registered client:
 
 1. Exactly one enabled `workload` row for `iss` matches the assertion's claims. An `iss` with workload rows that are disabled, unmatched or ambiguous is refused, not passed on to the registered-client path.
 2. `client_assertion_type` is jwt-bearer, and no `client_secret` is sent alongside the assertion.
-3. The assertion verifies against the row's JWKS, with the row's algorithms, issuer, `audiences`, claim constraints and token-age cap (measured since `iat`).
+3. The assertion verifies against the row's JWKS, with the row's algorithms, issuer, `audiences` (and its `accepted_audience`, when set), claim constraints and token-age cap (measured since `iat`).
 
    Every refusal up to here is the generic `invalid client credentials`, with the reason in the log: until the signature verifies, a distinct answer would tell an unsigned probe which issuers and claim values an account trusts.
-4. `aud` is exactly one value. It must be ZeroID's issuer or its token endpoint (RFC 7523 §3), and also one of the row's `audiences`. STS can put several audiences in one token, and a token minted for several servers, or for a broad audience such as a cluster's API server, could be replayed at each of them.
+4. `aud` is exactly one value. It must be ZeroID's issuer or its token endpoint (RFC 7523 §3), and also one of the row's `audiences`, or else the row's own `accepted_audience`. STS can put several audiences in one token, and a token minted for several servers, or for a broad audience such as a cluster's API server, could be replayed at each of them.
 5. The lifetime from `iat` to `exp` is at most the row's `max_token_age_seconds` (600 by default; a Google ID token needs 3600). That fits STS's 300-second default and Kubernetes' 600-second minimum, and refuses a long-lived token at any point in its life. A `client_id`, if sent, must be `sub` (RFC 7523 §3), `<iss>#<sub>`, or `iss`.
 6. The token is recorded for single use, keyed on `(iss, sub, jti)` because a Kubernetes subject repeats across clusters. A token with no `jti` (a Google service-account ID token, a SPIFFE JWT-SVID) is keyed on a hash of its signed claims instead: not of the token string, because an ECDSA signature is malleable and base64 can be spelled more than one way, so the same claims could otherwise be presented as a second, different-looking token. It is spent here, before the binding is read, so a captured assertion cannot replay binding refusals. If minting then fails on the server side (5xx) and nothing was issued, the `jti` is released, so retrying the same platform token works: a Kubernetes or STS token can't be re-signed on demand. A refusal (4xx) keeps it spent.
 7. An enabled binding maps `(row, sub)` to an `active` identity (D6, D7). The tenant is that identity's, and a request that names another tenant is refused (D5).
@@ -211,6 +213,27 @@ A row for it uses the `gcp` preset and pins the customer's own service accounts 
 - A row on a shared issuer that does not constrain its pinning claim matches no token, since it would otherwise match every customer's. A Google workload row written before `email` was its pin is one: it matches nothing until `claim_constraints.email` lists its service accounts, set with `PATCH /external-issuers/{id}` and `{"claim_constraints": {"email": ["planner@prod-proj.iam.gserviceaccount.com"]}}`. The patch replaces the row's constraints, so repeat any others it has.
 - The token must carry `email`, which Google adds only when asked. From the metadata server, request `format=full` (`.../service-accounts/default/identity?audience=<ZeroID issuer>&format=full`). From impersonation or `generateIdToken`, use `gcloud auth print-identity-token --include-email` or `includeEmail: true`. A token without `email` matches no row and gets the generic refusal.
 - The token has no `jti`, so it is single use by its signed claims. Google's client libraries cache an ID token and hand the same one to every caller until it nears expiry, and two fetches in the same second can return byte-identical tokens. At the federated `client_credentials` grant the second use of the same token is a replay, so a workload that exchanges a Google ID token there must present a different token each time; if its metadata server returns a cached one, it waits for a new one (up to the hour's end). Use the AAuth Agent Provider (`POST /ap/token`) instead where that matters: the key that redeemed a token may redeem it again, so a workload, and the workers of one pod sharing one agent key, can re-present the same token for its whole life, while any other key is refused.
+
+### Accepted audience
+
+Some platforms cannot mint a token for a chosen audience. A Databricks App's machine-to-machine token, for example, always carries the workspace id as `aud`, so it never names ZeroID, and step 4 refuses it. For such a platform, a workload row can set `accepted_audience` to that one value:
+
+```json
+{"kind": "workload", "issuer": "https://<workspace-host>/oidc", "display_name": "Databricks workspace",
+ "audiences": ["https://auth.example.com"], "accepted_audience": "<workspace-id>", "max_token_age_seconds": 3600,
+ "first_contact": "discover", "first_contact_project_id": "agents"}
+```
+
+- A token verified under this row may then carry `accepted_audience` as its `aud`, in addition to ZeroID's issuer and token endpoint. `aud` must still be exactly one value: a token that names the accepted audience beside anything else is refused. No other row accepts the value, even one that lists it in `audiences`.
+- `audiences` is still required on a workload row: list ZeroID's issuer there, as usual.
+- Everything else is unchanged: signature, `iss`, claim constraints, the row's `max_token_age_seconds` (lifetime and age), single use, bindings and first contact. A platform token that lives an hour needs `max_token_age_seconds: 3600`: its lifetime, `exp` − `iat`, must not exceed the cap, and exactly 3600 seconds does not.
+- It applies wherever a workload token is verified under the row: the federated `client_credentials` grant, the [Workload Authorization Grant](workload-authorization-grant.md) and the [AAuth Agent Provider](aauth/agent-provider.md). They share one single-use store, so a token spent at one is refused at the others (the Agent Provider lets the key that redeemed a token redeem it again, as it does for any platform token). At the Agent Provider, a policy that lists `aauth_refresh` enrolls the key for refresh, which outlives the token: weigh that before setting this on a row whose agents use it.
+- It is one exact value: at most 512 bytes, with no whitespace, control characters or wildcards (`*`, `?`). A `person` row refuses it. Anything else is 400 `invalid_accepted_audience`.
+- Setting, changing or clearing it re-validates the whole row, like any other trust change; a patch that only renames, disables or changes first contact does not touch it. Each change is recorded in `accepted_audience_updated_by` and `accepted_audience_updated_at` and in the audit log.
+
+**The risk.** A platform token minted for the platform's own audience is not a token minted for ZeroID. It is the workload's full credential on its own platform, and anything that receives it (a service on that platform the workload calls, a log, a proxy) could present it to ZeroID too. ZeroID's audience check is what normally stops that. Set `accepted_audience` only for an issuer whose tokens are already bound to one tenant, such as a per-workspace issuer whose `aud` is that workspace, and only when the platform offers no way to name ZeroID. Prefer a platform audience that names one tenant over one many tenants share.
+
+Such a platform also cannot answer the [proof of control](#post-external-issuersidverify-workload-token--200) challenge, which needs a token for an audience the deployer chooses; the deployer proves control of the row some other way. The challenge itself can never be the row's `accepted_audience`.
 
 ## The person grants with issuer rows
 
@@ -446,7 +469,7 @@ Every refusal is an RFC 9457 problem with a stable `code`:
 | Status | `code` | When |
 |---|---|---|
 | 400 | `invalid_issuer` | Not an absolute https URL (http only with `allow_private_endpoints`), templated, an Entra multi-tenant endpoint on a person row, or not the shape a preset requires |
-| 400 | `invalid_identity_id`, `invalid_kind`, `invalid_audiences` (a workload row with none), `invalid_algorithms`, `invalid_claim_mapping`, `invalid_claim_constraints`, `invalid_propagate_claims`, `invalid_max_token_age`, `invalid_jwks_cache_ttl`, `invalid_trust_email` (on a workload row), `invalid_source`, `invalid_preset`, `invalid_request`, `invalid_subject_key` | The named field is invalid |
+| 400 | `invalid_identity_id`, `invalid_kind`, `invalid_audiences` (a workload row with none), `invalid_algorithms`, `invalid_claim_mapping`, `invalid_claim_constraints`, `invalid_propagate_claims`, `invalid_max_token_age`, `invalid_jwks_cache_ttl`, `invalid_trust_email` (on a workload row), `invalid_accepted_audience` (on a person row, or not one exact value), `invalid_source`, `invalid_preset`, `invalid_request`, `invalid_subject_key` | The named field is invalid |
 | 400 | `first_contact_mapping_required` | `first_contact` is `discover` without `first_contact_project_id`, or `adopt` without `first_contact_project_id` and `first_contact_owner_user_id`; on PATCH, checked against the stored fields the patch leaves unchanged |
 | 400 | `invalid_first_contact` | `first_contact_project_id` is not a WIMSE URI path segment, or either mapping field is over 255 bytes. A `first_contact` other than `off`, `discover` or `adopt` is refused by the body schema first (huma's 422) |
 | 400 | `first_contact_policy_invalid` | `first_contact_credential_policy_id` is set while the row's resulting `first_contact` is not `adopt` (on PATCH, including a patch that sets `off` or `discover` and names a policy), is over 255 bytes, names no credential policy in the row's account and `first_contact_project_id` (also when a PATCH moves the row to a project the kept policy does not belong to), or names one that is inactive or expired. Checked on create, and on a PATCH that names the policy or changes the project |
@@ -478,7 +501,7 @@ Every refusal is an RFC 9457 problem with a stable `code`:
 | 422 | `identity_has_no_public_key` | `oauth_client` was requested but the identity has no EC P-256 key |
 | 500 | `internal_error` | Anything else |
 
-Sizes: `issuer` and each audience at most 2000 bytes, at most 50 audiences, `subject_key` at most 2000 bytes, claim names at most 128 bytes, at most 20 constrained claims with at most 50 values of at most 256 bytes each.
+Sizes: `issuer` and each audience at most 2000 bytes, at most 50 audiences, `accepted_audience` at most 512 bytes, `subject_key` at most 2000 bytes, claim names at most 128 bytes, at most 20 constrained claims with at most 50 values of at most 256 bytes each.
 
 A malformed body (wrong type, unknown field, missing `kind`/`issuer`) is huma's own 422 `application/problem+json` with `errors[]` and no `code`.
 
@@ -561,13 +584,14 @@ The issuer, without `jwks_check`.
 
 ### `PATCH /external-issuers/{id}` → 200
 
-Any of `display_name`, `audiences`, `algorithms`, `claim_mapping`, `propagate_claims`, `claim_constraints`, `max_token_age_seconds`, `jwks_cache_ttl_seconds`, `trust_email`, `enabled`, `first_contact`, `first_contact_project_id`, `first_contact_owner_user_id`, `first_contact_credential_policy_id`; absent fields are unchanged.
+Any of `display_name`, `audiences`, `algorithms`, `claim_mapping`, `propagate_claims`, `claim_constraints`, `max_token_age_seconds`, `jwks_cache_ttl_seconds`, `trust_email`, `accepted_audience`, `enabled`, `first_contact`, `first_contact_project_id`, `first_contact_owner_user_id`, `first_contact_credential_policy_id`; absent fields are unchanged.
 An empty `first_contact_project_id`, `first_contact_owner_user_id` or `first_contact_credential_policy_id` clears it. Switching `first_contact` to `off` keeps the project and the owner, and switching it to `off` or `discover` clears `first_contact_credential_policy_id`, which applies to `adopt` only; switching back to `adopt` does not restore it. A row that keeps its policy moves only to a project that policy belongs to: name a policy of the new project in the same patch, or clear it.
 A patch that changes any of the four records its caller in `first_contact_updated_by`, which is read-only.
+An empty `accepted_audience` clears it. A patch that changes it records its caller in `accepted_audience_updated_by`, which is read-only.
 `issuer`, `kind`, `source` and `jwks_uri` never change through PATCH (an unknown field is a 422).
 Neither do `claim_mapping.user_id`, `claim_mapping.email` and `claim_mapping.email_verified`: they decide who a token's person is, and remapping one to a claim an IdP user can set (`upn`, `preferred_username`) would let that user take over an existing link (nOAuth).
 A `claim_mapping` patch replaces the whole map, so it must repeat those three unchanged; otherwise it is 422 `claim_mapping_immutable`. Delete and re-create the issuer to change them.
-The whole row is re-validated and re-checked for uniqueness, except for a patch that changes only `display_name` and the first-contact fields (which are checked on their own) and/or disables the row, so rows stay manageable when the deployment's rules move under them (an issuer dropped from the shared list leaves rows in several accounts that can still be renamed and disabled).
+The whole row is re-validated and re-checked for uniqueness, except for a patch that changes only `display_name` and the first-contact fields (never one that names `accepted_audience`) (which are checked on their own) and/or disables the row, so rows stay manageable when the deployment's rules move under them (an issuer dropped from the shared list leaves rows in several accounts that can still be renamed and disabled).
 Any patch that enables a row is re-checked, so a row stranded in conflict cannot be re-enabled.
 `if_updated_at` (the row's `updated_at` as last read) makes the patch conditional: it applies only while the row is unchanged since then, checked under the issuer lock every writer takes, else 409 `issuer_changed`. A deployer that checked a row before enabling it, as for a workload row's proof of control, enables exactly the row it checked.
 A create or patch that enables a workload row and is refused with 409 `issuer_already_trusted` is logged as a warning (account, issuer, actor): another account's row that is or has been enabled holds the issuer. A row that was never enabled holds nothing, so a squatter who cannot enable its row blocks no one; a conflict between two enabled rows is for an operator to resolve.
@@ -687,7 +711,7 @@ ZeroID verifies the token under this row with the routine a federated client ass
 - the row's claim constraints, including a shared issuer's pinning claim, on the verified claims, so a row pinning another customer's `repository_owner` cannot be proven; and a shared issuer's row must pin **exactly one** value (else 422 `pin_not_single`), since a token carries one and a proof with one value must not stand for a row that also pins another customer's;
 - `aud` exactly `[audience]`: one value, the challenge.
 
-`audience` itself must not be one of the row's `audiences` or ZeroID's own issuer (422 `audience_not_a_challenge`), so an ordinary P2 assertion, captured in transit, never stands in for the proof.
+`audience` itself must not be one of the row's `audiences`, its `accepted_audience` or ZeroID's own issuer (422 `audience_not_a_challenge`), so an ordinary P2 assertion, captured in transit, never stands in for the proof.
 It needs no binding, mints nothing and records no `jti`; the deployer makes its challenge single-use.
 
 ```json
@@ -792,6 +816,7 @@ Clients that an older release left unlinked when their identity was hard-deleted
 ## Migration ordering
 
 The tables are migration 056. The first-contact columns and their CHECK constraint are migration 069; `first_contact_updated_by`, `first_contact_updated_at` and the binding index the rate limit reads are migration 070; `first_contact_credential_policy_id`, the CHECK that allows it on `adopt` rows only, and its place in the issuer audit documents are migration 075.
+`accepted_audience`, `accepted_audience_updated_by`, `accepted_audience_updated_at`, the CHECK that allows it on `workload` rows only, and its place in the issuer audit documents are migration 095. It is numbered past 092 to 094, which changes still open hold; any of those that merges after it must be renumbered above 095, or a database already at 095 skips it.
 Migration 055 (the refresh-token family, PRs #421 to #423) must be applied before it: golang-migrate never applies a version below the database's current one, so a database that reached 056 first would silently skip 055.
 If this change merges before 055, renumber it at merge.
 Migration 088 adds `oauth_clients.uses_identity_key` and marks the clients bindings created before it, including any whose copy of the key is already out of date: from then on they authenticate with the identity's current key, and the copy is rewritten at the identity's next key change or when `oauth_client` confirms the client.
@@ -799,7 +824,7 @@ Migration 088 adds `oauth_clients.uses_identity_key` and marks the clients bindi
 ## Audit
 
 Every insert, update and delete of a row or binding writes `identity_audit_logs` (`table_name` `external_issuers` or `external_issuer_bindings`, actions `INSERT_EXTERNAL_ISSUER`, `UPDATE_EXTERNAL_ISSUER`, `DELETE_EXTERNAL_ISSUER`, `INSERT_ISSUER_BINDING`, ...), with the actor from `X-User-ID` and the binding's identity as `identity_id`.
-An issuer row's audit documents include `first_contact`, `first_contact_project_id` and `first_contact_owner_user_id` (migration 069) and `first_contact_credential_policy_id` (migration 075), so who set `adopt`, and with which mapping, is kept.
+An issuer row's audit documents include `first_contact`, `first_contact_project_id` and `first_contact_owner_user_id` (migration 069) and `first_contact_credential_policy_id` (migration 075), so who set `adopt`, and with which mapping, is kept. They also include `accepted_audience` (migration 095), beside `audiences`; the row carries the last change to it as `accepted_audience_updated_by` and `accepted_audience_updated_at`.
 The row also carries the last of those changes as `first_contact_updated_by` and `first_contact_updated_at`.
 What first contact writes names `system:first_contact` as the actor: a registration's identity and binding, and a standing adoption's `discovered → active` transition and binding enable. The transition's audit row carries `metadata.first_contact_adoption`, naming the row, the credential policy it assigned and who last set its mapping, and the identity's new `credential_policy_id`.
 
