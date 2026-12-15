@@ -209,6 +209,22 @@ func TestSetIdentityClientKeys(t *testing.T) {
 		assert.True(t, errors.Is(err, zeroid.ErrClientKeysRefused), "got %v", err)
 	})
 
+	t.Run("a client that authenticates with its identity's key is refused", func(t *testing.T) {
+		ec := newEdgeClient(t)
+		_, err := testDB.NewUpdate().TableExpr("oauth_clients").
+			Set("token_endpoint_auth_method = 'private_key_jwt'").Set("client_secret = ''").
+			Set("jwks = ?::jsonb", string(keySet(t, map[string]*ecdsa.PrivateKey{ec.identity.ID: generateKey(t)}))).
+			Set("uses_identity_key = true").
+			Where("client_id = ?", ec.clientID).Exec(ctx)
+		require.NoError(t, err)
+
+		_, err = ec.rekey(t, map[string]*ecdsa.PrivateKey{"k1": generateKey(t)})
+		assert.True(t, errors.Is(err, zeroid.ErrClientKeysRefused), "got %v", err)
+		marked, _, err := storedClient(ec.clientID)
+		require.NoError(t, err)
+		assert.True(t, marked, "nothing may change")
+	})
+
 	t.Run("private key material is refused", func(t *testing.T) {
 		ec := newEdgeClient(t)
 		priv, err := jwk.Import[jwk.Key](generateKey(t))

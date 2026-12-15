@@ -48,7 +48,7 @@ var (
 	ErrClientKeysInvalid = errors.New("invalid client key set")
 	// ErrClientKeysRefused: the identity or client may not be re-keyed this
 	// way (several linked clients, a seeded, dynamic, self-asserted,
-	// channel-trusted or reserved client, an inactive client, or the
+	// channel-trusted, identity-key or reserved client, an inactive client, or the
 	// deployer's Check).
 	ErrClientKeysRefused = errors.New("client may not be re-keyed")
 	// ErrClientKeysConflict: the client changed between this call's read and
@@ -182,6 +182,11 @@ func (s *Server) rekeyableClient(c *domain.OAuthClient) error {
 	case c.RegistrationSource != domain.RegistrationSourceInternal:
 		return fmt.Errorf("%w: the client was registered as %q, not through the admin path",
 			ErrClientKeysRefused, c.RegistrationSource)
+	case c.UsesIdentityKey:
+		// A credential binding's client authenticates with its identity's
+		// current key and is rewritten with every change of that key; keys
+		// written here would be ignored, then overwritten.
+		return fmt.Errorf("%w: the client authenticates with its identity's key", ErrClientKeysRefused)
 	case c.ChannelTrusted:
 		return fmt.Errorf("%w: the client is a trusted approval-channel client", ErrClientKeysRefused)
 	case s.oauthClientSvc.IsReservedClientID(c.ClientID):
