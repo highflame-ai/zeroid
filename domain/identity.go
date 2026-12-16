@@ -831,3 +831,22 @@ func ValidateWIMSEURI(uri string) error {
 	}
 	return nil
 }
+
+// WIMSEURIProject returns the project segment of an identity's WIMSE URI
+// (spiffe://{domain}/{account}/{project}/{type}/{external_id}) after checking
+// the URI is valid (ValidateWIMSEURI) and its account segment is account. It
+// does not check the trust domain. Errors wrap ErrInvalidWIMSEURI.
+func WIMSEURIProject(uri, account string) (string, error) {
+	if err := ValidateWIMSEURI(uri); err != nil {
+		return "", err
+	}
+	u, err := url.Parse(uri)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrInvalidWIMSEURI, err)
+	}
+	segs := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
+	if len(segs) != 4 || segs[0] != account {
+		return "", fmt.Errorf("%w: does not name an identity of the account", ErrInvalidWIMSEURI)
+	}
+	return segs[1], nil
+}

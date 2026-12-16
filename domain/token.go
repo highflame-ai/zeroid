@@ -319,6 +319,10 @@ type ProofToken struct {
 // same identity is never taken over.
 const RegistrationSourceSeed = "seed"
 
+// RegistrationSourceInternal marks a client registered through the admin API
+// (OAuthClientService.RegisterClient without seeding).
+const RegistrationSourceInternal = "internal"
+
 // RegistrationSourceCIMD marks a client synthesized from a Client ID Metadata
 // Document rather than registered. See OAuthClient.SelfAsserted.
 const RegistrationSourceCIMD = "cimd"
