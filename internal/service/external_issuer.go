@@ -275,7 +275,7 @@ func (s *ExternalIssuerService) Create(ctx context.Context, accountID, actor str
 			"this is ZeroID's own issuer; it cannot be trusted as an external issuer")
 	}
 	pin := s.sharedPin(row.Issuer, row.Kind)
-	if err := row.Validate(domain.IssuerValidation{AllowHTTP: s.cfg.AllowPrivateEndpoints, PinClaim: pin, JWKSURIPending: true, SelfIssuer: s.cfg.SelfIssuer}); err != nil {
+	if err := row.Validate(s.issuerValidation(pin, true)); err != nil {
 		return nil, nil, validationToAPIError(err)
 	}
 	// Answered before anything is fetched; the transaction below reads the
@@ -514,7 +514,7 @@ func (s *ExternalIssuerService) Update(ctx context.Context, accountID, id, actor
 		// accounts); the first-contact fields are still checked on their own.
 		if !p.onlyNameFirstContactOrDisable() {
 			pin := s.sharedPin(r.Issuer, r.Kind)
-			if err := r.Validate(domain.IssuerValidation{AllowHTTP: s.cfg.AllowPrivateEndpoints, PinClaim: pin, SelfIssuer: s.cfg.SelfIssuer}); err != nil {
+			if err := r.Validate(s.issuerValidation(pin, false)); err != nil {
 				return validationToAPIError(err)
 			}
 			r.ConstraintsKey = r.UniquenessKey(pin)
@@ -549,6 +549,12 @@ func (s *ExternalIssuerService) Update(ctx context.Context, accountID, id, actor
 		return nil, check, err
 	}
 	return row, check, nil
+}
+
+// issuerValidation is what row validation needs from this deployment, so
+// Create and Update can never pass it differently.
+func (s *ExternalIssuerService) issuerValidation(pin string, jwksURIPending bool) domain.IssuerValidation {
+	return domain.IssuerValidation{AllowHTTP: s.cfg.AllowPrivateEndpoints, PinClaim: pin, JWKSURIPending: jwksURIPending, SelfIssuer: s.cfg.SelfIssuer}
 }
 
 // onlyNameFirstContactOrDisable reports whether p changes nothing but

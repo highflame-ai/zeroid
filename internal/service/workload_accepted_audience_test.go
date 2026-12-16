@@ -172,3 +172,12 @@ func requireOAuthDescription(t *testing.T, err error, status int, description st
 	require.Equal(t, status, oe.HTTPStatus)
 	require.Equal(t, description, oe.Description)
 }
+
+// A row stored before accepted_audience refused this server's own audience
+// still treats such a token as a sign-in token, never a platform token.
+func TestVerifyWorkloadAssertion_ServerAudienceIsNeverPlatform(t *testing.T) {
+	f := newAcceptedAudFixture(t)
+	wa, err := f.verify(t, f.row(acceptedAudSelf), f.token(t, acceptedAudSelf))
+	require.NoError(t, err)
+	require.False(t, wa.PlatformAudience)
+}

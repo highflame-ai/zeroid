@@ -537,9 +537,9 @@ func (s *OAuthService) serverAudienceAliases(configured []string) []string {
 // acceptedClientAssertionAudiences is the set of aud values that identify this
 // server for client-authentication purposes.
 func (s *OAuthService) acceptedClientAssertionAudiences() map[string]bool {
-	tokenEndpoint := strings.TrimRight(s.issuer, "/") + "/oauth2/token"
-	return map[string]bool{
-		s.issuer:      true,
-		tokenEndpoint: true,
+	out := map[string]bool{}
+	for _, a := range domain.ServerAudiences(s.issuer) {
+		out[a] = true
 	}
+	return out
 }

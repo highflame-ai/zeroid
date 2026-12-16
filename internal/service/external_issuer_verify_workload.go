@@ -33,6 +33,9 @@ const (
 var errIssuerNotWorkloadRow = issuerErr(http.StatusUnprocessableEntity, "wrong_kind",
 	"this route is for workload issuers; the issuer is a person issuer")
 
+var errPlatformAudienceMismatch = issuerErr(http.StatusUnprocessableEntity, "audience_mismatch",
+	"the token's aud must be exactly the row's accepted_audience")
+
 // Proof modes of VerifyWorkloadToken. In challenge mode (the default) the
 // token is minted for a one-time audience the deployer chose. In platform
 // token mode, for a row with an accepted_audience, it is a fresh token minted
@@ -168,14 +171,10 @@ func (s *ExternalIssuerService) refuseMultiPin(row *domain.ExternalIssuer) error
 	return nil
 }
 
-// verifyPlatformToken is platform token mode, for a row with an
-// accepted_audience: a platform that only mints for its own audience cannot
-// answer a challenge. The token is verified as a sign-in under the row would
-// be (VerifyWorkloadAssertion), must carry the row's accepted_audience, must
-// be at most platformTokenMaxAge old, and is then spent in the sign-in
-// single-use store. So a proof token never signs in, and a token that signed
-// in is never a proof. It proves the caller holds a fresh token from the
-// issuer, not which tenant the caller is (docs/external-issuers.md).
+// verifyPlatformToken proves a row with an accepted_audience: the token is
+// verified as a sign-in would be, must carry that audience and be fresh, and
+// is spent in the sign-in single-use store, so a proof never signs in and a
+// sign-in is never a proof (docs/external-issuers.md).
 func (s *ExternalIssuerService) verifyPlatformToken(ctx context.Context, row *domain.ExternalIssuer, token string) (*WorkloadTokenVerification, error) {
 	if row.AcceptedAudience == "" {
 		return nil, issuerErr(http.StatusUnprocessableEntity, "no_accepted_audience",
@@ -201,8 +200,7 @@ func (s *ExternalIssuerService) verifyPlatformToken(ctx context.Context, row *do
 	}
 	// A token minted for this server is a sign-in credential, not this proof.
 	if !wa.PlatformAudience {
-		return nil, issuerErr(http.StatusUnprocessableEntity, "audience_mismatch",
-			"the token's aud must be exactly the row's accepted_audience")
+		return nil, errPlatformAudienceMismatch
 	}
 	// Spent last, so a refused proof never burns a token that could still
 	// sign in.
@@ -227,8 +225,7 @@ func platformTokenRefusal(err error) error {
 		return issuerErr(http.StatusUnprocessableEntity, "token_too_old",
 			fmt.Sprintf("the token is more than %s old; mint a new one and send it at once", platformTokenMaxAge))
 	case errors.Is(err, errAssertionAudience):
-		return issuerErr(http.StatusUnprocessableEntity, "audience_mismatch",
-			"the token's aud must be exactly the row's accepted_audience")
+		return errPlatformAudienceMismatch
 	}
 	return workloadTokenRefusal(err)
 }

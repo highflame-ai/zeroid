@@ -429,10 +429,11 @@ auto-transfer-to-manager when an owner leaves).
 **Owner from the platform after adoption.** A connector whose platform records who created
 the agent may send `owner_overrides_adoption: true` with `owner_resolved: true` and a
 non-empty, directory-verified `owner_user_id`. The ingest then sets that owner on a
-`pending` or `active` row too, replacing the adopter's pick. It never changes the trust
+`pending` or `active` row too, replacing the adopter's pick, but only on a row whose
+`source_id` is the request's (a request with no `source_id` changes no owner). It never changes the trust
 level of such a row, never clears an owner, and never touches a `suspended`, `expired` or
 `deactivated` row. Only the deployer's trusted owner path may send it
-(`WithTrustedOwnerWrite`); otherwise the ingest is refused with 403 (in a batch, that
+(`WithTrustedOwnerWrite`, never a request made as an identity); otherwise the ingest is refused with 403 (in a batch, that
 agent fails). The change is recorded by the identity audit trigger.
 
 ## Offboarding is the #1 obligation

@@ -496,10 +496,16 @@ func (e *ExternalIssuer) validateAcceptedAudience(v IssuerValidation) error {
 	if v.PinClaim != "" {
 		return issuerInvalid("invalid_accepted_audience", "accepted_audience is not allowed on a shared issuer")
 	}
-	if self := CanonicalIssuer(v.SelfIssuer); self != "" && (CanonicalIssuer(a) == self || CanonicalIssuer(a) == self+"/oauth2/token") {
+	if v.SelfIssuer != "" && slices.ContainsFunc(ServerAudiences(v.SelfIssuer), func(s string) bool { return CanonicalIssuer(s) == CanonicalIssuer(a) }) {
 		return issuerInvalid("invalid_accepted_audience", "accepted_audience cannot be this server's own issuer or token endpoint")
 	}
 	return nil
+}
+
+// ServerAudiences are the aud values that name a server whose issuer is
+// issuer: the issuer and its token endpoint (RFC 7523 §3).
+func ServerAudiences(issuer string) []string {
+	return []string{issuer, strings.TrimRight(issuer, "/") + "/oauth2/token"}
 }
 
 // UniquenessKey is the constraints_key column: empty for a customer-unique

@@ -7,6 +7,7 @@ package integration_test
 
 import (
 	"fmt"
+	"maps"
 	"net/http"
 	"testing"
 	"time"
@@ -216,7 +217,7 @@ func TestDiscovered_ReingestDoesNotRegressAdopted(t *testing.T) {
 // never the trust level, never a clear.
 func TestDiscovered_OwnerOverridesAdoption(t *testing.T) {
 	ext := uid("creator-owner")
-	out := ingestDiscovered(t, map[string]any{"external_id": ext, "origin": "databricks", "name": "app"})
+	out := ingestDiscovered(t, map[string]any{"external_id": ext, "origin": "databricks", "source_id": "src-a", "name": "app"})
 	id := out["identity"].(map[string]any)["id"].(string)
 	resp, err := doRaw(t, http.MethodPost, adminPath("/identities/"+id+"/adopt"), map[string]any{
 		"owner_user_id": "user-adopter",
@@ -226,7 +227,7 @@ func TestDiscovered_OwnerOverridesAdoption(t *testing.T) {
 	_ = resp.Body.Close()
 
 	sync := map[string]any{
-		"external_id": ext, "origin": "databricks", "owner_resolved": true, "owner_overrides_adoption": true,
+		"external_id": ext, "origin": "databricks", "source_id": "src-a", "owner_resolved": true, "owner_overrides_adoption": true,
 		"owner_user_id": "user-creator", "trust_level": "verified_third_party",
 	}
 	untrusted := post(t, adminPath("/identities/discovered"), sync, adminHeaders())
@@ -242,6 +243,12 @@ func TestDiscovered_OwnerOverridesAdoption(t *testing.T) {
 	assert.Equal(t, "pending", got["status"])
 	assert.Equal(t, "user-creator", got["owner_user_id"], "the verified creator replaces the adopter's pick")
 	assert.Equal(t, "unverified", got["trust_level"], "an adopted row's trust level is never set by discovery")
+
+	other := maps.Clone(sync)
+	other["source_id"], other["owner_user_id"] = "src-b", "user-other"
+	resp = post(t, adminPath("/identities/discovered"), other, trusted)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, "user-creator", decode(t, resp)["identity"].(map[string]any)["owner_user_id"], "only the row's own connector")
 
 	sync["owner_user_id"] = ""
 	resp = post(t, adminPath("/identities/discovered"), sync, trusted)
