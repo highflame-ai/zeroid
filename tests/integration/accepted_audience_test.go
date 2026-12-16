@@ -127,6 +127,36 @@ func TestWorkloadAcceptedAudience(t *testing.T) {
 		assert.Equal(t, "audience_not_a_challenge", body["code"])
 	})
 
+	// The platform token proof shares the sign-in grant's single-use store:
+	// a proof token never signs in, and a sign-in token is never a proof.
+	t.Run("a fresh platform token proves the row, once", func(t *testing.T) {
+		prove := func(tok string) (int, map[string]any) {
+			return w.f.call(t, http.MethodPost, "/external-issuers/"+w.rowID+"/verify-workload-token",
+				map[string]any{"token": tok, "mode": "platform_token"}, w.tn.headers)
+		}
+		proof := w.assertion(t, map[string]any{"aud": platformAudience})
+		status, body := prove(proof)
+		require.Equal(t, http.StatusOK, status, "%v", body)
+		assert.Equal(t, w.rowID, body["issuer_id"])
+
+		status, body = prove(proof)
+		assert.Equal(t, http.StatusUnprocessableEntity, status, "%v", body)
+		assert.Equal(t, "token_already_used", body["code"])
+		replay := w.clientCredentials(t, proof, nil)
+		requireRefused(t, replay, "invalid_client")
+		assert.Contains(t, replay.RawBody, "replay", "a proof token never signs in")
+
+		signedIn := w.assertion(t, map[string]any{"aud": platformAudience})
+		require.Equal(t, http.StatusOK, w.clientCredentials(t, signedIn, nil).StatusCode)
+		status, body = prove(signedIn)
+		assert.Equal(t, http.StatusUnprocessableEntity, status, "%v", body)
+		assert.Equal(t, "token_already_used", body["code"], "a sign-in token is never a proof")
+
+		status, body = prove(w.assertion(t, map[string]any{"aud": federationIssuer}))
+		assert.Equal(t, http.StatusUnprocessableEntity, status, "%v", body)
+		assert.Equal(t, "audience_mismatch", body["code"])
+	})
+
 	t.Run("the issuer's audit documents carry it", func(t *testing.T) {
 		var rows []fcAuditRow
 		err := testDB.NewSelect().Table("identity_audit_logs").

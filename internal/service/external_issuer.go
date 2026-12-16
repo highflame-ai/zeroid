@@ -101,6 +101,18 @@ type ExternalIssuerServiceConfig struct {
 	// client the binding creates or links copies the key the identity has
 	// when it commits. Nil uses the identity as read before the transaction.
 	IdentityForShare func(ctx context.Context, id, accountID string) (*domain.Identity, error)
+	// WorkloadAssertions verifies and spends a platform token proof the way
+	// a federated sign-in does (*OAuthService), so both share one
+	// single-use store. Nil refuses platform_token mode.
+	WorkloadAssertions WorkloadAssertionVerifier
+}
+
+// WorkloadAssertionVerifier is what a platform token proof needs from the
+// federated sign-in path; *OAuthService.
+type WorkloadAssertionVerifier interface {
+	VerifyWorkloadAssertion(ctx context.Context, assertion string, entry *ExternalIssuerEntry,
+		field string, afterAudience func(sub string) error, extraAudiences ...string) (*WorkloadAssertion, error)
+	SpendSingleUse(ctx context.Context, key string, expiresAt time.Time) error
 }
 
 // IssuerPolicyReader reads the credential policy an issuer row's first-contact
