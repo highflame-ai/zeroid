@@ -538,14 +538,20 @@ type DiscoveredIdentityRequest struct {
 	// whenever the directory was unreachable) the prior attribution is
 	// preserved, so a resolve outage never flaps verification state.
 	OwnerResolved bool
-	Framework     string
-	Version       string
-	Publisher     string
-	Description   string
-	Capabilities  json.RawMessage
-	Labels        json.RawMessage
-	Metadata      json.RawMessage
-	CreatedBy     string
+	// OwnerOverridesAdoption makes a resolved, non-empty OwnerUserID replace
+	// the owner of an adopted (pending or active) row too, for a connector
+	// whose platform records who created the agent. Trust level is never
+	// changed on such a row, and an owner is never cleared. It needs the
+	// deployer's trusted owner path (WithTrustedOwnerWrite).
+	OwnerOverridesAdoption bool
+	Framework              string
+	Version                string
+	Publisher              string
+	Description            string
+	Capabilities           json.RawMessage
+	Labels                 json.RawMessage
+	Metadata               json.RawMessage
+	CreatedBy              string
 }
 
 // UpsertDiscoveredIdentity idempotently ingests an identity observed in an
@@ -575,6 +581,10 @@ func (s *IdentityService) UpsertDiscoveredIdentity(ctx context.Context, req Disc
 	// Approval-channel grants need a trusted caller (approval_channel_write.go).
 	if err := requireTrustedApprovalChannelWrite(ctx, req.SubType); err != nil {
 		return nil, false, err
+	}
+	// Refused before any row is read, so no row of the agent is half written.
+	if req.OwnerOverridesAdoption && !TrustedOwnerWrite(ctx) {
+		return nil, false, ErrOwnerWriteNotTrusted
 	}
 	if !req.Origin.IsExternal() {
 		return nil, false, fmt.Errorf("%w: a discovered identity requires an external origin (got %q)", ErrInvalidIdentityField, req.Origin)
@@ -735,9 +745,19 @@ func (s *IdentityService) inventoryByExternalID(ctx context.Context, req Discove
 // normalizes to unverified so a cleared verification can never leave a stale
 // verified_third_party behind. Rows past `discovered` (adoption assigned the
 // accountable human) and requests without the attestation (resolve outage)
-// are untouched.
+// are untouched, except that OwnerOverridesAdoption sets a verified owner on
+// a pending or active row (owner only).
 func applyDiscoveredOwnerAttribution(identity *domain.Identity, req DiscoveredIdentityRequest) {
-	if !req.OwnerResolved || identity.Status != domain.IdentityStatusDiscovered {
+	if !req.OwnerResolved {
+		return
+	}
+	if identity.Status != domain.IdentityStatusDiscovered {
+		adopted := identity.Status == domain.IdentityStatusPending || identity.Status == domain.IdentityStatusActive
+		if req.OwnerOverridesAdoption && adopted && req.OwnerUserID != "" && req.OwnerUserID != identity.OwnerUserID {
+			log.Info().Str("identity_id", identity.ID).Str("origin", string(req.Origin)).
+				Msg("discovery set the owner of an adopted identity from its verified creator")
+			identity.OwnerUserID = req.OwnerUserID
+		}
 		return
 	}
 

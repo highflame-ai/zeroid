@@ -210,6 +210,45 @@ func TestDiscovered_ReingestDoesNotRegressAdopted(t *testing.T) {
 	assert.Equal(t, "v2", got["name"], "re-sync still refreshes descriptive fields")
 }
 
+// TestDiscovered_OwnerOverridesAdoption: a connector whose platform records
+// the agent's creator sends owner_overrides_adoption, and that verified owner
+// replaces the adopter's pick on a re-sync. Only on the trusted owner path,
+// never the trust level, never a clear.
+func TestDiscovered_OwnerOverridesAdoption(t *testing.T) {
+	ext := uid("creator-owner")
+	out := ingestDiscovered(t, map[string]any{"external_id": ext, "origin": "databricks", "name": "app"})
+	id := out["identity"].(map[string]any)["id"].(string)
+	resp, err := doRaw(t, http.MethodPost, adminPath("/identities/"+id+"/adopt"), map[string]any{
+		"owner_user_id": "user-adopter",
+	}, adminHeaders())
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	_ = resp.Body.Close()
+
+	sync := map[string]any{
+		"external_id": ext, "origin": "databricks", "owner_resolved": true, "owner_overrides_adoption": true,
+		"owner_user_id": "user-creator", "trust_level": "verified_third_party",
+	}
+	untrusted := post(t, adminPath("/identities/discovered"), sync, adminHeaders())
+	assert.Equal(t, http.StatusForbidden, untrusted.StatusCode, "the flag needs the trusted owner path")
+	_ = untrusted.Body.Close()
+
+	trusted := adminHeaders()
+	trusted[testTrustedOwnerWriteHeader] = "1"
+	resp = post(t, adminPath("/identities/discovered"), sync, trusted)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	got := decode(t, resp)["identity"].(map[string]any)
+	assert.Equal(t, id, got["id"])
+	assert.Equal(t, "pending", got["status"])
+	assert.Equal(t, "user-creator", got["owner_user_id"], "the verified creator replaces the adopter's pick")
+	assert.Equal(t, "unverified", got["trust_level"], "an adopted row's trust level is never set by discovery")
+
+	sync["owner_user_id"] = ""
+	resp = post(t, adminPath("/identities/discovered"), sync, trusted)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, "user-creator", decode(t, resp)["identity"].(map[string]any)["owner_user_id"], "never cleared")
+}
+
 // TestDiscovered_ReingestDoesNotResurrectDismissed verifies a deliberately
 // dismissed agent is not silently brought back by a later sync.
 func TestDiscovered_ReingestDoesNotResurrectDismissed(t *testing.T) {
