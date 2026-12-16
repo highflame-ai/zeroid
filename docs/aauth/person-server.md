@@ -104,7 +104,7 @@ Signature-Key: sig=jwt;jwt="<agent token>"
 
 `resource` is the resource's server identifier and is required. `justification` (at most 8 KB) is shown to the person as the agent's own words. Other members are kept as sent and their names logged; nothing acts on them yet. `mission_s256`, `subagent_token` and `upstream_token` are refused with `400` for now.
 
-First, the agent's credential policy decides whether its person may be asked at all. A policy that sets `aauth_allowed_resources` (AAuth server identifiers, at most 100) lets its agents ask only about those resources: a request for any other is refused with `403` `denied` at once, and nobody is asked, so an agent fixing CI never prompts its person about their documents. A policy that lists none lets them ask about any resource. The list is read again when an approved request is collected, so narrowing it also stops approvals already given.
+First, the agent's credential policy decides whether its person may be asked at all. A policy that sets `aauth_allowed_resources` (AAuth server identifiers, at most 100) lets its agents ask only about those resources: a request for any other is refused with `403` `denied` at once, and nobody is asked, so an agent fixing CI never prompts its person about their documents. A policy that lists none lets them ask about any resource. The list is read again when an approved request is collected, so narrowing it also stops approvals already given. It is separate from `allowed_resources`, which limits where an OAuth token may be bound: a policy that sets `allowed_resources` refuses every token that names no resource, AAuth agent tokens included.
 
 Then it depends on what the agent's person has said about this agent at this resource:
 
@@ -228,4 +228,4 @@ ZeroID's own Agent Provider sends exactly this to a remote Person Server; the co
 
 - **No auth tokens yet.** `POST /ps/token` answers `501`.
 - **No missions, sub-agent or upstream tokens** in a person token request.
-- **Revocation takes agent tokens only**, from remote Agent Providers; resource tokens come with auth tokens.
+- **Revocation takes agent tokens only**, from remote Agent Providers; resource tokens come with auth tokens. ZeroID does not yet tell resources about a revocation, so a resource that verifies a token itself accepts a revoked one until it expires (at most an hour).
