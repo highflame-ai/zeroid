@@ -79,6 +79,9 @@ type ExternalIssuerServiceConfig struct {
 	Store IssuerStore
 	// SelfIssuer is ZeroID's own issuer, which no row may trust.
 	SelfIssuer string
+	// ServerAliases are other issuers that name this server: the AAuth Agent
+	// Provider's, when it has its own host. No row may accept one.
+	ServerAliases []string
 	// SharedIssuers may appear in several accounts, each pinned on its claim.
 	SharedIssuers []domain.SharedIssuer
 	// AllowPrivateEndpoints admits private addresses and http URLs.
@@ -554,7 +557,7 @@ func (s *ExternalIssuerService) Update(ctx context.Context, accountID, id, actor
 // issuerValidation is what row validation needs from this deployment, so
 // Create and Update can never pass it differently.
 func (s *ExternalIssuerService) issuerValidation(pin string, jwksURIPending bool) domain.IssuerValidation {
-	return domain.IssuerValidation{AllowHTTP: s.cfg.AllowPrivateEndpoints, PinClaim: pin, JWKSURIPending: jwksURIPending, SelfIssuer: s.cfg.SelfIssuer}
+	return domain.IssuerValidation{AllowHTTP: s.cfg.AllowPrivateEndpoints, PinClaim: pin, JWKSURIPending: jwksURIPending, SelfIssuers: append([]string{s.cfg.SelfIssuer}, s.cfg.ServerAliases...)}
 }
 
 // onlyNameFirstContactOrDisable reports whether p changes nothing but

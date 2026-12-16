@@ -160,6 +160,18 @@ func TestVerifyPlatformToken_Refusals(t *testing.T) {
 	})
 }
 
+// A row stored with this server's Agent Provider issuer as its accepted
+// audience still never takes a token minted for that issuer as a proof.
+func TestVerifyPlatformToken_ServerAliasIsNeverAProof(t *testing.T) {
+	const ap = "https://ap.zeroid.example"
+	f := newPlatformProofFixture(t, nil)
+	f.svc.cfg.ServerAliases = []string{ap}
+	f.row.AcceptedAudience = ap
+	_, err := f.prove(f.token(t, 0, map[string]any{"aud": ap}))
+	requireIssuerCode(t, err, http.StatusUnprocessableEntity, "audience_mismatch")
+	require.Empty(t, f.replay.seen)
+}
+
 func TestVerifyPlatformToken_SharedPinNotSingle(t *testing.T) {
 	shared := []domain.SharedIssuer{{Issuer: workloadVerifyIssuer, PinClaim: "sub"}}
 	f := newPlatformProofFixture(t, shared)

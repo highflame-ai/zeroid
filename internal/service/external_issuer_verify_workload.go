@@ -194,7 +194,7 @@ func (s *ExternalIssuerService) verifyPlatformToken(ctx context.Context, row *do
 	// EntryForRow builds a fresh entry, so this tightens the age check for
 	// this call only. The row's own cap still bounds the lifetime (exp - iat).
 	entry.Config.MaxTokenAge = min(entry.Config.MaxTokenAge, platformTokenMaxAge)
-	wa, err := s.cfg.WorkloadAssertions.VerifyWorkloadAssertion(ctx, token, entry, "token", nil)
+	wa, err := s.cfg.WorkloadAssertions.VerifyWorkloadAssertion(ctx, token, entry, "token", nil, s.cfg.ServerAliases...)
 	if err != nil {
 		return nil, platformTokenRefusal(err)
 	}

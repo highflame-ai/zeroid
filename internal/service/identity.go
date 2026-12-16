@@ -814,10 +814,12 @@ func (s *IdentityService) reconcileDiscovered(ctx context.Context, identity *dom
 	// Adopt a source_id only when the row doesn't already have one (e.g. it was
 	// ingested manually first, then a connector picked it up). Never overwrite a
 	// non-empty source_id, so one connector can't claim another's row.
+	// Before the source_id fill: only the connector already holding the row
+	// may set its owner.
+	applyAdoptedOwnerOverride(identity, req)
 	if identity.SourceID == "" && req.SourceID != "" {
 		identity.SourceID = req.SourceID
 	}
-	applyAdoptedOwnerOverride(identity, req)
 	if req.Name != "" {
 		identity.Name = req.Name
 	}

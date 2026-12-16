@@ -198,10 +198,10 @@ type IssuerValidation struct {
 	PinClaim string
 	// JWKSURIPending skips jwks_uri, which is discovered after validation.
 	JWKSURIPending bool
-	// SelfIssuer is ZeroID's own issuer. accepted_audience may not name it or
-	// its token endpoint: every ordinary token would then count as a
-	// platform token (no AAuth refresh enrollment, and the proof rules).
-	SelfIssuer string
+	// SelfIssuers are the issuers that name this server (ZeroID's, and the
+	// AAuth Agent Provider's when it has its own). accepted_audience may name
+	// none of them or their token endpoints.
+	SelfIssuers []string
 }
 
 // ValidateIssuerURL checks an issuer or JWKS URL the way Validate does.
@@ -496,7 +496,7 @@ func (e *ExternalIssuer) validateAcceptedAudience(v IssuerValidation) error {
 	if v.PinClaim != "" {
 		return issuerInvalid("invalid_accepted_audience", "accepted_audience is not allowed on a shared issuer")
 	}
-	if v.SelfIssuer != "" && slices.ContainsFunc(ServerAudiences(v.SelfIssuer), func(s string) bool { return CanonicalIssuer(s) == CanonicalIssuer(a) }) {
+	if NamesServer(a, v.SelfIssuers...) {
 		return issuerInvalid("invalid_accepted_audience", "accepted_audience cannot be this server's own issuer or token endpoint")
 	}
 	return nil
@@ -506,6 +506,17 @@ func (e *ExternalIssuer) validateAcceptedAudience(v IssuerValidation) error {
 // issuer: the issuer and its token endpoint (RFC 7523 §3).
 func ServerAudiences(issuer string) []string {
 	return []string{issuer, strings.TrimRight(issuer, "/") + "/oauth2/token"}
+}
+
+// NamesServer reports whether aud is, compared without trailing slashes, one
+// of selfIssuers or its token endpoint.
+func NamesServer(aud string, selfIssuers ...string) bool {
+	for _, iss := range selfIssuers {
+		if iss != "" && slices.ContainsFunc(ServerAudiences(iss), func(s string) bool { return CanonicalIssuer(s) == CanonicalIssuer(aud) }) {
+			return true
+		}
+	}
+	return false
 }
 
 // UniquenessKey is the constraints_key column: empty for a customer-unique

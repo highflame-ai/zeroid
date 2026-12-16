@@ -158,6 +158,14 @@ func TestApplyAdoptedOwnerOverride(t *testing.T) {
 		"another connector's row":           func(r *DiscoveredIdentityRequest) { r.SourceID = "src-b" },
 		"a request that names no connector": func(r *DiscoveredIdentityRequest) { r.SourceID = "" },
 	}
+	t.Run("a row no connector holds yet", func(t *testing.T) {
+		id := adopted(domain.IdentityStatusActive)
+		id.SourceID = ""
+		applyAdoptedOwnerOverride(id, req)
+		if id.OwnerUserID != "user_adopter" {
+			t.Fatalf("owner rewritten to %q", id.OwnerUserID)
+		}
+	})
 	for name, mutate := range unchanged {
 		t.Run(name, func(t *testing.T) {
 			id := adopted(domain.IdentityStatusActive)

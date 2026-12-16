@@ -171,9 +171,10 @@ func (s *OAuthService) VerifyWorkloadAssertion(ctx context.Context, assertion st
 		return nil, oauthUnauthorized(field+" aud must name exactly one audience", nil)
 	}
 	namesServer := s.acceptedClientAssertionAudiences()[aud[0]] || slices.Contains(extraAudiences, aud[0])
-	// A value that names this server is never a platform audience, even on a
-	// row written before accepted_audience refused one.
-	rowAccepts := !namesServer && row.AcceptedAudience != "" && aud[0] == row.AcceptedAudience
+	// A value naming this server (in any spelling) is never a platform
+	// audience, even on a row written before accepted_audience refused one.
+	rowAccepts := row.AcceptedAudience != "" && aud[0] == row.AcceptedAudience &&
+		!domain.NamesServer(aud[0], append([]string{s.issuer}, extraAudiences...)...)
 	if !rowAccepts && !namesServer {
 		return nil, oauthUnauthorized(field+" aud must be this server's issuer or token endpoint", nil)
 	}

@@ -640,10 +640,11 @@ func TestExternalIssuerValidate_AcceptedAudienceDeployment(t *testing.T) {
 	}{
 		{"a shared issuer", "1234567890123456", IssuerValidation{PinClaim: "repository_owner_id"}, "invalid_accepted_audience"},
 		{"a shared issuer with none", "", IssuerValidation{PinClaim: "repository_owner_id"}, ""},
-		{"this server's issuer", self, IssuerValidation{SelfIssuer: self}, "invalid_accepted_audience"},
-		{"this server's issuer with a slash", self + "/", IssuerValidation{SelfIssuer: self}, "invalid_accepted_audience"},
-		{"this server's token endpoint", self + "/oauth2/token", IssuerValidation{SelfIssuer: self}, "invalid_accepted_audience"},
-		{"another value", "1234567890123456", IssuerValidation{SelfIssuer: self}, ""},
+		{"this server's issuer", self, IssuerValidation{SelfIssuers: []string{self}}, "invalid_accepted_audience"},
+		{"this server's issuer with a slash", self + "/", IssuerValidation{SelfIssuers: []string{self}}, "invalid_accepted_audience"},
+		{"this server's token endpoint", self + "/oauth2/token", IssuerValidation{SelfIssuers: []string{self}}, "invalid_accepted_audience"},
+		{"another value", "1234567890123456", IssuerValidation{SelfIssuers: []string{self}}, ""},
+		{"the agent provider's own issuer", "https://ap.zeroid.example", IssuerValidation{SelfIssuers: []string{self, "https://ap.zeroid.example"}}, "invalid_accepted_audience"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

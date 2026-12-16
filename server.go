@@ -659,6 +659,7 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 			AllowPrivateEndpoints: cfg.Federation.AllowPrivateEndpoints,
 			StaticIssuers:         cfg.ExternalIssuers,
 			SelfIssuer:            cfg.Token.Issuer,
+			ServerAliases:         []string{cfg.AAuthAgentProviderIssuer()},
 			HTTPClient:            options.externalIssuerHTTPClient,
 			Registry:              externalIssuerRegistry, // VerifyIDToken needs db mode; EntryForRow refuses a static registry
 			CredentialPolicies:    credentialPolicyRepo,   // an adopt row's first-contact credential policy
