@@ -198,6 +198,10 @@ type IssuerValidation struct {
 	PinClaim string
 	// JWKSURIPending skips jwks_uri, which is discovered after validation.
 	JWKSURIPending bool
+	// SelfIssuer is ZeroID's own issuer. accepted_audience may not name it or
+	// its token endpoint: every ordinary token would then count as a
+	// platform token (no AAuth refresh enrollment, and the proof rules).
+	SelfIssuer string
 }
 
 // ValidateIssuerURL checks an issuer or JWKS URL the way Validate does.
@@ -367,7 +371,7 @@ func (e *ExternalIssuer) Validate(v IssuerValidation) error {
 	if len(e.Audiences) > maxAudiences || slices.ContainsFunc(e.Audiences, func(a string) bool { return len(a) > MaxIssuerURLBytes }) {
 		return issuerInvalid("invalid_audiences", "at most %d audiences of at most %d bytes", maxAudiences, MaxIssuerURLBytes)
 	}
-	if err := e.validateAcceptedAudience(); err != nil {
+	if err := e.validateAcceptedAudience(v); err != nil {
 		return err
 	}
 	for _, alg := range e.Algorithms {
@@ -466,10 +470,11 @@ func (e *ExternalIssuer) Validate(v IssuerValidation) error {
 }
 
 // validateAcceptedAudience checks accepted_audience: on a workload row only,
-// and one exact value. It is compared with a token's aud byte for byte, so a
-// value with a wildcard, whitespace or a control character would only look
-// like it matched more, or matched what an admin read.
-func (e *ExternalIssuer) validateAcceptedAudience() error {
+// not on a shared issuer, not ZeroID's own audience, and one exact value. It
+// is compared with a token's aud byte for byte, so a value with a wildcard,
+// whitespace or a control character would only look like it matched more, or
+// matched what an admin read.
+func (e *ExternalIssuer) validateAcceptedAudience(v IssuerValidation) error {
 	a := e.AcceptedAudience
 	if a == "" {
 		return nil
@@ -485,6 +490,14 @@ func (e *ExternalIssuer) validateAcceptedAudience() error {
 	}
 	if strings.ContainsAny(a, "*?") {
 		return issuerInvalid("invalid_accepted_audience", "accepted_audience is one exact value; it takes no wildcard (* or ?)")
+	}
+	// A shared issuer signs for many customers; its tokens are not bound to
+	// one tenant, which is what accepting a platform audience relies on.
+	if v.PinClaim != "" {
+		return issuerInvalid("invalid_accepted_audience", "accepted_audience is not allowed on a shared issuer")
+	}
+	if self := CanonicalIssuer(v.SelfIssuer); self != "" && (CanonicalIssuer(a) == self || CanonicalIssuer(a) == self+"/oauth2/token") {
+		return issuerInvalid("invalid_accepted_audience", "accepted_audience cannot be this server's own issuer or token endpoint")
 	}
 	return nil
 }

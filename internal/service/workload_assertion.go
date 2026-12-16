@@ -69,8 +69,9 @@ func unverifiedWorkload(cause error) error {
 // own single generic answer, so the wording never reaches their clients.
 //
 // The accepted audiences are this server's issuer and token endpoint at every
-// caller: platforms mint for "ZeroID", not for one of its endpoints, and the
-// shared single-use namespace is what stops one token being redeemed at two.
+// caller, plus a row's own accepted_audience under that row alone: platforms
+// mint for "ZeroID", not for one of its endpoints, and the shared single-use
+// namespace is what stops one token being redeemed at two.
 
 // LookupWorkloadIssuer reports whether assertion was issued by an enabled
 // workload issuer row, and returns its entry. An assertion whose iss names no

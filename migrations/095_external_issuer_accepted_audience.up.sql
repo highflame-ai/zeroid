@@ -11,7 +11,7 @@
 -- changed it, and when: empty and NULL on existing rows until a write sets
 -- one. The issuer audit documents carry it beside audiences.
 --
--- Numbered 095: 092 to 094 are held by open pull requests.
+-- Numbered 095: 093 and 094 are held by open pull requests.
 --
 -- LOCK POSTURE. As 075: constant defaults and a nullable column add the
 -- columns without a table rewrite. The CHECK constraint is validated in

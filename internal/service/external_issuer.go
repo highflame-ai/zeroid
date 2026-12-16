@@ -275,7 +275,7 @@ func (s *ExternalIssuerService) Create(ctx context.Context, accountID, actor str
 			"this is ZeroID's own issuer; it cannot be trusted as an external issuer")
 	}
 	pin := s.sharedPin(row.Issuer, row.Kind)
-	if err := row.Validate(domain.IssuerValidation{AllowHTTP: s.cfg.AllowPrivateEndpoints, PinClaim: pin, JWKSURIPending: true}); err != nil {
+	if err := row.Validate(domain.IssuerValidation{AllowHTTP: s.cfg.AllowPrivateEndpoints, PinClaim: pin, JWKSURIPending: true, SelfIssuer: s.cfg.SelfIssuer}); err != nil {
 		return nil, nil, validationToAPIError(err)
 	}
 	// Answered before anything is fetched; the transaction below reads the
@@ -514,7 +514,7 @@ func (s *ExternalIssuerService) Update(ctx context.Context, accountID, id, actor
 		// accounts); the first-contact fields are still checked on their own.
 		if !p.onlyNameFirstContactOrDisable() {
 			pin := s.sharedPin(r.Issuer, r.Kind)
-			if err := r.Validate(domain.IssuerValidation{AllowHTTP: s.cfg.AllowPrivateEndpoints, PinClaim: pin}); err != nil {
+			if err := r.Validate(domain.IssuerValidation{AllowHTTP: s.cfg.AllowPrivateEndpoints, PinClaim: pin, SelfIssuer: s.cfg.SelfIssuer}); err != nil {
 				return validationToAPIError(err)
 			}
 			r.ConstraintsKey = r.UniquenessKey(pin)
@@ -554,12 +554,13 @@ func (s *ExternalIssuerService) Update(ctx context.Context, accountID, id, actor
 // onlyNameFirstContactOrDisable reports whether p changes nothing but
 // display_name and the first-contact settings and, at most, disables the
 // row. An enable is re-checked: re-enabling a row stranded in conflict would
-// make grants for both accounts ambiguous. So is any accepted_audience: it
-// widens what the row trusts.
+// make grants for both accounts ambiguous. So is setting an accepted_audience:
+// it widens what the row trusts. Clearing one only narrows it, like a
+// disable, so it is never refused on a row the deployment's rules moved under.
 func (p IssuerPatch) onlyNameFirstContactOrDisable() bool {
 	return p.Audiences == nil && p.Algorithms == nil && p.ClaimMapping == nil && p.PropagateClaims == nil &&
 		p.ClaimConstraints == nil && p.MaxTokenAge == nil && p.JWKSCacheTTL == nil && p.TrustEmail == nil &&
-		p.AcceptedAudience == nil && (p.Enabled == nil || !*p.Enabled)
+		(p.AcceptedAudience == nil || *p.AcceptedAudience == "") && (p.Enabled == nil || !*p.Enabled)
 }
 
 // stampAcceptedAudience names actor as the last to change r's accepted
