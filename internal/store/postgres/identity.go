@@ -101,6 +101,26 @@ func (r *IdentityRepository) GetByIDInAccountForUpdate(ctx context.Context, id, 
 	return identity, nil
 }
 
+// GetByIDInAccountForShare is GetByIDInAccountForUpdate with a share lock: an
+// update of the identity, such as a change of its key, waits until the
+// transaction ends, while other share and foreign-key locks do not. The same
+// rules apply: the id is a server-held reference, never caller input.
+func (r *IdentityRepository) GetByIDInAccountForShare(ctx context.Context, id, accountID string) (*domain.Identity, error) {
+	if !hasTx(ctx) {
+		return nil, errors.New("GetByIDInAccountForShare requires a transaction")
+	}
+	identity := &domain.Identity{}
+	err := dbOrTx(ctx, r.db).NewSelect().Model(identity).
+		Where("id = ?", id).
+		Where("account_id = ?", accountID).
+		For("SHARE").
+		Scan(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get identity: %w", err)
+	}
+	return identity, nil
+}
+
 // GetLinkedByID loads the identity an OAuth client's registration links to
 // (oauth_clients.identity_id), in whatever tenant it lives. Unscoped on
 // purpose: the tenant is what the caller is trying to learn, and the link was
@@ -770,8 +790,11 @@ const notApprovalChannel = `identities.sub_type IS DISTINCT FROM 'approval_chann
 // status flip (discovered rows hold no credential, so nothing to cascade); the
 // caller_name on the context stamps modified_by so the audit trigger records who
 // pruned. Scoped by source_id so one connector's sweep never touches another's
-// agents of the same origin. Returns the number of rows deactivated.
-func (r *IdentityRepository) DeactivateStaleDiscovered(ctx context.Context, accountID, origin, sourceID string, notSeenSince time.Time) (int, error) {
+// agents of the same origin. A non-empty agentSubtypes further limits it to
+// rows whose metadata.agent_subtype is one of those values, matched as the
+// metadata filters match; a row without that key is left alone. Returns the
+// number of rows deactivated.
+func (r *IdentityRepository) DeactivateStaleDiscovered(ctx context.Context, accountID, origin, sourceID string, notSeenSince time.Time, agentSubtypes []string) (int, error) {
 	db := dbOrTx(ctx, r.db)
 	q := db.NewUpdate().
 		TableExpr("identities").
@@ -780,14 +803,18 @@ func (r *IdentityRepository) DeactivateStaleDiscovered(ctx context.Context, acco
 	if callerID := middleware.GetCallerName(ctx); callerID != "" {
 		q = q.Set("modified_by = ?", callerID)
 	}
-	res, err := q.
+	q = q.
 		Where("account_id = ?", accountID).
 		Where("origin = ?", origin).
 		Where("source_id = ?", sourceID).
 		Where("status = ?", string(domain.IdentityStatusDiscovered)).
 		Where("updated_at < ?", notSeenSince).
-		Where(notApprovalChannel).
-		Exec(ctx)
+		Where(notApprovalChannel)
+	if len(agentSubtypes) > 0 {
+		const key = "agent_subtype"
+		q = q.Where(metadataKeyMatchSQL, key, key, key, pgdialect.Array(agentSubtypes))
+	}
+	res, err := q.Exec(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("deactivate stale discovered: %w", err)
 	}

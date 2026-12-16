@@ -295,6 +295,10 @@ func (a *API) rotateOAuthClientSecretOp(ctx context.Context, input *OAuthClientI
 		if errors.Is(err, service.ErrOAuthClientNotFound) {
 			return nil, huma.Error404NotFound("oauth client not found")
 		}
+		if errors.Is(err, service.ErrOAuthClientConflict) {
+			// Re-keyed or rotated concurrently; nothing was written.
+			return nil, huma.Error409Conflict("oauth client changed concurrently; read it again and retry")
+		}
 		log.Error().Err(err).Str("client_id", input.ID).Msg("failed to rotate oauth client secret")
 		return nil, huma.Error500InternalServerError("failed to rotate secret")
 	}

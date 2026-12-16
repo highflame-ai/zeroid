@@ -175,6 +175,17 @@ type OAuthClient struct {
 	// Nil for plain human-session clients (CLI, MCP).
 	IdentityID *string `bun:"identity_id,type:uuid,nullzero" json:"identity_id,omitempty"`
 
+	// UsesIdentityKey marks a private_key_jwt client with no key of its own:
+	// it authenticates with the public key of the identity it is linked to
+	// (IdentityID), as that key is when the client authenticates, so a
+	// replaced key stops authenticating at once and its replacement starts.
+	// A credential binding creates such a client. JWKS holds a copy of the
+	// identity's key, rewritten with every change of the key, which client
+	// authentication does not read. A client registered with keys of its own
+	// is never marked, and a write that gives a marked client keys of its own
+	// must clear the mark.
+	UsesIdentityKey bool `bun:"uses_identity_key,notnull" json:"uses_identity_key,omitempty"`
+
 	// ChannelTrusted records that the client was registered by a caller
 	// marked with WithTrustedApprovalChannelWrite. Such a client's secret is
 	// rotated, and the client deleted, only by a caller with the same mark.
@@ -307,6 +318,10 @@ type ProofToken struct {
 // it created itself, so a client someone else registered and linked to the
 // same identity is never taken over.
 const RegistrationSourceSeed = "seed"
+
+// RegistrationSourceInternal marks a client registered through the admin API
+// (OAuthClientService.RegisterClient without seeding).
+const RegistrationSourceInternal = "internal"
 
 // RegistrationSourceCIMD marks a client synthesized from a Client ID Metadata
 // Document rather than registered. See OAuthClient.SelfAsserted.

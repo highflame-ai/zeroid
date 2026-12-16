@@ -55,6 +55,48 @@ type IdentityService struct {
 	// reserved are the deployer's reserved scopes, which never pass to a
 	// child identity (SetReservedScopes). Nil-safe.
 	reserved *ReservedScopes
+	// keyCopies rewrites the copy of an identity's key held by the OAuth
+	// clients that authenticate with that key, in the transaction that
+	// changes it (SetIdentityKeyCopies). Nil leaves the copies as they are;
+	// such a client is still verified against the identity's current key.
+	keyCopies identityKeyCopies
+}
+
+// identityKeyCopies rewrites the copy of an identity's public key held by the
+// OAuth clients that authenticate with it (*postgres.OAuthClientRepository).
+type identityKeyCopies interface {
+	SyncIdentityKeyCopies(ctx context.Context, identityID string, jwks json.RawMessage) (int64, error)
+}
+
+// SetIdentityKeyCopies wires the store that rewrites, with every change of an
+// identity's public key, the copy of the key held by the OAuth clients that
+// authenticate with it.
+func (s *IdentityService) SetIdentityKeyCopies(c identityKeyCopies) {
+	s.keyCopies = c
+}
+
+// updateWithKey writes identity, whose public key the caller set, and in the
+// same transaction rewrites the copy of that key held by the OAuth clients
+// that authenticate with it, so no client row is left holding a key the
+// identity no longer has. A ctx that carries a transaction is joined.
+func (s *IdentityService) updateWithKey(ctx context.Context, identity *domain.Identity, upd postgres.IdentityUpdate) error {
+	if s.keyCopies == nil {
+		return s.repo.Update(ctx, identity, upd)
+	}
+	jwks, err := identityJWKS(identity)
+	if err != nil {
+		// The key was validated before it was set, so this is not the caller's.
+		return fmt.Errorf("render the identity's public key as a JWK Set: %w", err)
+	}
+	return s.repo.RunInTx(ctx, func(ctx context.Context) error {
+		if err := s.repo.Update(ctx, identity, upd); err != nil {
+			return err
+		}
+		if _, err := s.keyCopies.SyncIdentityKeyCopies(ctx, identity.ID, jwks); err != nil {
+			return err
+		}
+		return nil
+	})
 }
 
 // NewIdentityService creates a new IdentityService. policySvc must be non-nil —
@@ -869,7 +911,10 @@ func (s *IdentityService) BulkUpsertDiscoveredIdentities(ctx context.Context, re
 // connector's own id, so the widening reaches no other connector's rows. Discovered rows hold no credential, so
 // this is a plain bulk status flip (no cascade revoke). Returns the count
 // deactivated.
-func (s *IdentityService) PruneStaleDiscovered(ctx context.Context, accountID string, origin domain.Origin, sourceID string, notSeenSince time.Time) (int, error) {
+//
+// agentSubtypes, when non-empty, prunes only rows whose metadata.agent_subtype
+// is one of them (docs/identity-lifecycle.md).
+func (s *IdentityService) PruneStaleDiscovered(ctx context.Context, accountID string, origin domain.Origin, sourceID string, notSeenSince time.Time, agentSubtypes []string) (int, error) {
 	if !origin.IsExternal() {
 		return 0, fmt.Errorf("%w: prune requires an external origin (got %q)", ErrInvalidIdentityField, origin)
 	}
@@ -886,13 +931,19 @@ func (s *IdentityService) PruneStaleDiscovered(ctx context.Context, accountID st
 	if notSeenSince.After(time.Now()) {
 		return 0, fmt.Errorf("%w: not_seen_since must not be in the future (got %s)", ErrInvalidIdentityField, notSeenSince.UTC().Format(time.RFC3339))
 	}
+	for _, st := range agentSubtypes {
+		if err := domain.ValidateMetadataMatch(domain.MetadataMatch{Key: "agent_subtype", Value: st}); err != nil {
+			return 0, fmt.Errorf("%w: agent_subtypes: %w", ErrInvalidIdentityField, err)
+		}
+	}
 	ctx = middleware.SetCallerName(ctx, middleware.SystemCallerPrefix+"discovery_prune")
-	n, err := s.repo.DeactivateStaleDiscovered(ctx, accountID, string(origin), sourceID, notSeenSince)
+	n, err := s.repo.DeactivateStaleDiscovered(ctx, accountID, string(origin), sourceID, notSeenSince, agentSubtypes)
 	if err != nil {
 		return 0, fmt.Errorf("prune stale discovered: %w", err)
 	}
 	if n > 0 {
 		log.Info().Int("count", n).Str("origin", string(origin)).Str("source_id", sourceID).
+			Strs("agent_subtypes", agentSubtypes).
 			Msg("discovery prune: deactivated stale discovered identities")
 	}
 	return n, nil
@@ -1029,7 +1080,7 @@ func (s *IdentityService) SetPublicKey(ctx context.Context, id, accountID, proje
 	identity.PublicKeyChannelTrusted = TrustedApprovalChannelWrite(ctx)
 	// Written only if the row is still what the trust check above read: a
 	// concurrent trusted write that made it an approval channel wins.
-	if err := s.repo.Update(ctx, identity, postgres.IdentityUpdate{PriorStatus: identity.Status, PriorSubType: identity.SubType}); err != nil {
+	if err := s.updateWithKey(ctx, identity, postgres.IdentityUpdate{PriorStatus: identity.Status, PriorSubType: identity.SubType}); err != nil {
 		return nil, treeStoreError(err)
 	}
 	return identity, nil
@@ -1417,7 +1468,11 @@ func (s *IdentityService) UpdateIdentity(ctx context.Context, id, accountID, pro
 		upd.MarkCascadePending = retiredStatus(identity.Status) && !retiredStatus(priorStatus)
 	}
 	identity.UpdatedAt = time.Now()
-	if err := s.repo.Update(ctx, identity, upd); err != nil {
+	write := s.repo.Update
+	if req.PublicKeyPEM != "" {
+		write = s.updateWithKey
+	}
+	if err := write(ctx, identity, upd); err != nil {
 		return nil, treeStoreError(discoveredRowConflict(err))
 	}
 

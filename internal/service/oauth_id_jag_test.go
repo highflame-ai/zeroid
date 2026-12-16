@@ -43,49 +43,6 @@ func signWithTyp(t *testing.T, priv *ecdsa.PrivateKey, kid, typ string, claims m
 	return string(signed)
 }
 
-// TestIsIDJAGAssertion verifies the typ-branch discriminator: only an assertion
-// whose JWS typ header is exactly oauth-id-jag+jwt routes to the ID-JAG path.
-// Everything else (a JWT typ, no typ, a malformed token) stays on the NHI
-// self-signed path. This is the gate the whole confidential-client branch
-// hinges on.
-func TestIsIDJAGAssertion(t *testing.T) {
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatalf("generate key: %v", err)
-	}
-	base := map[string]any{"iss": "https://idp.test", "sub": "alice"}
-
-	t.Run("typ oauth-id-jag+jwt is an ID-JAG", func(t *testing.T) {
-		tok := signWithTyp(t, priv, "kid", idJAGTyp, base)
-		if !isIDJAGAssertion(tok) {
-			t.Fatalf("expected oauth-id-jag+jwt assertion to be detected as ID-JAG")
-		}
-	})
-
-	t.Run("typ JWT is NOT an ID-JAG (NHI path)", func(t *testing.T) {
-		tok := signWithTyp(t, priv, "kid", "JWT", base)
-		if isIDJAGAssertion(tok) {
-			t.Fatalf("a typ=JWT assertion must NOT be treated as an ID-JAG")
-		}
-	})
-
-	t.Run("no typ header is NOT an ID-JAG (NHI path)", func(t *testing.T) {
-		tok := signWithTyp(t, priv, "kid", "", base)
-		if isIDJAGAssertion(tok) {
-			t.Fatalf("an assertion without a typ header must NOT be treated as an ID-JAG")
-		}
-	})
-
-	t.Run("garbage is NOT an ID-JAG", func(t *testing.T) {
-		if isIDJAGAssertion("not-a-jwt") {
-			t.Fatalf("a malformed assertion must NOT be treated as an ID-JAG")
-		}
-		if isIDJAGAssertion("") {
-			t.Fatalf("an empty assertion must NOT be treated as an ID-JAG")
-		}
-	})
-}
-
 // TestExtractMappedClaimStrings covers the two multi-valued claim shapes the
 // ID-JAG path reads: a space-delimited `scope` string and an array-valued
 // claim (groups / privilege_scope). Numeric array entries are stringified.

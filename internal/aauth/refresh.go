@@ -342,6 +342,16 @@ func (p *Provider) enroll(ctx context.Context, jkt string, wa *service.WorkloadA
 	if policy == nil || root == nil || !slices.Contains(policy.AllowedGrantTypes, string(domain.GrantTypeAAuthRefresh)) {
 		return
 	}
+	// A Workload Authorization Grant bounds how long the platform's say-so
+	// lasts: no refresh, and nothing that outlives the grant by much
+	// (draft-carleton-workload-authz-grant §5.2). A key enrolled from one
+	// would refresh for enrollment_ttl_seconds on it, so it is not enrolled:
+	// the agent comes back with a fresh grant when its agent token expires.
+	if wa.WAG {
+		log.Debug().Str("identity_id", identity.ID).
+			Msg("aauth: not enrolling a key for refresh from a workload authorization grant")
+		return
+	}
 	claims, err := json.Marshal(wa.Claims)
 	if err != nil {
 		log.Warn().Err(err).Str("identity_id", identity.ID).Msg("aauth: could not record the enrollment; this key cannot refresh")

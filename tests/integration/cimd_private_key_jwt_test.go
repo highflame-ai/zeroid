@@ -57,11 +57,10 @@ const (
 	// against a different AS, and sharing the value would hide a break in it.
 	cimdTestIssuer = "https://cimd.zeroid.test"
 
-	// Loopback, because it has to be. With cimd.allowed_domains empty (the
-	// default, and what this server runs), a self-asserted client heading for a
-	// REMOTE https callback is refused the redirect outright; loopback and
-	// private-use callbacks are exempt since they deliver to the requester's own
-	// device. An ordinary desktop/CLI MCP client is exactly this shape.
+	// Loopback: an ordinary desktop/CLI MCP client is exactly this shape, and
+	// it delivers to the requester's own device, so an error before the
+	// account admits the client is still redirected to it. A remote https
+	// callback would get the error body instead (cimd_admission_test.go).
 	cimdTestRedirectURI = "http://127.0.0.1:9000/cb"
 )
 
