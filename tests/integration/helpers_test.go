@@ -244,7 +244,7 @@ func runTests(m *testing.M) int {
 		AccountID:             testServiceAccount,
 		ProjectID:             testServiceProject,
 		AssertedTenantClients: []string{testAssertingClient, testWorkloadClient},
-		SessionBrokerClients:  []string{testBrokerClient},
+		SessionBrokerClients:  []string{testBrokerClient, testWorkloadBrokerClient},
 		ServedResources: map[string][]string{
 			testOnBehalfClient: {testServedResourcePrefix},
 		},
@@ -259,6 +259,7 @@ func runTests(m *testing.M) int {
 			testWorkloadClient:          testWorkloadSubject,
 			testWorkloadSwitchingClient: testWorkloadSwitchingSubject,
 			testWorkloadOutsideClient:   testWorkloadOutsideSubject,
+			testWorkloadBrokerClient:    testWorkloadBrokerSubject,
 		},
 	}
 

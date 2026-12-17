@@ -37,6 +37,8 @@ const (
 	testWorkloadKeyID            = "cluster-sa-1"
 	testWorkloadOutsideClient    = "reserved-svc-outside"
 	testWorkloadOutsideSubject   = "system:serviceaccount:platform:outside"
+	testWorkloadBrokerClient     = "reserved-svc-keyless-broker"
+	testWorkloadBrokerSubject    = "system:serviceaccount:platform:keyless-broker"
 )
 
 var (
@@ -466,4 +468,40 @@ func TestWorkloadTokenClient_SelfKeyRefusedAcrossReconfiguration(t *testing.T) {
 	}, map[string]string{"Authorization": "Bearer " + minted["access_token"].(string)})
 	assert.Equal(t, http.StatusForbidden, code, "%v", got)
 	assert.Contains(t, got["detail"], "service identities")
+}
+
+// A keyless session broker starts a person's session but never mints a
+// refresh token, which would outlive its workload token by hours.
+func TestWorkloadTokenClient_BrokerGetsNoRefreshToken(t *testing.T) {
+	ctx := context.Background()
+	identity, err := testZeroIDServer.EnsureServiceIdentity(ctx, zeroid.ServiceIdentityConfig{
+		AccountID: testServiceAccount, ProjectID: testServiceProject, ExternalID: testWorkloadBrokerClient, OwnerUserID: "operator",
+	})
+	require.NoError(t, err)
+	require.NoError(t, testZeroIDServer.EnsureClient(ctx, zeroid.OAuthClientConfig{
+		ClientID: testWorkloadBrokerClient, Name: testWorkloadBrokerClient,
+		TokenEndpointAuthMethod: zeroid.ClientAuthMethodWorkloadToken,
+		GrantTypes:              []string{tokenExchangeGrant, "client_credentials"}, Scopes: []string{"svc:call"},
+		IdentityID: identity.ID,
+	}))
+	session := func(refresh bool) (int, map[string]any) {
+		body := map[string]any{
+			"grant_type": testUserSessionResourceGrant, "account_id": testAccountID, "project_id": testProjectID,
+			"user_id": uid("wt-broker"), "client_id": testWorkloadBrokerClient,
+			"client_assertion":      saToken(t, testWorkloadBrokerSubject, nil, nil),
+			"client_assertion_type": clientAssertionType,
+		}
+		if refresh {
+			body["audience"], body["issue_refresh_token"] = "codeoid", true
+		}
+		return postStatus(t, "/oauth2/token", body, nil)
+	}
+
+	code, got := session(false)
+	require.Equal(t, http.StatusOK, code, "a keyless broker starts a session: %v", got)
+	assert.Equal(t, testWorkloadBrokerClient, decodeJWTPayload(t, got["access_token"].(string))["trusted_by"])
+
+	code, got = session(true)
+	requireSvcRefused(t, http.StatusBadRequest, "invalid_request", got, code)
+	assert.Empty(t, got["refresh_token"])
 }

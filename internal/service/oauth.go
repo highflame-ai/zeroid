@@ -1830,6 +1830,13 @@ func (s *OAuthService) ExternalPrincipalExchange(ctx context.Context, req TokenR
 		if err != nil {
 			return nil, err
 		}
+		// A refresh token outlives the workload token the broker presented
+		// (minutes) by hours and rotates without client authentication, so a
+		// keyless broker may start a session but never mint one.
+		if client.TokenEndpointAuthMethod == ClientAuthMethodWorkloadToken && req.IssueRefreshToken {
+			return nil, oauthBadRequest(oautherror.InvalidRequest,
+				"a session broker that authenticates with a workload token cannot request a refresh token")
+		}
 		serviceName, brokerClientID = client.ClientID, client.ClientID
 	} else {
 		if s.trustedServiceValidator == nil {

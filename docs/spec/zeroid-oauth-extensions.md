@@ -934,8 +934,9 @@ issuer reachable only in-cluster (`https://kubernetes.default.svc`) also needs
 (`system:service-account-issuer-discovery`), or a JWKS mirror.
 
 A `workload_token` client mints only for a usable service identity in the
-service tenant, and no identity in the service tenant, nor any token issued
-to a `workload_token` client, can enroll a key through
+service tenant, never redeems a person's ID token, and as a session broker
+cannot request a refresh token. No identity in the service tenant, nor any
+token issued to a `workload_token` client, can enroll a key through
 `POST /agents/self/public-key`. A captured workload token therefore cannot be
 turned into a credential that outlives it. An embedder that keeps agent
 identities in the service tenant loses self-key enrollment for them.
