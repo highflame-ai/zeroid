@@ -258,6 +258,7 @@ func runTests(m *testing.M) int {
 		WorkloadClients: map[string]string{
 			testWorkloadClient:          testWorkloadSubject,
 			testWorkloadSwitchingClient: testWorkloadSwitchingSubject,
+			testWorkloadOutsideClient:   testWorkloadOutsideSubject,
 		},
 	}
 

@@ -933,9 +933,12 @@ issuer reachable only in-cluster (`https://kubernetes.default.svc`) also needs
 (`SSL_CERT_FILE`), and unauthenticated issuer discovery
 (`system:service-account-issuer-discovery`), or a JWKS mirror.
 
-The deployment's service identities cannot enroll a key of their own
-(`POST /agents/self/public-key` is refused in the service tenant), so a
-captured workload token cannot be turned into a credential that outlives it.
+A `workload_token` client mints only for a usable service identity in the
+service tenant, and no identity in the service tenant, nor any token issued
+to a `workload_token` client, can enroll a key through
+`POST /agents/self/public-key`. A captured workload token therefore cannot be
+turned into a credential that outlives it. An embedder that keeps agent
+identities in the service tenant loses self-key enrollment for them.
 
 **Not single use.** Unlike an agent's federated client assertion
 ([external issuers](../external-issuers.md#the-workload-path-federated-client-assertions)), the

@@ -977,6 +977,15 @@ func (s *OAuthService) clientCredentials(ctx context.Context, req TokenRequest) 
 	if err != nil {
 		return nil, err
 	}
+	// A workload_token client is only ever a service client: linked to a
+	// usable service identity in the service tenant. Its token, good for
+	// minutes, must never mint for an identity outside it (the other service
+	// grants already require this).
+	if client.TokenEndpointAuthMethod == ClientAuthMethodWorkloadToken {
+		if _, err := s.requireServiceClient(ctx, client, s.serviceTokenCfg()); err != nil {
+			return nil, err
+		}
+	}
 	trace.setClient(client)
 
 	// Ensure client_credentials grant is permitted.

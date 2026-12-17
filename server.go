@@ -617,6 +617,14 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	// tenant. Validate() already refused a half-configured block.
 	oauthSvc.SetAuditLogRepository(auditRepo)
 	oauthSvc.SetServiceTokens(serviceTokenSettings(cfg.ServiceTokens))
+	// SetServiceTokens may start the workload issuer's JWKS refresh; a
+	// failure below returns no Server to shut it down, so stop it here.
+	built := false
+	defer func() {
+		if !built {
+			oauthSvc.StopServiceTokens()
+		}
+	}()
 	if cfg.ServiceTokens.AccountID != "" && len(cfg.ReservedClientIDs.Names)+len(cfg.ReservedClientIDs.Prefixes) == 0 {
 		log.Warn().Msg("service_tokens is set but reserved_client_ids is empty: no client can use the internal service " +
 			"grants until the services' client ids are reserved")
@@ -899,6 +907,7 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	// Wired here (not in NewAPI) so srv exists for the method binding.
 	apiHandler.SetPrincipalResolverFunc(srv.resolvePrincipal)
 
+	built = true
 	return srv, nil
 }
 

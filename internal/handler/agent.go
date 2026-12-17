@@ -502,6 +502,19 @@ func (a *API) setOwnPublicKeyOp(ctx context.Context, input *SetOwnPublicKeyInput
 	if a.oauthSvc != nil && a.oauthSvc.InServiceTenant(claims.AccountID) {
 		return nil, huma.Error403Forbidden("key enrollment is not available to the deployment's service identities")
 	}
+	// Whatever tenant it names, a token issued to a workload_token client was
+	// obtained with a platform token good for minutes; it must not become a
+	// durable key either. Keyed on the client, not on tenant config, so it
+	// holds while service tokens are reconfigured.
+	if claims.ClientID != "" && a.oauthClientSvc != nil {
+		client, err := a.oauthClientSvc.GetClientByClientID(ctx, claims.ClientID)
+		switch {
+		case err == nil && client.TokenEndpointAuthMethod == service.ClientAuthMethodWorkloadToken:
+			return nil, huma.Error403Forbidden("key enrollment is not available to the deployment's service identities")
+		case err != nil && !errors.Is(err, service.ErrOAuthClientNotFound):
+			return nil, huma.Error500InternalServerError("could not check the token's client")
+		}
+	}
 
 	// The token must still be live: a revoked token could otherwise bind a
 	// key that outlives the revocation.

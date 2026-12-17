@@ -35,6 +35,8 @@ const (
 	testWorkloadSwitchingClient  = "reserved-svc-switching"
 	testWorkloadSwitchingSubject = "system:serviceaccount:platform:switching"
 	testWorkloadKeyID            = "cluster-sa-1"
+	testWorkloadOutsideClient    = "reserved-svc-outside"
+	testWorkloadOutsideSubject   = "system:serviceaccount:platform:outside"
 )
 
 var (
@@ -422,4 +424,46 @@ func workloadJWKSBody(t *testing.T) []byte {
 	body, err := json.Marshal(set)
 	require.NoError(t, err)
 	return body
+}
+
+// A workload_token client linked to an identity outside the service tenant
+// mints nothing: its token is only ever a service's.
+func TestWorkloadTokenClient_OnlyMintsForAServiceIdentity(t *testing.T) {
+	ctx := context.Background()
+	tn := newTenant(t, "")
+	const id = testWorkloadOutsideClient
+	identity, err := testZeroIDServer.EnsureServiceIdentity(ctx, zeroid.ServiceIdentityConfig{
+		AccountID: tn.account, ProjectID: tn.project, ExternalID: id, OwnerUserID: "operator",
+	})
+	require.NoError(t, err)
+	require.NoError(t, testZeroIDServer.EnsureClient(ctx, zeroid.OAuthClientConfig{
+		ClientID: id, Name: id, TokenEndpointAuthMethod: zeroid.ClientAuthMethodWorkloadToken,
+		GrantTypes: []string{"client_credentials"}, Scopes: []string{"svc:call"}, IdentityID: identity.ID,
+	}))
+
+	code, got := postStatus(t, "/oauth2/token", map[string]any{
+		"grant_type": "client_credentials", "client_id": id,
+		"client_assertion": saToken(t, testWorkloadOutsideSubject, nil, nil), "client_assertion_type": clientAssertionType,
+	}, nil)
+	requireSvcRefused(t, http.StatusBadRequest, "unauthorized_client", got, code)
+}
+
+// A token issued to a workload_token client cannot enroll a key even while
+// service tokens are reconfigured and its tenant no longer reads as the
+// service tenant: the refusal keys on the client.
+func TestWorkloadTokenClient_SelfKeyRefusedAcrossReconfiguration(t *testing.T) {
+	workloadService(t)
+	code, minted := postStatus(t, "/oauth2/token", withSAToken(map[string]any{
+		"grant_type": "client_credentials", "resource": testIssuer,
+	}, saToken(t, testWorkloadSubject, nil, nil)), nil)
+	require.Equal(t, http.StatusOK, code, "%v", minted)
+
+	testZeroIDServer.SetServiceTokens(zeroid.ServiceTokensConfig{})
+	t.Cleanup(func() { testZeroIDServer.SetServiceTokens(testServiceTokens) })
+
+	code, got := postStatus(t, "/agents/self/public-key", map[string]any{
+		"new_public_key_pem": ecPublicKeyPEM(t, generateKey(t)), "new_key_proof": "x.y.z",
+	}, map[string]string{"Authorization": "Bearer " + minted["access_token"].(string)})
+	assert.Equal(t, http.StatusForbidden, code, "%v", got)
+	assert.Contains(t, got["detail"], "service identities")
 }
