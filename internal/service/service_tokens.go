@@ -66,6 +66,22 @@ type ServiceTokenSettings struct {
 	AssertedTenantClients []string
 	SessionBrokerClients  []string
 	ServedResources       map[string][]string
+	// WorkloadIssuer and WorkloadClients let a service authenticate with a
+	// token its platform signs for it instead of a private key (see
+	// verifyWorkloadTokenClient). WorkloadClients maps a client id to the
+	// only sub its token may carry. Either empty: no client can.
+	WorkloadIssuer  *ServiceWorkloadIssuer
+	WorkloadClients map[string]string
+}
+
+// ServiceWorkloadIssuer is the deployment's own workload issuer: the
+// platform that signs its services' tokens, such as the Kubernetes cluster
+// the control plane runs in.
+type ServiceWorkloadIssuer struct {
+	Issuer                string
+	JWKSURI               string
+	AllowPrivateEndpoints bool
+	MaxTokenAge           time.Duration
 }
 
 // serviceTokenConfig is the immutable form of ServiceTokenSettings that the
@@ -75,22 +91,31 @@ type serviceTokenConfig struct {
 	asserted             map[string]bool
 	brokers              map[string]bool
 	served               map[string][]string
+	// workload verifies a workload_token client's assertion, nil when no
+	// workload issuer is configured; workloadSubjects maps such a client's
+	// id to the only sub its assertion may carry.
+	workload         *ExternalIssuerEntry
+	workloadSubjects map[string]string
 }
 
 // SetServiceTokens installs the internal service token settings. An empty
 // AccountID or ProjectID disables every internal service grant. Safe to call
-// while requests are served.
+// while requests are served. Each call builds a new JWKS client for the
+// workload issuer, which fetches the issuer's keys before it returns (bounded
+// by the JWKS request timeout), and stops the previous one's background
+// refresh.
 func (s *OAuthService) SetServiceTokens(st ServiceTokenSettings) {
 	if st.AccountID == "" || st.ProjectID == "" {
-		s.serviceTokens.Store(nil)
+		s.replaceServiceTokens(nil)
 		return
 	}
 	cfg := &serviceTokenConfig{
-		accountID: st.AccountID,
-		projectID: st.ProjectID,
-		asserted:  make(map[string]bool, len(st.AssertedTenantClients)),
-		brokers:   make(map[string]bool, len(st.SessionBrokerClients)),
-		served:    make(map[string][]string, len(st.ServedResources)),
+		accountID:        st.AccountID,
+		projectID:        st.ProjectID,
+		asserted:         make(map[string]bool, len(st.AssertedTenantClients)),
+		brokers:          make(map[string]bool, len(st.SessionBrokerClients)),
+		served:           make(map[string][]string, len(st.ServedResources)),
+		workloadSubjects: make(map[string]string, len(st.WorkloadClients)),
 	}
 	for _, id := range st.AssertedTenantClients {
 		cfg.asserted[id] = true
@@ -101,13 +126,49 @@ func (s *OAuthService) SetServiceTokens(st ServiceTokenSettings) {
 	for id, resources := range st.ServedResources {
 		cfg.served[id] = slices.Clone(resources)
 	}
-	s.serviceTokens.Store(cfg)
+	for id, sub := range st.WorkloadClients {
+		cfg.workloadSubjects[id] = sub
+	}
+	if st.WorkloadIssuer != nil && st.WorkloadIssuer.Issuer != "" {
+		entry, err := newServiceWorkloadEntry(s.issuer, *st.WorkloadIssuer)
+		if err != nil {
+			// Config.Validate refuses what fails here, so this is an
+			// embedder's own SetServiceTokens. With no entry every
+			// workload_token client is refused: fail closed, and say why.
+			log.Error().Err(err).Str("issuer", st.WorkloadIssuer.Issuer).
+				Msg("service_tokens.workload_issuer is unusable; workload_token clients cannot authenticate")
+		}
+		cfg.workload = entry
+	}
+	s.replaceServiceTokens(cfg)
+}
+
+// replaceServiceTokens installs cfg and stops the replaced config's workload
+// JWKS refresh. A request still holding the replaced config keeps verifying
+// against its cached key set.
+func (s *OAuthService) replaceServiceTokens(cfg *serviceTokenConfig) {
+	old := s.serviceTokens.Swap(cfg)
+	if old != nil && old.workload != nil && old.workload.JWKS != nil {
+		old.workload.JWKS.Close()
+	}
 }
 
 // SetAuditLogRepository wires the audit log the asserted-tenant grant writes
 // to. Without it the grant refuses, since it must leave an audit row.
 func (s *OAuthService) SetAuditLogRepository(repo *postgres.AuditLogRepository) {
 	s.auditRepo = repo
+}
+
+// InServiceTenant reports whether accountID is the service tenant's account
+// while internal service tokens are on.
+func (s *OAuthService) InServiceTenant(accountID string) bool {
+	return s.serviceTokenCfg().inServiceTenant(accountID)
+}
+
+// StopServiceTokens drops the settings and stops the workload issuer's
+// background JWKS refresh. Server.Shutdown calls it.
+func (s *OAuthService) StopServiceTokens() {
+	s.replaceServiceTokens(nil)
 }
 
 // serviceTokenCfg returns the installed settings, or nil when internal service
@@ -148,8 +209,9 @@ func (s *OAuthService) isSessionBrokerRequest(req TokenRequest) bool {
 
 // isOnBehalfCandidate reports whether a token exchange with no actor_token
 // may be the on-behalf exchange: internal service tokens are on, the subject
-// is an access token, and the request carries a private_key_jwt client
-// assertion, the only way a service client authenticates. The exchange is
+// is an access token, and the request carries a client assertion, the only
+// way a service client authenticates (private_key_jwt, or its platform's
+// workload token for a workload_token client). The exchange is
 // taken only once that assertion verifies (see tokenExchange); a request
 // that merely names a client_id keeps its old route.
 func (s *OAuthService) isOnBehalfCandidate(req TokenRequest) bool {
@@ -169,7 +231,7 @@ func (s *OAuthService) isReservedClientID(id string) bool {
 // with the service identity it is linked to. It refuses, as unauthorized for
 // the grant, any client that is not one of the deployment's own services:
 //
-//   - it authenticates with private_key_jwt;
+//   - it authenticates with private_key_jwt or its workload token;
 //   - its client id is reserved, so no tenant could have registered it;
 //   - EnsureClient registered it (registration_source seed);
 //   - it is linked to a usable service identity in the service tenant;
@@ -225,8 +287,8 @@ func (s *OAuthService) requireServiceClient(
 	switch {
 	case cfg == nil:
 		return refuse("internal service tokens are not configured")
-	case client.TokenEndpointAuthMethod != clientAuthMethodPrivateKeyJWT:
-		return refuse("client does not authenticate with private_key_jwt")
+	case !authenticatedByAssertion(client):
+		return refuse("client does not authenticate with private_key_jwt or workload_token")
 	case !s.isReservedClientID(client.ClientID):
 		return refuse("client id is not reserved")
 	case client.RegistrationSource != domain.RegistrationSourceSeed:

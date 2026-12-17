@@ -952,11 +952,19 @@ func (s *OAuthService) clientCredentials(ctx context.Context, req TokenRequest) 
 	// the request: a caller could otherwise name any tenant it likes.
 
 	// A client_assertion from a trusted workload issuer authenticates the
-	// agent with no registered client.
-	if entry, ok, err := s.workloadIssuerFor(ctx, req); err != nil {
-		return nil, err
-	} else if ok {
-		return s.federatedClientCredentials(ctx, req, entry)
+	// agent with no registered client. Not for a reserved client id: that
+	// names one of the deployment's own clients, which authenticates as
+	// itself (a workload_token service client presents a platform token
+	// too). Otherwise any account that added the deployment's cluster as
+	// a workload issuer row would capture its services' requests here.
+	if !s.isReservedClientID(req.ClientID) {
+		entry, ok, err := s.workloadIssuerFor(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			return s.federatedClientCredentials(ctx, req, entry)
+		}
 	}
 
 	// Authenticate the client with whatever its REGISTERED method requires —
@@ -968,6 +976,15 @@ func (s *OAuthService) clientCredentials(ctx context.Context, req TokenRequest) 
 	client, err := s.authenticateRegisteredClient(ctx, req, false)
 	if err != nil {
 		return nil, err
+	}
+	// A workload_token client is only ever a service client: linked to a
+	// usable service identity in the service tenant. Its token, good for
+	// minutes, must never mint for an identity outside it (the other service
+	// grants already require this).
+	if client.TokenEndpointAuthMethod == ClientAuthMethodWorkloadToken {
+		if _, err := s.requireServiceClient(ctx, client, s.serviceTokenCfg()); err != nil {
+			return nil, err
+		}
 	}
 	trace.setClient(client)
 
@@ -1812,6 +1829,13 @@ func (s *OAuthService) ExternalPrincipalExchange(ctx context.Context, req TokenR
 		client, _, err := s.authenticateServiceClient(ctx, req, s.serviceTokenCfg(), "")
 		if err != nil {
 			return nil, err
+		}
+		// A refresh token outlives the workload token the broker presented
+		// (minutes) by hours and rotates without client authentication, so a
+		// keyless broker may start a session but never mint one.
+		if client.TokenEndpointAuthMethod == ClientAuthMethodWorkloadToken && req.IssueRefreshToken {
+			return nil, oauthBadRequest(oautherror.InvalidRequest,
+				"a session broker that authenticates with a workload token cannot request a refresh token")
 		}
 		serviceName, brokerClientID = client.ClientID, client.ClientID
 	} else {
@@ -4341,6 +4365,9 @@ var implementedClientAuthMethods = map[string]bool{
 	"client_secret_post":          true,
 	"client_secret_basic":         true,
 	clientAuthMethodPrivateKeyJWT: true,
+	// A seeded service client's platform-signed token, verified by
+	// verifyWorkloadTokenClient. Registrable only by seeding.
+	ClientAuthMethodWorkloadToken: true,
 }
 
 // rejectUnimplementedClientAuth refuses a client whose REGISTERED
@@ -4405,9 +4432,9 @@ func (s *OAuthService) verifyConfidentialClientAuth(ctx context.Context, client 
 	if err := s.enforceRegisteredClientAuthMethod(ctx, client, clientID, clientSecret, assertion, assertionType); err != nil {
 		return err
 	}
-	// private_key_jwt is fully authenticated by the assertion — the secret
-	// paths below do not apply to it.
-	if client.TokenEndpointAuthMethod == clientAuthMethodPrivateKeyJWT {
+	// private_key_jwt and workload_token are fully authenticated by the
+	// assertion — the secret paths below do not apply to them.
+	if authenticatedByAssertion(client) {
 		return nil
 	}
 	// Credential-less (public PKCE) clients pass through — they prove
@@ -4497,11 +4524,14 @@ func (s *OAuthService) VerifyPresentedClientAuth(ctx context.Context, clientID, 
 		if err := rejectUnimplementedClientAuth(client); err != nil {
 			return err
 		}
-		if client.TokenEndpointAuthMethod != clientAuthMethodPrivateKeyJWT {
-			return oauthUnauthorized(
-				"client is not registered for private_key_jwt and cannot authenticate with a client_assertion", nil)
+		switch client.TokenEndpointAuthMethod {
+		case clientAuthMethodPrivateKeyJWT:
+			return s.verifyClientAssertion(ctx, client, clientID, assertion, assertionType)
+		case ClientAuthMethodWorkloadToken:
+			return s.verifyWorkloadTokenClient(ctx, client, clientID, assertion, assertionType)
 		}
-		return s.verifyClientAssertion(ctx, client, clientID, assertion, assertionType)
+		return oauthUnauthorized(
+			"client is not registered for private_key_jwt or workload_token and cannot authenticate with a client_assertion", nil)
 	}
 
 	// Anonymous call — no credential of any kind presented.
@@ -4580,9 +4610,9 @@ func (s *OAuthService) VerifyPresentedClientAuth(ctx context.Context, clientID, 
 		//
 		// Key-based clients authenticate here through the client_assertion branch
 		// at the top of this function, never through this one.
-		if publicClient.TokenEndpointAuthMethod == clientAuthMethodPrivateKeyJWT {
+		if authenticatedByAssertion(publicClient) {
 			return oauthUnauthorized(
-				"client is registered for private_key_jwt and must authenticate with a client_assertion (RFC 7523 §2.2)", nil)
+				"client is registered for "+publicClient.TokenEndpointAuthMethod+" and must authenticate with a client_assertion", nil)
 		}
 		return nil
 	}
