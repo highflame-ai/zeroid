@@ -20,7 +20,7 @@ import (
 // such as the Kubernetes service-account token projected into its pod, instead
 // of a private key. Nothing is generated, stored or rotated per service, so a
 // control plane installs the same way in every cell (ADR 0046, amendment
-// 2026-12-16; CAP-IDN-038).
+// 2026-12-17; CAP-IDN-038).
 //
 // It differs from the federated client assertion an agent uses
 // (client_assertion_federated.go) in three ways, all deliberate:
@@ -112,6 +112,11 @@ func (s *OAuthService) verifyWorkloadTokenClient(
 	// written any other way cannot use it.
 	if client == nil || client.RegistrationSource != domain.RegistrationSourceSeed {
 		return workloadTokenRefused(clientID, "client was not registered by seeding", nil)
+	}
+	// Reserved, so no tenant could have registered the name, and so the
+	// federated agent path never captures it (clientCredentials).
+	if !s.isReservedClientID(client.ClientID) {
+		return workloadTokenRefused(clientID, "client id is not reserved", nil)
 	}
 	cfg := s.serviceTokenCfg()
 	if cfg == nil || cfg.workload == nil {

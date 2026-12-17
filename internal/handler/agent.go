@@ -495,6 +495,13 @@ func (a *API) setOwnPublicKeyOp(ctx context.Context, input *SetOwnPublicKeyInput
 	if reason := selfKeyTokenRefusal(claims); reason != "" {
 		return nil, huma.Error403Forbidden(reason)
 	}
+	// The deployment's own service identities never hold a key of their own:
+	// a service authenticates as its seeded client, and a key enrolled here
+	// would outlive that client's credential. A workload token, good for
+	// minutes, must not become a key that never expires.
+	if a.oauthSvc != nil && a.oauthSvc.InServiceTenant(claims.AccountID) {
+		return nil, huma.Error403Forbidden("key enrollment is not available to the deployment's service identities")
+	}
 
 	// The token must still be live: a revoked token could otherwise bind a
 	// key that outlives the revocation.

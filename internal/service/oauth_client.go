@@ -329,6 +329,10 @@ func (s *OAuthClientService) RegisterClient(ctx context.Context, req RegisterCli
 			return nil, "", fmt.Errorf("%w: token_endpoint_auth_method %q is not supported",
 				ErrInvalidClientMetadata, authMethod)
 		}
+		if !s.IsReservedClientID(req.ClientID) {
+			return nil, "", fmt.Errorf("%w: a %s client's id must be reserved (reserved_client_ids)",
+				ErrInvalidClientMetadata, authMethod)
+		}
 		if err := validateWorkloadTokenClient(req.Confidential, req.JWKS, req.JWKSURI, req.UsesIdentityKey); err != nil {
 			return nil, "", err
 		}
@@ -407,7 +411,9 @@ func (s *OAuthClientService) RegisterClient(ctx context.Context, req RegisterCli
 
 	grantTypes := req.GrantTypes
 	if len(grantTypes) == 0 {
-		if req.Confidential {
+		// A workload_token client is a service: it can never run
+		// authorization_code (MayObtainAuthorizationCode is false).
+		if req.Confidential || authMethod == ClientAuthMethodWorkloadToken {
 			grantTypes = []string{"client_credentials"}
 		} else {
 			grantTypes = []string{"authorization_code"}
@@ -653,8 +659,8 @@ func (s *OAuthClientService) validateClientUpdate(client *domain.OAuthClient) er
 	if client.TokenEndpointAuthMethod == ClientAuthMethodWorkloadToken {
 		// Only a seeded row may carry it (EnsureClient reconciling the
 		// operator's config), and it carries no credential of its own.
-		if client.RegistrationSource != domain.RegistrationSourceSeed {
-			return fmt.Errorf("%w: token_endpoint_auth_method %q is only for seeded clients",
+		if client.RegistrationSource != domain.RegistrationSourceSeed || !s.IsReservedClientID(client.ClientID) {
+			return fmt.Errorf("%w: token_endpoint_auth_method %q is only for seeded clients with a reserved id",
 				ErrInvalidClientMetadata, client.TokenEndpointAuthMethod)
 		}
 		if err := validateWorkloadTokenClient(client.ClientSecret != "", client.JWKS, client.JWKSURI, client.UsesIdentityKey); err != nil {

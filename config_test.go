@@ -1254,10 +1254,14 @@ func TestValidateServiceTokens(t *testing.T) {
 		{"two clients share a subject", with(withWorkload(func(c *ServiceTokensConfig) {
 			c.WorkloadClients = map[string]string{"svc-x": "system:serviceaccount:a:b", "svc-y": "system:serviceaccount:a:b"}
 		})), true},
+		{"a workload client that is not reserved", with(withWorkload(func(c *ServiceTokensConfig) {
+			c.WorkloadClients = map[string]string{"edge-sync": "system:serviceaccount:a:b"}
+		})), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := baseValidConfig(t)
 			cfg.ServiceTokens = tc.cfg
+			cfg.ReservedClientIDs = ReservedClientIDsConfig{Prefixes: []string{"svc-"}}
 			err := cfg.Validate()
 			if tc.wantErr != (err != nil) {
 				t.Fatalf("Validate() = %v, wantErr %v", err, tc.wantErr)

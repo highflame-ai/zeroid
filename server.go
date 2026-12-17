@@ -997,6 +997,8 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	// AFTER the listener has drained. Closing before http.Shutdown lets an
 	// in-flight private_key_jwt verification repopulate the cache on its way
 	// out and spawn a refresh goroutine that nothing will ever close.
+	// The workload issuer's JWKS refresh (service_tokens.workload_issuer).
+	s.oauthSvc.StopServiceTokens()
 	if s.clientJWKSCache != nil {
 		s.clientJWKSCache.Close()
 	}

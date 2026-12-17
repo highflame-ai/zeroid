@@ -367,7 +367,8 @@ type ServiceTokensConfig struct {
 	WorkloadIssuer ServiceWorkloadIssuerConfig `koanf:"workload_issuer"`
 	// WorkloadClients maps a workload_token client's id to the only sub its
 	// token may carry, e.g. "system:serviceaccount:<namespace>:<name>".
-	// Requires WorkloadIssuer.
+	// Requires WorkloadIssuer. Each id must be covered by reserved_client_ids
+	// and must not contain "." (a koanf path separator).
 	WorkloadClients map[string]string `koanf:"workload_clients"`
 }
 
@@ -378,11 +379,14 @@ type ServiceWorkloadIssuerConfig struct {
 	// Issuer is the tokens' iss, matched exactly: for EKS the cluster's OIDC
 	// issuer URL (https://oidc.eks.<region>.amazonaws.com/id/<id>).
 	Issuer string `koanf:"issuer"`
-	// JWKSURI serves the issuer's signing keys (the cluster's
-	// <issuer>/keys or /openid/v1/jwks). https only.
+	// JWKSURI serves the issuer's signing keys (for EKS, <issuer>/keys).
+	// https only. It is fetched with the system CA roots and no credential,
+	// so an in-cluster issuer also needs the cluster CA in the trust store
+	// and unauthenticated issuer discovery, or a mirror.
 	JWKSURI string `koanf:"jwks_uri"`
-	// AllowPrivateEndpoints lets the JWKS fetch reach a private address, for
-	// a cluster whose issuer is only reachable inside it.
+	// AllowPrivateEndpoints lets the JWKS fetch reach a private address (and
+	// a plaintext http one), for an issuer only reachable inside the cluster
+	// and for loopback test fixtures.
 	AllowPrivateEndpoints bool `koanf:"allow_private_endpoints"`
 	// MaxTokenAgeSeconds caps a token's whole lifetime (iat to exp) and its
 	// age. Default 600, the shortest lifetime Kubernetes projects; at most
@@ -433,6 +437,34 @@ func (c ServiceTokensConfig) validate() error {
 			if err != nil || u.Scheme == "" || u.Fragment != "" || r != strings.TrimSpace(r) {
 				return fmt.Errorf("service_tokens.served_resources[%s]: %q is not an absolute URI without a fragment", clientID, r)
 			}
+		}
+	}
+	return nil
+}
+
+// validateWorkloadClientsReserved refuses a workload_clients id that
+// reserved_client_ids does not cover. Only a reserved id is the deployment's
+// own (no tenant could have registered it), and only a reserved id is kept off
+// the federated agent path, which an account could otherwise capture by
+// adding the same cluster as its own workload issuer.
+func (c Config) validateWorkloadClientsReserved() error {
+	if len(c.ServiceTokens.WorkloadClients) == 0 {
+		return nil
+	}
+	names := make(map[string]bool, len(c.ReservedClientIDs.Names))
+	for _, n := range c.ReservedClientIDs.Names {
+		names[service.ReservedClientIDKey(n)] = true
+	}
+	for id := range c.ServiceTokens.WorkloadClients {
+		key := service.ReservedClientIDKey(id)
+		reserved := names[key]
+		for _, p := range c.ReservedClientIDs.Prefixes {
+			if strings.HasPrefix(key, service.ReservedClientIDKey(p)) {
+				reserved = true
+			}
+		}
+		if !reserved {
+			return fmt.Errorf("service_tokens.workload_clients: %q is not covered by reserved_client_ids", id)
 		}
 	}
 	return nil
@@ -1069,6 +1101,9 @@ func (c *Config) Validate() error {
 		return err
 	}
 	if err := c.ServiceTokens.validate(); err != nil {
+		return err
+	}
+	if err := c.validateWorkloadClientsReserved(); err != nil {
 		return err
 	}
 

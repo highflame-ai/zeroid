@@ -875,12 +875,6 @@ registration route sets it.
    wherever the tenant must be proven. Serve delegated credentials only for
    `resolved_user_id`.
 
-## 6. CIBA Extensions
-
-ZeroID implements OpenID CIBA Core 1.0 (poll / ping / push) and extends the
-`POST /oauth2/bc-authorize` request as follows.
-
-
 ### 5.8.2 Workload-token service clients
 
 A service running on a platform that signs a token for it, such as the
@@ -909,9 +903,12 @@ dynamic registration refuse it, and it is not advertised in
 `token_endpoint_auth_methods_supported`. Switching an existing seeded client
 to it drops the client's key set and secret.
 
-The client sends its `client_id` and the platform token as
-`client_assertion` (`client_assertion_type` jwt-bearer). ZeroID accepts it
-when:
+The client sends its `client_id` (required: the token's `iss` names the
+cluster, not the client) and the platform token as `client_assertion`
+(`client_assertion_type` jwt-bearer). Project the token with **audience =
+this server's issuer**, the configured `token.issuer` exactly (RFC 7523bis
+names the issuer as the only audience); the token endpoint URL built from
+that issuer is accepted too. ZeroID accepts it when:
 
 - it verifies against `workload_issuer`'s keys, with an asymmetric algorithm,
   and its `iss` is exactly `workload_issuer.issuer`;
@@ -921,8 +918,24 @@ when:
   `max_token_age_seconds`;
 - it is not a Workload Authorization Grant (`typ` `oauth-wag+jwt`).
 
-Every refusal is `invalid_client` with the generic description; the reason
-goes to the log. An unreachable JWKS is a 5xx.
+A token that fails any of these checks is `invalid_client` with the generic
+description, and the reason goes to the log. An unreachable JWKS is a 5xx.
+The client id must be reserved (`reserved_client_ids`): `Config.Validate`,
+registration and verification all refuse one that is not. The same client
+authentication is accepted at introspection and revocation. A client id used
+as a `workload_clients` key must not contain ".".
+
+The JWKS is fetched with the SSRF-guarded client, which trusts the system CA
+roots and sends no credential. A publicly served issuer (EKS's
+`https://oidc.eks.<region>.amazonaws.com/id/<id>/keys`) works as is. An
+issuer reachable only in-cluster (`https://kubernetes.default.svc`) also needs
+`allow_private_endpoints`, the cluster CA in the process's trust store
+(`SSL_CERT_FILE`), and unauthenticated issuer discovery
+(`system:service-account-issuer-discovery`), or a JWKS mirror.
+
+The deployment's service identities cannot enroll a key of their own
+(`POST /agents/self/public-key` is refused in the service tenant), so a
+captured workload token cannot be turned into a credential that outlives it.
 
 **Not single use.** Unlike an agent's federated client assertion
 ([external issuers](../external-issuers.md#the-workload-path-federated-client-assertions)), the
@@ -936,6 +949,13 @@ The workload issuer is operator configuration, not an account's issuer row,
 so no tenant can add, change or disable it. A reserved `client_id` is never
 routed to the federated agent path, so an account that adds the same cluster
 as its own workload issuer captures none of the deployment's requests.
+
+## 6. CIBA Extensions
+
+ZeroID implements OpenID CIBA Core 1.0 (poll / ping / push) and extends the
+`POST /oauth2/bc-authorize` request as follows.
+
+
 ### 6.1 `group_hint` — role/group-targeted approval
 
 CIBA Core §7.1 requires at least one of `login_hint_token`, `id_token_hint`, or

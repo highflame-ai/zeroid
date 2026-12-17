@@ -4508,11 +4508,14 @@ func (s *OAuthService) VerifyPresentedClientAuth(ctx context.Context, clientID, 
 		if err := rejectUnimplementedClientAuth(client); err != nil {
 			return err
 		}
-		if client.TokenEndpointAuthMethod != clientAuthMethodPrivateKeyJWT {
-			return oauthUnauthorized(
-				"client is not registered for private_key_jwt and cannot authenticate with a client_assertion", nil)
+		switch client.TokenEndpointAuthMethod {
+		case clientAuthMethodPrivateKeyJWT:
+			return s.verifyClientAssertion(ctx, client, clientID, assertion, assertionType)
+		case ClientAuthMethodWorkloadToken:
+			return s.verifyWorkloadTokenClient(ctx, client, clientID, assertion, assertionType)
 		}
-		return s.verifyClientAssertion(ctx, client, clientID, assertion, assertionType)
+		return oauthUnauthorized(
+			"client is not registered for private_key_jwt or workload_token and cannot authenticate with a client_assertion", nil)
 	}
 
 	// Anonymous call — no credential of any kind presented.
@@ -4591,9 +4594,9 @@ func (s *OAuthService) VerifyPresentedClientAuth(ctx context.Context, clientID, 
 		//
 		// Key-based clients authenticate here through the client_assertion branch
 		// at the top of this function, never through this one.
-		if publicClient.TokenEndpointAuthMethod == clientAuthMethodPrivateKeyJWT {
+		if authenticatedByAssertion(publicClient) {
 			return oauthUnauthorized(
-				"client is registered for private_key_jwt and must authenticate with a client_assertion (RFC 7523 §2.2)", nil)
+				"client is registered for "+publicClient.TokenEndpointAuthMethod+" and must authenticate with a client_assertion", nil)
 		}
 		return nil
 	}

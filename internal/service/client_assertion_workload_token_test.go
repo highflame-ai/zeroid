@@ -247,6 +247,18 @@ func TestWorkloadTokenClient_RefusesTheClient(t *testing.T) {
 		c.RegistrationSource = domain.RegistrationSourceInternal
 		requireWorkloadRefused(t, f.verify(t, c, tok))
 	})
+	t.Run("a client id that is not reserved", func(t *testing.T) {
+		f.svc.SetServiceTokens(ServiceTokenSettings{
+			AccountID: "platform", ProjectID: "services",
+			WorkloadIssuer:  f.svc.serviceTokenCfg().workload.serviceWorkloadIssuer(t),
+			WorkloadClients: map[string]string{wtClient: wtSubject, "edge": "system:serviceaccount:platform:other"},
+		})
+		c := seededWorkloadClient()
+		c.ClientID = "edge" // stService reserves the "svc-" prefix only
+		requireWorkloadRefused(t, f.svc.verifyWorkloadTokenClient(context.Background(), c, c.ClientID,
+			f.sign(t, func() map[string]any { m := wtClaims(); m["sub"] = "system:serviceaccount:platform:other"; return m }()),
+			clientAssertionTypeJWTBearer))
+	})
 	t.Run("a client with no configured subject", func(t *testing.T) {
 		c := seededWorkloadClient()
 		c.ClientID = "svc-other"
@@ -345,6 +357,7 @@ func TestWorkloadToken_IsImplementedAndRequiresAuthentication(t *testing.T) {
 // of the client's own beside it.
 func TestRegisterClient_WorkloadTokenIsSeedOnly(t *testing.T) {
 	svc := NewOAuthClientService(nil)
+	svc.SetReservedClientIDs(nil, []string{"svc-"})
 	ctx := context.Background()
 	base := RegisterClientRequest{ClientID: "svc-x", Name: "x", TokenEndpointAuthMethod: ClientAuthMethodWorkloadToken}
 
@@ -354,8 +367,9 @@ func TestRegisterClient_WorkloadTokenIsSeedOnly(t *testing.T) {
 		"with jwks": func(r *RegisterClientRequest) {
 			r.AllowReservedClientID, r.JWKS = true, json.RawMessage(`{"keys":[{"kty":"EC"}]}`)
 		},
-		"with a jwks_uri":   func(r *RegisterClientRequest) { r.AllowReservedClientID, r.JWKSURI = true, "https://keys.test/jwks" },
-		"with identity key": func(r *RegisterClientRequest) { r.AllowReservedClientID, r.UsesIdentityKey = true, true },
+		"with a jwks_uri":    func(r *RegisterClientRequest) { r.AllowReservedClientID, r.JWKSURI = true, "https://keys.test/jwks" },
+		"with identity key":  func(r *RegisterClientRequest) { r.AllowReservedClientID, r.UsesIdentityKey = true, true },
+		"an id not reserved": func(r *RegisterClientRequest) { r.AllowReservedClientID, r.ClientID = true, "edge-sync" },
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -374,6 +388,7 @@ func TestRegisterClient_WorkloadTokenIsSeedOnly(t *testing.T) {
 
 func TestValidateClientUpdate_WorkloadToken(t *testing.T) {
 	svc := NewOAuthClientService(nil)
+	svc.SetReservedClientIDs(nil, []string{"svc-"})
 	t.Run("a clean seeded row is confidential", func(t *testing.T) {
 		c := seededWorkloadClient()
 		c.ClientType = "public"
@@ -381,10 +396,11 @@ func TestValidateClientUpdate_WorkloadToken(t *testing.T) {
 		assert.Equal(t, "confidential", c.ClientType)
 	})
 	cases := map[string]func(c *domain.OAuthClient){
-		"not seeded": func(c *domain.OAuthClient) { c.RegistrationSource = domain.RegistrationSourceInternal },
-		"a secret":   func(c *domain.OAuthClient) { c.ClientSecret = "hash" },
-		"jwks":       func(c *domain.OAuthClient) { c.JWKS = json.RawMessage(`{"keys":[{"kty":"EC"}]}`) },
-		"a jwks_uri": func(c *domain.OAuthClient) { c.JWKSURI = "https://keys.test/jwks" },
+		"not seeded":         func(c *domain.OAuthClient) { c.RegistrationSource = domain.RegistrationSourceInternal },
+		"an id not reserved": func(c *domain.OAuthClient) { c.ClientID = "edge-sync" },
+		"a secret":           func(c *domain.OAuthClient) { c.ClientSecret = "hash" },
+		"jwks":               func(c *domain.OAuthClient) { c.JWKS = json.RawMessage(`{"keys":[{"kty":"EC"}]}`) },
+		"a jwks_uri":         func(c *domain.OAuthClient) { c.JWKSURI = "https://keys.test/jwks" },
 	}
 	for name, mutate := range cases {
 		t.Run("refuses "+name, func(t *testing.T) {
@@ -408,4 +424,35 @@ func TestSetServiceTokens_ReplacesTheWorkloadVerifier(t *testing.T) {
 
 func b64(s string) string {
 	return base64.RawURLEncoding.EncodeToString([]byte(s))
+}
+
+// serviceWorkloadIssuer rebuilds the settings an entry was made from, so a
+// test can reinstall them with other clients.
+func (e *ExternalIssuerEntry) serviceWorkloadIssuer(t *testing.T) *ServiceWorkloadIssuer {
+	t.Helper()
+	return &ServiceWorkloadIssuer{
+		Issuer: e.Config.Issuer, JWKSURI: e.Config.JWKSURI,
+		AllowPrivateEndpoints: e.Config.AllowPrivateEndpoints, MaxTokenAge: e.Config.MaxTokenAge,
+	}
+}
+
+// Shutdown stops the workload issuer's refresh and drops the settings: no
+// client authenticates with a workload token afterwards.
+func TestStopServiceTokens(t *testing.T) {
+	f := newWTFixture(t)
+	tok := f.sign(t, wtClaims())
+	require.NoError(t, f.verify(t, seededWorkloadClient(), tok))
+
+	f.svc.StopServiceTokens()
+	assert.Nil(t, f.svc.serviceTokenCfg())
+	assert.False(t, f.svc.InServiceTenant("platform"))
+	requireWorkloadRefused(t, f.verify(t, seededWorkloadClient(), tok))
+	f.svc.StopServiceTokens() // idempotent
+}
+
+func TestInServiceTenant(t *testing.T) {
+	s := stService()
+	assert.True(t, s.InServiceTenant("platform"))
+	assert.False(t, s.InServiceTenant("acct-tenant"))
+	assert.False(t, (&OAuthService{}).InServiceTenant("platform"), "service tokens off")
 }

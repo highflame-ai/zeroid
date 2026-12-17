@@ -87,7 +87,7 @@ func saToken(t *testing.T, sub string, mutate func(map[string]any), key *ecdsa.P
 	claims := map[string]any{
 		"iss": testWorkloadIssuer,
 		"sub": sub,
-		"aud": []string{testIssuer + "/oauth2/token"},
+		"aud": []string{testIssuer}, // the issuer, as RFC 7523bis asks
 		"iat": now.Add(-30 * time.Second),
 		"nbf": now.Add(-30 * time.Second),
 		"exp": now.Add(570 * time.Second),
@@ -182,6 +182,45 @@ func TestWorkloadTokenClient_Grants(t *testing.T) {
 		claims := decodeJWTPayload(t, got["access_token"].(string))
 		assert.Equal(t, testServiceAccount, claims["account_id"])
 		assert.Equal(t, testWorkloadClient, claims["client_id"])
+	})
+
+	t.Run("the token endpoint as audience is accepted too", func(t *testing.T) {
+		tok := saToken(t, testWorkloadSubject, func(c map[string]any) { c["aud"] = []string{testIssuer + "/oauth2/token"} }, nil)
+		code, got := postStatus(t, "/oauth2/token", withSAToken(map[string]any{
+			"grant_type": "client_credentials", "resource": receiverResource,
+		}, tok), nil)
+		require.Equal(t, http.StatusOK, code, "%v", got)
+	})
+
+	t.Run("introspection accepts the token as client authentication", func(t *testing.T) {
+		code, minted := postStatus(t, "/oauth2/token", withSAToken(map[string]any{
+			"grant_type": "client_credentials", "resource": receiverResource,
+		}, token), nil)
+		require.Equal(t, http.StatusOK, code, "%v", minted)
+		code, got := postStatus(t, "/oauth2/token/introspect", withSAToken(map[string]any{
+			"token": minted["access_token"],
+		}, token), nil)
+		require.Equal(t, http.StatusOK, code, "%v", got)
+		assert.Equal(t, true, got["active"])
+
+		code, got = postStatus(t, "/oauth2/token/introspect", withSAToken(map[string]any{
+			"token": minted["access_token"],
+		}, saToken(t, "system:serviceaccount:platform:firehog", nil, nil)), nil)
+		assert.Equal(t, http.StatusUnauthorized, code, "another account's token: %v", got)
+	})
+
+	t.Run("the service identity cannot enroll a key of its own", func(t *testing.T) {
+		// A workload token is good for minutes; a key enrolled with it would
+		// never expire. The service tenant is refused before any proof is read.
+		code, minted := postStatus(t, "/oauth2/token", withSAToken(map[string]any{
+			"grant_type": "client_credentials", "resource": testIssuer,
+		}, token), nil)
+		require.Equal(t, http.StatusOK, code, "%v", minted)
+		code, got := postStatus(t, "/agents/self/public-key", map[string]any{
+			"new_public_key_pem": ecPublicKeyPEM(t, generateKey(t)), "new_key_proof": "x.y.z",
+		}, map[string]string{"Authorization": "Bearer " + minted["access_token"].(string)})
+		assert.Equal(t, http.StatusForbidden, code, "%v", got)
+		assert.Contains(t, got["detail"], "service identities")
 	})
 
 	t.Run("the on-behalf exchange", func(t *testing.T) {

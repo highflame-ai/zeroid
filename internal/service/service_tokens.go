@@ -101,7 +101,9 @@ type serviceTokenConfig struct {
 // SetServiceTokens installs the internal service token settings. An empty
 // AccountID or ProjectID disables every internal service grant. Safe to call
 // while requests are served. Each call builds a new JWKS client for the
-// workload issuer and stops the previous one's background refresh.
+// workload issuer, which fetches the issuer's keys before it returns (bounded
+// by the JWKS request timeout), and stops the previous one's background
+// refresh.
 func (s *OAuthService) SetServiceTokens(st ServiceTokenSettings) {
 	if st.AccountID == "" || st.ProjectID == "" {
 		s.replaceServiceTokens(nil)
@@ -155,6 +157,18 @@ func (s *OAuthService) replaceServiceTokens(cfg *serviceTokenConfig) {
 // to. Without it the grant refuses, since it must leave an audit row.
 func (s *OAuthService) SetAuditLogRepository(repo *postgres.AuditLogRepository) {
 	s.auditRepo = repo
+}
+
+// InServiceTenant reports whether accountID is the service tenant's account
+// while internal service tokens are on.
+func (s *OAuthService) InServiceTenant(accountID string) bool {
+	return s.serviceTokenCfg().inServiceTenant(accountID)
+}
+
+// StopServiceTokens drops the settings and stops the workload issuer's
+// background JWKS refresh. Server.Shutdown calls it.
+func (s *OAuthService) StopServiceTokens() {
+	s.replaceServiceTokens(nil)
 }
 
 // serviceTokenCfg returns the installed settings, or nil when internal service
@@ -217,7 +231,7 @@ func (s *OAuthService) isReservedClientID(id string) bool {
 // with the service identity it is linked to. It refuses, as unauthorized for
 // the grant, any client that is not one of the deployment's own services:
 //
-//   - it authenticates with private_key_jwt;
+//   - it authenticates with private_key_jwt or its workload token;
 //   - its client id is reserved, so no tenant could have registered it;
 //   - EnsureClient registered it (registration_source seed);
 //   - it is linked to a usable service identity in the service tenant;
