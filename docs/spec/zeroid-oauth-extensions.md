@@ -775,7 +775,8 @@ and nothing else.
 
 A **service client** is a client that:
 
-- authenticates with `private_key_jwt`;
+- authenticates with `private_key_jwt`, or with its platform's workload token
+  (`workload_token`, §5.8.2);
 - has a reserved client id (`reserved_client_ids`), so no tenant could have
   registered it;
 - was registered by `Server.EnsureClient` and is linked to a usable
@@ -794,7 +795,8 @@ tenant's `account_id`.
 **On-behalf exchange.** RFC 8693 token exchange with no `actor_token`, a
 `subject_token_type` of `urn:ietf:params:oauth:token-type:access_token` and a
 service client authentication. The request takes this route only once its
-`private_key_jwt` assertion verifies; a request that merely names a
+client assertion (`private_key_jwt`, or a `workload_token` client's platform
+token) verifies; a request that merely names a
 `client_id`, or whose assertion fails for a client id that is not reserved,
 keeps the external-principal route (§5.5). A reserved client whose assertion
 fails is refused with `invalid_client`. The client MUST list
@@ -878,6 +880,62 @@ registration route sets it.
 ZeroID implements OpenID CIBA Core 1.0 (poll / ping / push) and extends the
 `POST /oauth2/bc-authorize` request as follows.
 
+
+### 5.8.2 Workload-token service clients
+
+A service running on a platform that signs a token for it, such as the
+projected Kubernetes service-account token in its pod, can authenticate as
+its service client with that token instead of a private key. Nothing is
+generated, stored or rotated per service, so a control plane installs the
+same way wherever it runs.
+
+The operator names the platform once and maps each such client to the only
+subject its token may carry:
+
+```yaml
+service_tokens:
+  workload_issuer:
+    issuer: "https://oidc.eks.us-east-1.amazonaws.com/id/EXAMPLE"
+    jwks_uri: "https://oidc.eks.us-east-1.amazonaws.com/id/EXAMPLE/keys"
+    max_token_age_seconds: 600   # default; at most 3600
+  workload_clients:
+    svc-edge-sync: "system:serviceaccount:platform:edge-sync"
+```
+
+and seeds the client with `Server.EnsureClient` and
+`TokenEndpointAuthMethod: zeroid.ClientAuthMethodWorkloadToken` (no `JWKS`,
+no secret). Only seeding may register `workload_token`: the admin route and
+dynamic registration refuse it, and it is not advertised in
+`token_endpoint_auth_methods_supported`. Switching an existing seeded client
+to it drops the client's key set and secret.
+
+The client sends its `client_id` and the platform token as
+`client_assertion` (`client_assertion_type` jwt-bearer). ZeroID accepts it
+when:
+
+- it verifies against `workload_issuer`'s keys, with an asymmetric algorithm,
+  and its `iss` is exactly `workload_issuer.issuer`;
+- its `sub` is exactly the client's `workload_clients` subject;
+- `aud` is exactly one value, this server's issuer or token endpoint;
+- `exp`, `iat` and its whole lifetime (`iat` to `exp`) are within
+  `max_token_age_seconds`;
+- it is not a Workload Authorization Grant (`typ` `oauth-wag+jwt`).
+
+Every refusal is `invalid_client` with the generic description; the reason
+goes to the log. An unreachable JWKS is a 5xx.
+
+**Not single use.** Unlike an agent's federated client assertion
+([external issuers](../external-issuers.md#the-workload-path-federated-client-assertions)), the
+token may be presented many times until it expires. A platform reuses one
+token for minutes (the kubelet refreshes a projected token at 80% of its
+life) and cannot sign one per request, while a service mints many tokens in
+that time. What bounds a captured token is that it verifies only for one
+subject, only at this server, and only for `max_token_age_seconds`.
+
+The workload issuer is operator configuration, not an account's issuer row,
+so no tenant can add, change or disable it. A reserved `client_id` is never
+routed to the federated agent path, so an account that adds the same cluster
+as its own workload issuer captures none of the deployment's requests.
 ### 6.1 `group_hint` — role/group-targeted approval
 
 CIBA Core §7.1 requires at least one of `login_hint_token`, `id_token_hint`, or

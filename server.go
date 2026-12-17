@@ -1142,14 +1142,29 @@ func (s *Server) SetServiceTokens(cfg ServiceTokensConfig) {
 
 // serviceTokenSettings converts the config block to the service's settings.
 func serviceTokenSettings(cfg ServiceTokensConfig) service.ServiceTokenSettings {
-	return service.ServiceTokenSettings{
+	st := service.ServiceTokenSettings{
 		AccountID:             cfg.AccountID,
 		ProjectID:             cfg.ProjectID,
 		AssertedTenantClients: cfg.AssertedTenantClients,
 		SessionBrokerClients:  cfg.SessionBrokerClients,
 		ServedResources:       cfg.ServedResources,
+		WorkloadClients:       cfg.WorkloadClients,
 	}
+	if wi := cfg.WorkloadIssuer; wi.Issuer != "" {
+		st.WorkloadIssuer = &service.ServiceWorkloadIssuer{
+			Issuer:                wi.Issuer,
+			JWKSURI:               wi.JWKSURI,
+			AllowPrivateEndpoints: wi.AllowPrivateEndpoints,
+			MaxTokenAge:           time.Duration(wi.MaxTokenAgeSeconds) * time.Second,
+		}
+	}
+	return st
 }
+
+// ClientAuthMethodWorkloadToken is the token_endpoint_auth_method for a client
+// seeded with EnsureClient that authenticates with its platform's workload
+// token (service_tokens.workload_issuer and workload_clients), not a key.
+const ClientAuthMethodWorkloadToken = service.ClientAuthMethodWorkloadToken
 
 // OnClaimsIssue registers a claims enricher.
 //
@@ -2121,6 +2136,16 @@ func (s *Server) EnsureClient(ctx context.Context, cfg OAuthClientConfig) error 
 	if cfg.TokenEndpointAuthMethod != "" && cfg.TokenEndpointAuthMethod != existing.TokenEndpointAuthMethod {
 		existing.TokenEndpointAuthMethod = cfg.TokenEndpointAuthMethod
 		updated = true
+	}
+	// A service moving to its platform's workload token drops every credential
+	// it held before: a key set or secret left on the row is one the new
+	// method never checks. Dropping one only removes a way in.
+	if existing.TokenEndpointAuthMethod == ClientAuthMethodWorkloadToken {
+		if len(existing.JWKS) > 0 || existing.JWKSURI != "" || existing.ClientSecret != "" {
+			existing.JWKS, existing.JWKSURI = nil, ""
+			existing.ClientSecret, existing.ClientSecretExpiresAt = "", nil
+			updated = true
+		}
 	}
 	if len(cfg.JWKS) > 0 && !bytes.Equal(cfg.JWKS, existing.JWKS) {
 		existing.JWKS = cfg.JWKS

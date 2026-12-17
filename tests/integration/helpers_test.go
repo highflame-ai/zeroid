@@ -75,6 +75,9 @@ var testServer *httptest.Server
 // direct access to server methods (e.g., IdentityExists).
 var testZeroIDServer *zeroid.Server
 
+// testServiceTokens is the service_tokens block the shared server starts with.
+var testServiceTokens zeroid.ServiceTokensConfig
+
 // testServerPrivKey is the server's ECDSA signing key, accessible so tests can
 // build valid assertions without going through disk files.
 var testServerPrivKey *ecdsa.PrivateKey
@@ -224,6 +227,40 @@ func runTests(m *testing.M) int {
 	}
 	testServerPrivKey = privKey
 
+	// The deployment's own workload issuer (service_workload_token_test.go):
+	// a cluster serving one signing key, as Kubernetes does for its
+	// service-account tokens.
+	stopWorkloadIssuer, err := startTestWorkloadIssuer()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "start workload issuer: %v\n", err)
+		return 1
+	}
+	defer stopWorkloadIssuer()
+
+	// Internal service tokens (service_tokens_test.go). Every client named
+	// here is under the reserved prefix. Kept in testServiceTokens so a test
+	// that changes them can put them back.
+	testServiceTokens = zeroid.ServiceTokensConfig{
+		AccountID:             testServiceAccount,
+		ProjectID:             testServiceProject,
+		AssertedTenantClients: []string{testAssertingClient, testWorkloadClient},
+		SessionBrokerClients:  []string{testBrokerClient},
+		ServedResources: map[string][]string{
+			testOnBehalfClient: {testServedResourcePrefix},
+		},
+		// Services that authenticate with their cluster's token, not a
+		// key (CAP-IDN-038). The JWKS is on loopback, hence the hatch.
+		WorkloadIssuer: zeroid.ServiceWorkloadIssuerConfig{
+			Issuer:                testWorkloadIssuer,
+			JWKSURI:               testWorkloadJWKSURL,
+			AllowPrivateEndpoints: true,
+		},
+		WorkloadClients: map[string]string{
+			testWorkloadClient:          testWorkloadSubject,
+			testWorkloadSwitchingClient: testWorkloadSwitchingSubject,
+		},
+	}
+
 	privPath, pubPath, cleanKeys, err := writeKeyFiles(privKey)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "write key files: %v\n", err)
@@ -326,16 +363,8 @@ func runTests(m *testing.M) int {
 		},
 		// Internal service tokens (service_tokens_test.go). Every client named
 		// here is under the reserved prefix.
-		ServiceTokens: zeroid.ServiceTokensConfig{
-			AccountID:             testServiceAccount,
-			ProjectID:             testServiceProject,
-			AssertedTenantClients: []string{testAssertingClient},
-			SessionBrokerClients:  []string{testBrokerClient},
-			ServedResources: map[string][]string{
-				testOnBehalfClient: {testServedResourcePrefix},
-			},
-		},
-		WIMSEDomain: testWIMSE,
+		ServiceTokens: testServiceTokens,
+		WIMSEDomain:   testWIMSE,
 	}
 
 	// Create the server — handles DB connection, migrations, and wiring.

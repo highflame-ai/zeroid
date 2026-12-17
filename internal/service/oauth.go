@@ -952,11 +952,19 @@ func (s *OAuthService) clientCredentials(ctx context.Context, req TokenRequest) 
 	// the request: a caller could otherwise name any tenant it likes.
 
 	// A client_assertion from a trusted workload issuer authenticates the
-	// agent with no registered client.
-	if entry, ok, err := s.workloadIssuerFor(ctx, req); err != nil {
-		return nil, err
-	} else if ok {
-		return s.federatedClientCredentials(ctx, req, entry)
+	// agent with no registered client. Not for a reserved client id: that
+	// names one of the deployment's own clients, which authenticates as
+	// itself (a workload_token service client presents a platform token
+	// too). Otherwise any account that added the deployment's cluster as
+	// a workload issuer row would capture its services' requests here.
+	if !s.isReservedClientID(req.ClientID) {
+		entry, ok, err := s.workloadIssuerFor(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			return s.federatedClientCredentials(ctx, req, entry)
+		}
 	}
 
 	// Authenticate the client with whatever its REGISTERED method requires —
@@ -4341,6 +4349,9 @@ var implementedClientAuthMethods = map[string]bool{
 	"client_secret_post":          true,
 	"client_secret_basic":         true,
 	clientAuthMethodPrivateKeyJWT: true,
+	// A seeded service client's platform-signed token, verified by
+	// verifyWorkloadTokenClient. Registrable only by seeding.
+	ClientAuthMethodWorkloadToken: true,
 }
 
 // rejectUnimplementedClientAuth refuses a client whose REGISTERED
@@ -4405,9 +4416,9 @@ func (s *OAuthService) verifyConfidentialClientAuth(ctx context.Context, client 
 	if err := s.enforceRegisteredClientAuthMethod(ctx, client, clientID, clientSecret, assertion, assertionType); err != nil {
 		return err
 	}
-	// private_key_jwt is fully authenticated by the assertion — the secret
-	// paths below do not apply to it.
-	if client.TokenEndpointAuthMethod == clientAuthMethodPrivateKeyJWT {
+	// private_key_jwt and workload_token are fully authenticated by the
+	// assertion — the secret paths below do not apply to them.
+	if authenticatedByAssertion(client) {
 		return nil
 	}
 	// Credential-less (public PKCE) clients pass through — they prove

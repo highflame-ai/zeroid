@@ -1177,6 +1177,21 @@ func TestAllowUnverifiedExternalPrincipalSubjectConfig(t *testing.T) {
 	}
 }
 
+// withWorkload sets a valid workload issuer and one client on a service
+// tokens block, then applies f.
+func withWorkload(f func(*ServiceTokensConfig)) func(*ServiceTokensConfig) {
+	return func(c *ServiceTokensConfig) {
+		c.WorkloadIssuer = ServiceWorkloadIssuerConfig{
+			Issuer:  "https://oidc.eks.us-east-1.amazonaws.com/id/ABC",
+			JWKSURI: "https://oidc.eks.us-east-1.amazonaws.com/id/ABC/keys",
+		}
+		c.WorkloadClients = map[string]string{"svc-edge-sync": "system:serviceaccount:javelin-dev1:highflame-edge-sync-api"}
+		if f != nil {
+			f(c)
+		}
+	}
+}
+
 func TestValidateServiceTokens(t *testing.T) {
 	tenant := ServiceTokensConfig{AccountID: "platform", ProjectID: "services"}
 	with := func(f func(*ServiceTokensConfig)) ServiceTokensConfig {
@@ -1206,6 +1221,39 @@ func TestValidateServiceTokens(t *testing.T) {
 		{"relative resource", with(func(c *ServiceTokensConfig) { c.ServedResources = map[string][]string{"svc-gw": {"/mcp/"}} }), true},
 		{"resource with fragment", with(func(c *ServiceTokensConfig) { c.ServedResources = map[string][]string{"svc-gw": {"https://x.test/#a"}} }), true},
 		{"empty served client", with(func(c *ServiceTokensConfig) { c.ServedResources = map[string][]string{"": {"urn:x"}} }), true},
+
+		// Workload-token clients (CAP-IDN-038).
+		{"workload issuer and clients", with(withWorkload(nil)), false},
+		{"workload age cap at the ceiling", with(withWorkload(func(c *ServiceTokensConfig) { c.WorkloadIssuer.MaxTokenAgeSeconds = 3600 })), false},
+		{"http jwks on an allowed private endpoint", with(withWorkload(func(c *ServiceTokensConfig) {
+			c.WorkloadIssuer.JWKSURI, c.WorkloadIssuer.AllowPrivateEndpoints = "http://127.0.0.1:8080/keys", true
+		})), false},
+		{"workload with no tenant", ServiceTokensConfig{WorkloadIssuer: ServiceWorkloadIssuerConfig{Issuer: "https://oidc.test"}}, true},
+		{"workload clients with no tenant", ServiceTokensConfig{WorkloadClients: map[string]string{"svc-x": "system:serviceaccount:a:b"}}, true},
+		{"workload issuer with no clients", with(withWorkload(func(c *ServiceTokensConfig) { c.WorkloadClients = nil })), true},
+		{"workload clients with no issuer", with(func(c *ServiceTokensConfig) {
+			c.WorkloadClients = map[string]string{"svc-x": "system:serviceaccount:a:b"}
+		}), true},
+		{"http issuer", with(withWorkload(func(c *ServiceTokensConfig) { c.WorkloadIssuer.Issuer = "http://oidc.test" })), true},
+		{"http jwks without the private hatch", with(withWorkload(func(c *ServiceTokensConfig) { c.WorkloadIssuer.JWKSURI = "http://oidc.test/keys" })), true},
+		{"http issuer even with the private hatch", with(withWorkload(func(c *ServiceTokensConfig) {
+			c.WorkloadIssuer.Issuer, c.WorkloadIssuer.AllowPrivateEndpoints = "http://oidc.test", true
+		})), true},
+		{"no jwks", with(withWorkload(func(c *ServiceTokensConfig) { c.WorkloadIssuer.JWKSURI = "" })), true},
+		{"jwks with userinfo", with(withWorkload(func(c *ServiceTokensConfig) { c.WorkloadIssuer.JWKSURI = "https://u:p@oidc.test/keys" })), true},
+		{"issuer with a fragment", with(withWorkload(func(c *ServiceTokensConfig) { c.WorkloadIssuer.Issuer = "https://oidc.test/#a" })), true},
+		{"negative age cap", with(withWorkload(func(c *ServiceTokensConfig) { c.WorkloadIssuer.MaxTokenAgeSeconds = -1 })), true},
+		{"age cap over an hour", with(withWorkload(func(c *ServiceTokensConfig) { c.WorkloadIssuer.MaxTokenAgeSeconds = 3601 })), true},
+		{"empty workload client", with(withWorkload(func(c *ServiceTokensConfig) {
+			c.WorkloadClients = map[string]string{"": "system:serviceaccount:a:b"}
+		})), true},
+		{"empty workload subject", with(withWorkload(func(c *ServiceTokensConfig) { c.WorkloadClients = map[string]string{"svc-x": ""} })), true},
+		{"spaced workload subject", with(withWorkload(func(c *ServiceTokensConfig) {
+			c.WorkloadClients = map[string]string{"svc-x": " system:serviceaccount:a:b"}
+		})), true},
+		{"two clients share a subject", with(withWorkload(func(c *ServiceTokensConfig) {
+			c.WorkloadClients = map[string]string{"svc-x": "system:serviceaccount:a:b", "svc-y": "system:serviceaccount:a:b"}
+		})), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := baseValidConfig(t)
