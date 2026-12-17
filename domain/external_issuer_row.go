@@ -198,6 +198,10 @@ type IssuerValidation struct {
 	PinClaim string
 	// JWKSURIPending skips jwks_uri, which is discovered after validation.
 	JWKSURIPending bool
+	// SelfIssuers are the issuers that name this server (ZeroID's, and the
+	// AAuth Agent Provider's when it has its own). accepted_audience may name
+	// none of them or their token endpoints.
+	SelfIssuers []string
 }
 
 // ValidateIssuerURL checks an issuer or JWKS URL the way Validate does.
@@ -367,7 +371,7 @@ func (e *ExternalIssuer) Validate(v IssuerValidation) error {
 	if len(e.Audiences) > maxAudiences || slices.ContainsFunc(e.Audiences, func(a string) bool { return len(a) > MaxIssuerURLBytes }) {
 		return issuerInvalid("invalid_audiences", "at most %d audiences of at most %d bytes", maxAudiences, MaxIssuerURLBytes)
 	}
-	if err := e.validateAcceptedAudience(); err != nil {
+	if err := e.validateAcceptedAudience(v); err != nil {
 		return err
 	}
 	for _, alg := range e.Algorithms {
@@ -466,10 +470,11 @@ func (e *ExternalIssuer) Validate(v IssuerValidation) error {
 }
 
 // validateAcceptedAudience checks accepted_audience: on a workload row only,
-// and one exact value. It is compared with a token's aud byte for byte, so a
-// value with a wildcard, whitespace or a control character would only look
-// like it matched more, or matched what an admin read.
-func (e *ExternalIssuer) validateAcceptedAudience() error {
+// not on a shared issuer, not ZeroID's own audience, and one exact value. It
+// is compared with a token's aud byte for byte, so a value with a wildcard,
+// whitespace or a control character would only look like it matched more, or
+// matched what an admin read.
+func (e *ExternalIssuer) validateAcceptedAudience(v IssuerValidation) error {
 	a := e.AcceptedAudience
 	if a == "" {
 		return nil
@@ -486,7 +491,32 @@ func (e *ExternalIssuer) validateAcceptedAudience() error {
 	if strings.ContainsAny(a, "*?") {
 		return issuerInvalid("invalid_accepted_audience", "accepted_audience is one exact value; it takes no wildcard (* or ?)")
 	}
+	// A shared issuer signs for many customers; its tokens are not bound to
+	// one tenant, which is what accepting a platform audience relies on.
+	if v.PinClaim != "" {
+		return issuerInvalid("invalid_accepted_audience", "accepted_audience is not allowed on a shared issuer")
+	}
+	if NamesServer(a, v.SelfIssuers...) {
+		return issuerInvalid("invalid_accepted_audience", "accepted_audience cannot be this server's own issuer or token endpoint")
+	}
 	return nil
+}
+
+// ServerAudiences are the aud values that name a server whose issuer is
+// issuer: the issuer and its token endpoint (RFC 7523 §3).
+func ServerAudiences(issuer string) []string {
+	return []string{issuer, strings.TrimRight(issuer, "/") + "/oauth2/token"}
+}
+
+// NamesServer reports whether aud is, compared without trailing slashes, one
+// of selfIssuers or its token endpoint.
+func NamesServer(aud string, selfIssuers ...string) bool {
+	for _, iss := range selfIssuers {
+		if iss != "" && slices.ContainsFunc(ServerAudiences(iss), func(s string) bool { return CanonicalIssuer(s) == CanonicalIssuer(aud) }) {
+			return true
+		}
+	}
+	return false
 }
 
 // UniquenessKey is the constraints_key column: empty for a customer-unique

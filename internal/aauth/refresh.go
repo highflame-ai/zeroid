@@ -348,7 +348,7 @@ func (p *Provider) enroll(ctx context.Context, jkt string, wa *service.WorkloadA
 	// token for the row's accepted_audience, the workload's credential on its
 	// own platform. The agent comes back with a fresh token instead.
 	if wa.WAG || wa.PlatformAudience {
-		log.Debug().Str("identity_id", identity.ID).Bool("wag", wa.WAG).
+		log.Debug().Str("identity_id", identity.ID).Bool("wag", wa.WAG).Bool("platform_audience", wa.PlatformAudience).
 			Msg("aauth: not enrolling a key for refresh from this platform token")
 		return
 	}

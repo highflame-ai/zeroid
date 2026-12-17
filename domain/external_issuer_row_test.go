@@ -628,6 +628,40 @@ func TestConstraintsMatchRequiresThePin(t *testing.T) {
 	}
 }
 
+// accepted_audience is refused on a shared issuer, whose tokens are not bound
+// to one tenant, and as this server's own issuer or token endpoint.
+func TestExternalIssuerValidate_AcceptedAudienceDeployment(t *testing.T) {
+	const self = "https://auth.zeroid.example"
+	cases := []struct {
+		name     string
+		accepted string
+		v        IssuerValidation
+		code     string
+	}{
+		{"a shared issuer", "1234567890123456", IssuerValidation{PinClaim: "repository_owner_id"}, "invalid_accepted_audience"},
+		{"a shared issuer with none", "", IssuerValidation{PinClaim: "repository_owner_id"}, ""},
+		{"this server's issuer", self, IssuerValidation{SelfIssuers: []string{self}}, "invalid_accepted_audience"},
+		{"this server's issuer with a slash", self + "/", IssuerValidation{SelfIssuers: []string{self}}, "invalid_accepted_audience"},
+		{"this server's token endpoint", self + "/oauth2/token", IssuerValidation{SelfIssuers: []string{self}}, "invalid_accepted_audience"},
+		{"another value", "1234567890123456", IssuerValidation{SelfIssuers: []string{self}}, ""},
+		{"the agent provider's own issuer", "https://ap.zeroid.example", IssuerValidation{SelfIssuers: []string{self, "https://ap.zeroid.example"}}, "invalid_accepted_audience"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := validRow()
+			e.Kind = IssuerKindWorkload
+			e.AcceptedAudience = tc.accepted
+			if tc.v.PinClaim != "" {
+				e.ClaimConstraints = map[string][]string{tc.v.PinClaim: {"42"}}
+			}
+			e.Normalize()
+			if got := issuerCode(e.Validate(tc.v)); got != tc.code {
+				t.Fatalf("code = %q, want %q", got, tc.code)
+			}
+		})
+	}
+}
+
 func TestExternalIssuerValidate_AcceptedAudience(t *testing.T) {
 	cases := []struct {
 		name     string

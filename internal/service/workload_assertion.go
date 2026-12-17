@@ -69,8 +69,9 @@ func unverifiedWorkload(cause error) error {
 // own single generic answer, so the wording never reaches their clients.
 //
 // The accepted audiences are this server's issuer and token endpoint at every
-// caller: platforms mint for "ZeroID", not for one of its endpoints, and the
-// shared single-use namespace is what stops one token being redeemed at two.
+// caller, plus a row's own accepted_audience under that row alone: platforms
+// mint for "ZeroID", not for one of its endpoints, and the shared single-use
+// namespace is what stops one token being redeemed at two.
 
 // LookupWorkloadIssuer reports whether assertion was issued by an enabled
 // workload issuer row, and returns its entry. An assertion whose iss names no
@@ -169,8 +170,12 @@ func (s *OAuthService) VerifyWorkloadAssertion(ctx context.Context, assertion st
 	if len(aud) != 1 {
 		return nil, oauthUnauthorized(field+" aud must name exactly one audience", nil)
 	}
-	rowAccepts := row.AcceptedAudience != "" && aud[0] == row.AcceptedAudience
-	if !rowAccepts && !s.acceptedClientAssertionAudiences()[aud[0]] && !slices.Contains(extraAudiences, aud[0]) {
+	namesServer := s.acceptedClientAssertionAudiences()[aud[0]] || slices.Contains(extraAudiences, aud[0])
+	// A value naming this server (in any spelling) is never a platform
+	// audience, even on a row written before accepted_audience refused one.
+	rowAccepts := row.AcceptedAudience != "" && aud[0] == row.AcceptedAudience &&
+		!domain.NamesServer(aud[0], append([]string{s.issuer}, extraAudiences...)...)
+	if !rowAccepts && !namesServer {
 		return nil, oauthUnauthorized(field+" aud must be this server's issuer or token endpoint", nil)
 	}
 

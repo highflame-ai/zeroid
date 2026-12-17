@@ -76,7 +76,7 @@ Writers check these rules under a per-issuer Postgres advisory lock (on the cano
 **Known limitation.** ZeroID itself does not prove that an account owns the values it pins (`hd`, `tid`, `repository_owner_id`, a Google service account's `email`) or a customer-unique issuer it adds: the first account to *enable* a row on them holds them.
 Because a disabled row holds nothing, a deployer that writes rows disabled and enables them only once control is proven (below) leaves an account that cannot prove control unable to block the rightful one.
 For `person` rows the deployer closes the impersonation half with an ownership proof built on two routes, [`GET /external-issuers/{id}/discovery`](#get-external-issuersiddiscovery--200) and [`POST /external-issuers/{id}/verify-id-token`](#post-external-issuersidverify-id-token--200): the account's owner signs in through the issuer, ZeroID verifies the ID token as the ID-token exchange would, and the deployer (in SaaS, Admin) refuses person resolution through a row it has not verified.
-For `workload` rows the deployer closes it with a challenge, [`POST /external-issuers/{id}/verify-workload-token`](#post-external-issuersidverify-workload-token--200): it writes the row disabled, hands the account a one-time audience, and enables the row only once ZeroID verifies a token the issuer minted for that audience under the row.
+For `workload` rows the deployer closes it with a challenge, [`POST /external-issuers/{id}/verify-workload-token`](#post-external-issuersidverify-workload-token--200): it writes the row disabled, hands the account a one-time audience, and enables the row only once ZeroID verifies a token the issuer minted for that audience under the row. A row with an `accepted_audience` is proven on the same route with a fresh platform token instead (`mode: platform_token`).
 
 The built-in shared list (used when `federation.shared_issuers` is empty):
 
@@ -228,12 +228,14 @@ Some platforms cannot mint a token for a chosen audience. A Databricks App's mac
 - `audiences` is still required on a workload row: list ZeroID's issuer there, as usual.
 - Everything else is unchanged: signature, `iss`, claim constraints, the row's `max_token_age_seconds` (lifetime and age), single use, bindings and first contact. A platform token that lives an hour needs `max_token_age_seconds: 3600`: its lifetime, `exp` − `iat`, must not exceed the cap, and exactly 3600 seconds does not.
 - It applies wherever a workload token is verified under the row: the federated `client_credentials` grant, the [Workload Authorization Grant](workload-authorization-grant.md) and the [AAuth Agent Provider](aauth/agent-provider.md). They share one single-use store, so a token spent at one is refused at the others (the Agent Provider lets the key that redeemed a token redeem it again, as it does for any platform token). At the Agent Provider, a key that bootstraps with a token for the accepted audience is never enrolled for refresh, even under a policy that lists `aauth_refresh`: an enrollment would outlive the token. The agent bootstraps again with a fresh platform token when its agent token expires.
-- It is one exact value: at most 512 bytes, with no whitespace, control or format characters, or wildcards (`*`, `?`). A `person` row refuses it. Anything else is 400 `invalid_accepted_audience`.
-- Setting, changing or clearing it re-validates the whole row, like any other trust change; a patch that only renames, disables or changes first contact does not touch it. Each change is recorded in `accepted_audience_updated_by` and `accepted_audience_updated_at` and in the audit log.
+- It is one exact value: at most 512 bytes, with no whitespace, control or format characters, or wildcards (`*`, `?`). A `person` row refuses it, so does a row on a [shared issuer](#who-may-hold-an-issuer) (its tokens are not bound to one tenant), and so does a value that names ZeroID (its issuer or token endpoint, or the AAuth Agent Provider's issuer). Each is 400 `invalid_accepted_audience`.
+- Setting or changing it re-validates the whole row, like any other trust change; a patch that only renames, disables or changes first contact does not touch it. Clearing it only narrows what the row trusts, so, like a disable, it is never refused because the deployment's rules moved under the row. Each change is recorded in `accepted_audience_updated_by` and `accepted_audience_updated_at` and in the audit log.
 
 **The risk.** A platform token minted for the platform's own audience is not a token minted for ZeroID. It is the workload's full credential on its own platform, and anything that receives it (a service on that platform the workload calls, a log, a proxy) could present it to ZeroID too. ZeroID's audience check is what normally stops that. Set `accepted_audience` only for an issuer whose tokens are already bound to one tenant, such as a per-workspace issuer whose `aud` is that workspace, and only when the platform offers no way to name ZeroID. Prefer a platform audience that names one tenant over one many tenants share.
 
-Such a platform also cannot answer the [proof of control](#post-external-issuersidverify-workload-token--200) challenge, which needs a token for an audience the deployer chooses; the deployer proves control of the row some other way. The challenge itself can never be the row's `accepted_audience`.
+Such a platform also cannot answer the [proof of control](#post-external-issuersidverify-workload-token--200) challenge, which needs a token for an audience the deployer chooses. It is proven with a fresh platform token instead ([platform token mode](#platform-token-mode)). The challenge itself can never be the row's `accepted_audience`.
+
+**What the platform token proof does not prove.** It proves that the caller holds a fresh token from the issuer, minted for the row's accepted audience. It does not prove which of the deployer's tenants the caller is: any principal the issuer signs for, or anyone who captures a fresh token before it is used, can prove the row first. The deployer decides whether to accept this proof.
 
 ## The person grants with issuer rows
 
@@ -488,7 +490,7 @@ Every refusal is an RFC 9457 problem with a stable `code`:
 | 422 | `wrong_kind` | `/discovery` or `/verify-id-token` on a `workload` row; `/verify-workload-token` on a `person` row |
 | 422 | `issuer_disabled` | `/verify-id-token` on a disabled row |
 | 422 | `token_invalid`, `audience_mismatch`, `constraint_mismatch`, `nonce_mismatch` | `/verify-id-token` refused the token ([below](#post-external-issuersidverify-id-token--200)) |
-| 422 | `token_invalid`, `audience_mismatch`, `constraint_mismatch`, `audience_not_a_challenge`, `pin_not_single` | `/verify-workload-token` refused the token or the challenge ([below](#post-external-issuersidverify-workload-token--200)) |
+| 422 | `token_invalid`, `audience_mismatch`, `constraint_mismatch`, `audience_not_a_challenge`, `pin_not_single`, `token_too_old`, `token_already_used`, `no_accepted_audience` | `/verify-workload-token` refused the token or the challenge ([below](#post-external-issuersidverify-workload-token--200)) |
 | 422 | `discovery_unreachable` | `{issuer}/.well-known/openid-configuration` could not be fetched: unreachable, not 200, a redirect (discovery is never followed through one), or a private or reserved address (not told apart, so the API is no internal-DNS oracle; the log says which) |
 | 422 | `discovery_issuer_mismatch` | The discovery document names a different issuer |
 | 422 | `discovery_invalid` | The discovery document names no usable `jwks_uri`; on `/discovery`, also no usable `authorization_endpoint` or `token_endpoint` |
@@ -721,7 +723,23 @@ It needs no binding, mints nothing and records no `jti`; the deployer makes its 
 A refused token is 422 with one of `token_invalid`, `audience_mismatch` (`aud` is not exactly the challenge), `constraint_mismatch`, `wrong_kind` or `jwks_unreachable`, and never the token or its claims.
 Another account's row is 404.
 
-An issuer whose tokens cannot name an arbitrary audience (an Entra or Okta access token's `aud` is fixed by its resource) cannot answer the challenge; the deployer may accept its `person` row's sign-in proof instead (see the deployer's rules).
+An issuer whose tokens cannot name an arbitrary audience (an Entra or Okta access token's `aud` is fixed by its resource) cannot answer the challenge; the deployer may accept its `person` row's sign-in proof instead (see the deployer's rules), or, for a row with an `accepted_audience`, a platform token.
+
+#### Platform token mode
+
+For a row with an [`accepted_audience`](#accepted-audience), whose platform mints only for its own audience:
+
+```json
+{"token": "<a token from the issuer, minted for the row's accepted_audience>", "mode": "platform_token"}
+```
+
+`audience` is not sent (400 `invalid_request`); `mode` is `challenge` (the default) or `platform_token`. ZeroID verifies the token exactly as the federated `client_credentials` grant would under this row, a disabled row included, and then:
+
+- `aud` must be exactly the row's `accepted_audience` (else 422 `audience_mismatch`): a token for ZeroID is a sign-in credential, not this proof;
+- `iat` must be at most 5 minutes old, whatever the row's `max_token_age_seconds` allows a sign-in (else 422 `token_too_old`); the lifetime cap is still the row's;
+- the token is spent in the single-use store the sign-in grants use, so a token used to sign in is refused here, and a proof token can never sign in (422 `token_already_used`). A refused proof does not spend the token.
+
+A row without an `accepted_audience` is 422 `no_accepted_audience`. If the single-use store cannot record the token, the answer is 503 `verification_unavailable` and nothing is proven. The response is the same as in challenge mode. See [what this proof does not prove](#accepted-audience).
 
 ### `GET /external-issuers/bindings` → 200
 

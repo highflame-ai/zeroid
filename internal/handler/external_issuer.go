@@ -270,7 +270,7 @@ func (a *API) registerExternalIssuerRoutes(api huma.API) {
 		Path: "/external-issuers/{id}/verify-id-token", Summary: "Verify an ID token under a person issuer, as the ID-token exchange would", Tags: tags,
 		MaxBodyBytes: maxVerifyIDTokenBodyBytes}, a.verifyExternalIssuerIDTokenOp)
 	huma.Register(api, huma.Operation{OperationID: "verify-external-issuer-workload-token", Method: http.MethodPost,
-		Path: "/external-issuers/{id}/verify-workload-token", Summary: "Verify a challenge token under a workload issuer, as a federated client assertion would be", Tags: tags,
+		Path: "/external-issuers/{id}/verify-workload-token", Summary: "Verify a challenge or platform token under a workload issuer, as a federated client assertion would be", Tags: tags,
 		MaxBodyBytes: maxVerifyWorkloadTokenBodyBytes}, a.verifyExternalIssuerWorkloadTokenOp)
 
 	huma.Register(api, huma.Operation{OperationID: "list-account-issuer-bindings", Method: http.MethodGet,
@@ -455,8 +455,9 @@ func (a *API) verifyExternalIssuerIDTokenOp(ctx context.Context, input *struct {
 // No length tags, for the reason VerifyIDTokenBody has none; the service caps
 // the fields.
 type VerifyWorkloadTokenBody struct {
-	Token    string `json:"token" doc:"A token from the workload issuer whose aud is exactly the challenge. At most 16384 bytes."`
-	Audience string `json:"audience" doc:"The one-time challenge the token was minted for. At most 512 bytes."`
+	Token    string `json:"token" doc:"A token from the workload issuer. In challenge mode its aud is exactly the challenge; in platform_token mode it is a token minted for the row's accepted_audience at most 5 minutes ago, which this call spends. At most 16384 bytes."`
+	Audience string `json:"audience,omitempty" doc:"Challenge mode: the one-time challenge the token was minted for, required, at most 512 bytes. platform_token mode: not sent."`
+	Mode     string `json:"mode,omitempty" enum:"challenge,platform_token" doc:"challenge (default): a token minted for a one-time audience the deployer chose. platform_token: for a row with an accepted_audience, a fresh token minted for it, spent in the same single-use store as a sign-in, so it can neither be a proof twice nor sign in afterwards. Refusals: 422 token_too_old, token_already_used, no_accepted_audience, audience_mismatch."`
 }
 
 // maxVerifyWorkloadTokenBodyBytes bounds the verify-workload-token body, over
@@ -476,7 +477,7 @@ func (a *API) verifyExternalIssuerWorkloadTokenOp(ctx context.Context, input *st
 		return nil, err
 	}
 	out, err := a.externalIssuerSvc.VerifyWorkloadToken(ctx, account, input.ID, service.VerifyWorkloadTokenInput{
-		Token: input.Body.Token, Audience: input.Body.Audience,
+		Token: input.Body.Token, Audience: input.Body.Audience, Mode: input.Body.Mode,
 	})
 	if err != nil {
 		return nil, issuerProblemFrom(err, "verify workload token")

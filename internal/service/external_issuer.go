@@ -79,6 +79,9 @@ type ExternalIssuerServiceConfig struct {
 	Store IssuerStore
 	// SelfIssuer is ZeroID's own issuer, which no row may trust.
 	SelfIssuer string
+	// ServerAliases are other issuers that name this server: the AAuth Agent
+	// Provider's, when it has its own host. No row may accept one.
+	ServerAliases []string
 	// SharedIssuers may appear in several accounts, each pinned on its claim.
 	SharedIssuers []domain.SharedIssuer
 	// AllowPrivateEndpoints admits private addresses and http URLs.
@@ -101,6 +104,18 @@ type ExternalIssuerServiceConfig struct {
 	// client the binding creates or links copies the key the identity has
 	// when it commits. Nil uses the identity as read before the transaction.
 	IdentityForShare func(ctx context.Context, id, accountID string) (*domain.Identity, error)
+	// WorkloadAssertions verifies and spends a platform token proof the way
+	// a federated sign-in does (*OAuthService), so both share one
+	// single-use store. Nil refuses platform_token mode.
+	WorkloadAssertions WorkloadAssertionVerifier
+}
+
+// WorkloadAssertionVerifier is what a platform token proof needs from the
+// federated sign-in path; *OAuthService.
+type WorkloadAssertionVerifier interface {
+	VerifyWorkloadAssertion(ctx context.Context, assertion string, entry *ExternalIssuerEntry,
+		field string, afterAudience func(sub string) error, extraAudiences ...string) (*WorkloadAssertion, error)
+	SpendSingleUse(ctx context.Context, key string, expiresAt time.Time) error
 }
 
 // IssuerPolicyReader reads the credential policy an issuer row's first-contact
@@ -263,7 +278,7 @@ func (s *ExternalIssuerService) Create(ctx context.Context, accountID, actor str
 			"this is ZeroID's own issuer; it cannot be trusted as an external issuer")
 	}
 	pin := s.sharedPin(row.Issuer, row.Kind)
-	if err := row.Validate(domain.IssuerValidation{AllowHTTP: s.cfg.AllowPrivateEndpoints, PinClaim: pin, JWKSURIPending: true}); err != nil {
+	if err := row.Validate(s.issuerValidation(pin, true)); err != nil {
 		return nil, nil, validationToAPIError(err)
 	}
 	// Answered before anything is fetched; the transaction below reads the
@@ -502,7 +517,7 @@ func (s *ExternalIssuerService) Update(ctx context.Context, accountID, id, actor
 		// accounts); the first-contact fields are still checked on their own.
 		if !p.onlyNameFirstContactOrDisable() {
 			pin := s.sharedPin(r.Issuer, r.Kind)
-			if err := r.Validate(domain.IssuerValidation{AllowHTTP: s.cfg.AllowPrivateEndpoints, PinClaim: pin}); err != nil {
+			if err := r.Validate(s.issuerValidation(pin, false)); err != nil {
 				return validationToAPIError(err)
 			}
 			r.ConstraintsKey = r.UniquenessKey(pin)
@@ -539,15 +554,22 @@ func (s *ExternalIssuerService) Update(ctx context.Context, accountID, id, actor
 	return row, check, nil
 }
 
+// issuerValidation is what row validation needs from this deployment, so
+// Create and Update can never pass it differently.
+func (s *ExternalIssuerService) issuerValidation(pin string, jwksURIPending bool) domain.IssuerValidation {
+	return domain.IssuerValidation{AllowHTTP: s.cfg.AllowPrivateEndpoints, PinClaim: pin, JWKSURIPending: jwksURIPending, SelfIssuers: append([]string{s.cfg.SelfIssuer}, s.cfg.ServerAliases...)}
+}
+
 // onlyNameFirstContactOrDisable reports whether p changes nothing but
 // display_name and the first-contact settings and, at most, disables the
 // row. An enable is re-checked: re-enabling a row stranded in conflict would
-// make grants for both accounts ambiguous. So is any accepted_audience: it
-// widens what the row trusts.
+// make grants for both accounts ambiguous. So is setting an accepted_audience:
+// it widens what the row trusts. Clearing one only narrows it, like a
+// disable, so it is never refused on a row the deployment's rules moved under.
 func (p IssuerPatch) onlyNameFirstContactOrDisable() bool {
 	return p.Audiences == nil && p.Algorithms == nil && p.ClaimMapping == nil && p.PropagateClaims == nil &&
 		p.ClaimConstraints == nil && p.MaxTokenAge == nil && p.JWKSCacheTTL == nil && p.TrustEmail == nil &&
-		p.AcceptedAudience == nil && (p.Enabled == nil || !*p.Enabled)
+		(p.AcceptedAudience == nil || *p.AcceptedAudience == "") && (p.Enabled == nil || !*p.Enabled)
 }
 
 // stampAcceptedAudience names actor as the last to change r's accepted

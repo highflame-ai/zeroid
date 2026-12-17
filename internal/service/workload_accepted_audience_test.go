@@ -122,13 +122,15 @@ func TestVerifyWorkloadToken_ChallengeIsNotTheAcceptedAudience(t *testing.T) {
 	requireIssuerCode(t, err, http.StatusUnprocessableEntity, "audience_not_a_challenge")
 }
 
-// An accepted_audience patch is never a harmless one: it widens what the row
-// trusts, so the whole row is re-validated and re-checked for uniqueness.
+// Setting an accepted_audience widens what the row trusts, so the whole row
+// is re-validated and re-checked for uniqueness. Clearing one only narrows
+// it, like a disable, so it is never refused; with an enable it is re-checked.
 func TestIssuerPatch_AcceptedAudienceIsNotHarmless(t *testing.T) {
-	name, empty, aud := "renamed", "", acceptedAudValue
+	name, empty, aud, on := "renamed", "", acceptedAudValue, true
 	require.False(t, IssuerPatch{AcceptedAudience: &aud}.onlyNameFirstContactOrDisable())
-	require.False(t, IssuerPatch{AcceptedAudience: &empty}.onlyNameFirstContactOrDisable())
 	require.False(t, IssuerPatch{DisplayName: &name, AcceptedAudience: &aud}.onlyNameFirstContactOrDisable())
+	require.True(t, IssuerPatch{AcceptedAudience: &empty}.onlyNameFirstContactOrDisable())
+	require.False(t, IssuerPatch{AcceptedAudience: &empty, Enabled: &on}.onlyNameFirstContactOrDisable())
 }
 
 func TestStampAcceptedAudience(t *testing.T) {
@@ -169,4 +171,13 @@ func requireOAuthDescription(t *testing.T, err error, status int, description st
 	require.ErrorAs(t, err, &oe)
 	require.Equal(t, status, oe.HTTPStatus)
 	require.Equal(t, description, oe.Description)
+}
+
+// A row stored before accepted_audience refused this server's own audience
+// still treats such a token as a sign-in token, never a platform token.
+func TestVerifyWorkloadAssertion_ServerAudienceIsNeverPlatform(t *testing.T) {
+	f := newAcceptedAudFixture(t)
+	wa, err := f.verify(t, f.row(acceptedAudSelf), f.token(t, acceptedAudSelf))
+	require.NoError(t, err)
+	require.False(t, wa.PlatformAudience)
 }
