@@ -47,6 +47,10 @@ type WorkloadAssertion struct {
 	// Authorization Grant (oauth-wag+jwt). The AAuth Agent Provider reads it
 	// to keep such an enrollment from outliving the platform's grant.
 	WAG bool
+	// PlatformAudience is true when aud was the row's accepted_audience, not
+	// a name of this server: the token is the workload's own credential on
+	// its platform. The AAuth Agent Provider enrolls no refresh key from it.
+	PlatformAudience bool
 }
 
 // errUnverifiedWorkload marks the generic refusal of a workload assertion
@@ -65,8 +69,9 @@ func unverifiedWorkload(cause error) error {
 // own single generic answer, so the wording never reaches their clients.
 //
 // The accepted audiences are this server's issuer and token endpoint at every
-// caller: platforms mint for "ZeroID", not for one of its endpoints, and the
-// shared single-use namespace is what stops one token being redeemed at two.
+// caller, plus a row's own accepted_audience under that row alone: platforms
+// mint for "ZeroID", not for one of its endpoints, and the shared single-use
+// namespace is what stops one token being redeemed at two.
 
 // LookupWorkloadIssuer reports whether assertion was issued by an enabled
 // workload issuer row, and returns its entry. An assertion whose iss names no
@@ -113,7 +118,8 @@ func (s *OAuthService) LookupWorkloadIssuer(ctx context.Context, assertion strin
 //
 // extraAudiences are further values that name this server, accepted as aud
 // beside its issuer and token endpoint: the AAuth Agent Provider's issuer,
-// when it has its own host.
+// when it has its own host. The row's accepted_audience, when set, is
+// accepted too, under this row alone.
 func (s *OAuthService) VerifyWorkloadAssertion(ctx context.Context, assertion string, entry *ExternalIssuerEntry,
 	field string, afterAudience func(sub string) error, extraAudiences ...string,
 ) (*WorkloadAssertion, error) {
@@ -122,12 +128,17 @@ func (s *OAuthService) VerifyWorkloadAssertion(ctx context.Context, assertion st
 	}
 	row := entry.Row
 
+	// The row's accepted_audience passes both audience checks below.
+	rowAudiences := s.serverAudienceAliases(entry.Config.AudienceList())
+	if row.AcceptedAudience != "" {
+		rowAudiences = append(rowAudiences, row.AcceptedAudience)
+	}
+
 	// Signature against the row's JWKS, iss, the row's audiences, its claim
 	// constraints, sub, exp and iat present, and the row's token-age cap. A row
 	// that lists this server's issuer also accepts its token endpoint, and the
 	// reverse: both name this server (serverAudienceAliases).
-	verified, err := validateExternalAssertion(ctx, assertion, entry, field, requirePlainSub,
-		s.serverAudienceAliases(entry.Config.AudienceList())...)
+	verified, err := validateExternalAssertion(ctx, assertion, entry, field, requirePlainSub, rowAudiences...)
 	if err != nil {
 		var oe *OAuthError
 		if errors.As(err, &oe) && oe.HTTPStatus >= http.StatusInternalServerError {
@@ -153,12 +164,18 @@ func (s *OAuthService) VerifyWorkloadAssertion(ctx context.Context, assertion st
 	// D8: aud is single-valued and names this server: its issuer or its
 	// token endpoint (RFC 7523 §3). STS lets one token carry up to ten
 	// audiences, and a token minted for several servers, or for a broad
-	// audience such as a cluster's API server, can be replayed at each.
+	// audience such as a cluster's API server, can be replayed at each. The
+	// one exception is the row's own accepted_audience, still single-valued.
 	aud, _ := verified.Audience()
 	if len(aud) != 1 {
 		return nil, oauthUnauthorized(field+" aud must name exactly one audience", nil)
 	}
-	if !s.acceptedClientAssertionAudiences()[aud[0]] && !slices.Contains(extraAudiences, aud[0]) {
+	namesServer := s.acceptedClientAssertionAudiences()[aud[0]] || slices.Contains(extraAudiences, aud[0])
+	// A value naming this server (in any spelling) is never a platform
+	// audience, even on a row written before accepted_audience refused one.
+	rowAccepts := row.AcceptedAudience != "" && aud[0] == row.AcceptedAudience &&
+		!domain.NamesServer(aud[0], append([]string{s.issuer}, extraAudiences...)...)
+	if !rowAccepts && !namesServer {
 		return nil, oauthUnauthorized(field+" aud must be this server's issuer or token endpoint", nil)
 	}
 
@@ -202,12 +219,13 @@ func (s *OAuthService) VerifyWorkloadAssertion(ctx context.Context, assertion st
 	}
 
 	return &WorkloadAssertion{
-		Entry:     entry,
-		Subject:   sub,
-		ExpiresAt: exp,
-		Claims:    tokenClaimsAsMap(verified),
-		ReplayKey: clientAssertionReplayKey("federated\x00"+row.Issuer+"\x00"+sub, jti),
-		WAG:       isWAGAssertion(assertion),
+		Entry:            entry,
+		Subject:          sub,
+		ExpiresAt:        exp,
+		Claims:           tokenClaimsAsMap(verified),
+		ReplayKey:        clientAssertionReplayKey("federated\x00"+row.Issuer+"\x00"+sub, jti),
+		WAG:              isWAGAssertion(assertion),
+		PlatformAudience: rowAccepts,
 	}, nil
 }
 

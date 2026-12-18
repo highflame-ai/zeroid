@@ -95,6 +95,7 @@ func idTokenIssuedTo(token jwt.Token, clientID string) error {
 var (
 	errAssertionAudience    = errors.New("the assertion was not issued to the expected audience")
 	errAssertionConstraints = errors.New("the assertion does not satisfy the issuer's claim constraints")
+	errAssertionTooOld      = errors.New("the assertion is older than the issuer's max_token_age")
 )
 
 // personIDToken is a person's ID token verified by verifyPersonIDToken, with
@@ -674,7 +675,7 @@ func validateExternalAssertion(ctx context.Context, assertion string, entry *Ext
 		return nil, oauthBadRequest("invalid_grant", fmt.Sprintf("%s missing iat claim", fieldName))
 	}
 	if age := time.Since(iat); age > cfg.MaxTokenAge {
-		return nil, oauthBadRequest("invalid_grant", fmt.Sprintf("%s age %s exceeds max_token_age %s", fieldName, age.Round(time.Second), cfg.MaxTokenAge))
+		return nil, oauthBadRequestCause("invalid_grant", fmt.Sprintf("%s age %s exceeds max_token_age %s", fieldName, age.Round(time.Second), cfg.MaxTokenAge), errAssertionTooOld)
 	}
 
 	return verified, nil
