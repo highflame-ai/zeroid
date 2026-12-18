@@ -398,17 +398,36 @@ func (s *Server) issue(w http.ResponseWriter, r *http.Request, a *agent, person 
 		serverError(w, r, "issuing a "+typ, err)
 		return false
 	}
+	// discard revokes the new token, never handed out.
+	discard := func(reason string) {
+		if rErr := s.creds.RevokeCredential(ctx, cred.ID, cred.AccountID, cred.ProjectID, reason); rErr != nil {
+			log.Error().Err(rErr).Str("jti", cred.JTI).Msg("aauth: person server: could not revoke a token never handed out")
+		}
+	}
 	if a.remote {
 		// Linked to the remote agent token, so its revocation reaches it.
 		stands, err := s.linkRemoteIssued(ctx, a.provider, a.claims.JTI, cred.JTI, cred.ExpiresAt)
 		if err != nil || !stands {
-			if rErr := s.creds.RevokeCredential(ctx, cred.ID, cred.AccountID, cred.ProjectID, "aauth: agent token revoked during issuance"); rErr != nil {
-				log.Error().Err(rErr).Str("jti", cred.JTI).Msg("aauth: person server: could not revoke a token never handed out")
-			}
+			discard("aauth: agent token revoked during issuance")
 			if err != nil {
 				serverError(w, r, "linking a token to its agent token", err)
 			} else {
 				aauth.WriteSigError(w, r, aauth.SigErr(aauth.ErrCodeRevokedJWT, "the agent token was revoked by its Agent Provider"))
+			}
+			return false
+		}
+	}
+	// A step-up's parent is the person token, which Create checked under its
+	// lock. The auth token it presented was checked before the resource's
+	// keys were fetched, so a revocation since then is caught here.
+	if g := req.auth; g != nil && g.PresentedJTI != g.ParentJTI {
+		presented, err := s.creds.CredentialByJTI(ctx, g.PresentedJTI)
+		if err != nil || presented.IsRevoked {
+			discard("aauth: presented auth token revoked during issuance")
+			if err != nil {
+				serverError(w, r, "reading the presented token", err)
+			} else {
+				revoked()
 			}
 			return false
 		}

@@ -113,7 +113,9 @@ func main() {
 	})
 	addr := demo.Env("ADDR", ":8090")
 	log.Printf("console on %s", addr)
-	log.Fatal(http.ListenAndServe(addr, mux))
+	// Only the console's own page may post: another site open in the same
+	// browser can't drive the admin API through it.
+	log.Fatal(http.ListenAndServe(addr, http.NewCrossOriginProtection().Handler(mux)))
 }
 
 // ── events ──────────────────────────────────────────────────────────────

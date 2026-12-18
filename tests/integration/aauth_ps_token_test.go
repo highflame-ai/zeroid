@@ -11,6 +11,8 @@ import (
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,6 +28,24 @@ import (
 type testResource struct {
 	url string
 	key *aauth.SigningKey
+
+	mu     sync.Mutex
+	extra  *aauth.SigningKey // served beside the first key once set
+	onJWKS func()            // run before the keys are served
+}
+
+// rotate signs this resource's next tokens with a new key, published only
+// from now on, and runs hook when ZeroID fetches the keys to find it.
+func (r *testResource) rotate(t *testing.T, hook func()) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	next, err := aauth.NewSigningKey(priv, uid("res"))
+	require.NoError(t, err)
+	r.mu.Lock()
+	r.extra, r.onJWKS = next, hook
+	r.mu.Unlock()
+	r.key = next
 }
 
 func newTestResource(t *testing.T) *testResource {
@@ -41,7 +61,17 @@ func newTestResource(t *testing.T) *testResource {
 		case "/.well-known/aauth-resource.json":
 			_ = json.NewEncoder(w).Encode(map[string]string{"issuer": r.url, "jwks_uri": r.url + "/jwks"})
 		case "/jwks":
-			_ = json.NewEncoder(w).Encode(key.JWKS())
+			r.mu.Lock()
+			extra, hook := r.extra, r.onJWKS
+			r.mu.Unlock()
+			if hook != nil {
+				hook()
+			}
+			set := key.JWKS()
+			if extra != nil {
+				set["keys"] = append(set["keys"].([]aauth.JWK), extra.JWK)
+			}
+			_ = json.NewEncoder(w).Encode(set)
 		default:
 			http.NotFound(w, req)
 		}
@@ -248,6 +278,52 @@ func TestAAuthPersonServerAuthTokens(t *testing.T) {
 		assert.Equal(t, "revoked_presented_token", polled.body["error"])
 		again := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+pendingID(t, first), token)
 		assert.Equal(t, http.StatusGone, again.status, "final: not reopened, %v", again.body)
+	})
+
+	t.Run("a step-up whose presented auth token is revoked during issuance is not handed out", func(t *testing.T) {
+		res5 := newTestResource(t)
+		pt5 := p.approvedPersonToken(t, k, token, res5.url)
+		read := p.decideAndPoll(t, k, token, p.authToken(t, k, token, res5.token(t, k, pt5, "read"), pt5), true)
+		require.Equal(t, http.StatusOK, read.status, "body=%v", read.body)
+		stepFrom := read.body["auth_token"].(string)
+		write := p.decideAndPoll(t, k, token, p.authToken(t, k, token, res5.token(t, k, pt5, "write"), pt5), true)
+		require.Equal(t, http.StatusOK, write.status, "write is remembered: body=%v", write.body)
+
+		// The step-up's resource token names a key ZeroID hasn't fetched, so
+		// it fetches the keys after checking the presented token; the
+		// presented token is revoked during that fetch.
+		var fired atomic.Bool
+		jti := decodeJWTPayload(t, stepFrom)["jti"]
+		res5.rotate(t, func() {
+			if _, err := testDB.NewRaw(`UPDATE issued_credentials SET is_revoked = true WHERE jti = ?`, jti).Exec(context.Background()); err == nil {
+				fired.Store(true)
+			}
+		})
+		got := p.authToken(t, k, token, res5.token(t, k, stepFrom, "write"), stepFrom)
+		require.True(t, fired.Load(), "the keys were fetched after the presented token was checked")
+		assert.Equal(t, http.StatusBadRequest, got.status, "body=%v", got.body)
+		assert.Equal(t, "revoked_presented_token", got.body["error"])
+		var live int
+		require.NoError(t, testDB.NewRaw(`SELECT count(*) FROM issued_credentials WHERE parent_jti = ? AND grant_type = 'aauth_auth' AND NOT is_revoked`,
+			decodeJWTPayload(t, pt5)["jti"]).Scan(context.Background(), &live))
+		assert.Equal(t, 1, live, "only the earlier write token stands: the step-up's was revoked")
+	})
+
+	t.Run("an approved request is refused once an overlapping scope is denied", func(t *testing.T) {
+		res6 := newTestResource(t)
+		pt6 := p.approvedPersonToken(t, k, token, res6.url)
+		approved := p.authToken(t, k, token, res6.token(t, k, pt6, "read"), pt6)
+		require.Equal(t, http.StatusAccepted, approved.status, "body=%v", approved.body)
+		denied := p.authToken(t, k, token, res6.token(t, k, pt6, "read write"), pt6)
+		require.Equal(t, http.StatusAccepted, denied.status, "body=%v", denied.body)
+		require.NotEqual(t, pendingID(t, approved), pendingID(t, denied))
+		status, body := p.decide(t, pendingID(t, approved), psOwner, true, p.tn.headers)
+		require.Equal(t, http.StatusOK, status, "%v", body)
+		status, body = p.decide(t, pendingID(t, denied), psOwner, false, p.tn.headers)
+		require.Equal(t, http.StatusOK, status, "%v", body)
+		got := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+pendingID(t, approved), token)
+		assert.Equal(t, http.StatusForbidden, got.status, "body=%v", got.body)
+		assert.Equal(t, "denied", got.body["error"])
 	})
 
 	t.Run("an approved request issues only to the key the resource named", func(t *testing.T) {
