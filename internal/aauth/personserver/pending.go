@@ -135,15 +135,23 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			req, ok, final := s.approvedRequest(ctx, w, r, a, p)
-			if ok && req.auth != nil {
-				// A denial recorded since the approval wins, as it would
-				// for a new request: the person's, or an overlapping scope's.
-				switch d, err := s.authDecision(ctx, a, p.PersonUserID, req); {
+			if ok {
+				// A denial recorded since the approval wins, as it would for
+				// a new request: the person's at the resource or, for an
+				// auth token, an overlapping scope's.
+				var d decision
+				var err error
+				if req.auth != nil {
+					d, err = s.authDecision(ctx, a, p.PersonUserID, req)
+				} else {
+					d, err = s.consent(ctx, a.identity.ID, p.PersonUserID, p.Resource)
+				}
+				switch {
 				case err != nil:
 					serverError(w, r, "reading the person's decisions", err)
 					ok = false
 				case d == decisionDeny:
-					aauth.WriteError(w, r, http.StatusForbidden, "denied", "the person has since denied this scope")
+					aauth.WriteError(w, r, http.StatusForbidden, "denied", "the person has since denied this request")
 					ok, final = false, true
 				}
 			}
