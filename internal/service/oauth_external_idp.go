@@ -250,6 +250,12 @@ func (s *OAuthService) externalIDTokenExchange(ctx context.Context, req TokenReq
 	if err != nil {
 		return nil, err
 	}
+	// A workload_token client is one of the deployment's services: it never
+	// redeems a person's ID token, which would mint in a tenant the caller
+	// names, outside the service tenant.
+	if authedClient.TokenEndpointAuthMethod == ClientAuthMethodWorkloadToken {
+		return nil, oauthUnauthorized("a workload_token client cannot redeem an ID token", nil)
+	}
 	trace.setClient(authedClient)
 
 	if s.externalIssuerRegistry == nil || !s.externalIssuerRegistry.HasAny() {

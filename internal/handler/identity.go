@@ -1048,9 +1048,10 @@ func (a *API) ingestDiscoveredBatchOp(ctx context.Context, input *BatchDiscovere
 
 type PruneDiscoveredInput struct {
 	Body struct {
-		Origin       string `json:"origin" required:"true" minLength:"1" doc:"External ecosystem to prune within (e.g. okta)"`
-		SourceID     string `json:"source_id" required:"true" minLength:"1" doc:"Discovery source instance (connector) whose sweep this is — scopes the prune to one source"`
-		NotSeenSince string `json:"not_seen_since" required:"true" doc:"RFC3339 timestamp (the sync start). Still-discovered rows of this source last updated before this are deactivated."`
+		Origin        string   `json:"origin" required:"true" minLength:"1" doc:"External ecosystem to prune within (e.g. okta)"`
+		SourceID      string   `json:"source_id" required:"true" minLength:"1" doc:"Discovery source instance (connector) whose sweep this is — scopes the prune to one source"`
+		NotSeenSince  string   `json:"not_seen_since" required:"true" doc:"RFC3339 timestamp (the sync start). Still-discovered rows of this source last updated before this are deactivated."`
+		AgentSubtypes []string `json:"agent_subtypes,omitempty" required:"false" maxItems:"32" doc:"Optional. Prunes only rows whose metadata.agent_subtype is one of these values (e.g. oauth_app), for a sync that read some of the connector's surfaces and failed others. A row with no agent_subtype is left alone. Absent or empty prunes every subtype."`
 	}
 }
 
@@ -1074,7 +1075,7 @@ func (a *API) pruneStaleDiscoveredOp(ctx context.Context, input *PruneDiscovered
 		return nil, huma.Error400BadRequest("invalid not_seen_since: must be an RFC3339 timestamp")
 	}
 
-	n, err := a.identitySvc.PruneStaleDiscovered(ctx, tenant.AccountID, domain.Origin(input.Body.Origin), input.Body.SourceID, notSeenSince)
+	n, err := a.identitySvc.PruneStaleDiscovered(ctx, tenant.AccountID, domain.Origin(input.Body.Origin), input.Body.SourceID, notSeenSince, input.Body.AgentSubtypes)
 	if err != nil {
 		if errors.Is(err, service.ErrInvalidIdentityField) {
 			return nil, huma.Error400BadRequest(err.Error())

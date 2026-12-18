@@ -231,6 +231,10 @@ type OAuthClient struct {
 // the predicates below can be a property of the type rather than of one package.
 const authMethodPrivateKeyJWT = "private_key_jwt"
 
+// authMethodWorkloadToken is a seeded service client that authenticates with
+// its platform's workload token (service.ClientAuthMethodWorkloadToken).
+const authMethodWorkloadToken = "workload_token"
+
 // UsesPrivateKeyJWT reports whether this client authenticates with an RFC 7523
 // §2.2 client assertion rather than a shared secret.
 func (c *OAuthClient) UsesPrivateKeyJWT() bool {
@@ -252,7 +256,7 @@ func (c *OAuthClient) RequiresClientAuthentication() bool {
 		return false
 	}
 	switch c.TokenEndpointAuthMethod {
-	case authMethodPrivateKeyJWT, "client_secret_post", "client_secret_basic":
+	case authMethodPrivateKeyJWT, authMethodWorkloadToken, "client_secret_post", "client_secret_basic":
 		return true
 	case "none":
 		// Explicitly credential-less: PKCE is the proof of possession. Fall
@@ -318,6 +322,10 @@ type ProofToken struct {
 // it created itself, so a client someone else registered and linked to the
 // same identity is never taken over.
 const RegistrationSourceSeed = "seed"
+
+// RegistrationSourceInternal marks a client registered through the admin API
+// (OAuthClientService.RegisterClient without seeding).
+const RegistrationSourceInternal = "internal"
 
 // RegistrationSourceCIMD marks a client synthesized from a Client ID Metadata
 // Document rather than registered. See OAuthClient.SelfAsserted.

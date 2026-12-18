@@ -417,7 +417,45 @@ type ServiceTokensConfig struct {
 	// matches exactly. A resource-bound subject is refused when no entry
 	// covers it, which is the default.
 	ServedResources map[string][]string `koanf:"served_resources"`
+	// WorkloadIssuer is the platform that signs the deployment's own services'
+	// workload tokens: the Kubernetes cluster the control plane runs in, as
+	// its service-account token issuer. A client seeded with
+	// token_endpoint_auth_method workload_token authenticates with such a
+	// token as its client_assertion instead of a private key (CAP-IDN-038).
+	// Unset: no client can.
+	WorkloadIssuer ServiceWorkloadIssuerConfig `koanf:"workload_issuer"`
+	// WorkloadClients maps a workload_token client's id to the only sub its
+	// token may carry, e.g. "system:serviceaccount:<namespace>:<name>".
+	// Requires WorkloadIssuer. Each id must be covered by reserved_client_ids
+	// and must not contain "." (a koanf path separator).
+	WorkloadClients map[string]string `koanf:"workload_clients"`
 }
+
+// ServiceWorkloadIssuerConfig names the deployment's own workload issuer.
+// Unlike an account's workload issuer row, it is operator config only: no
+// tenant can add, change or disable it.
+type ServiceWorkloadIssuerConfig struct {
+	// Issuer is the tokens' iss, matched exactly: for EKS the cluster's OIDC
+	// issuer URL (https://oidc.eks.<region>.amazonaws.com/id/<id>).
+	Issuer string `koanf:"issuer"`
+	// JWKSURI serves the issuer's signing keys (for EKS, <issuer>/keys).
+	// https only. It is fetched with the system CA roots and no credential,
+	// so an in-cluster issuer also needs the cluster CA in the trust store
+	// and unauthenticated issuer discovery, or a mirror.
+	JWKSURI string `koanf:"jwks_uri"`
+	// AllowPrivateEndpoints lets the JWKS fetch reach a private address (and
+	// a plaintext http one), for an issuer only reachable inside the cluster
+	// and for loopback test fixtures.
+	AllowPrivateEndpoints bool `koanf:"allow_private_endpoints"`
+	// MaxTokenAgeSeconds caps a token's whole lifetime (iat to exp) and its
+	// age. Default 600, the shortest lifetime Kubernetes projects; at most
+	// 3600. The token is not single use, so this is how long a captured one
+	// stays usable.
+	MaxTokenAgeSeconds int `koanf:"max_token_age_seconds"`
+}
+
+// maxServiceWorkloadTokenAgeSeconds bounds MaxTokenAgeSeconds.
+const maxServiceWorkloadTokenAgeSeconds = 3600
 
 // validate refuses a service_tokens block that would not mean what it says:
 // half a tenant, a list with no tenant to give it effect, or an empty entry.
@@ -429,10 +467,15 @@ func (c ServiceTokensConfig) validate() error {
 		return fmt.Errorf("service_tokens: account_id and project_id must be set together")
 	}
 	if c.AccountID == "" {
-		if len(c.AssertedTenantClients) > 0 || len(c.SessionBrokerClients) > 0 || len(c.ServedResources) > 0 {
-			return fmt.Errorf("service_tokens: asserted_tenant_clients, session_broker_clients and served_resources need account_id and project_id")
+		if len(c.AssertedTenantClients) > 0 || len(c.SessionBrokerClients) > 0 || len(c.ServedResources) > 0 ||
+			c.WorkloadIssuer != (ServiceWorkloadIssuerConfig{}) || len(c.WorkloadClients) > 0 {
+			return fmt.Errorf("service_tokens: asserted_tenant_clients, session_broker_clients, served_resources, " +
+				"workload_issuer and workload_clients need account_id and project_id")
 		}
 		return nil
+	}
+	if err := c.validateWorkload(); err != nil {
+		return err
 	}
 	for name, list := range map[string][]string{
 		"asserted_tenant_clients": c.AssertedTenantClients,
@@ -454,6 +497,79 @@ func (c ServiceTokensConfig) validate() error {
 				return fmt.Errorf("service_tokens.served_resources[%s]: %q is not an absolute URI without a fragment", clientID, r)
 			}
 		}
+	}
+	return nil
+}
+
+// validateWorkloadClientsReserved refuses a workload_clients id that
+// reserved_client_ids does not cover. Only a reserved id is the deployment's
+// own (no tenant could have registered it), and only a reserved id is kept off
+// the federated agent path, which an account could otherwise capture by
+// adding the same cluster as its own workload issuer.
+func (c Config) validateWorkloadClientsReserved() error {
+	if len(c.ServiceTokens.WorkloadClients) == 0 {
+		return nil
+	}
+	names := make(map[string]bool, len(c.ReservedClientIDs.Names))
+	for _, n := range c.ReservedClientIDs.Names {
+		names[service.ReservedClientIDKey(n)] = true
+	}
+	for id := range c.ServiceTokens.WorkloadClients {
+		key := service.ReservedClientIDKey(id)
+		reserved := names[key]
+		for _, p := range c.ReservedClientIDs.Prefixes {
+			if strings.HasPrefix(key, service.ReservedClientIDKey(p)) {
+				reserved = true
+			}
+		}
+		if !reserved {
+			return fmt.Errorf("service_tokens.workload_clients: %q is not covered by reserved_client_ids", id)
+		}
+	}
+	return nil
+}
+
+// validateWorkload checks workload_issuer and workload_clients: both or
+// neither, an https issuer and JWKS URI, an age cap in range, and one exact
+// subject per client id.
+func (c ServiceTokensConfig) validateWorkload() error {
+	wi := c.WorkloadIssuer
+	if wi == (ServiceWorkloadIssuerConfig{}) {
+		if len(c.WorkloadClients) > 0 {
+			return fmt.Errorf("service_tokens.workload_clients needs service_tokens.workload_issuer")
+		}
+		return nil
+	}
+	if len(c.WorkloadClients) == 0 {
+		return fmt.Errorf("service_tokens.workload_issuer is set but workload_clients names no client")
+	}
+	for name, raw := range map[string]string{"issuer": wi.Issuer, "jwks_uri": wi.JWKSURI} {
+		u, err := url.Parse(raw)
+		// http only for a JWKS on a private address the operator allowed,
+		// as for a registered client's jwks_uri: a loopback fixture.
+		scheme := err == nil && (u.Scheme == "https" || (name == "jwks_uri" && wi.AllowPrivateEndpoints && u.Scheme == "http"))
+		if err != nil || !scheme || u.Host == "" || u.Fragment != "" || u.User != nil || raw != strings.TrimSpace(raw) {
+			return fmt.Errorf("service_tokens.workload_issuer.%s: %q is not an https URL without userinfo or a fragment", name, raw)
+		}
+	}
+	if wi.MaxTokenAgeSeconds < 0 || wi.MaxTokenAgeSeconds > maxServiceWorkloadTokenAgeSeconds {
+		return fmt.Errorf("service_tokens.workload_issuer.max_token_age_seconds: %d is not in 1..%d (0 means 600)",
+			wi.MaxTokenAgeSeconds, maxServiceWorkloadTokenAgeSeconds)
+	}
+	// One subject per client: a workload that could present one token as two
+	// services would hold both services' authority.
+	bySubject := make(map[string]string, len(c.WorkloadClients))
+	for clientID, sub := range c.WorkloadClients {
+		if strings.TrimSpace(clientID) == "" || clientID != strings.TrimSpace(clientID) {
+			return fmt.Errorf("service_tokens.workload_clients: %q is not a client id", clientID)
+		}
+		if strings.TrimSpace(sub) == "" || sub != strings.TrimSpace(sub) {
+			return fmt.Errorf("service_tokens.workload_clients[%s]: %q is not a subject", clientID, sub)
+		}
+		if other, dup := bySubject[sub]; dup {
+			return fmt.Errorf("service_tokens.workload_clients: %q and %q share the subject %q", other, clientID, sub)
+		}
+		bySubject[sub] = clientID
 	}
 	return nil
 }
@@ -1044,6 +1160,9 @@ func (c *Config) Validate() error {
 		return err
 	}
 	if err := c.ServiceTokens.validate(); err != nil {
+		return err
+	}
+	if err := c.validateWorkloadClientsReserved(); err != nil {
 		return err
 	}
 

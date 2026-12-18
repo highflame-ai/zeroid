@@ -615,6 +615,10 @@ type CallerIdentity = service.CallerIdentity
 // body field the client controls. The identity must belong to the account and
 // project the request is made in; a caller from another tenant, or one that is
 // not active, is refused with 403. Without the mark, registration is unchanged.
+//
+// Never mark a token from the service tenant (service_tokens.account_id): a
+// service's token can come from a workload token good for minutes, and a child
+// registered with a key would outlive it.
 func WithCallerIdentity(ctx context.Context, c CallerIdentity) context.Context {
 	return service.WithCallerIdentity(ctx, c)
 }
