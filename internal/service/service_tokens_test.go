@@ -48,6 +48,27 @@ func TestSetServiceTokens_EmptyTenantDisables(t *testing.T) {
 	assert.Nil(t, s.serviceTokenCfg(), "the zero value turns it back off")
 }
 
+func TestResourceCovers_ComparesCanonicalForms(t *testing.T) {
+	ns, exact := "https://gw.test/federated/", "https://cloud.test/oidc"
+	for _, r := range []string{
+		"https://gw.test/federated/h", "https://GW.TEST/federated/h", "HTTPS://gw.test/federated/h",
+		"https://gw.test:443/federated/h", "https://gw.test./federated/h",
+		"https://gw.test/federated/./h", "https://gw.test/a/../federated/h",
+	} {
+		assert.True(t, ResourceCovers(ns, r), r)
+	}
+	for _, r := range []string{
+		"https://gw.test:8443/federated/h", "http://gw.test/federated/h", "https://gw.test/Federated/h",
+		"https://gw.test/federated/../admin", "https://gw.test.evil/federated/h", "not a uri",
+	} {
+		assert.False(t, ResourceCovers(ns, r), r)
+	}
+	assert.True(t, ResourceCovers(exact, "https://Cloud.Test:443/oidc"))
+	assert.False(t, ResourceCovers(exact, "https://cloud.test/oidc/"), "an exact entry covers only itself")
+	assert.True(t, ResourceCovers("urn:svc:exact", "urn:svc:exact"), "a URN is compared as written")
+	assert.True(t, ResourceCovers("https://[::1]:443/x/", "https://[::1]/x/y"))
+}
+
 func TestServiceTokenConfig_Serves(t *testing.T) {
 	cfg := stService().serviceTokenCfg()
 	assert.True(t, cfg.serves("svc-gw", "https://mcp.test/a/b"))
