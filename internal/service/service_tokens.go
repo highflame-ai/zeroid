@@ -66,6 +66,9 @@ type ServiceTokenSettings struct {
 	AssertedTenantClients []string
 	SessionBrokerClients  []string
 	ServedResources       map[string][]string
+	// ExchangeOnlyResources maps a service client id to the resources only it
+	// may obtain, and only through the on-behalf exchange (exchange_only.go).
+	ExchangeOnlyResources map[string][]string
 	// WorkloadIssuer and WorkloadClients let a service authenticate with a
 	// token its platform signs for it instead of a private key (see
 	// verifyWorkloadTokenClient). WorkloadClients maps a client id to the
@@ -106,9 +109,11 @@ type serviceTokenConfig struct {
 // refresh.
 func (s *OAuthService) SetServiceTokens(st ServiceTokenSettings) {
 	if st.AccountID == "" || st.ProjectID == "" {
+		s.setExchangeOnlyResources(nil)
 		s.replaceServiceTokens(nil)
 		return
 	}
+	s.setExchangeOnlyResources(st.ExchangeOnlyResources)
 	cfg := &serviceTokenConfig{
 		accountID:        st.AccountID,
 		projectID:        st.ProjectID,
@@ -141,6 +146,14 @@ func (s *OAuthService) SetServiceTokens(st ServiceTokenSettings) {
 		cfg.workload = entry
 	}
 	s.replaceServiceTokens(cfg)
+}
+
+// setExchangeOnlyResources hands the exchange-only list to the credential
+// service, where every issuance checks it.
+func (s *OAuthService) setExchangeOnlyResources(byClient map[string][]string) {
+	if s.credentialSvc != nil {
+		s.credentialSvc.setExchangeOnlyResources(byClient)
+	}
 }
 
 // replaceServiceTokens installs cfg and stops the replaced config's workload
@@ -192,11 +205,18 @@ func (c *serviceTokenConfig) serves(clientID, resource string) bool {
 		return false
 	}
 	for _, entry := range c.served[clientID] {
-		if entry == resource || (strings.HasSuffix(entry, "/") && strings.HasPrefix(resource, entry)) {
+		if ResourceCovers(entry, resource) {
 			return true
 		}
 	}
 	return false
+}
+
+// ResourceCovers reports whether a configured resource entry covers
+// resource: an entry ending in "/" covers every resource under it, any other
+// entry only itself.
+func ResourceCovers(entry, resource string) bool {
+	return entry == resource || (strings.HasSuffix(entry, "/") && strings.HasPrefix(resource, entry))
 }
 
 // isSessionBrokerRequest reports whether req is a session broker's
@@ -772,6 +792,7 @@ func (s *OAuthService) onBehalfExchange(ctx context.Context, req TokenRequest, c
 		ResolvedUserID:      resolvedUser,
 		ResolvedUserSource:  resolvedSource,
 		CustomClaims:        map[string]any{"token_exchange": tokenExchangeOnBehalf},
+		onBehalfClientID:    client.ClientID,
 	}
 	bindResourceOnIssue(&issue, req.Resource)
 

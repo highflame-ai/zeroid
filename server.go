@@ -580,6 +580,7 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	oauthSvc.SetClientJWKSCache(clientJWKSCache)
 
 	proofSvc := service.NewProofService(jwksSvc, proofRepo, cfg.Token.Issuer)
+	proofSvc.GuardAudiences(credentialSvc)
 	// DelegationService is read-only over credentialRepo / delegationRepo /
 	// identityRepo and has no service dependencies of its own.
 	// Created before AgentService so depths can be included in agent list responses.
@@ -1161,6 +1162,7 @@ func serviceTokenSettings(cfg ServiceTokensConfig) service.ServiceTokenSettings 
 		AssertedTenantClients: cfg.AssertedTenantClients,
 		SessionBrokerClients:  cfg.SessionBrokerClients,
 		ServedResources:       cfg.ServedResources,
+		ExchangeOnlyResources: cfg.ExchangeOnlyResources,
 		WorkloadClients:       cfg.WorkloadClients,
 	}
 	if wi := cfg.WorkloadIssuer; wi.Issuer != "" {

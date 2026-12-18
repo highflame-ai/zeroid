@@ -1257,6 +1257,31 @@ func TestValidateServiceTokens(t *testing.T) {
 		{"a workload client that is not reserved", with(withWorkload(func(c *ServiceTokensConfig) {
 			c.WorkloadClients = map[string]string{"edge-sync": "system:serviceaccount:a:b"}
 		})), true},
+
+		// Exchange-only resources.
+		{"exchange-only resources", with(func(c *ServiceTokensConfig) {
+			c.ExchangeOnlyResources = map[string][]string{"svc-gw": {"https://cloud.example.test", "urn:cloud:x"}}
+		}), false},
+		{"exchange-only with no tenant", ServiceTokensConfig{ExchangeOnlyResources: map[string][]string{"svc-gw": {"urn:x"}}}, true},
+		{"exchange-only client that is not reserved", with(func(c *ServiceTokensConfig) {
+			c.ExchangeOnlyResources = map[string][]string{"edge-gw": {"urn:x"}}
+		}), true},
+		{"empty exchange-only client", with(func(c *ServiceTokensConfig) { c.ExchangeOnlyResources = map[string][]string{"": {"urn:x"}} }), true},
+		{"relative exchange-only resource", with(func(c *ServiceTokensConfig) {
+			c.ExchangeOnlyResources = map[string][]string{"svc-gw": {"/cloud"}}
+		}), true},
+		{"exchange-only resource with fragment", with(func(c *ServiceTokensConfig) {
+			c.ExchangeOnlyResources = map[string][]string{"svc-gw": {"https://cloud.test/#a"}}
+		}), true},
+		{"one resource under two clients", with(func(c *ServiceTokensConfig) {
+			c.ExchangeOnlyResources = map[string][]string{"svc-gw": {"urn:x"}, "svc-jobs": {"urn:x"}}
+		}), true},
+		{"an exchange-only namespace", with(func(c *ServiceTokensConfig) {
+			c.ExchangeOnlyResources = map[string][]string{"svc-gw": {"https://gw.test/federated/"}, "svc-jobs": {"https://gw.test/federated-x"}}
+		}), false},
+		{"a namespace over another client's resource", with(func(c *ServiceTokensConfig) {
+			c.ExchangeOnlyResources = map[string][]string{"svc-gw": {"https://gw.test/federated/"}, "svc-jobs": {"https://gw.test/federated/a"}}
+		}), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := baseValidConfig(t)
