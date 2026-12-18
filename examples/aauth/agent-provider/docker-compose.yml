@@ -1,0 +1,30 @@
+# The Agent Provider example: a workload with no secret gets an AAuth agent
+# identity from ZeroID, then calls an AAuth API and an OAuth-only MCP server
+# with it. See README.md.
+#
+#   docker compose up --build --abort-on-container-exit --exit-code-from demo-agent demo-agent
+name: zeroid-aauth-agent-provider
+
+include:
+  - ../compose.infra.yml
+
+services:
+  demo-agent:
+    image: zeroid-aauth-demo:local
+    build:
+      context: ../../..
+      dockerfile: examples/aauth/Dockerfile
+    command: ["demo-agent"]
+    depends_on:
+      demo-setup: { condition: service_completed_successfully }
+      demo-resource: { condition: service_started }
+    environment:
+      CA_FILE: /caddy/caddy/pki/authorities/local/root.crt
+      PLATFORM: mockidp
+      KEY_FILE: /pod/agent.key
+    volumes:
+      - caddy-data:/caddy:ro
+      - pod:/pod
+
+volumes:
+  pod:

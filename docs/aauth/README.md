@@ -7,4 +7,4 @@ ZeroID plays two [AAuth](https://aauth.dev) roles. Each is off by default and tu
 
 The two roles can share one host. They are told apart by their metadata documents, and each signs with its own key.
 
-For a hands-on walkthrough, see [`examples/aauth`](../../examples/aauth/README.md).
+For hands-on walkthroughs, see the [Agent Provider example](../../examples/aauth/agent-provider/README.md) and the [Person Server example](../../examples/aauth/person-server/README.md).

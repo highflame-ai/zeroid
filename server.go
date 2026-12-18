@@ -791,7 +791,11 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 			RequestsPerMinute:      cfg.AAuth.PersonServer.RequestsPerMinute,
 			Display:                cfg.AAuth.PersonServer.display(),
 		}, ap, personserver.Deps{Credentials: credentialSvc, Identities: identitySvc, DB: db,
-			Issuers: externalIssuerRegistry, OAuth: oauthSvc})
+			Issuers: externalIssuerRegistry, OAuth: oauthSvc,
+			// Resources are reached from tokens agents present: SSRF-guarded
+			// unless the embedder supplies its own client for them.
+			HTTPClient:         revocationClient(options.aauthRevocationClient, cfg.Federation.AllowPrivateEndpoints),
+			AllowHTTPResources: cfg.Federation.AllowPrivateEndpoints})
 		if err != nil {
 			return nil, err
 		}
@@ -1044,6 +1048,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	s.oauthSvc.StopServiceTokens()
 	if s.clientJWKSCache != nil {
 		s.clientJWKSCache.Close()
+	}
+	if s.personServer != nil {
+		s.personServer.Close()
 	}
 	// Once no request can start a revocation: the delayed revocation sweeps
 	// must not run against a closed database.

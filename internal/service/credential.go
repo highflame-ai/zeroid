@@ -671,14 +671,14 @@ func checkAAuthIssuance(req IssueRequest) error {
 	g := domain.NormalizeGrantType(string(req.GrantType))
 	switch {
 	case req.AAuthTokenSigner != nil && !g.IsAAuthSigned():
-		return fmt.Errorf("%w: an AAuth token signer is only for %s, %s and %s", ErrGrantTypeNotIssuable,
-			domain.GrantTypeAAuthAgent, domain.GrantTypeAAuthSubagent, domain.GrantTypeAAuthPerson)
+		return fmt.Errorf("%w: an AAuth token signer is only for %s, %s, %s and %s", ErrGrantTypeNotIssuable,
+			domain.GrantTypeAAuthAgent, domain.GrantTypeAAuthSubagent, domain.GrantTypeAAuthPerson, domain.GrantTypeAAuthAuth)
 	case g.IsAAuthSigned() && req.AAuthTokenSigner == nil:
 		return fmt.Errorf("%w: %s is minted only at its AAuth endpoint", ErrGrantTypeNotIssuable, req.GrantType)
 	case g == domain.GrantTypeAAuthRefresh:
 		return fmt.Errorf("%w: %s is a credential policy opt-in, never issued", ErrGrantTypeNotIssuable, req.GrantType)
 	case g.RequiresParent() && req.ParentJTI == "":
-		return fmt.Errorf("%w: %s needs its parent agent token", ErrGrantTypeNotIssuable, req.GrantType)
+		return fmt.Errorf("%w: %s needs its parent token", ErrGrantTypeNotIssuable, req.GrantType)
 	}
 	return nil
 }

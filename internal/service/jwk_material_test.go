@@ -356,7 +356,7 @@ func TestFetchedClientJWKSWithPrivateMaterialIsRefused(t *testing.T) {
 
 		cache := NewClientJWKSCache(8, authjwt.WithHTTPClient(origin.Client()))
 		t.Cleanup(cache.Close)
-		jc, err := cache.get("rotating", origin.URL+"/jwks")
+		jc, err := cache.Get("rotating", origin.URL+"/jwks")
 		require.NoError(t, err)
 		require.NoError(t, jc.EnsureLoaded(ctx))
 		require.Equal(t, 1, jc.KeySet().Len())
@@ -397,7 +397,7 @@ func TestFetchedClientJWKSThatIsNotAKeySetKeepsCachedKeys(t *testing.T) {
 
 			cache := NewClientJWKSCache(8, authjwt.WithHTTPClient(origin.Client()))
 			t.Cleanup(cache.Close)
-			jc, err := cache.get("flaky", origin.URL+"/jwks")
+			jc, err := cache.Get("flaky", origin.URL+"/jwks")
 			require.NoError(t, err)
 			require.NoError(t, jc.EnsureLoaded(ctx))
 
