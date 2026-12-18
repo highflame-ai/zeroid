@@ -799,14 +799,16 @@ type CreateDiscoveredIdentityInput struct {
 		// attribution against the tenant directory this sync;
 		// only then does a reconcile apply owner_user_id/trust_level to a
 		// still-discovered row (declaratively, clearing included).
-		OwnerResolved bool            `json:"owner_resolved,omitempty" doc:"Attests owner_user_id/trust_level carry a definitive directory-verification result for this sync; applies them to still-discovered rows on reconcile"`
-		Framework     string          `json:"framework,omitempty" doc:"Agent framework"`
-		Version       string          `json:"version,omitempty" doc:"Agent version string"`
-		Publisher     string          `json:"publisher,omitempty" doc:"Agent publisher or organization"`
-		Description   string          `json:"description,omitempty" doc:"Human-readable description"`
-		Capabilities  json.RawMessage `json:"capabilities,omitempty" doc:"JSON array of capabilities"`
-		Labels        json.RawMessage `json:"labels,omitempty" doc:"JSON object of key-value labels"`
-		Metadata      json.RawMessage `json:"metadata,omitempty" doc:"Product-specific metadata"`
+		OwnerResolved bool `json:"owner_resolved,omitempty" doc:"Attests owner_user_id/trust_level carry a definitive directory-verification result for this sync; applies them to still-discovered rows on reconcile"`
+		// OwnerOverridesAdoption: see DiscoveredAgentItem.
+		OwnerOverridesAdoption bool            `json:"owner_overrides_adoption,omitempty" doc:"With owner_resolved and a non-empty owner_user_id, also sets that owner on an adopted (pending or active) identity, never its trust level, and never clears an owner. Only on the deployer's trusted owner path; 403 otherwise."`
+		Framework              string          `json:"framework,omitempty" doc:"Agent framework"`
+		Version                string          `json:"version,omitempty" doc:"Agent version string"`
+		Publisher              string          `json:"publisher,omitempty" doc:"Agent publisher or organization"`
+		Description            string          `json:"description,omitempty" doc:"Human-readable description"`
+		Capabilities           json.RawMessage `json:"capabilities,omitempty" doc:"JSON array of capabilities"`
+		Labels                 json.RawMessage `json:"labels,omitempty" doc:"JSON object of key-value labels"`
+		Metadata               json.RawMessage `json:"metadata,omitempty" doc:"Product-specific metadata"`
 	}
 }
 
@@ -854,25 +856,26 @@ func (a *API) ingestDiscoveredIdentityOp(ctx context.Context, input *CreateDisco
 	}
 
 	identity, created, err := a.identitySvc.UpsertDiscoveredIdentity(ctx, service.DiscoveredIdentityRequest{
-		AccountID:     tenant.AccountID,
-		ProjectID:     tenant.ProjectID,
-		ExternalID:    input.Body.ExternalID,
-		Origin:        origin,
-		SourceID:      input.Body.SourceID,
-		Name:          input.Body.Name,
-		IdentityType:  identityType,
-		SubType:       subType,
-		TrustLevel:    trustLevel,
-		OwnerUserID:   input.Body.OwnerUserID,
-		OwnerResolved: input.Body.OwnerResolved,
-		Framework:     input.Body.Framework,
-		Version:       input.Body.Version,
-		Publisher:     input.Body.Publisher,
-		Description:   input.Body.Description,
-		Capabilities:  input.Body.Capabilities,
-		Labels:        input.Body.Labels,
-		Metadata:      input.Body.Metadata,
-		CreatedBy:     internalMiddleware.GetCallerName(ctx),
+		AccountID:              tenant.AccountID,
+		ProjectID:              tenant.ProjectID,
+		ExternalID:             input.Body.ExternalID,
+		Origin:                 origin,
+		SourceID:               input.Body.SourceID,
+		Name:                   input.Body.Name,
+		IdentityType:           identityType,
+		SubType:                subType,
+		TrustLevel:             trustLevel,
+		OwnerUserID:            input.Body.OwnerUserID,
+		OwnerResolved:          input.Body.OwnerResolved,
+		OwnerOverridesAdoption: input.Body.OwnerOverridesAdoption,
+		Framework:              input.Body.Framework,
+		Version:                input.Body.Version,
+		Publisher:              input.Body.Publisher,
+		Description:            input.Body.Description,
+		Capabilities:           input.Body.Capabilities,
+		Labels:                 input.Body.Labels,
+		Metadata:               input.Body.Metadata,
+		CreatedBy:              internalMiddleware.GetCallerName(ctx),
 	})
 	if err != nil {
 		if herr := approvalChannelWriteError(err); herr != nil {
@@ -889,6 +892,9 @@ func (a *API) ingestDiscoveredIdentityOp(ctx context.Context, input *CreateDisco
 		}
 		if errors.Is(err, service.ErrInvalidIdentityField) {
 			return nil, huma.Error400BadRequest(err.Error())
+		}
+		if errors.Is(err, service.ErrOwnerWriteNotTrusted) {
+			return nil, huma.Error403Forbidden(err.Error())
 		}
 		log.Error().Err(err).Str("external_id", input.Body.ExternalID).Str("origin", input.Body.Origin).Msg("failed to ingest discovered identity")
 		return nil, huma.Error500InternalServerError("failed to ingest discovered identity")
@@ -977,14 +983,17 @@ type DiscoveredAgentItem struct {
 	TrustLevel   string `json:"trust_level,omitempty" enum:"unverified,verified_third_party" doc:"Trust level (default unverified). first_party is not assertable on the discovery path."`
 	OwnerUserID  string `json:"owner_user_id,omitempty" doc:"Optional owner"`
 	// See CreateDiscoveredIdentityInput.OwnerResolved.
-	OwnerResolved bool            `json:"owner_resolved,omitempty" doc:"Attests owner_user_id/trust_level carry a definitive directory-verification result for this sync"`
-	Framework     string          `json:"framework,omitempty" doc:"Agent framework"`
-	Version       string          `json:"version,omitempty" doc:"Agent version"`
-	Publisher     string          `json:"publisher,omitempty" doc:"Agent publisher"`
-	Description   string          `json:"description,omitempty" doc:"Description"`
-	Capabilities  json.RawMessage `json:"capabilities,omitempty" doc:"Capabilities"`
-	Labels        json.RawMessage `json:"labels,omitempty" doc:"Key-value labels"`
-	Metadata      json.RawMessage `json:"metadata,omitempty" doc:"Product-specific metadata"`
+	OwnerResolved bool `json:"owner_resolved,omitempty" doc:"Attests owner_user_id/trust_level carry a definitive directory-verification result for this sync"`
+	// OwnerOverridesAdoption is for a connector whose platform records who
+	// created the agent: the verified creator stays its owner after adoption.
+	OwnerOverridesAdoption bool            `json:"owner_overrides_adoption,omitempty" doc:"With owner_resolved and a non-empty owner_user_id, also sets that owner on an adopted (pending or active) identity, never its trust level, and never clears an owner. Only on the deployer's trusted owner path; refused per item otherwise."`
+	Framework              string          `json:"framework,omitempty" doc:"Agent framework"`
+	Version                string          `json:"version,omitempty" doc:"Agent version"`
+	Publisher              string          `json:"publisher,omitempty" doc:"Agent publisher"`
+	Description            string          `json:"description,omitempty" doc:"Description"`
+	Capabilities           json.RawMessage `json:"capabilities,omitempty" doc:"Capabilities"`
+	Labels                 json.RawMessage `json:"labels,omitempty" doc:"Key-value labels"`
+	Metadata               json.RawMessage `json:"metadata,omitempty" doc:"Product-specific metadata"`
 }
 
 type BatchDiscoveredInput struct {
@@ -1010,25 +1019,26 @@ func (a *API) ingestDiscoveredBatchOp(ctx context.Context, input *BatchDiscovere
 	reqs := make([]service.DiscoveredIdentityRequest, 0, len(input.Body.Agents))
 	for _, item := range input.Body.Agents {
 		reqs = append(reqs, service.DiscoveredIdentityRequest{
-			AccountID:     tenant.AccountID,
-			ProjectID:     tenant.ProjectID,
-			ExternalID:    item.ExternalID,
-			Origin:        domain.Origin(item.Origin),
-			SourceID:      item.SourceID,
-			Name:          item.Name,
-			IdentityType:  domain.IdentityType(item.IdentityType),
-			SubType:       domain.SubType(item.SubType),
-			TrustLevel:    domain.TrustLevel(item.TrustLevel),
-			OwnerUserID:   item.OwnerUserID,
-			OwnerResolved: item.OwnerResolved,
-			Framework:     item.Framework,
-			Version:       item.Version,
-			Publisher:     item.Publisher,
-			Description:   item.Description,
-			Capabilities:  item.Capabilities,
-			Labels:        item.Labels,
-			Metadata:      item.Metadata,
-			CreatedBy:     createdBy,
+			AccountID:              tenant.AccountID,
+			ProjectID:              tenant.ProjectID,
+			ExternalID:             item.ExternalID,
+			Origin:                 domain.Origin(item.Origin),
+			SourceID:               item.SourceID,
+			Name:                   item.Name,
+			IdentityType:           domain.IdentityType(item.IdentityType),
+			SubType:                domain.SubType(item.SubType),
+			TrustLevel:             domain.TrustLevel(item.TrustLevel),
+			OwnerUserID:            item.OwnerUserID,
+			OwnerResolved:          item.OwnerResolved,
+			OwnerOverridesAdoption: item.OwnerOverridesAdoption,
+			Framework:              item.Framework,
+			Version:                item.Version,
+			Publisher:              item.Publisher,
+			Description:            item.Description,
+			Capabilities:           item.Capabilities,
+			Labels:                 item.Labels,
+			Metadata:               item.Metadata,
+			CreatedBy:              createdBy,
 		})
 	}
 
