@@ -554,6 +554,39 @@ func TestAAuthPersonServerCoHosted(t *testing.T) {
 		assert.Equal(t, "denied", res.body["error"])
 	})
 
+	t.Run("a poll of an unknown id counts nothing", func(t *testing.T) {
+		k, token := p.enroll(t)
+		id := uid("nope")
+		res := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+id, token)
+		assert.Equal(t, http.StatusNotFound, res.status, "body=%v", res.body)
+		var n int
+		require.NoError(t, testDB.NewRaw(`SELECT count(*) FROM aauth_ps_rate_limits WHERE key = ?`, "poll:"+id).Scan(context.Background(), &n))
+		assert.Zero(t, n, "no counter row for an id that does not exist")
+	})
+
+	t.Run("refused: the agent's person changed while a poll waited", func(t *testing.T) {
+		k, token := p.enroll(t)
+		id := pendingID(t, p.personToken(t, k, token, "https://"+uid("res")+".example"))
+		req := p.pendingReq(t, k, http.MethodGet, "/ps/pending/"+id, token)
+		req.Header.Set("Prefer", "wait=8")
+		done := make(chan int, 1)
+		go func() {
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				done <- 0
+				return
+			}
+			_ = resp.Body.Close()
+			done <- resp.StatusCode
+		}()
+		time.Sleep(700 * time.Millisecond)
+		p.setOwner(t, "someone-new")
+		defer p.setOwner(t, psOwner)
+		status, _ := p.decide(t, id, psOwner, true, p.tn.headers)
+		require.Equal(t, http.StatusOK, status)
+		assert.Equal(t, http.StatusForbidden, <-done, "the former owner's approval issues nothing")
+	})
+
 	t.Run("a resource the policy does not list is refused before anyone is asked", func(t *testing.T) {
 		allowed := "https://" + uid("ci") + ".example"
 		k, token := p.enroll(t)

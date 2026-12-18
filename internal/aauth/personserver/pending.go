@@ -62,12 +62,9 @@ const (
 
 // ownPending loads pending request id, only for the agent that made it:
 // ownership is the agent, not its token, so a refreshed token still polls.
-// Polls and cancels count against one limit per pending URL.
+// Polls and cancels count against one limit per pending URL, counted only
+// once the request is found, so invented ids create no counters.
 func (s *Server) ownPending(ctx context.Context, w http.ResponseWriter, r *http.Request, a *agent) (*Pending, bool) {
-	if ok, wait := s.polls.Allow(ctx, "poll:"+chi.URLParam(r, "id")); !ok {
-		aauth.WriteRateLimited(w, r, "slow_down", wait)
-		return nil, false
-	}
 	var p Pending
 	err := s.selectPending().
 		Where("id = ? AND identity_id = ?", chi.URLParam(r, "id"), a.identity.ID).Scan(ctx, &p)
@@ -77,6 +74,10 @@ func (s *Server) ownPending(ctx context.Context, w http.ResponseWriter, r *http.
 		return nil, false
 	case err != nil:
 		serverError(w, r, "reading a pending request", err)
+		return nil, false
+	}
+	if ok, wait := s.polls.Allow(ctx, "poll:"+p.ID); !ok {
+		aauth.WriteRateLimited(w, r, "slow_down", wait)
 		return nil, false
 	}
 	return &p, true
@@ -112,8 +113,16 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 		writePending(w, p.ID)
 	case statusApproved:
 		s.claim(ctx, w, r, p.ID, statusApproved, statusDelivered, func() {
-			// The binding is checked again: an agent whose owner changed
-			// since the approval is no longer that person's to act for.
+			// The binding is checked again, read fresh since the poll may
+			// have waited: an agent whose owner changed since the request
+			// is no longer that person's to act for.
+			current, err := s.identities.GetIdentity(ctx, a.identity.ID, a.identity.AccountID, a.identity.ProjectID)
+			if err != nil {
+				serverError(w, r, "reading the agent's identity", err)
+				s.reopen(ctx, p.ID)
+				return
+			}
+			a.identity = current
 			if a.identity.OwnerUserID != p.PersonUserID {
 				aauth.WriteError(w, r, http.StatusForbidden, "denied", "the agent's person changed since the approval")
 				return
