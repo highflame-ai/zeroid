@@ -91,6 +91,20 @@ func TestExchangeOnlyResources(t *testing.T) {
 		assert.Equal(t, http.StatusBadRequest, resp.StatusCode, "%v", decode(t, resp))
 	})
 
+	t.Run("a refused authorization code is not spent", func(t *testing.T) {
+		verifier, challenge := buildPKCEPair(t)
+		authCode := buildAuthCode(t, testMCPClientID, uid("xo-ac"), testRedirectURI, challenge, []string{"data:read"})
+		body := map[string]any{
+			"grant_type": "authorization_code", "client_id": testMCPClientID, "code": authCode,
+			"code_verifier": verifier, "redirect_uri": testRedirectURI, "resource": exchangeOnlyResource,
+		}
+		code, got := postStatus(t, "/oauth2/token", body, nil)
+		requireSvcRefused(t, http.StatusBadRequest, "invalid_target", got, code)
+		body["resource"] = receiverResource
+		code, got = postStatus(t, "/oauth2/token", body, nil)
+		require.Equal(t, http.StatusOK, code, "the retry must find the code unspent: %v", got)
+	})
+
 	t.Run("an unlisted resource is unaffected", func(t *testing.T) {
 		code, got := postStatus(t, "/oauth2/token", jb.auth(t, onBehalf(subject, receiverResource)), nil)
 		require.Equal(t, http.StatusOK, code, "%v", got)

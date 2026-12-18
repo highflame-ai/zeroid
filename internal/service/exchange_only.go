@@ -52,6 +52,9 @@ func (s *CredentialService) setExchangeOnlyResources(byClient map[string][]strin
 // onBehalfClient is non-empty only on the on-behalf exchange (see
 // IssueRequest.onBehalfClientID).
 func (s *CredentialService) checkExchangeOnly(onBehalfClient string, audiences []string) error {
+	if s == nil {
+		return nil // no credential service, so nothing is issued and nothing is listed
+	}
 	owners := s.exchangeOnly.Load()
 	if owners == nil {
 		return nil
