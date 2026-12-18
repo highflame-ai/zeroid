@@ -358,6 +358,15 @@ type ServiceTokensConfig struct {
 	// matches exactly. A resource-bound subject is refused when no entry
 	// covers it, which is the default.
 	ServedResources map[string][]string `koanf:"served_resources"`
+	// ExchangeOnlyResources maps a service client id to resources only that
+	// client may obtain, and only through the on-behalf exchange. Every other
+	// path that would put one in a token's aud (any grant, the admin issue
+	// route, refresh, proof tokens) is refused with invalid_target, wherever
+	// it would sit in a multi-valued aud. For a third party that trusts ZeroID
+	// tokens for that audience and must trust only tokens the service
+	// obtained, such as a cloud platform's federation policy. Exact values,
+	// each listed under one client only.
+	ExchangeOnlyResources map[string][]string `koanf:"exchange_only_resources"`
 	// WorkloadIssuer is the platform that signs the deployment's own services'
 	// workload tokens: the Kubernetes cluster the control plane runs in, as
 	// its service-account token issuer. A client seeded with
@@ -409,9 +418,10 @@ func (c ServiceTokensConfig) validate() error {
 	}
 	if c.AccountID == "" {
 		if len(c.AssertedTenantClients) > 0 || len(c.SessionBrokerClients) > 0 || len(c.ServedResources) > 0 ||
+			len(c.ExchangeOnlyResources) > 0 ||
 			c.WorkloadIssuer != (ServiceWorkloadIssuerConfig{}) || len(c.WorkloadClients) > 0 {
 			return fmt.Errorf("service_tokens: asserted_tenant_clients, session_broker_clients, served_resources, " +
-				"workload_issuer and workload_clients need account_id and project_id")
+				"exchange_only_resources, workload_issuer and workload_clients need account_id and project_id")
 		}
 		return nil
 	}
@@ -439,32 +449,54 @@ func (c ServiceTokensConfig) validate() error {
 			}
 		}
 	}
+	listedUnder := map[string]string{}
+	for clientID, resources := range c.ExchangeOnlyResources {
+		if strings.TrimSpace(clientID) == "" || clientID != strings.TrimSpace(clientID) {
+			return fmt.Errorf("service_tokens.exchange_only_resources: %q is not a client id", clientID)
+		}
+		for _, r := range resources {
+			u, err := url.Parse(r)
+			if err != nil || u.Scheme == "" || u.Fragment != "" || r != strings.TrimSpace(r) {
+				return fmt.Errorf("service_tokens.exchange_only_resources[%s]: %q is not an absolute URI without a fragment", clientID, r)
+			}
+			if other, dup := listedUnder[r]; dup && other != clientID {
+				return fmt.Errorf("service_tokens.exchange_only_resources: %q is listed under both %s and %s", r, other, clientID)
+			}
+			listedUnder[r] = clientID
+		}
+	}
 	return nil
 }
 
-// validateWorkloadClientsReserved refuses a workload_clients id that
-// reserved_client_ids does not cover. Only a reserved id is the deployment's
-// own (no tenant could have registered it), and only a reserved id is kept off
-// the federated agent path, which an account could otherwise capture by
-// adding the same cluster as its own workload issuer.
+// validateWorkloadClientsReserved refuses a workload_clients or
+// exchange_only_resources id that reserved_client_ids does not cover. Only a
+// reserved id is the deployment's own (no tenant could have registered it).
+// For workload_clients, only a reserved id is also kept off the federated
+// agent path, which an account could otherwise capture by adding the same
+// cluster as its own workload issuer. For exchange_only_resources, a tenant
+// client with the listed id could otherwise mint the resource itself.
 func (c Config) validateWorkloadClientsReserved() error {
-	if len(c.ServiceTokens.WorkloadClients) == 0 {
-		return nil
-	}
 	names := make(map[string]bool, len(c.ReservedClientIDs.Names))
 	for _, n := range c.ReservedClientIDs.Names {
 		names[service.ReservedClientIDKey(n)] = true
 	}
-	for id := range c.ServiceTokens.WorkloadClients {
+	reserved := func(id string) bool {
 		key := service.ReservedClientIDKey(id)
-		reserved := names[key]
 		for _, p := range c.ReservedClientIDs.Prefixes {
 			if strings.HasPrefix(key, service.ReservedClientIDKey(p)) {
-				reserved = true
+				return true
 			}
 		}
-		if !reserved {
+		return names[key]
+	}
+	for id := range c.ServiceTokens.WorkloadClients {
+		if !reserved(id) {
 			return fmt.Errorf("service_tokens.workload_clients: %q is not covered by reserved_client_ids", id)
+		}
+	}
+	for id := range c.ServiceTokens.ExchangeOnlyResources {
+		if !reserved(id) {
+			return fmt.Errorf("service_tokens.exchange_only_resources: %q is not covered by reserved_client_ids", id)
 		}
 	}
 	return nil
