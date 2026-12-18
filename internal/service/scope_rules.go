@@ -115,16 +115,12 @@ const policyViolationCode = "policy_violation"
 // the person ceiling and CIBA already give it.
 const openIDScope = "openid"
 
-// registrationSourceInternal marks a client created through the admin API,
-// the deployer's trusted registration path.
-const registrationSourceInternal = "internal"
-
 // clientListsScopes reports whether a client's registered scopes are a
 // listing for rule B: the deployer's trusted path created the client. A
 // dynamically registered client chose its own scope, and a metadata document
 // is published by the client itself, so for those the scope is a request.
 func clientListsScopes(c *domain.OAuthClient) bool {
-	return c != nil && c.RegistrationSource == registrationSourceInternal
+	return c != nil && c.RegistrationSource == domain.RegistrationSourceInternal
 }
 
 // scopeTraceGrant names a /oauth2/token grant in the stricter rules' records,

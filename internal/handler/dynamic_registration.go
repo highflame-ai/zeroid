@@ -278,6 +278,11 @@ func (a *API) dcrUpdateOp(ctx context.Context, input *DCRUpdateInput) (*DCROutpu
 		if errors.Is(updateErr, service.ErrOAuthClientNotFound) {
 			return a.dcrErr(&dcrError{status: http.StatusUnauthorized, code: oautherror.InvalidToken, desc: "client no longer exists"}), nil
 		}
+		// Same mapping as registration: service-layer metadata validation
+		// (key material included) is the client's error, not ours.
+		if errors.Is(updateErr, service.ErrInvalidClientMetadata) {
+			return a.dcrErr(&dcrError{status: http.StatusBadRequest, code: oautherror.InvalidClientMetadata, desc: updateErr.Error()}), nil
+		}
 		log.Error().Err(updateErr).Str("client_id", input.ClientID).Msg("dynamic client update failed")
 		return a.dcrErr(&dcrError{status: http.StatusInternalServerError, code: oautherror.ServerError, desc: "failed to update client registration"}), nil
 	}

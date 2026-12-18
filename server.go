@@ -619,6 +619,14 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	// tenant. Validate() already refused a half-configured block.
 	oauthSvc.SetAuditLogRepository(auditRepo)
 	oauthSvc.SetServiceTokens(serviceTokenSettings(cfg.ServiceTokens))
+	// SetServiceTokens may start the workload issuer's JWKS refresh; a
+	// failure below returns no Server to shut it down, so stop it here.
+	built := false
+	defer func() {
+		if !built {
+			oauthSvc.StopServiceTokens()
+		}
+	}()
 	if cfg.ServiceTokens.AccountID != "" && len(cfg.ReservedClientIDs.Names)+len(cfg.ReservedClientIDs.Prefixes) == 0 {
 		log.Warn().Msg("service_tokens is set but reserved_client_ids is empty: no client can use the internal service " +
 			"grants until the services' client ids are reserved")
@@ -931,6 +939,7 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	// Wired here (not in NewAPI) so srv exists for the method binding.
 	apiHandler.SetPrincipalResolverFunc(srv.resolvePrincipal)
 
+	built = true
 	return srv, nil
 }
 
@@ -1029,6 +1038,8 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	// AFTER the listener has drained. Closing before http.Shutdown lets an
 	// in-flight private_key_jwt verification repopulate the cache on its way
 	// out and spawn a refresh goroutine that nothing will ever close.
+	// The workload issuer's JWKS refresh (service_tokens.workload_issuer).
+	s.oauthSvc.StopServiceTokens()
 	if s.clientJWKSCache != nil {
 		s.clientJWKSCache.Close()
 	}
@@ -1174,14 +1185,29 @@ func (s *Server) SetServiceTokens(cfg ServiceTokensConfig) {
 
 // serviceTokenSettings converts the config block to the service's settings.
 func serviceTokenSettings(cfg ServiceTokensConfig) service.ServiceTokenSettings {
-	return service.ServiceTokenSettings{
+	st := service.ServiceTokenSettings{
 		AccountID:             cfg.AccountID,
 		ProjectID:             cfg.ProjectID,
 		AssertedTenantClients: cfg.AssertedTenantClients,
 		SessionBrokerClients:  cfg.SessionBrokerClients,
 		ServedResources:       cfg.ServedResources,
+		WorkloadClients:       cfg.WorkloadClients,
 	}
+	if wi := cfg.WorkloadIssuer; wi.Issuer != "" {
+		st.WorkloadIssuer = &service.ServiceWorkloadIssuer{
+			Issuer:                wi.Issuer,
+			JWKSURI:               wi.JWKSURI,
+			AllowPrivateEndpoints: wi.AllowPrivateEndpoints,
+			MaxTokenAge:           time.Duration(wi.MaxTokenAgeSeconds) * time.Second,
+		}
+	}
+	return st
 }
+
+// ClientAuthMethodWorkloadToken is the token_endpoint_auth_method for a client
+// seeded with EnsureClient that authenticates with its platform's workload
+// token (service_tokens.workload_issuer and workload_clients), not a key.
+const ClientAuthMethodWorkloadToken = service.ClientAuthMethodWorkloadToken
 
 // OnClaimsIssue registers a claims enricher.
 //
@@ -2174,6 +2200,16 @@ func (s *Server) EnsureClient(ctx context.Context, cfg OAuthClientConfig) error 
 	if cfg.TokenEndpointAuthMethod != "" && cfg.TokenEndpointAuthMethod != existing.TokenEndpointAuthMethod {
 		existing.TokenEndpointAuthMethod = cfg.TokenEndpointAuthMethod
 		updated = true
+	}
+	// A service moving to its platform's workload token drops every credential
+	// it held before: a key set or secret left on the row is one the new
+	// method never checks. Dropping one only removes a way in.
+	if existing.TokenEndpointAuthMethod == ClientAuthMethodWorkloadToken {
+		if len(existing.JWKS) > 0 || existing.JWKSURI != "" || existing.ClientSecret != "" {
+			existing.JWKS, existing.JWKSURI = nil, ""
+			existing.ClientSecret, existing.ClientSecretExpiresAt = "", nil
+			updated = true
+		}
 	}
 	if len(cfg.JWKS) > 0 && !bytes.Equal(cfg.JWKS, existing.JWKS) {
 		existing.JWKS = cfg.JWKS

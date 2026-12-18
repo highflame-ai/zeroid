@@ -194,3 +194,22 @@ func TestScopeCeilingRestricts(t *testing.T) {
 		}
 	}
 }
+
+func TestWIMSEURIProject(t *testing.T) {
+	p, err := WIMSEURIProject("spiffe://zeroid.dev/acct-1/proj-1/service/edge-1", "acct-1")
+	if err != nil || p != "proj-1" {
+		t.Fatalf("got %q, %v; want proj-1", p, err)
+	}
+
+	for _, bad := range []string{
+		"spiffe://zeroid.dev/acct-2/proj-1/service/edge-1",   // another account
+		"spiffe://zeroid.dev/acct-1/proj-1/service",          // too short
+		"spiffe://zeroid.dev/acct-1/proj-1/service/edge-1/x", // too long
+		"https://zeroid.dev/acct-1/proj-1/service/edge-1",    // not SPIFFE
+		"",
+	} {
+		if _, err := WIMSEURIProject(bad, "acct-1"); !errors.Is(err, ErrInvalidWIMSEURI) {
+			t.Errorf("%q: got %v, want ErrInvalidWIMSEURI", bad, err)
+		}
+	}
+}

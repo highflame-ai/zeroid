@@ -911,7 +911,10 @@ func (s *IdentityService) BulkUpsertDiscoveredIdentities(ctx context.Context, re
 // connector's own id, so the widening reaches no other connector's rows. Discovered rows hold no credential, so
 // this is a plain bulk status flip (no cascade revoke). Returns the count
 // deactivated.
-func (s *IdentityService) PruneStaleDiscovered(ctx context.Context, accountID string, origin domain.Origin, sourceID string, notSeenSince time.Time) (int, error) {
+//
+// agentSubtypes, when non-empty, prunes only rows whose metadata.agent_subtype
+// is one of them (docs/identity-lifecycle.md).
+func (s *IdentityService) PruneStaleDiscovered(ctx context.Context, accountID string, origin domain.Origin, sourceID string, notSeenSince time.Time, agentSubtypes []string) (int, error) {
 	if !origin.IsExternal() {
 		return 0, fmt.Errorf("%w: prune requires an external origin (got %q)", ErrInvalidIdentityField, origin)
 	}
@@ -928,13 +931,19 @@ func (s *IdentityService) PruneStaleDiscovered(ctx context.Context, accountID st
 	if notSeenSince.After(time.Now()) {
 		return 0, fmt.Errorf("%w: not_seen_since must not be in the future (got %s)", ErrInvalidIdentityField, notSeenSince.UTC().Format(time.RFC3339))
 	}
+	for _, st := range agentSubtypes {
+		if err := domain.ValidateMetadataMatch(domain.MetadataMatch{Key: "agent_subtype", Value: st}); err != nil {
+			return 0, fmt.Errorf("%w: agent_subtypes: %w", ErrInvalidIdentityField, err)
+		}
+	}
 	ctx = middleware.SetCallerName(ctx, middleware.SystemCallerPrefix+"discovery_prune")
-	n, err := s.repo.DeactivateStaleDiscovered(ctx, accountID, string(origin), sourceID, notSeenSince)
+	n, err := s.repo.DeactivateStaleDiscovered(ctx, accountID, string(origin), sourceID, notSeenSince, agentSubtypes)
 	if err != nil {
 		return 0, fmt.Errorf("prune stale discovered: %w", err)
 	}
 	if n > 0 {
 		log.Info().Int("count", n).Str("origin", string(origin)).Str("source_id", sourceID).
+			Strs("agent_subtypes", agentSubtypes).
 			Msg("discovery prune: deactivated stale discovered identities")
 	}
 	return n, nil
