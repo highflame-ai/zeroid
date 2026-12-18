@@ -558,13 +558,7 @@ func TestServiceTokens_Disabled(t *testing.T) {
 	gw := gateway(t)
 	jb := jobs(t)
 	testZeroIDServer.SetServiceTokens(zeroid.ServiceTokensConfig{})
-	t.Cleanup(func() {
-		testZeroIDServer.SetServiceTokens(zeroid.ServiceTokensConfig{
-			AccountID: testServiceAccount, ProjectID: testServiceProject,
-			AssertedTenantClients: []string{testAssertingClient}, SessionBrokerClients: []string{testBrokerClient},
-			ServedResources: map[string][]string{testOnBehalfClient: {testServedResourcePrefix}},
-		})
-	})
+	t.Cleanup(func() { testZeroIDServer.SetServiceTokens(testServiceTokens) })
 
 	code, got := postStatus(t, "/oauth2/token", gw.auth(t, onBehalf(subject, receiverResource)), nil)
 	assert.NotEqual(t, http.StatusOK, code, "%v", got)
