@@ -808,3 +808,25 @@ func TestOnBehalf_AuthorizationCodeSubject(t *testing.T) {
 	assert.Equal(t, person, claims["resolved_user_id"])
 	assert.Equal(t, "subject", claims["resolved_user_source"])
 }
+
+// A seeded service identity's owner follows the config on the next seed: the
+// deployer's admin routes may not reach the tenant it lives in.
+func TestEnsureServiceIdentity_ReconcilesOwner(t *testing.T) {
+	ctx := context.Background()
+	cfg := zeroid.ServiceIdentityConfig{
+		AccountID: testServiceAccount, ProjectID: testServiceProject, ExternalID: uid("owner-reconcile"), OwnerUserID: "a-person",
+	}
+	first, err := testZeroIDServer.EnsureServiceIdentity(ctx, cfg)
+	require.NoError(t, err)
+	require.Equal(t, "a-person", first.OwnerUserID)
+
+	cfg.OwnerUserID = "platform-owner"
+	again, err := testZeroIDServer.EnsureServiceIdentity(ctx, cfg)
+	require.NoError(t, err)
+	assert.Equal(t, first.ID, again.ID, "the same identity, not a new one")
+	assert.Equal(t, "platform-owner", again.OwnerUserID)
+
+	same, err := testZeroIDServer.EnsureServiceIdentity(ctx, cfg)
+	require.NoError(t, err)
+	assert.Equal(t, "platform-owner", same.OwnerUserID, "an owner already in line is left as is")
+}
