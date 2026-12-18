@@ -27,6 +27,11 @@ import (
 // that does not exist is mint a token nothing will accept. Any future change
 // that makes `resource` widen anything (select a scope profile, pick a policy,
 // route to a different identity) breaks this and needs a registry first.
+//
+// The one registry so far is service_tokens.exchange_only_resources
+// (exchange_only.go): audiences a third party trusts, so only one service's
+// on-behalf exchange may mint them. It is checked on the aud IssueCredential
+// signs, not here.
 
 // maxResourceIndicators bounds how many resources one request may name. RFC 8707
 // sets no limit; an unbounded list would let a caller inflate every issued JWT
@@ -572,9 +577,9 @@ func grantSupportsResource(grantType string) bool {
 // token. Pinning authjwt's optional Audience to your own identifier does not
 // establish that the token was minted for you — any tenant principal can request
 // that value. Authorize on `resource` (a binding ZeroID recorded), on `scopes`,
-// and on the principal. If a future need genuinely requires an unforgeable
-// audience, it needs the resource-server registry RFC 8707 §2's
-// invalid_target-for-unknown-resource exists for, not a tweak here.
+// and on the principal. An audience a third party must be able to trust is
+// listed in service_tokens.exchange_only_resources, which IssueCredential
+// enforces on every issuance; any other audience stays forgeable.
 //
 // A no-op when nothing was requested, so callers can apply it unconditionally
 // and no grant's default issuance shape changes.

@@ -580,6 +580,7 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	oauthSvc.SetClientJWKSCache(clientJWKSCache)
 
 	proofSvc := service.NewProofService(jwksSvc, proofRepo, cfg.Token.Issuer)
+	proofSvc.GuardAudiences(credentialSvc)
 	// DelegationService is read-only over credentialRepo / delegationRepo /
 	// identityRepo and has no service dependencies of its own.
 	// Created before AgentService so depths can be included in agent list responses.
@@ -667,10 +668,12 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 			AllowPrivateEndpoints: cfg.Federation.AllowPrivateEndpoints,
 			StaticIssuers:         cfg.ExternalIssuers,
 			SelfIssuer:            cfg.Token.Issuer,
+			ServerAliases:         []string{cfg.AAuthAgentProviderIssuer()},
 			HTTPClient:            options.externalIssuerHTTPClient,
 			Registry:              externalIssuerRegistry, // VerifyIDToken needs db mode; EntryForRow refuses a static registry
 			CredentialPolicies:    credentialPolicyRepo,   // an adopt row's first-contact credential policy
 			IdentityForShare:      identityRepo.GetByIDInAccountForShare,
+			WorkloadAssertions:    oauthSvc, // a platform token proof is spent where sign-ins are
 		}))
 	// Per-account CIMD admission: each account decides which client_id hosts
 	// its members may authorize, after the deployment allow-list above. The
@@ -1159,6 +1162,7 @@ func serviceTokenSettings(cfg ServiceTokensConfig) service.ServiceTokenSettings 
 		AssertedTenantClients: cfg.AssertedTenantClients,
 		SessionBrokerClients:  cfg.SessionBrokerClients,
 		ServedResources:       cfg.ServedResources,
+		ExchangeOnlyResources: cfg.ExchangeOnlyResources,
 		WorkloadClients:       cfg.WorkloadClients,
 	}
 	if wi := cfg.WorkloadIssuer; wi.Issuer != "" {
