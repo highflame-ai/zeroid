@@ -129,6 +129,17 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 				}
 				return
 			}
+			// And the person's decisions: a denial since the approval wins,
+			// as it would for a new request.
+			switch approved, decided, err := s.consent(ctx, a.identity.ID, p.PersonUserID, p.Resource); {
+			case err != nil:
+				serverError(w, r, "reading the person's decision", err)
+				s.reopen(ctx, p.ID)
+				return
+			case decided && !approved:
+				aauth.WriteError(w, r, http.StatusForbidden, "denied", "the person has since denied the agent at this resource")
+				return
+			}
 			if !s.issue(w, r, a, p.Resource, p.PersonUserID) {
 				s.reopen(ctx, p.ID)
 			}

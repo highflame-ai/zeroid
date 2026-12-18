@@ -563,6 +563,25 @@ func TestAAuthPersonServerCoHosted(t *testing.T) {
 		assert.Zero(t, n, "no counter row for an id that does not exist")
 	})
 
+	t.Run("refused: an approval not yet collected, once a later request is denied", func(t *testing.T) {
+		k, token := p.enroll(t)
+		resource := "https://" + uid("res") + ".example"
+		old := pendingID(t, p.personToken(t, k, token, resource))
+		status, _ := p.decide(t, old, psOwner, true, p.tn.headers)
+		require.Equal(t, http.StatusOK, status)
+		// The remembered approval lapses, so a new request asks again.
+		_, err := testDB.NewRaw(`UPDATE aauth_ps_consents SET expires_at = NOW() - INTERVAL '1 second' WHERE identity_id = ? AND resource = ?`,
+			p.agent, resource).Exec(context.Background())
+		require.NoError(t, err)
+		fresh := pendingID(t, p.personToken(t, k, token, resource))
+		require.NotEqual(t, old, fresh)
+		status, _ = p.decide(t, fresh, psOwner, false, p.tn.headers)
+		require.Equal(t, http.StatusOK, status)
+		res := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+old, token)
+		assert.Equal(t, http.StatusForbidden, res.status, "body=%v", res.body)
+		assert.Equal(t, "denied", res.body["error"])
+	})
+
 	t.Run("refused: the agent's person changed while a poll waited", func(t *testing.T) {
 		k, token := p.enroll(t)
 		id := pendingID(t, p.personToken(t, k, token, "https://"+uid("res")+".example"))

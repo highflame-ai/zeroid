@@ -182,8 +182,8 @@ func (e *ExternalIssuerEntry) PublicKey(ctx context.Context, kid string) (crypto
 // JWKSPublicKey returns the key with kid that c's key set publishes,
 // fetching the set once more when kid is unknown (rate-limited by the
 // client): nil and no error for a kid it doesn't have, an error for a
-// failure to fetch the key set at all (aauth.ParseJWT's key lookup
-// contract). Whether its algorithm is one the caller accepts is the
+// failure to fetch the key set, at first or for that kid
+// (aauth.ParseJWT's key lookup contract). Whether its algorithm is one the caller accepts is the
 // verifier's to check.
 func JWKSPublicKey(ctx context.Context, c *jwks.Client, kid string) (crypto.PublicKey, error) {
 	if kid == "" {
@@ -192,7 +192,10 @@ func JWKSPublicKey(ctx context.Context, c *jwks.Client, kid string) (crypto.Publ
 	if err := c.EnsureLoaded(ctx); err != nil {
 		return nil, err
 	}
-	c.RefreshIfMissing(ctx, kid)
+	// A fetch that failed is an outage, not an unknown kid.
+	if _, err := c.RefreshIfMissingErr(ctx, kid); err != nil {
+		return nil, err
+	}
 	key, ok := c.KeySet().LookupKeyID(kid)
 	if !ok {
 		return nil, nil
