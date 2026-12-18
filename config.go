@@ -364,8 +364,10 @@ type ServiceTokensConfig struct {
 	// route, refresh, proof tokens) is refused with invalid_target, wherever
 	// it would sit in a multi-valued aud. For a third party that trusts ZeroID
 	// tokens for that audience and must trust only tokens the service
-	// obtained, such as a cloud platform's federation policy. Exact values,
-	// each listed under one client only.
+	// obtained, such as a cloud platform's federation policy. An entry ending
+	// in "/" covers every resource under it, so a gateway namespace can be
+	// reserved once while each integration's audience under it stays in that
+	// integration. No entry may overlap another client's.
 	ExchangeOnlyResources map[string][]string `koanf:"exchange_only_resources"`
 	// WorkloadIssuer is the platform that signs the deployment's own services'
 	// workload tokens: the Kubernetes cluster the control plane runs in, as
@@ -459,8 +461,10 @@ func (c ServiceTokensConfig) validate() error {
 			if err != nil || u.Scheme == "" || u.Fragment != "" || r != strings.TrimSpace(r) {
 				return fmt.Errorf("service_tokens.exchange_only_resources[%s]: %q is not an absolute URI without a fragment", clientID, r)
 			}
-			if other, dup := listedUnder[r]; dup && other != clientID {
-				return fmt.Errorf("service_tokens.exchange_only_resources: %q is listed under both %s and %s", r, other, clientID)
+			for other, otherClient := range listedUnder {
+				if otherClient != clientID && (service.ResourceCovers(other, r) || service.ResourceCovers(r, other)) {
+					return fmt.Errorf("service_tokens.exchange_only_resources: %q under %s overlaps %q under %s", r, clientID, other, otherClient)
+				}
 			}
 			listedUnder[r] = clientID
 		}

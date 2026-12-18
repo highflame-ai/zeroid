@@ -1276,6 +1276,12 @@ func TestValidateServiceTokens(t *testing.T) {
 		{"one resource under two clients", with(func(c *ServiceTokensConfig) {
 			c.ExchangeOnlyResources = map[string][]string{"svc-gw": {"urn:x"}, "svc-jobs": {"urn:x"}}
 		}), true},
+		{"an exchange-only namespace", with(func(c *ServiceTokensConfig) {
+			c.ExchangeOnlyResources = map[string][]string{"svc-gw": {"https://gw.test/federated/"}, "svc-jobs": {"https://gw.test/federated-x"}}
+		}), false},
+		{"a namespace over another client's resource", with(func(c *ServiceTokensConfig) {
+			c.ExchangeOnlyResources = map[string][]string{"svc-gw": {"https://gw.test/federated/"}, "svc-jobs": {"https://gw.test/federated/a"}}
+		}), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := baseValidConfig(t)

@@ -13,14 +13,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const exchangeOnlyResource = "https://cloud.example.test/oidc"
+const (
+	exchangeOnlyResource  = "https://cloud.example.test/oidc"
+	exchangeOnlyNamespace = "https://gateway.example.test/federated/"
+)
 
 // withExchangeOnly lists exchangeOnlyResource under the gateway client until
 // the test ends.
 func withExchangeOnly(t *testing.T) {
 	t.Helper()
 	cfg := testServiceTokens
-	cfg.ExchangeOnlyResources = map[string][]string{testOnBehalfClient: {exchangeOnlyResource}}
+	cfg.ExchangeOnlyResources = map[string][]string{testOnBehalfClient: {exchangeOnlyResource, exchangeOnlyNamespace}}
 	testZeroIDServer.SetServiceTokens(cfg)
 	t.Cleanup(func() { testZeroIDServer.SetServiceTokens(testServiceTokens) })
 }
@@ -105,9 +108,21 @@ func TestExchangeOnlyResources(t *testing.T) {
 		require.Equal(t, http.StatusOK, code, "the retry must find the code unspent: %v", got)
 	})
 
+	t.Run("a namespace covers every resource under it", func(t *testing.T) {
+		under := exchangeOnlyNamespace + "workspace-123"
+		code, got := postStatus(t, "/oauth2/token", gw.auth(t, onBehalf(subject, under)), nil)
+		require.Equal(t, http.StatusOK, code, "%v", got)
+		assert.Equal(t, []any{under}, decodeJWTPayload(t, got["access_token"].(string))["aud"])
+		code, got = postStatus(t, "/oauth2/token", jb.auth(t, onBehalf(subject, under)), nil)
+		requireSvcRefused(t, http.StatusBadRequest, "invalid_target", got, code)
+	})
+
 	t.Run("an unlisted resource is unaffected", func(t *testing.T) {
 		code, got := postStatus(t, "/oauth2/token", jb.auth(t, onBehalf(subject, receiverResource)), nil)
 		require.Equal(t, http.StatusOK, code, "%v", got)
+		nearMiss := "https://gateway.example.test/federated-x"
+		code, got = postStatus(t, "/oauth2/token", jb.auth(t, onBehalf(subject, nearMiss)), nil)
+		require.Equal(t, http.StatusOK, code, "a value that only shares the namespace's text is not under it: %v", got)
 	})
 
 	t.Run("reloading the settings drops the list", func(t *testing.T) {

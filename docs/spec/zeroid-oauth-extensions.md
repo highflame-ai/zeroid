@@ -863,13 +863,16 @@ server that must know the tenant was proven refuses any token carrying
 registration route sets it.
 
 **Exchange-only resources.** `service_tokens.exchange_only_resources` maps a
-service client to resources (exact values) that reach a token's `aud` only
-through that client's on-behalf exchange. ZeroID refuses, with
+service client to resources that reach a token's `aud` only through that
+client's on-behalf exchange. An entry ending in `/` covers every resource
+under it, as in `served_resources`, so a deployment can reserve a gateway
+namespace once and keep each integration's audience under it out of the
+config. ZeroID refuses, with
 `invalid_target`, every other issuance whose `aud` would contain one, in any
 position: another client's on-behalf exchange, `client_credentials`, the
 asserted-tenant grant, every session and agent grant, the admin issue route,
-custom claims, and proof tokens (`400`). Each resource is listed under one
-client, and each client id must be covered by `reserved_client_ids`. This is
+custom claims, and proof tokens (`400`). No entry may overlap another
+client's, and each client id must be covered by `reserved_client_ids`. This is
 for a third party that trusts ZeroID tokens by `iss`, `aud` and a subject
 claim, such as a cloud platform's workload federation policy, and must only
 see tokens the service obtained for a verified caller.

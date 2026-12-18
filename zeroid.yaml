@@ -173,7 +173,7 @@ token:
 #   served_resources:                          # may exchange a subject bound to these
 #     svc-gateway: ["https://gateway.example.com/mcp/"]
 #   exchange_only_resources:                   # only this client's on-behalf exchange
-#     svc-gateway: ["https://cloud.example.com/oidc"]   # may put these in aud
+#     svc-gateway: ["https://gateway.example.com/federated/"]   # may put these in aud ("/" = namespace)
 #   # Keyless services: a client seeded with token_endpoint_auth_method
 #   # workload_token authenticates with its platform's token (a projected
 #   # Kubernetes service-account token, audience = token.issuer exactly) whose

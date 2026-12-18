@@ -9,8 +9,10 @@ import (
 
 // Exchange-only resources (service_tokens.exchange_only_resources) are
 // audiences that only one service client may obtain, and only through the
-// on-behalf exchange. A third party that trusts ZeroID tokens for such an
-// audience, such as a cloud platform's federation policy matching iss, aud and
+// on-behalf exchange. An entry ending in "/" covers every resource under it,
+// so a deployment can reserve a gateway namespace once and leave each
+// integration's own audience under it out of the config. A third party that
+// trusts ZeroID tokens for such an audience, such as a cloud platform's federation policy matching iss, aud and
 // one subject claim, then trusts only tokens that service obtained on a
 // caller's behalf: no agent can mint the audience itself and go around the
 // service.
@@ -31,42 +33,47 @@ import (
 // resource in a token's audience.
 var ErrExchangeOnlyResource = errors.New("resource is issued only through the on-behalf exchange")
 
-// setExchangeOnlyResources installs the resource → client map. Nil or empty
-// lists nothing. Safe to call while requests are served.
+// exchangeOnlyEntry is one exchange_only_resources entry and the client it
+// is listed under.
+type exchangeOnlyEntry struct{ resource, client string }
+
+// setExchangeOnlyResources installs the entries. Nil or empty lists nothing.
+// Safe to call while requests are served.
 func (s *CredentialService) setExchangeOnlyResources(byClient map[string][]string) {
-	if len(byClient) == 0 {
+	var entries []exchangeOnlyEntry
+	for client, resources := range byClient {
+		for _, r := range resources {
+			entries = append(entries, exchangeOnlyEntry{resource: r, client: client})
+		}
+	}
+	if len(entries) == 0 {
 		s.exchangeOnly.Store(nil)
 		return
 	}
-	owners := make(map[string]string)
-	for client, resources := range byClient {
-		for _, r := range resources {
-			owners[r] = client
-		}
-	}
-	s.exchangeOnly.Store(&owners)
+	s.exchangeOnly.Store(&entries)
 }
 
-// checkExchangeOnly refuses any value in audiences that is an exchange-only
-// resource, unless onBehalfClient is the client it is listed under.
-// onBehalfClient is non-empty only on the on-behalf exchange (see
-// IssueRequest.onBehalfClientID).
+// checkExchangeOnly refuses any value in audiences that an exchange-only
+// entry covers (resourceCovers), unless onBehalfClient is the client that
+// entry is listed under. onBehalfClient is non-empty only on the on-behalf
+// exchange (see IssueRequest.onBehalfClientID).
 func (s *CredentialService) checkExchangeOnly(onBehalfClient string, audiences []string) error {
 	if s == nil {
 		return nil // no credential service, so nothing is issued and nothing is listed
 	}
-	owners := s.exchangeOnly.Load()
-	if owners == nil {
+	entries := s.exchangeOnly.Load()
+	if entries == nil {
 		return nil
 	}
 	for _, aud := range audiences {
-		owner, listed := (*owners)[aud]
-		if !listed || (onBehalfClient != "" && onBehalfClient == owner) {
-			continue
+		for _, e := range *entries {
+			if !ResourceCovers(e.resource, aud) || (onBehalfClient != "" && onBehalfClient == e.client) {
+				continue
+			}
+			return oauthBadRequestCause(oautherror.InvalidTarget,
+				fmt.Sprintf("%q is issued only through the on-behalf exchange of the service that serves it", aud),
+				ErrExchangeOnlyResource)
 		}
-		return oauthBadRequestCause(oautherror.InvalidTarget,
-			fmt.Sprintf("%q is issued only through the on-behalf exchange of the service that serves it", aud),
-			ErrExchangeOnlyResource)
 	}
 	return nil
 }

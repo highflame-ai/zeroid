@@ -205,11 +205,18 @@ func (c *serviceTokenConfig) serves(clientID, resource string) bool {
 		return false
 	}
 	for _, entry := range c.served[clientID] {
-		if entry == resource || (strings.HasSuffix(entry, "/") && strings.HasPrefix(resource, entry)) {
+		if ResourceCovers(entry, resource) {
 			return true
 		}
 	}
 	return false
+}
+
+// ResourceCovers reports whether a configured resource entry covers
+// resource: an entry ending in "/" covers every resource under it, any other
+// entry only itself.
+func ResourceCovers(entry, resource string) bool {
+	return entry == resource || (strings.HasSuffix(entry, "/") && strings.HasPrefix(resource, entry))
 }
 
 // isSessionBrokerRequest reports whether req is a session broker's

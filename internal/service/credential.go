@@ -29,10 +29,10 @@ import (
 // CredentialService handles JWT issuance, rotation, and revocation.
 type CredentialService struct {
 	reserved *ReservedScopes
-	// exchangeOnly maps each exchange-only resource to the one service client
-	// that may obtain it on the on-behalf exchange; nil lists none (see
-	// exchange_only.go).
-	exchangeOnly atomic.Pointer[map[string]string]
+	// exchangeOnly lists each exchange-only resource (or namespace) and the
+	// one service client that may obtain it on the on-behalf exchange; nil
+	// lists none (see exchange_only.go).
+	exchangeOnly atomic.Pointer[[]exchangeOnlyEntry]
 	repo         *postgres.CredentialRepository
 	// principalRefreshRevoker revokes a principal's refresh families during
 	// per-principal revocation. Optional; see SetPrincipalRefreshRevoker.
