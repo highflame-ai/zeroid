@@ -220,8 +220,11 @@ func (c *serviceTokenConfig) serves(clientID, resource string) bool {
 // of the same URI (upper-case host, :443, a trailing dot) is the same
 // resource: a relying party that normalises URIs would read it as one.
 func ResourceCovers(entry, resource string) bool {
+	// Whether an entry is a namespace is read as written: normalising
+	// ".../federated/." ends in "/" but the entry names one resource.
+	namespace := strings.HasSuffix(entry, "/")
 	entry, resource = canonicalResource(entry), canonicalResource(resource)
-	return entry == resource || (strings.HasSuffix(entry, "/") && strings.HasPrefix(resource, entry))
+	return entry == resource || (namespace && strings.HasPrefix(resource, entry))
 }
 
 // canonicalResource is resource normalised as RFC 3986 §6.2.2 allows: scheme

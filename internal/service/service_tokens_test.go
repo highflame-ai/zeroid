@@ -65,6 +65,9 @@ func TestResourceCovers_ComparesCanonicalForms(t *testing.T) {
 	}
 	assert.True(t, ResourceCovers(exact, "https://Cloud.Test:443/oidc"))
 	assert.False(t, ResourceCovers(exact, "https://cloud.test/oidc/"), "an exact entry covers only itself")
+	assert.False(t, ResourceCovers("https://gw.test/federated/.", "https://gw.test/federated/h"),
+		"an exact entry that normalises to a trailing slash is still exact")
+	assert.True(t, ResourceCovers("https://gw.test/federated/.", "https://gw.test/federated/"))
 	assert.True(t, ResourceCovers("urn:svc:exact", "urn:svc:exact"), "a URN is compared as written")
 	assert.True(t, ResourceCovers("https://[::1]:443/x/", "https://[::1]/x/y"))
 }
