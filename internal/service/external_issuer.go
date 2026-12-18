@@ -1036,16 +1036,19 @@ func (s *ExternalIssuerService) CreateBinding(ctx context.Context, accountID, is
 	}
 	var clientRes *BindingClientResult
 	err = s.inTx(ctx, actor, func(ctx context.Context) error {
+		// The issuer lock (taken by the conflict check) comes before the
+		// row lock, the order Update takes them in, so the two never wait
+		// on each other.
+		if b.Enabled && row.Kind == domain.IssuerKindAAuthAgentProvider {
+			if err := s.agentProviderBindingConflict(ctx, row, b.SubjectKey); err != nil {
+				return err
+			}
+		}
 		// Re-read the issuer locked: a delete committing between the read
 		// above and this insert would otherwise leave a live binding under
 		// a deleted issuer.
 		if _, err := s.repo.GetForShare(ctx, issuerID, accountID); err != nil {
 			return notFoundOr(err, errIssuerNotFound)
-		}
-		if b.Enabled && row.Kind == domain.IssuerKindAAuthAgentProvider {
-			if err := s.agentProviderBindingConflict(ctx, row, b.SubjectKey); err != nil {
-				return err
-			}
 		}
 		if err := s.repo.InsertBinding(ctx, b); err != nil {
 			return bindingWriteError(err)
