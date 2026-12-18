@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/highflame-ai/zeroid/domain"
@@ -118,5 +119,85 @@ func TestUpsertDiscoveredIdentity_RejectsFirstPartyAndUnknownTrust(t *testing.T)
 		if err == nil {
 			t.Fatalf("trust_level %q from the discovery path must be rejected", trust)
 		}
+	}
+}
+
+// OwnerOverridesAdoption: a connector whose platform records the agent's
+// creator keeps that verified person as the owner after adoption. Owner only,
+// never cleared, only on pending or active rows its source holds.
+func TestApplyAdoptedOwnerOverride(t *testing.T) {
+	t.Parallel()
+	req := DiscoveredIdentityRequest{OwnerResolved: true, OwnerOverridesAdoption: true, OwnerUserID: "user_creator",
+		SourceID: "src-a", TrustLevel: domain.TrustLevelUnverified}
+	adopted := func(status domain.IdentityStatus) *domain.Identity {
+		id := discoveredIdentity(status, "user_adopter", domain.TrustLevelVerifiedThirdParty)
+		id.SourceID = "src-a"
+		return id
+	}
+
+	for _, status := range []domain.IdentityStatus{domain.IdentityStatusPending, domain.IdentityStatusActive} {
+		id := adopted(status)
+		applyAdoptedOwnerOverride(id, req)
+		if id.OwnerUserID != "user_creator" || id.TrustLevel != domain.TrustLevelVerifiedThirdParty {
+			t.Fatalf("status %s: owner=%q trust=%q, want the creator and unchanged trust", status, id.OwnerUserID, id.TrustLevel)
+		}
+	}
+	for _, status := range []domain.IdentityStatus{domain.IdentityStatusDiscovered, domain.IdentityStatusSuspended,
+		domain.IdentityStatusDeactivated, domain.IdentityStatusExpired} {
+		id := adopted(status)
+		applyAdoptedOwnerOverride(id, req)
+		if id.OwnerUserID != "user_adopter" {
+			t.Fatalf("status %s: owner rewritten to %q", status, id.OwnerUserID)
+		}
+	}
+
+	unchanged := map[string]func(*DiscoveredIdentityRequest){
+		"an empty owner never clears one":   func(r *DiscoveredIdentityRequest) { r.OwnerUserID = "" },
+		"without the attestation":           func(r *DiscoveredIdentityRequest) { r.OwnerResolved = false },
+		"without the flag":                  func(r *DiscoveredIdentityRequest) { r.OwnerOverridesAdoption = false },
+		"another connector's row":           func(r *DiscoveredIdentityRequest) { r.SourceID = "src-b" },
+		"a request that names no connector": func(r *DiscoveredIdentityRequest) { r.SourceID = "" },
+	}
+	t.Run("a row no connector holds yet", func(t *testing.T) {
+		id := adopted(domain.IdentityStatusActive)
+		id.SourceID = ""
+		applyAdoptedOwnerOverride(id, req)
+		if id.OwnerUserID != "user_adopter" {
+			t.Fatalf("owner rewritten to %q", id.OwnerUserID)
+		}
+	})
+	for name, mutate := range unchanged {
+		t.Run(name, func(t *testing.T) {
+			id := adopted(domain.IdentityStatusActive)
+			r := req
+			mutate(&r)
+			applyAdoptedOwnerOverride(id, r)
+			if id.OwnerUserID != "user_adopter" {
+				t.Fatalf("owner rewritten to %q", id.OwnerUserID)
+			}
+		})
+	}
+}
+
+// The flag needs the deployer's trusted owner path, checked before any row
+// is read (nil deps would panic).
+func TestUpsertDiscoveredIdentity_OwnerOverridesAdoptionNeedsTrustedPath(t *testing.T) {
+	t.Parallel()
+	svc := &IdentityService{}
+	_, _, err := svc.UpsertDiscoveredIdentity(t.Context(), DiscoveredIdentityRequest{
+		AccountID: "acct", ProjectID: "proj", ExternalID: "ext-1", Origin: domain.Origin("databricks"),
+		OwnerResolved: true, OwnerOverridesAdoption: true, OwnerUserID: "user_creator",
+	})
+	if !errors.Is(err, ErrOwnerWriteNotTrusted) {
+		t.Fatalf("err = %v, want ErrOwnerWriteNotTrusted", err)
+	}
+	// Not even on the trusted path for a request made as an identity.
+	ctx := WithCallerIdentity(WithTrustedOwnerWrite(t.Context()), CallerIdentity{})
+	_, _, err = svc.UpsertDiscoveredIdentity(ctx, DiscoveredIdentityRequest{
+		AccountID: "acct", ProjectID: "proj", ExternalID: "ext-1", Origin: domain.Origin("databricks"),
+		OwnerResolved: true, OwnerOverridesAdoption: true, OwnerUserID: "user_creator",
+	})
+	if !errors.Is(err, ErrOwnerWriteNotTrusted) {
+		t.Fatalf("identity caller: err = %v, want ErrOwnerWriteNotTrusted", err)
 	}
 }

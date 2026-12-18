@@ -656,3 +656,80 @@ func agentProviderRow(e *ExternalIssuer) {
 	e.Kind, e.Audiences, e.ClaimMapping = IssuerKindAAuthAgentProvider, nil, map[string]string{}
 	e.Algorithms = slices.Clone(AAuthAgentProviderAlgorithms)
 }
+
+// accepted_audience is refused on a shared issuer, whose tokens are not bound
+// to one tenant, and as this server's own issuer or token endpoint.
+func TestExternalIssuerValidate_AcceptedAudienceDeployment(t *testing.T) {
+	const self = "https://auth.zeroid.example"
+	cases := []struct {
+		name     string
+		accepted string
+		v        IssuerValidation
+		code     string
+	}{
+		{"a shared issuer", "1234567890123456", IssuerValidation{PinClaim: "repository_owner_id"}, "invalid_accepted_audience"},
+		{"a shared issuer with none", "", IssuerValidation{PinClaim: "repository_owner_id"}, ""},
+		{"this server's issuer", self, IssuerValidation{SelfIssuers: []string{self}}, "invalid_accepted_audience"},
+		{"this server's issuer with a slash", self + "/", IssuerValidation{SelfIssuers: []string{self}}, "invalid_accepted_audience"},
+		{"this server's token endpoint", self + "/oauth2/token", IssuerValidation{SelfIssuers: []string{self}}, "invalid_accepted_audience"},
+		{"another value", "1234567890123456", IssuerValidation{SelfIssuers: []string{self}}, ""},
+		{"the agent provider's own issuer", "https://ap.zeroid.example", IssuerValidation{SelfIssuers: []string{self, "https://ap.zeroid.example"}}, "invalid_accepted_audience"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := validRow()
+			e.Kind = IssuerKindWorkload
+			e.AcceptedAudience = tc.accepted
+			if tc.v.PinClaim != "" {
+				e.ClaimConstraints = map[string][]string{tc.v.PinClaim: {"42"}}
+			}
+			e.Normalize()
+			if got := issuerCode(e.Validate(tc.v)); got != tc.code {
+				t.Fatalf("code = %q, want %q", got, tc.code)
+			}
+		})
+	}
+}
+
+func TestExternalIssuerValidate_AcceptedAudience(t *testing.T) {
+	cases := []struct {
+		name     string
+		kind     IssuerKind
+		accepted string
+		code     string
+	}{
+		{"a workload row with none", IssuerKindWorkload, "", ""},
+		{"a person row with none", IssuerKindPerson, "", ""},
+		{"a workspace id", IssuerKindWorkload, "1234567890123456", ""},
+		{"a URL", IssuerKindWorkload, "https://platform.example/tenant/42", ""},
+		{"at the length cap", IssuerKindWorkload, strings.Repeat("a", MaxAcceptedAudienceBytes), ""},
+		{"on a person row", IssuerKindPerson, "1234567890123456", "invalid_accepted_audience"},
+		{"over the length cap", IssuerKindWorkload, strings.Repeat("a", MaxAcceptedAudienceBytes+1), "invalid_accepted_audience"},
+		{"surrounding space", IssuerKindWorkload, " 1234567890123456", "invalid_accepted_audience"},
+		{"inner space", IssuerKindWorkload, "tenant 42", "invalid_accepted_audience"},
+		{"a tab", IssuerKindWorkload, "tenant\t42", "invalid_accepted_audience"},
+		{"a newline", IssuerKindWorkload, "tenant\n42", "invalid_accepted_audience"},
+		{"a NUL byte", IssuerKindWorkload, "tenant\x0042", "invalid_accepted_audience"},
+		{"a non-breaking space", IssuerKindWorkload, "tenant 42", "invalid_accepted_audience"},
+		{"a zero-width space", IssuerKindWorkload, "tenant\u200b42", "invalid_accepted_audience"},
+		{"invalid UTF-8", IssuerKindWorkload, "tenant\xff", "invalid_accepted_audience"},
+		{"a star", IssuerKindWorkload, "*", "invalid_accepted_audience"},
+		{"a trailing star", IssuerKindWorkload, "https://platform.example/*", "invalid_accepted_audience"},
+		{"a question mark", IssuerKindWorkload, "tenant-?", "invalid_accepted_audience"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := validRow()
+			e.Kind = tc.kind
+			e.AcceptedAudience = tc.accepted
+			e.Normalize()
+			if e.AcceptedAudience != tc.accepted {
+				t.Fatalf("Normalize changed accepted_audience to %q: it is refused, never trimmed", e.AcceptedAudience)
+			}
+			err := e.Validate(IssuerValidation{})
+			if got := issuerCode(err); got != tc.code {
+				t.Fatalf("code = %q (%v), want %q", got, err, tc.code)
+			}
+		})
+	}
+}
