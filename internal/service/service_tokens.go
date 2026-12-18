@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -214,9 +216,38 @@ func (c *serviceTokenConfig) serves(clientID, resource string) bool {
 
 // ResourceCovers reports whether a configured resource entry covers
 // resource: an entry ending in "/" covers every resource under it, any other
-// entry only itself.
+// entry only itself. Both are compared in canonical form, so another spelling
+// of the same URI (upper-case host, :443, a trailing dot) is the same
+// resource: a relying party that normalises URIs would read it as one.
 func ResourceCovers(entry, resource string) bool {
-	return entry == resource || (strings.HasSuffix(entry, "/") && strings.HasPrefix(resource, entry))
+	// Whether an entry is a namespace is read as written: normalising
+	// ".../federated/." ends in "/" but the entry names one resource.
+	namespace := strings.HasSuffix(entry, "/")
+	entry, resource = canonicalResource(entry), canonicalResource(resource)
+	return entry == resource || (namespace && strings.HasPrefix(resource, entry))
+}
+
+// canonicalResource is resource normalised as RFC 3986 §6.2.2 allows: scheme
+// and host lower-cased, the scheme's default port and a trailing dot on the
+// host dropped, dot segments removed. A value that is not an absolute URI
+// with a host is returned unchanged.
+//
+// ponytail: percent-encoding is compared as written; normalise it too if a
+// relying party is found that decodes before it matches.
+func canonicalResource(resource string) string {
+	u, err := url.Parse(resource)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return resource
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	host, port := strings.TrimSuffix(strings.ToLower(u.Hostname()), "."), u.Port()
+	if (u.Scheme == "https" && port == "443") || (u.Scheme == "http" && port == "80") {
+		port = ""
+	}
+	// JoinHostPort brackets an IPv6 host; an empty port leaves a ":" to trim.
+	u.Host = strings.TrimSuffix(net.JoinHostPort(host, port), ":")
+	// Resolving the empty reference removes dot segments (RFC 3986 §5.2.4).
+	return u.ResolveReference(&url.URL{}).String()
 }
 
 // isSessionBrokerRequest reports whether req is a session broker's

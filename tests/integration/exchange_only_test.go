@@ -117,6 +117,18 @@ func TestExchangeOnlyResources(t *testing.T) {
 		requireSvcRefused(t, http.StatusBadRequest, "invalid_target", got, code)
 	})
 
+	t.Run("another spelling of a listed resource is the same resource", func(t *testing.T) {
+		// The spellings themselves are ResourceCovers' unit test; this checks the
+		// exchange-only path uses it, for a namespace and an exact entry.
+		for _, spelling := range []string{
+			"https://GATEWAY.example.test:443/federated/workspace-123",
+			"https://CLOUD.example.test./oidc",
+		} {
+			code, got := postStatus(t, "/oauth2/token", jb.auth(t, onBehalf(subject, spelling)), nil)
+			requireSvcRefused(t, http.StatusBadRequest, "invalid_target", got, code)
+		}
+	})
+
 	t.Run("an unlisted resource is unaffected", func(t *testing.T) {
 		code, got := postStatus(t, "/oauth2/token", jb.auth(t, onBehalf(subject, receiverResource)), nil)
 		require.Equal(t, http.StatusOK, code, "%v", got)
