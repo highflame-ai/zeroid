@@ -2291,8 +2291,12 @@ func (s *Server) EnsureServiceIdentity(ctx context.Context, cfg ServiceIdentityC
 		CreatedBy:    cfg.OwnerUserID,
 	})
 	if errors.Is(err, service.ErrIdentityAlreadyExists) {
-		// Another replica registered it first.
-		return get()
+		// Another replica registered it first, perhaps with another owner.
+		existing, err := get()
+		if err != nil {
+			return nil, err
+		}
+		return s.reconcileServiceIdentity(ctx, existing, cfg)
 	}
 	return created, err
 }

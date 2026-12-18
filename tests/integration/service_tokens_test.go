@@ -830,3 +830,30 @@ func TestEnsureServiceIdentity_ReconcilesOwner(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "platform-owner", same.OwnerUserID, "an owner already in line is left as is")
 }
+
+// Replicas seeding at once with different owners: whichever registers the
+// identity, each caller gets it back with its own configured owner, the one
+// that lost the registration race included.
+func TestEnsureServiceIdentity_ConcurrentOwners(t *testing.T) {
+	ctx := context.Background()
+	ext := uid("owner-race")
+	owners := []string{"owner-a", "owner-b", "owner-c", "owner-d"}
+	got := make([]*domain.Identity, len(owners))
+	errs := make([]error, len(owners))
+	var wg sync.WaitGroup
+	for i, owner := range owners {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got[i], errs[i] = testZeroIDServer.EnsureServiceIdentity(ctx, zeroid.ServiceIdentityConfig{
+				AccountID: testServiceAccount, ProjectID: testServiceProject, ExternalID: ext, OwnerUserID: owner,
+			})
+		}()
+	}
+	wg.Wait()
+	for i, owner := range owners {
+		require.NoError(t, errs[i], owner)
+		assert.Equal(t, owner, got[i].OwnerUserID)
+		assert.Equal(t, got[0].ID, got[i].ID, "one identity")
+	}
+}
