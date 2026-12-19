@@ -22,6 +22,7 @@ var (
 	ErrInvalidIssuer     = errors.New("authjwt: invalid issuer")
 	ErrInvalidAudience   = errors.New("authjwt: invalid audience")
 	ErrUnsupportedAlg    = errors.New("authjwt: unsupported signing algorithm")
+	ErrUnsupportedType   = errors.New("authjwt: token is not an access token")
 	ErrNoKeySet          = errors.New("authjwt: no JWKS available")
 	ErrInsufficientScope = errors.New("authjwt: insufficient scope")
 	ErrResourceMismatch  = errors.New("authjwt: token is not bound to this resource")
@@ -34,6 +35,14 @@ var (
 var allowedAlgorithms = map[jwa.SignatureAlgorithm]struct{}{
 	jwa.RS256(): {},
 	jwa.ES256(): {},
+}
+
+// allowedTokenTypes are the JOSE `typ` values that identify an access token.
+// Any other value names a different kind of token — a WIMSE proof token is
+// typed wpt+jwt — and such a token must not be usable as a bearer token.
+var allowedTokenTypes = map[string]struct{}{
+	"JWT":    {},
+	"at+jwt": {},
 }
 
 // Verifier validates ZeroID-issued JWTs using a remote JWKS.
@@ -195,17 +204,20 @@ func (v *Verifier) verify(ctx context.Context, tokenString string) (*Claims, err
 	}
 
 	// Verify the algorithm is in our allowlist.
-	if err := v.checkAlgorithm(tokenString); err != nil {
+	if err := v.checkHeader(tokenString); err != nil {
 		return nil, err
 	}
 
 	return extractClaims(token), nil
 }
 
-// checkAlgorithm parses the JWS header to verify the algorithm is allowed.
+// checkHeader parses the JWS header to verify the algorithm and the token
+// type are both acceptable.
 // This is defense-in-depth — lestrrat-go/jwx already validates the signature
-// against the key type, but we explicitly reject unexpected algorithms.
-func (v *Verifier) checkAlgorithm(tokenString string) error {
+// against the key type, but we explicitly reject unexpected algorithms, and
+// nothing in the claims says whether the token is an access token or a proof
+// token, so the header has to answer that.
+func (v *Verifier) checkHeader(tokenString string) error {
 	msg, err := jws.Parse([]byte(tokenString))
 	if err != nil {
 		return fmt.Errorf("%w: cannot parse JWS: %v", ErrInvalidToken, err)
@@ -222,6 +234,15 @@ func (v *Verifier) checkAlgorithm(tokenString string) error {
 	}
 	if _, allowed := allowedAlgorithms[alg]; !allowed {
 		return fmt.Errorf("%w: %s", ErrUnsupportedAlg, alg)
+	}
+	// A token is usable as a bearer access token only if its typ says so. The
+	// header is signed, so a holder cannot strip or change this. An absent typ
+	// is accepted for tokens minted before the field was set; a typ that names
+	// another token kind (a WIMSE proof token, wpt+jwt) is refused.
+	if typ, present := sigs[0].ProtectedHeaders().Type(); present && typ != "" {
+		if _, allowed := allowedTokenTypes[typ]; !allowed {
+			return fmt.Errorf("%w: typ %q", ErrUnsupportedType, typ)
+		}
 	}
 	return nil
 }
