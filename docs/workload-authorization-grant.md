@@ -37,7 +37,7 @@ The assertion must have:
 - JWS `typ` `oauth-wag+jwt`. Only an assertion with this type takes this path. With any other type, the `jwt-bearer` grant handles it as it did before: an ID-JAG, or an agent's self-signed assertion.
 - `iss`: an enabled `workload` row's issuer. The row's claim constraints must hold.
 - `sub`: the agent identifier.
-- `aud`: one value, either ZeroID's issuer or its token endpoint. That value must also be listed in the row's `audiences`.
+- `aud`: one value, either ZeroID's issuer or its token endpoint. That value must also be listed in the row's `audiences`. A row that sets [`accepted_audience`](external-issuers.md#accepted-audience) also accepts that one value.
 - `exp`, `iat` and `jti`. `jti` is required on this grant. On the federated `client_credentials` grant a token without one is still accepted.
 - An `iat`-to-`exp` lifetime within the row's `max_token_age_seconds`.
 - Optionally `scope`, a space-separated string, and `nickname`.

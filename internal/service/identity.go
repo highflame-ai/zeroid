@@ -539,14 +539,18 @@ type DiscoveredIdentityRequest struct {
 	// whenever the directory was unreachable) the prior attribution is
 	// preserved, so a resolve outage never flaps verification state.
 	OwnerResolved bool
-	Framework     string
-	Version       string
-	Publisher     string
-	Description   string
-	Capabilities  json.RawMessage
-	Labels        json.RawMessage
-	Metadata      json.RawMessage
-	CreatedBy     string
+	// OwnerOverridesAdoption lets a resolved, non-empty OwnerUserID replace
+	// the owner of a pending or active row this SourceID holds (owner only,
+	// never cleared). It needs the trusted owner path (WithTrustedOwnerWrite).
+	OwnerOverridesAdoption bool
+	Framework              string
+	Version                string
+	Publisher              string
+	Description            string
+	Capabilities           json.RawMessage
+	Labels                 json.RawMessage
+	Metadata               json.RawMessage
+	CreatedBy              string
 }
 
 // UpsertDiscoveredIdentity idempotently ingests an identity observed in an
@@ -576,6 +580,12 @@ func (s *IdentityService) UpsertDiscoveredIdentity(ctx context.Context, req Disc
 	// Approval-channel grants need a trusted caller (approval_channel_write.go).
 	if err := requireTrustedApprovalChannelWrite(ctx, req.SubType); err != nil {
 		return nil, false, err
+	}
+	// Refused before any row is read, so no row of the agent is half written.
+	if req.OwnerOverridesAdoption {
+		if _, byIdentity := CallerIdentityFromContext(ctx); byIdentity || !TrustedOwnerWrite(ctx) {
+			return nil, false, ErrOwnerWriteNotTrusted
+		}
 	}
 	if !req.Origin.IsExternal() {
 		return nil, false, fmt.Errorf("%w: a discovered identity requires an external origin (got %q)", ErrInvalidIdentityField, req.Origin)
@@ -736,7 +746,7 @@ func (s *IdentityService) inventoryByExternalID(ctx context.Context, req Discove
 // normalizes to unverified so a cleared verification can never leave a stale
 // verified_third_party behind. Rows past `discovered` (adoption assigned the
 // accountable human) and requests without the attestation (resolve outage)
-// are untouched.
+// are untouched (applyAdoptedOwnerOverride is the one exception).
 func applyDiscoveredOwnerAttribution(identity *domain.Identity, req DiscoveredIdentityRequest) {
 	if !req.OwnerResolved || identity.Status != domain.IdentityStatusDiscovered {
 		return
@@ -748,6 +758,20 @@ func applyDiscoveredOwnerAttribution(identity *domain.Identity, req DiscoveredId
 	if identity.TrustLevel == "" {
 		identity.TrustLevel = domain.TrustLevelUnverified
 	}
+}
+
+// applyAdoptedOwnerOverride sets a verified, non-empty owner on a pending or
+// active row when the request asks (OwnerOverridesAdoption), only for the
+// connector that holds the row's source_id. Owner only, never cleared.
+func applyAdoptedOwnerOverride(identity *domain.Identity, req DiscoveredIdentityRequest) {
+	adopted := identity.Status == domain.IdentityStatusPending || identity.Status == domain.IdentityStatusActive
+	if !req.OwnerOverridesAdoption || !req.OwnerResolved || !adopted || req.OwnerUserID == "" ||
+		req.SourceID == "" || identity.SourceID != req.SourceID || req.OwnerUserID == identity.OwnerUserID {
+		return
+	}
+	log.Info().Str("identity_id", identity.ID).Str("origin", string(req.Origin)).
+		Msg("discovery set the owner of an adopted identity from its verified creator")
+	identity.OwnerUserID = req.OwnerUserID
 }
 
 // reconcileDiscovered refreshes the connector-sourced descriptive fields on an
@@ -791,6 +815,9 @@ func (s *IdentityService) reconcileDiscovered(ctx context.Context, identity *dom
 	// Adopt a source_id only when the row doesn't already have one (e.g. it was
 	// ingested manually first, then a connector picked it up). Never overwrite a
 	// non-empty source_id, so one connector can't claim another's row.
+	// Before the source_id fill: only the connector already holding the row
+	// may set its owner.
+	applyAdoptedOwnerOverride(identity, req)
 	if identity.SourceID == "" && req.SourceID != "" {
 		identity.SourceID = req.SourceID
 	}
@@ -912,7 +939,10 @@ func (s *IdentityService) BulkUpsertDiscoveredIdentities(ctx context.Context, re
 // connector's own id, so the widening reaches no other connector's rows. Discovered rows hold no credential, so
 // this is a plain bulk status flip (no cascade revoke). Returns the count
 // deactivated.
-func (s *IdentityService) PruneStaleDiscovered(ctx context.Context, accountID string, origin domain.Origin, sourceID string, notSeenSince time.Time) (int, error) {
+//
+// agentSubtypes, when non-empty, prunes only rows whose metadata.agent_subtype
+// is one of them (docs/identity-lifecycle.md).
+func (s *IdentityService) PruneStaleDiscovered(ctx context.Context, accountID string, origin domain.Origin, sourceID string, notSeenSince time.Time, agentSubtypes []string) (int, error) {
 	if !origin.IsExternal() {
 		return 0, fmt.Errorf("%w: prune requires an external origin (got %q)", ErrInvalidIdentityField, origin)
 	}
@@ -929,13 +959,19 @@ func (s *IdentityService) PruneStaleDiscovered(ctx context.Context, accountID st
 	if notSeenSince.After(time.Now()) {
 		return 0, fmt.Errorf("%w: not_seen_since must not be in the future (got %s)", ErrInvalidIdentityField, notSeenSince.UTC().Format(time.RFC3339))
 	}
+	for _, st := range agentSubtypes {
+		if err := domain.ValidateMetadataMatch(domain.MetadataMatch{Key: "agent_subtype", Value: st}); err != nil {
+			return 0, fmt.Errorf("%w: agent_subtypes: %w", ErrInvalidIdentityField, err)
+		}
+	}
 	ctx = middleware.SetCallerName(ctx, middleware.SystemCallerPrefix+"discovery_prune")
-	n, err := s.repo.DeactivateStaleDiscovered(ctx, accountID, string(origin), sourceID, notSeenSince)
+	n, err := s.repo.DeactivateStaleDiscovered(ctx, accountID, string(origin), sourceID, notSeenSince, agentSubtypes)
 	if err != nil {
 		return 0, fmt.Errorf("prune stale discovered: %w", err)
 	}
 	if n > 0 {
 		log.Info().Int("count", n).Str("origin", string(origin)).Str("source_id", sourceID).
+			Strs("agent_subtypes", agentSubtypes).
 			Msg("discovery prune: deactivated stale discovered identities")
 	}
 	return n, nil

@@ -779,7 +779,8 @@ and nothing else.
 
 A **service client** is a client that:
 
-- authenticates with `private_key_jwt`;
+- authenticates with `private_key_jwt`, or with its platform's workload token
+  (`workload_token`, §5.8.2);
 - has a reserved client id (`reserved_client_ids`), so no tenant could have
   registered it;
 - was registered by `Server.EnsureClient` and is linked to a usable
@@ -798,7 +799,8 @@ tenant's `account_id`.
 **On-behalf exchange.** RFC 8693 token exchange with no `actor_token`, a
 `subject_token_type` of `urn:ietf:params:oauth:token-type:access_token` and a
 service client authentication. The request takes this route only once its
-`private_key_jwt` assertion verifies; a request that merely names a
+client assertion (`private_key_jwt`, or a `workload_token` client's platform
+token) verifies; a request that merely names a
 `client_id`, or whose assertion fails for a client id that is not reserved,
 keeps the external-principal route (§5.5). A reserved client whose assertion
 fails is refused with `invalid_client`. The client MUST list
@@ -864,6 +866,21 @@ server that must know the tenant was proven refuses any token carrying
 `tenant_source`. The client list is server configuration only; no
 registration route sets it.
 
+**Exchange-only resources.** `service_tokens.exchange_only_resources` maps a
+service client to resources that reach a token's `aud` only through that
+client's on-behalf exchange. An entry ending in `/` covers every resource
+under it, as in `served_resources`, so a deployment can reserve a gateway
+namespace once and keep each integration's audience under it out of the
+config. ZeroID refuses, with
+`invalid_target`, every other issuance whose `aud` would contain one, in any
+position: another client's on-behalf exchange, `client_credentials`, the
+asserted-tenant grant, every session and agent grant, the admin issue route,
+custom claims, and proof tokens (`400`). No entry may overlap another
+client's, and each client id must be covered by `reserved_client_ids`. This is
+for a third party that trusts ZeroID tokens by `iss`, `aud` and a subject
+claim, such as a cloud platform's workload federation policy, and must only
+see tokens the service obtained for a verified caller.
+
 ### 5.8.1 What a resource server checks
 
 1. Verify the token (`pkg/authjwt`), issuer pinned, and require its own
@@ -877,10 +894,90 @@ registration route sets it.
    wherever the tenant must be proven. Serve delegated credentials only for
    `resolved_user_id`.
 
+### 5.8.2 Workload-token service clients
+
+A service running on a platform that signs a token for it, such as the
+projected Kubernetes service-account token in its pod, can authenticate as
+its service client with that token instead of a private key. Nothing is
+generated, stored or rotated per service, so a control plane installs the
+same way wherever it runs.
+
+The operator names the platform once and maps each such client to the only
+subject its token may carry:
+
+```yaml
+service_tokens:
+  workload_issuer:
+    issuer: "https://oidc.eks.us-east-1.amazonaws.com/id/EXAMPLE"
+    jwks_uri: "https://oidc.eks.us-east-1.amazonaws.com/id/EXAMPLE/keys"
+    max_token_age_seconds: 600   # default; at most 3600
+  workload_clients:
+    svc-edge-sync: "system:serviceaccount:platform:edge-sync"
+```
+
+and seeds the client with `Server.EnsureClient` and
+`TokenEndpointAuthMethod: zeroid.ClientAuthMethodWorkloadToken` (no `JWKS`,
+no secret). Only seeding may register `workload_token`: the admin route and
+dynamic registration refuse it, and it is not advertised in
+`token_endpoint_auth_methods_supported`. Switching an existing seeded client
+to it drops the client's key set and secret.
+
+The client sends its `client_id` (required: the token's `iss` names the
+cluster, not the client) and the platform token as `client_assertion`
+(`client_assertion_type` jwt-bearer). Project the token with **audience =
+this server's issuer**, the configured `token.issuer` exactly (RFC 7523bis
+names the issuer as the only audience); the token endpoint URL built from
+that issuer is accepted too. ZeroID accepts it when:
+
+- it verifies against `workload_issuer`'s keys, with an asymmetric algorithm,
+  and its `iss` is exactly `workload_issuer.issuer`;
+- its `sub` is exactly the client's `workload_clients` subject;
+- `aud` is exactly one value, this server's issuer or token endpoint;
+- `exp`, `iat` and its whole lifetime (`iat` to `exp`) are within
+  `max_token_age_seconds`;
+- it is not a Workload Authorization Grant (`typ` `oauth-wag+jwt`).
+
+A token that fails any of these checks is `invalid_client` with the generic
+description, and the reason goes to the log. An unreachable JWKS is a 5xx.
+The client id must be reserved (`reserved_client_ids`): `Config.Validate`,
+registration and verification all refuse one that is not. The same client
+authentication is accepted at introspection and revocation. A client id used
+as a `workload_clients` key must not contain ".".
+
+The JWKS is fetched with the SSRF-guarded client, which trusts the system CA
+roots and sends no credential. A publicly served issuer (EKS's
+`https://oidc.eks.<region>.amazonaws.com/id/<id>/keys`) works as is. An
+issuer reachable only in-cluster (`https://kubernetes.default.svc`) also needs
+`allow_private_endpoints`, the cluster CA in the process's trust store
+(`SSL_CERT_FILE`), and unauthenticated issuer discovery
+(`system:service-account-issuer-discovery`), or a JWKS mirror.
+
+A `workload_token` client mints only for a usable service identity in the
+service tenant, never redeems a person's ID token, and as a session broker
+cannot request a refresh token. No identity in the service tenant, nor any
+token issued to a `workload_token` client, can enroll a key through
+`POST /agents/self/public-key`. A captured workload token therefore cannot be
+turned into a credential that outlives it. An embedder that keeps agent
+identities in the service tenant loses self-key enrollment for them.
+
+**Not single use.** Unlike an agent's federated client assertion
+([external issuers](../external-issuers.md#the-workload-path-federated-client-assertions)), the
+token may be presented many times until it expires. A platform reuses one
+token for minutes (the kubelet refreshes a projected token at 80% of its
+life) and cannot sign one per request, while a service mints many tokens in
+that time. What bounds a captured token is that it verifies only for one
+subject, only at this server, and only for `max_token_age_seconds`.
+
+The workload issuer is operator configuration, not an account's issuer row,
+so no tenant can add, change or disable it. A reserved `client_id` is never
+routed to the federated agent path, so an account that adds the same cluster
+as its own workload issuer captures none of the deployment's requests.
+
 ## 6. CIBA Extensions
 
 ZeroID implements OpenID CIBA Core 1.0 (poll / ping / push) and extends the
 `POST /oauth2/bc-authorize` request as follows.
+
 
 ### 6.1 `group_hint` — role/group-targeted approval
 

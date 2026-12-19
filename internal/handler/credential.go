@@ -150,7 +150,8 @@ func (a *API) issueCredentialOp(ctx context.Context, input *IssueCredentialInput
 		ResolveIdentityPolicy: true,
 	})
 	if err != nil {
-		if errors.Is(err, service.ErrScopesNotAllowed) || errors.Is(err, service.ErrGrantTypeNotIssuable) {
+		if errors.Is(err, service.ErrScopesNotAllowed) || errors.Is(err, service.ErrGrantTypeNotIssuable) ||
+			errors.Is(err, service.ErrExchangeOnlyResource) {
 			return nil, huma.Error400BadRequest(err.Error())
 		}
 		log.Error().Err(err).Str("identity_id", input.Body.IdentityID).Msg("failed to issue credential")

@@ -260,12 +260,10 @@ func TestDeleteCredentialPolicy_CrossTenant_NotFound(t *testing.T) {
 }
 
 // TestDeleteCredentialPolicy_IdentityHolds_Returns409 covers the identity
-// reference. identities.credential_policy_id is ON DELETE SET NULL (009), and
-// an identity with no policy is governed by the tenant default policy, so a
-// delete would silently move the identity onto the default. The delete is
-// refused while any identity in the tenant names the policy, a deactivated
-// one too (it can be activated again), and goes through once the identity is
-// assigned another policy.
+// reference. The foreign key (090) refuses the delete too; the API answers
+// with a 409 first. The delete is refused while any identity in the tenant
+// names the policy, a deactivated one too (it can be activated again), and
+// goes through once the identity is assigned another policy.
 func TestDeleteCredentialPolicy_IdentityHolds_Returns409(t *testing.T) {
 	ctx := context.Background()
 	headers := tenantHeaders(uid("acct-del-ident"), uid("proj-del-ident"))
@@ -452,6 +450,55 @@ func TestDeleteCredentialPolicy_ActiveKeyInAnotherTenantHolds(t *testing.T) {
 	assert.Equal(t, policyHeldByActiveKeysDetail, body["detail"])
 	assert.Equal(t, policyID, keyPolicyOf(t, keyID), "the other tenant's active key keeps its policy")
 	assert.True(t, policyExists(t, policyID))
+}
+
+// TestDeleteCredentialPolicy_IdentityInAnotherTenantHolds: the count of
+// identities covers every tenant, as the count of active keys does. No API
+// makes an identity name another tenant's policy, but a row written directly
+// can, and the foreign key (090) would refuse the delete with an error rather
+// than a 409. It is reported as holding the policy (409), with the same detail
+// as an identity in the policy's tenant, which names nothing of the other
+// tenant, and the identity keeps the policy. Once it names its own tenant's
+// policy again, the policy deletes.
+func TestDeleteCredentialPolicy_IdentityInAnotherTenantHolds(t *testing.T) {
+	ctx := context.Background()
+	headers := tenantHeaders(uid("acct-del-xident-a"), uid("proj-del-xident-a"))
+	other := tenantHeaders(uid("acct-del-xident-b"), uid("proj-del-xident-b"))
+	policyID := createCredentialPolicy(t, uid("del-xident-cp"), headers)
+	identityID := registerIdentityWithPolicy(t, uid("del-xident"), "", "", nil, other)
+
+	policyOf := func() string {
+		t.Helper()
+		var got string
+		require.NoError(t, testDB.NewSelect().Table("identities").
+			ColumnExpr("COALESCE(credential_policy_id::text, '')").
+			Where("id = ?", identityID).Scan(ctx, &got))
+		return got
+	}
+	setPolicy := func(p string) {
+		t.Helper()
+		_, err := testDB.NewUpdate().Table("identities").
+			Set("credential_policy_id = ?", p).
+			Where("id = ?", identityID).
+			Exec(ctx)
+		require.NoError(t, err)
+	}
+	ownPolicy := policyOf()
+	require.NotEmpty(t, ownPolicy, "precondition: the identity has its own tenant's default policy")
+
+	setPolicy(policyID)
+	require.Equal(t, policyID, policyOf(), "precondition: the identity names the other tenant's policy")
+
+	status, body := deletePolicy(t, policyID, headers)
+	require.Equal(t, http.StatusConflict, status,
+		"an identity in another tenant that names the policy must hold it, not be moved onto its default: %v", body)
+	assert.Equal(t, policyHeldByIdentitiesDetail, body["detail"])
+	assert.True(t, policyExists(t, policyID))
+	assert.Equal(t, policyID, policyOf(), "a refused delete leaves the other tenant's identity on the policy")
+
+	setPolicy(ownPolicy)
+	status, body = deletePolicy(t, policyID, headers)
+	assert.Equal(t, http.StatusNoContent, status, "once no identity names the policy, it deletes: %v", body)
 }
 
 // TestDeleteCredentialPolicy_RevokedKeyInAnotherTenantIsCleared: the delete

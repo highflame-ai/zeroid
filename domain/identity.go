@@ -30,6 +30,10 @@ var ErrIdentityNotUsable = errors.New("identity is not usable")
 // at the service layer so handlers can errors.Is and map to 4xx.
 var ErrCredentialExpired = errors.New("credential_expired")
 
+// ErrParentRevoked refuses a credential whose parent (parent_jti) is
+// revoked: no token is issued under one that is no longer valid.
+var ErrParentRevoked = errors.New("the token it is delegated from is revoked")
+
 // ErrCredentialAlreadyRevoked is returned when an operation (e.g. rotation)
 // is attempted on a credential that is already revoked. Terminal state, not
 // a server fault — handlers map it to 409, same pattern as the sentinels
@@ -826,4 +830,23 @@ func ValidateWIMSEURI(uri string) error {
 		}
 	}
 	return nil
+}
+
+// WIMSEURIProject returns the project segment of an identity's WIMSE URI
+// (spiffe://{domain}/{account}/{project}/{type}/{external_id}) after checking
+// the URI is valid (ValidateWIMSEURI) and its account segment is account. It
+// does not check the trust domain. Errors wrap ErrInvalidWIMSEURI.
+func WIMSEURIProject(uri, account string) (string, error) {
+	if err := ValidateWIMSEURI(uri); err != nil {
+		return "", err
+	}
+	u, err := url.Parse(uri)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrInvalidWIMSEURI, err)
+	}
+	segs := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
+	if len(segs) != 4 || segs[0] != account {
+		return "", fmt.Errorf("%w: does not name an identity of the account", ErrInvalidWIMSEURI)
+	}
+	return segs[1], nil
 }
