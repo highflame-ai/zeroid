@@ -5,7 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/json"
+	"encoding/json/v2"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -148,7 +148,7 @@ func signHWK(t *testing.T, req *http.Request, body []byte, priv ed25519.PrivateK
 	if err != nil {
 		t.Fatal(err)
 	}
-	base, err := signatureBase(req, []string{"@method", "@authority", "@path", "signature-key", "content-digest", "content-type"}, "sig", inputs, "")
+	base, err := SignatureBase(req, []string{"@method", "@authority", "@path", "signature-key", "content-digest", "content-type"}, "sig", inputs, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +184,7 @@ func TestVerifyHWKEnrollment(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want, _ := Ed25519JWK(priv.Public().(ed25519.PublicKey)).Thumbprint()
+		want, _ := NewJWK(priv.Public().(ed25519.PublicKey), AlgEd25519).Thumbprint()
 		if got, _ := v.Key.Thumbprint(); got != want || v.Scheme != "hwk" {
 			t.Fatalf("verified key %+v, scheme %s", v.Key, v.Scheme)
 		}
@@ -256,7 +256,7 @@ func TestVerifyHWKEnrollment(t *testing.T) {
 
 func TestWriteSigError(t *testing.T) {
 	rec := httptest.NewRecorder()
-	WriteSigError(rec, &SigError{Code: ErrCodeInvalidInput, RequiredInput: []string{"@method", "content-digest"}})
+	WriteSigError(rec, nil, &SigError{Code: ErrCodeInvalidInput, RequiredInput: []string{"@method", "content-digest"}})
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("status %d", rec.Code)
 	}
@@ -264,7 +264,7 @@ func TestWriteSigError(t *testing.T) {
 		t.Fatalf("Signature-Error %q", got)
 	}
 	rec = httptest.NewRecorder()
-	WriteSigError(rec, &SigError{Code: ErrCodeUnsupportedScheme, AcceptSchemes: []string{"hwk"}})
+	WriteSigError(rec, nil, &SigError{Code: ErrCodeUnsupportedScheme, AcceptSchemes: []string{"hwk"}})
 	if rec.Header().Get(HeaderAcceptSignatureScheme) != "hwk" {
 		t.Fatalf("Accept-Signature-Scheme %q", rec.Header().Get(HeaderAcceptSignatureScheme))
 	}
@@ -272,9 +272,9 @@ func TestWriteSigError(t *testing.T) {
 
 func TestThumbprintIgnoresAlgAndKid(t *testing.T) {
 	_, priv, _ := ed25519.GenerateKey(rand.Reader)
-	k := Ed25519JWK(priv.Public().(ed25519.PublicKey))
+	k := NewJWK(priv.Public().(ed25519.PublicKey), AlgEd25519)
 	a, _ := k.Thumbprint()
-	k = k.withID("kid-1", "sig")
+	k = k.WithID("kid-1", "sig")
 	k.alg = ""
 	b, _ := k.Thumbprint()
 	if a != b || a == "" {

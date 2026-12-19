@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/highflame-ai/zeroid/domain"
+	"github.com/highflame-ai/zeroid/internal/aauth/personserver"
 	"github.com/highflame-ai/zeroid/internal/service"
 )
 
@@ -337,6 +338,18 @@ type BackchannelNotification struct {
 	RequesterSub   string
 	RequesterActor string
 }
+
+// AAuthConsentPrompt is what an AAuthConsentNotifier is told when a request
+// to the AAuth Person Server waits on a person. The product prompts
+// PersonUserID, shows the request (Justification is the agent's own words,
+// unverified), and posts the decision to
+// POST /aauth/person-server/pending/{PendingID}/decision.
+type AAuthConsentPrompt = personserver.Prompt
+
+// AAuthConsentNotifier prompts a person out of band (email, chat, push, the
+// product) to decide a request waiting on them. It runs off the request,
+// under a 30-second timeout; an error is logged and the request still waits.
+type AAuthConsentNotifier = personserver.Notifier
 
 // BackchannelNotifier delivers a CIBA approval prompt to the end user via an
 // out-of-band channel selected by the deployer (push, email, SMS, etc.).
