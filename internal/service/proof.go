@@ -78,11 +78,12 @@ func (s *ProofService) GenerateProofToken(ctx context.Context, identity *domain.
 	_ = token.Set("account_id", identity.AccountID)
 	_ = token.Set("project_id", identity.ProjectID)
 
-	// kid lets verifiers pick the right key from the JWKS; typ=JWT per
-	// JWT-SVID §3.
+	// kid lets verifiers pick the right key from the JWKS. typ is wpt+jwt: a
+	// proof token is not an access token, and typing it separately is what lets
+	// a verifier tell the two apart (see the WIMSE service-to-service draft).
 	hdrs := jws.NewHeaders()
 	_ = hdrs.Set(jws.KeyIDKey, s.jwksSvc.KeyID())
-	_ = hdrs.Set(jws.TypeKey, "JWT")
+	_ = hdrs.Set(jws.TypeKey, "wpt+jwt")
 	signed, err := jwt.Sign(token, jwt.WithKey(jwa.ES256(), s.jwksSvc.PrivateKey(), jws.WithProtectedHeaders(hdrs)))
 	if err != nil {
 		return "", fmt.Errorf("failed to sign proof token: %w", err)
