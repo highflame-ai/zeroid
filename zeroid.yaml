@@ -161,8 +161,8 @@ token:
 # Off unless account_id and project_id name the service tenant, which holds
 # your services' identities (Server.EnsureServiceIdentity) and nothing else.
 # Only a client whose id is reserved above, that authenticates with
-# private_key_jwt, was seeded by Server.EnsureClient and is linked to a
-# service identity there may use them. Lists are exact client ids; a client
+# private_key_jwt (or workload_token, below), was seeded by Server.EnsureClient
+# and is linked to a service identity there may use them. Lists are exact client ids; a client
 # id used as a served_resources key must not contain ".". Every token is
 # bound to one resource and lives at most 5 minutes.
 # service_tokens:
@@ -172,6 +172,19 @@ token:
 #   session_broker_clients: ["svc-sessions"]   # may start a person's session
 #   served_resources:                          # may exchange a subject bound to these
 #     svc-gateway: ["https://gateway.example.com/mcp/"]
+#   exchange_only_resources:                   # only this client's on-behalf exchange
+#     svc-gateway: ["https://gateway.example.com/federated/"]   # may put these in aud ("/" = namespace)
+#   # Keyless services: a client seeded with token_endpoint_auth_method
+#   # workload_token authenticates with its platform's token (a projected
+#   # Kubernetes service-account token, audience = token.issuer exactly) whose
+#   # sub is its entry below. The client id must be reserved and must not
+#   # contain ".". Not single use; max_token_age_seconds (default 600, at most
+#   # 3600) bounds a captured token.
+#   workload_issuer:
+#     issuer: "https://oidc.eks.us-east-1.amazonaws.com/id/EXAMPLE"
+#     jwks_uri: "https://oidc.eks.us-east-1.amazonaws.com/id/EXAMPLE/keys"
+#   workload_clients:
+#     svc-jobs: "system:serviceaccount:platform:jobs"
 
 wimse_domain: "highflame.ai"
 

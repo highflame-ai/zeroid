@@ -169,6 +169,15 @@ func (s *OAuthService) enforceRegisteredClientAuthMethod(
 		}
 		return s.verifyClientAssertion(ctx, client, clientID, assertion, assertionType)
 	}
+	// A seeded service client that authenticates with its platform's workload
+	// token: the assertion is that token, never a secret and never nothing.
+	if client.TokenEndpointAuthMethod == ClientAuthMethodWorkloadToken {
+		if !presented {
+			return oauthUnauthorized(
+				"client is registered for workload_token and must authenticate with a client_assertion", nil)
+		}
+		return s.verifyWorkloadTokenClient(ctx, client, clientID, assertion, assertionType)
+	}
 
 	// A client that did NOT register for private_key_jwt cannot authenticate
 	// with an assertion. This is not pedantry: for a public (method "none") or
@@ -263,8 +272,9 @@ func (s *OAuthService) authenticateRegisteredClient(
 	if err := s.enforceRegisteredClientAuthMethod(ctx, client, req.ClientID, req.ClientSecret, req.ClientAssertion, req.ClientAssertionType); err != nil {
 		return nil, err
 	}
-	// private_key_jwt is fully authenticated by the assertion above.
-	if client.TokenEndpointAuthMethod == clientAuthMethodPrivateKeyJWT {
+	// private_key_jwt and workload_token are fully authenticated by the
+	// assertion above.
+	if authenticatedByAssertion(client) {
 		return client, nil
 	}
 	// A CIMD client has no registry row and so no stored secret. Reaching
@@ -320,12 +330,20 @@ func requireNonAssertionClientAuth(client *domain.OAuthClient) error {
 	if err := rejectUnimplementedClientAuth(client); err != nil {
 		return err
 	}
-	if client != nil && client.TokenEndpointAuthMethod == clientAuthMethodPrivateKeyJWT {
+	if authenticatedByAssertion(client) {
 		return oauthBadRequest(oautherror.InvalidClient,
-			"client is registered for private_key_jwt, which this endpoint does not yet accept; "+
+			"client is registered for "+client.TokenEndpointAuthMethod+", which this endpoint does not yet accept; "+
 				"it cannot be authenticated here")
 	}
 	return nil
+}
+
+// authenticatedByAssertion reports whether client authenticates only with a
+// client_assertion: private_key_jwt, or a service's workload_token. Such a
+// client has no secret, and no path may treat it as public.
+func authenticatedByAssertion(client *domain.OAuthClient) bool {
+	return client != nil && (client.TokenEndpointAuthMethod == clientAuthMethodPrivateKeyJWT ||
+		client.TokenEndpointAuthMethod == ClientAuthMethodWorkloadToken)
 }
 
 // verifyClientAssertion authenticates a client by RFC 7523 §2.2 private_key_jwt:
@@ -537,9 +555,9 @@ func (s *OAuthService) serverAudienceAliases(configured []string) []string {
 // acceptedClientAssertionAudiences is the set of aud values that identify this
 // server for client-authentication purposes.
 func (s *OAuthService) acceptedClientAssertionAudiences() map[string]bool {
-	tokenEndpoint := strings.TrimRight(s.issuer, "/") + "/oauth2/token"
-	return map[string]bool{
-		s.issuer:      true,
-		tokenEndpoint: true,
+	out := map[string]bool{}
+	for _, a := range domain.ServerAudiences(s.issuer) {
+		out[a] = true
 	}
+	return out
 }

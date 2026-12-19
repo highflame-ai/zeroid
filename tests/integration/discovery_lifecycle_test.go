@@ -6,6 +6,8 @@
 package integration_test
 
 import (
+	"fmt"
+	"maps"
 	"net/http"
 	"testing"
 	"time"
@@ -207,6 +209,51 @@ func TestDiscovered_ReingestDoesNotRegressAdopted(t *testing.T) {
 	assert.Equal(t, "pending", got["status"], "re-sync must not regress an adopted identity")
 	assert.Equal(t, "user-owner", got["owner_user_id"], "re-sync must preserve the owner")
 	assert.Equal(t, "v2", got["name"], "re-sync still refreshes descriptive fields")
+}
+
+// TestDiscovered_OwnerOverridesAdoption: a connector whose platform records
+// the agent's creator sends owner_overrides_adoption, and that verified owner
+// replaces the adopter's pick on a re-sync. Only on the trusted owner path,
+// never the trust level, never a clear.
+func TestDiscovered_OwnerOverridesAdoption(t *testing.T) {
+	ext := uid("creator-owner")
+	out := ingestDiscovered(t, map[string]any{"external_id": ext, "origin": "databricks", "source_id": "src-a", "name": "app"})
+	id := out["identity"].(map[string]any)["id"].(string)
+	resp, err := doRaw(t, http.MethodPost, adminPath("/identities/"+id+"/adopt"), map[string]any{
+		"owner_user_id": "user-adopter",
+	}, adminHeaders())
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	_ = resp.Body.Close()
+
+	sync := map[string]any{
+		"external_id": ext, "origin": "databricks", "source_id": "src-a", "owner_resolved": true, "owner_overrides_adoption": true,
+		"owner_user_id": "user-creator", "trust_level": "verified_third_party",
+	}
+	untrusted := post(t, adminPath("/identities/discovered"), sync, adminHeaders())
+	assert.Equal(t, http.StatusForbidden, untrusted.StatusCode, "the flag needs the trusted owner path")
+	_ = untrusted.Body.Close()
+
+	trusted := adminHeaders()
+	trusted[testTrustedOwnerWriteHeader] = "1"
+	resp = post(t, adminPath("/identities/discovered"), sync, trusted)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	got := decode(t, resp)["identity"].(map[string]any)
+	assert.Equal(t, id, got["id"])
+	assert.Equal(t, "pending", got["status"])
+	assert.Equal(t, "user-creator", got["owner_user_id"], "the verified creator replaces the adopter's pick")
+	assert.Equal(t, "unverified", got["trust_level"], "an adopted row's trust level is never set by discovery")
+
+	other := maps.Clone(sync)
+	other["source_id"], other["owner_user_id"] = "src-b", "user-other"
+	resp = post(t, adminPath("/identities/discovered"), other, trusted)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, "user-creator", decode(t, resp)["identity"].(map[string]any)["owner_user_id"], "only the row's own connector")
+
+	sync["owner_user_id"] = ""
+	resp = post(t, adminPath("/identities/discovered"), sync, trusted)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, "user-creator", decode(t, resp)["identity"].(map[string]any)["owner_user_id"], "never cleared")
 }
 
 // TestDiscovered_ReingestDoesNotResurrectDismissed verifies a deliberately
@@ -709,6 +756,94 @@ func TestDiscovered_PruneRejectsBadTimestamp(t *testing.T) {
 	}, adminHeaders())
 	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
 	_ = resp.Body.Close()
+}
+
+// subtypePruneFixture ingests, for one source, a stale and a re-seen row of
+// subtype oauth_app, a stale row of subtype agent and a stale row with no
+// agent_subtype, and returns the source, the sync start and the ids.
+func subtypePruneFixture(t *testing.T) (src, syncStart string, ids map[string]string) {
+	t.Helper()
+	src = uid("subtype-src")
+	ingest := func(ext string, metadata map[string]any) string {
+		body := map[string]any{"external_id": ext, "origin": "okta", "source_id": src}
+		if metadata != nil {
+			body["metadata"] = metadata
+		}
+		return ingestDiscovered(t, body)["identity"].(map[string]any)["id"].(string)
+	}
+	keptExt := uid("oauth-kept")
+	ids = map[string]string{
+		"oauth_stale": ingest(uid("oauth-stale"), map[string]any{"agent_subtype": "oauth_app"}),
+		"oauth_kept":  ingest(keptExt, map[string]any{"agent_subtype": "oauth_app"}),
+		"agent_stale": ingest(uid("agent-stale"), map[string]any{"agent_subtype": "agent"}),
+		"no_subtype":  ingest(uid("no-subtype"), nil),
+	}
+	syncStart = time.Now().UTC().Format(time.RFC3339Nano)
+	ingest(keptExt, map[string]any{"agent_subtype": "oauth_app"})
+	return src, syncStart, ids
+}
+
+// TestDiscovered_PruneByAgentSubtypes verifies a prune that names
+// agent_subtypes deactivates only the stale rows of those subtypes, and one
+// without them, or with an empty list, every stale row as before. The re-seen
+// row always stays.
+func TestDiscovered_PruneByAgentSubtypes(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		subtypes []string
+		want     map[string]string
+	}{
+		{"scoped", []string{"oauth_app"}, map[string]string{"oauth_stale": "deactivated", "agent_stale": "discovered", "no_subtype": "discovered"}},
+		{"absent", nil, map[string]string{"oauth_stale": "deactivated", "agent_stale": "deactivated", "no_subtype": "deactivated"}},
+		{"empty", []string{}, map[string]string{"oauth_stale": "deactivated", "agent_stale": "deactivated", "no_subtype": "deactivated"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src, syncStart, ids := subtypePruneFixture(t)
+			body := map[string]any{"origin": "okta", "source_id": src, "not_seen_since": syncStart}
+			if tc.subtypes != nil {
+				body["agent_subtypes"] = tc.subtypes
+			}
+			resp := post(t, adminPath("/identities/discovered/prune"), body, adminHeaders())
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			pruned := 0
+			for _, st := range tc.want {
+				if st == "deactivated" {
+					pruned++
+				}
+			}
+			assert.Equal(t, float64(pruned), decode(t, resp)["deactivated"])
+			assert.Equal(t, "discovered", identityStatus(t, ids["oauth_kept"]), "a re-seen row stays")
+			for k, st := range tc.want {
+				assert.Equal(t, st, identityStatus(t, ids[k]), k)
+			}
+		})
+	}
+}
+
+// TestDiscovered_PruneRejectsBadAgentSubtypes verifies an empty value is a 400
+// and a list over the schema's 32 a 422.
+func TestDiscovered_PruneRejectsBadAgentSubtypes(t *testing.T) {
+	tooMany := make([]string, 33)
+	for i := range tooMany {
+		tooMany[i] = fmt.Sprintf("subtype_%d", i)
+	}
+	for _, tc := range []struct {
+		name     string
+		subtypes []string
+		want     int
+	}{
+		{"empty string", []string{"oauth_app", ""}, http.StatusBadRequest},
+		{"over the cap", tooMany, http.StatusUnprocessableEntity},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := post(t, adminPath("/identities/discovered/prune"), map[string]any{
+				"origin": "okta", "source_id": "conn-x", "not_seen_since": time.Now().UTC().Format(time.RFC3339),
+				"agent_subtypes": tc.subtypes,
+			}, adminHeaders())
+			assert.Equal(t, tc.want, resp.StatusCode)
+			_ = resp.Body.Close()
+		})
+	}
 }
 
 // ── Source release on connector delete ──────────────────────────────────────

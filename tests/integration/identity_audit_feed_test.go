@@ -7,7 +7,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/uptrace/bun"
+	"github.com/uptrace/bun/driver/pgdriver"
 
 	"github.com/highflame-ai/zeroid"
 )
@@ -243,57 +243,36 @@ func TestAuditTriggers_SkipBookkeepingUpdates(t *testing.T) {
 	assert.Equal(t, 1, count("credential_policies", policyID))
 }
 
-// The API refuses to delete a credential policy an identity names, and the
-// refusal writes no identity audit row. The foreign key is still ON DELETE SET
-// NULL (009) for a delete made outside the API: such a delete clears the
-// policy from the identities that used it, and those identity rows name
-// whoever deleted the policy (zeroid.audit_actor), not the identity's last
-// editor.
-func TestIdentityAudit_PolicyDeleteCascadeNamesTheDeleter(t *testing.T) {
+// A credential policy an identity names cannot be deleted, through the API
+// (409) or outside it (the foreign key, 090), and neither refusal writes an
+// identity audit row: the identity keeps its policy.
+func TestIdentityAudit_RefusedPolicyDeleteWritesNoAuditRow(t *testing.T) {
 	ctx := context.Background()
-	acct, proj := uid("acct-cascade"), uid("proj-cascade")
-	a := tenantHeaders(acct, proj)
-	a["X-User-ID"] = "user-cascade-a"
-	b := tenantHeaders(acct, proj)
-	b["X-User-ID"] = "user-cascade-b"
+	headers := tenantHeaders(uid("acct-refused"), uid("proj-refused"))
+	headers["X-User-ID"] = "user-refused"
 
-	policyID := createCredentialPolicy(t, uid("cascade-policy"), a)
+	policyID := createCredentialPolicy(t, uid("refused-policy"), headers)
 	resp := post(t, adminPath("/identities"), map[string]any{
-		"external_id":          uid("cascade"),
+		"external_id":          uid("refused"),
 		"trust_level":          "unverified",
 		"owner_user_id":        "user-test-owner",
 		"credential_policy_id": policyID,
-	}, a)
+	}, headers)
 	require.Equal(t, http.StatusCreated, resp.StatusCode)
 	identityID := decode(t, resp)["id"].(string)
 
-	require.Equal(t, http.StatusConflict, deleteCredentialPolicy(t, policyID, b))
+	require.Equal(t, http.StatusConflict, deleteCredentialPolicy(t, policyID, headers))
 
-	feed := func() []zeroid.AuditFeedEntry {
-		var rows []zeroid.AuditFeedEntry
-		require.NoError(t, testDB.NewSelect().Model(&rows).
-			Where("table_name = 'identities' AND identity_id = ?", identityID).
-			OrderExpr("ial.txid, ial.seq").
-			Scan(ctx))
-		return rows
-	}
-	require.Len(t, feed(), 1, "a refused delete must not touch the identity")
+	_, err := testDB.ExecContext(ctx, "DELETE FROM credential_policies WHERE id = ?", policyID)
+	var pgErr pgdriver.Error
+	require.ErrorAs(t, err, &pgErr, "the foreign key must refuse a delete made outside the API")
+	assert.Equal(t, "23503", pgErr.Field('C'))
+	assert.Equal(t, "identities_credential_policy_id_fkey", pgErr.Field('n'))
 
-	err := testDB.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if _, err := tx.ExecContext(ctx, "SELECT set_config('zeroid.audit_actor', ?, true)", "user-cascade-b"); err != nil {
-			return err
-		}
-		_, err := tx.ExecContext(ctx, "DELETE FROM credential_policies WHERE id = ?", policyID)
-		return err
-	})
-	require.NoError(t, err)
-
-	rows := feed()
-	require.Len(t, rows, 2)
+	var rows []zeroid.AuditFeedEntry
+	require.NoError(t, testDB.NewSelect().Model(&rows).
+		Where("table_name = 'identities' AND identity_id = ?", identityID).
+		Scan(ctx))
+	require.Len(t, rows, 1, "a refused delete must not touch the identity")
 	assert.Equal(t, "CREATE", rows[0].Action)
-	assert.Equal(t, "user-cascade-a", rows[0].UserID)
-	assert.Equal(t, "UPDATE", rows[1].Action)
-	assert.Equal(t, "user-cascade-b", rows[1].UserID)
-	assert.Contains(t, string(rows[1].OldData), policyID)
-	assert.Contains(t, string(rows[1].NewData), `"credential_policy_id": null`)
 }

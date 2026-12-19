@@ -70,8 +70,9 @@ func logAuthorizationCodeRedeemed(r authCodeRedemption) {
 // enforced rather than the registered spelling.
 func clientAuthRequired(c *domain.OAuthClient) string {
 	switch {
-	case c.TokenEndpointAuthMethod == clientAuthMethodPrivateKeyJWT:
-		return clientAuthMethodPrivateKeyJWT
+	case c.TokenEndpointAuthMethod == clientAuthMethodPrivateKeyJWT,
+		c.TokenEndpointAuthMethod == ClientAuthMethodWorkloadToken:
+		return c.TokenEndpointAuthMethod
 	case !c.RequiresClientAuthentication():
 		return "none"
 	default:

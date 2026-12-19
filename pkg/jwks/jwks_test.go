@@ -6,6 +6,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -89,4 +90,56 @@ func TestRefreshIfMissing_RateLimitedAndSingleFlight(t *testing.T) {
 			t.Fatal("a known kid needs no refresh")
 		}
 	})
+}
+
+// TestKeySetValidator: a document the validator refuses is never parsed into
+// the cache, the refusal is distinguishable from an unreachable endpoint, and
+// keys cached from an earlier good fetch are dropped rather than kept serving.
+func TestKeySetValidator(t *testing.T) {
+	good := keySetJSON(t, "k1")
+	bad := []byte(`{"keys":[{"kty":"oct","k":"c2VjcmV0"}]}`)
+	var serveBad atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if serveBad.Load() {
+			_, _ = w.Write(bad)
+			return
+		}
+		_, _ = w.Write(good)
+	}))
+	defer srv.Close()
+
+	refuse := errors.New("symmetric key")
+	var seen atomic.Int64
+	validator := WithKeySetValidator(func(raw []byte) error {
+		seen.Add(1)
+		if string(raw) == string(bad) {
+			return refuse
+		}
+		return nil
+	})
+
+	c, err := New(srv.URL, validator, WithOnDemandRefreshInterval(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := c.EnsureLoaded(context.Background()); err != nil {
+		t.Fatalf("good set: %v", err)
+	}
+	if !c.HasKID("k1") || seen.Load() == 0 {
+		t.Fatal("the good set must be loaded, after the validator saw it")
+	}
+
+	serveBad.Store(true)
+	if c.RefreshIfMissing(context.Background(), "other") {
+		t.Fatal("a refused set must not report a change to retry on")
+	}
+	if c.HasKID("k1") || (c.KeySet() != nil && c.KeySet().Len() > 0) {
+		t.Fatal("keys cached before the refusal must be dropped, not kept serving")
+	}
+
+	err = c.EnsureLoaded(context.Background())
+	if !errors.Is(err, ErrKeySetRejected) || !errors.Is(err, refuse) {
+		t.Fatalf("want ErrKeySetRejected wrapping the validator's error, got %v", err)
+	}
 }

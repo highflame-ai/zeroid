@@ -1322,6 +1322,20 @@ func TestAAuthRefresh(t *testing.T) {
 		assert.Equal(t, http.StatusOK, again.status, "body=%v", again.body)
 	})
 
+	t.Run("a key bootstrapped with a token for the row's accepted audience does not refresh", func(t *testing.T) {
+		status, body := a.patchRow(t, map[string]any{"accepted_audience": platformAudience}, a.tn.headers)
+		require.Equal(t, http.StatusOK, status, "body=%v", body)
+		t.Cleanup(func() { a.patchRow(t, map[string]any{"accepted_audience": ""}, a.tn.headers) })
+
+		durable := newAgentKey(t)
+		res := a.bootstrap(t, durable, a.assertion(t, map[string]any{"aud": platformAudience}))
+		require.Equal(t, http.StatusOK, res.status, "the agent token is still issued: body=%v", res.body)
+		eph := newAgentKey(t)
+		refused := a.refresh(t, eph, namingJWT(t, durable, eph, time.Now().Add(5*time.Minute)))
+		assert.Equal(t, http.StatusForbidden, refused.status, "no key was enrolled")
+		assert.Equal(t, "denied", refused.body["error"])
+	})
+
 	t.Run("a naming JWT is single use", func(t *testing.T) {
 		durable, _ := enroll(t, a, "")
 		eph := newAgentKey(t)
