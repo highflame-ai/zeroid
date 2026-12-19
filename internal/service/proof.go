@@ -14,16 +14,23 @@ import (
 	"github.com/highflame-ai/zeroid/domain"
 	"github.com/highflame-ai/zeroid/internal/jwtalg"
 	"github.com/highflame-ai/zeroid/internal/signing"
-	"github.com/highflame-ai/zeroid/internal/store/postgres"
 )
 
 // ErrNonceReplayed is returned when a WPT nonce has already been used.
 var ErrNonceReplayed = errors.New("proof token nonce already used")
 
+// proofStore persists proof tokens so a nonce can only be used once. It is an
+// interface so the token GenerateProofToken returns can be asserted without a
+// database; the postgres repository is the only production implementation.
+type proofStore interface {
+	Create(ctx context.Context, pt *domain.ProofToken) error
+	MarkUsed(ctx context.Context, jti string) (int64, error)
+}
+
 // ProofService handles WIMSE Proof Token (WPT) generation and verification.
 type ProofService struct {
 	jwksSvc   *signing.JWKSService
-	proofRepo *postgres.ProofRepository
+	proofRepo proofStore
 	issuer    string
 	// audiences, when set, refuses a proof token for an exchange-only
 	// resource: a proof token is signed with the same key as an access token
@@ -38,7 +45,7 @@ func (s *ProofService) GuardAudiences(cred *CredentialService) {
 }
 
 // NewProofService creates a new ProofService.
-func NewProofService(jwksSvc *signing.JWKSService, proofRepo *postgres.ProofRepository, issuer string) *ProofService {
+func NewProofService(jwksSvc *signing.JWKSService, proofRepo proofStore, issuer string) *ProofService {
 	return &ProofService{jwksSvc: jwksSvc, proofRepo: proofRepo, issuer: issuer}
 }
 
@@ -78,11 +85,12 @@ func (s *ProofService) GenerateProofToken(ctx context.Context, identity *domain.
 	_ = token.Set("account_id", identity.AccountID)
 	_ = token.Set("project_id", identity.ProjectID)
 
-	// kid lets verifiers pick the right key from the JWKS; typ=JWT per
-	// JWT-SVID §3.
+	// kid lets verifiers pick the right key from the JWKS. typ is wpt+jwt: a
+	// proof token is not an access token, and typing it separately is what lets
+	// a verifier tell the two apart (see the WIMSE service-to-service draft).
 	hdrs := jws.NewHeaders()
 	_ = hdrs.Set(jws.KeyIDKey, s.jwksSvc.KeyID())
-	_ = hdrs.Set(jws.TypeKey, "JWT")
+	_ = hdrs.Set(jws.TypeKey, "wpt+jwt")
 	signed, err := jwt.Sign(token, jwt.WithKey(jwa.ES256(), s.jwksSvc.PrivateKey(), jws.WithProtectedHeaders(hdrs)))
 	if err != nil {
 		return "", fmt.Errorf("failed to sign proof token: %w", err)
