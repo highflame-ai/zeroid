@@ -14,16 +14,23 @@ import (
 	"github.com/highflame-ai/zeroid/domain"
 	"github.com/highflame-ai/zeroid/internal/jwtalg"
 	"github.com/highflame-ai/zeroid/internal/signing"
-	"github.com/highflame-ai/zeroid/internal/store/postgres"
 )
 
 // ErrNonceReplayed is returned when a WPT nonce has already been used.
 var ErrNonceReplayed = errors.New("proof token nonce already used")
 
+// proofStore persists proof tokens so a nonce can only be used once. It is an
+// interface so the token GenerateProofToken returns can be asserted without a
+// database; the postgres repository is the only production implementation.
+type proofStore interface {
+	Create(ctx context.Context, pt *domain.ProofToken) error
+	MarkUsed(ctx context.Context, jti string) (int64, error)
+}
+
 // ProofService handles WIMSE Proof Token (WPT) generation and verification.
 type ProofService struct {
 	jwksSvc   *signing.JWKSService
-	proofRepo *postgres.ProofRepository
+	proofRepo proofStore
 	issuer    string
 	// audiences, when set, refuses a proof token for an exchange-only
 	// resource: a proof token is signed with the same key as an access token
@@ -38,7 +45,7 @@ func (s *ProofService) GuardAudiences(cred *CredentialService) {
 }
 
 // NewProofService creates a new ProofService.
-func NewProofService(jwksSvc *signing.JWKSService, proofRepo *postgres.ProofRepository, issuer string) *ProofService {
+func NewProofService(jwksSvc *signing.JWKSService, proofRepo proofStore, issuer string) *ProofService {
 	return &ProofService{jwksSvc: jwksSvc, proofRepo: proofRepo, issuer: issuer}
 }
 
