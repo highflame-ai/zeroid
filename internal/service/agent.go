@@ -467,7 +467,8 @@ func (s *AgentService) SetPublicKey(ctx context.Context, identityID, accountID, 
 		}
 	}
 
-	updated, err := s.identitySvc.SetPublicKey(ctx, identityID, accountID, projectID, req.NewPublicKeyPEM)
+	// Written only while the key is still the one checked above (SetPublicKey).
+	updated, err := s.identitySvc.SetPublicKey(ctx, identity, req.NewPublicKeyPEM)
 	if err != nil {
 		return nil, err
 	}
