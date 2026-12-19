@@ -2617,6 +2617,23 @@ func oauthFormCompatMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
+		// RFC 6749 §3.1 keys are case-sensitive on the wire, but the JSON binder
+		// this request is handed to matches struct field names
+		// case-insensitively. Two raw keys that differ only in case therefore
+		// collapse onto one field with one of them silently winning, which is
+		// exactly the duplicate the check below exists to refuse. Fold the keys
+		// first so they collide here instead of passing as two distinct
+		// parameters and being resolved by the binder.
+		foldedKeys := make(map[string]string, len(r.PostForm))
+		for k := range r.PostForm {
+			lower := strings.ToLower(k)
+			if first, seen := foldedKeys[lower]; seen && first != k {
+				writeValidationError(w, r, "duplicate OAuth parameter: "+k)
+				return
+			}
+			foldedKeys[lower] = k
+		}
+
 		flat := make(map[string]any, len(r.PostForm))
 		for k, vs := range r.PostForm {
 			// RFC 6749 §3.1: request parameters MUST NOT be included more

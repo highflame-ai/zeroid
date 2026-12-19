@@ -156,3 +156,17 @@ func TestFormCompat_RepeatsWithinBoundStillReachTheService(t *testing.T) {
 		t.Fatalf("expected both resources forwarded, got %#v", got["resource"])
 	}
 }
+
+func TestFormCompat_CaseVariantKeysCollide(t *testing.T) {
+	// The binder matches field names case-insensitively, so `client_id=a` and
+	// `CLIENT_ID=b` reach one field with one of the two silently winning.
+	// The duplicate check has to fold case first, or the pair passes as two
+	// distinct keys and the RFC 6749 §3.1 guarantee does not hold on the wire.
+	_, rec := postForm(t, "grant_type=client_credentials&client_id=a&CLIENT_ID=b")
+	if rec.Code == http.StatusOK {
+		t.Fatal("case-variant duplicate client_id was accepted")
+	}
+	if !strings.Contains(rec.Body.String(), "duplicate OAuth parameter") {
+		t.Fatalf("unexpected rejection reason: %s", rec.Body.String())
+	}
+}
