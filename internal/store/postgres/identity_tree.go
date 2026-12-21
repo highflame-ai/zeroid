@@ -387,6 +387,31 @@ func SnapshotIdentity(identity *domain.Identity) *domain.Identity {
 	return &out
 }
 
+// whereIdentityPairsUnchanged guards the columns a partial write leaves out
+// but that the caller validated together with a column it writes. The write
+// goes through only while they are still as the caller read them (prior);
+// otherwise Update returns ErrIdentityChanged. sub_type and status are always
+// guarded (PriorSubType, PriorStatus).
+//   - identity_type with sub_type: the pair must stay valid, and a write of
+//     one would otherwise land next to a type another write changed.
+//   - owner_user_id with status: adoption and activation need an owner, so a
+//     status write must not land after the owner was cleared.
+//   - source_id with itself: a source is claimed only while the row still has
+//     the one read, so a connector never takes back a row that a release or
+//     another connector changed after the read.
+func whereIdentityPairsUnchanged(q *bun.UpdateQuery, cols []string, prior *domain.Identity) *bun.UpdateQuery {
+	if slices.Contains(cols, "identity_type") || slices.Contains(cols, "sub_type") {
+		q = q.Where("identity_type = ?", string(prior.IdentityType))
+	}
+	if slices.Contains(cols, "status") {
+		q = q.Where("COALESCE(owner_user_id, '') = ?", prior.OwnerUserID)
+	}
+	if slices.Contains(cols, "source_id") {
+		q = q.Where("COALESCE(source_id, '') = ?", prior.SourceID)
+	}
+	return q
+}
+
 // changedIdentityColumns returns the columns of identity whose value differs
 // from prior. The primary key is never among them.
 func (r *IdentityRepository) changedIdentityColumns(identity, prior *domain.Identity) []string {
@@ -453,19 +478,19 @@ func (r *IdentityRepository) Update(ctx context.Context, identity *domain.Identi
 		q := db.NewUpdate().Model(identity)
 		if u.Prior != nil {
 			cols := []string{"modified_by"}
+			if u.WriteKey {
+				// The key columns go together, and with the copies a key write
+				// makes, even when the caller resent the key it read.
+				cols = append(cols, identityKeyColumns...)
+			}
 			for _, c := range r.changedIdentityColumns(identity, u.Prior) {
-				if c == "modified_by" || c == "cascade_pending_at" || (!u.WriteKey && slices.Contains(identityKeyColumns, c)) {
+				if c == "modified_by" || c == "cascade_pending_at" || slices.Contains(identityKeyColumns, c) {
 					continue
 				}
 				cols = append(cols, c)
-				// A source is claimed only while the row still has the one
-				// this caller read, so a connector never takes back a row that
-				// a release or another connector changed after the read.
-				if c == "source_id" {
-					q = q.Where("COALESCE(source_id, '') = ?", u.Prior.SourceID)
-				}
 			}
 			q = q.Column(cols...)
+			q = whereIdentityPairsUnchanged(q, cols, u.Prior)
 		} else {
 			q = q.ExcludeColumn("cascade_pending_at")
 			if !u.WriteKey {

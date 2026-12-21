@@ -74,12 +74,42 @@ func TestIdentityUpdateKeepsConcurrentChangesToOtherColumns(t *testing.T) {
 
 	t.Run("an in-place change to a list still counts as a change", func(t *testing.T) {
 		id := createPlainIdentity(t)
+		_, err := testDB.ExecContext(ctx, "UPDATE identities SET allowed_scopes = ARRAY['orders:read'] WHERE id = ?", id)
+		require.NoError(t, err)
 		a, aPrior := read(t, id)
-		a.AllowedScopes = append(a.AllowedScopes[:0], "orders:write")
+		require.Equal(t, []string{"orders:read"}, a.AllowedScopes)
+
+		// Changes the element in the slice the read returned. A snapshot that
+		// shared that storage would see the same value and write nothing.
+		a.AllowedScopes[0] = "orders:write"
 		require.NoError(t, update(t, a, aPrior))
 
 		got, _ := read(t, id)
 		require.Equal(t, []string{"orders:write"}, got.AllowedScopes)
+	})
+
+	t.Run("a status write needs the owner it read", func(t *testing.T) {
+		id := createPlainIdentity(t)
+		a, aPrior := read(t, id)
+
+		// The owner is cleared after a read it.
+		_, err := testDB.ExecContext(ctx, "UPDATE identities SET owner_user_id = '' WHERE id = ?", id)
+		require.NoError(t, err)
+
+		a.Status = domain.IdentityStatusSuspended
+		require.ErrorIs(t, update(t, a, aPrior), postgres.ErrIdentityChanged)
+	})
+
+	t.Run("a sub_type write needs the identity_type it read", func(t *testing.T) {
+		id := createPlainIdentity(t)
+		a, aPrior := read(t, id)
+
+		// The type changes after a read it.
+		_, err := testDB.ExecContext(ctx, "UPDATE identities SET identity_type = 'mcp_server' WHERE id = ?", id)
+		require.NoError(t, err)
+
+		a.SubType = domain.SubType("api_service")
+		require.ErrorIs(t, update(t, a, aPrior), postgres.ErrIdentityChanged)
 	})
 
 	t.Run("a stale write keeps a released source", func(t *testing.T) {
