@@ -811,6 +811,10 @@ func (s *IdentityService) reconcileDiscovered(ctx context.Context, identity *dom
 	// channel (the sub_type read here): a concurrent trusted write that made
 	// it one wins, and the ingest retries and then skips it.
 	priorSubType := identity.SubType
+	// The write sends only the columns this sync changes, so an operator's
+	// concurrent edit of any other field, or a release of the row's source,
+	// is kept (IdentityUpdate.Prior).
+	prior := postgres.SnapshotIdentity(identity)
 	applyDiscoveredOwnerAttribution(identity, req)
 	// Adopt a source_id only when the row doesn't already have one (e.g. it was
 	// ingested manually first, then a connector picked it up). Never overwrite a
@@ -870,7 +874,7 @@ func (s *IdentityService) reconcileDiscovered(ctx context.Context, identity *dom
 		identity.WIMSEURI = newURI
 	}
 	identity.UpdatedAt = time.Now()
-	if err := s.repo.Update(ctx, identity, postgres.IdentityUpdate{PriorStatus: identity.Status, PriorSubType: priorSubType}); err != nil {
+	if err := s.repo.Update(ctx, identity, postgres.IdentityUpdate{PriorStatus: identity.Status, PriorSubType: priorSubType, Prior: prior}); err != nil {
 		return nil, false, treeStoreError(discoveredRowConflict(err))
 	}
 	return identity, false, nil
@@ -1249,8 +1253,9 @@ func (s *IdentityService) UpdateIdentity(ctx context.Context, id, accountID, pro
 		}
 	}
 	// stored keeps the row as read, for the checks that compare a write with
-	// what it replaces.
-	stored := *identity
+	// what it replaces, and for the write itself, which sends only the
+	// columns this update changes (IdentityUpdate.Prior).
+	stored := *postgres.SnapshotIdentity(identity)
 	// An approval channel stops being one only through a trusted write, as
 	// it becomes one: its sub_type is the only thing that makes it one, and
 	// every guard that protects it (the inbox moves and merges, the
@@ -1470,7 +1475,7 @@ func (s *IdentityService) UpdateIdentity(ctx context.Context, id, accountID, pro
 	}
 
 	// Written only if the sub_type is still the one the checks above read.
-	upd := postgres.IdentityUpdate{PriorStatus: priorStatus, PriorSubType: stored.SubType}
+	upd := postgres.IdentityUpdate{PriorStatus: priorStatus, PriorSubType: stored.SubType, Prior: &stored}
 	if identity.Status != priorStatus {
 		if identity.Status == domain.IdentityStatusActive {
 			// Not while the identities below it are still being retired, and,
