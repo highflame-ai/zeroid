@@ -13,34 +13,13 @@ env:
   CICD_WORKFLOW: "trigger-release-zeroid.yml"
 
 jobs:
-  # Strict format gate. This job holds no credentials and does not check
-  # out the repository, so a crafted tag cannot reach a token or a write
-  # permission. Every later job needs this one.
-  highflame-tag-gate:
-    permissions: {}
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Validate Release Tag
-        id: validate_tag
-        shell: bash
-        env:
-          RELEASE_TAG: ${{ env.RELEASE_TAG }}
-          REGEX_PATTERN: ${{ env.REGEX_PATTERN }}
-        run: |-
-          if [[ "${RELEASE_TAG}" =~ ${REGEX_PATTERN} ]] ; then
-            echo "Valid version format: ${RELEASE_TAG}"
-          else
-            echo "Invalid version format: ${RELEASE_TAG}"
-            exit 1
-          fi
-
   highflame-validate:
-    needs:
-      - highflame-tag-gate
     permissions:
       contents: 'read'
     runs-on: ubuntu-24.04
     steps:
+      # Tag format gate. This job only has contents: read, and every later
+      # job needs it, so a bad tag never reaches a write or token step.
       - name: Validate Release Tag
         id: validate_tag
         shell: bash
@@ -168,7 +147,6 @@ jobs:
 
   tag-submodules:
     needs:
-      - highflame-tag-gate
       - highflame-validate
     permissions:
       contents: write
@@ -228,7 +206,6 @@ jobs:
 
   highflame-sast:
     needs:
-      - highflame-tag-gate
       - highflame-validate
     permissions:
       contents: read
@@ -268,7 +245,6 @@ jobs:
 
   highflame-goreleaser:
     needs:
-      - highflame-tag-gate
       - highflame-validate
       - highflame-sast
     permissions:
@@ -329,7 +305,6 @@ jobs:
 
   highflame-trigger:
     needs:
-      - highflame-tag-gate
       - highflame-validate
       - highflame-sast
     permissions:
