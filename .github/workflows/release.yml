@@ -13,22 +13,13 @@ env:
   CICD_WORKFLOW: "trigger-release-zeroid.yml"
 
 jobs:
-  highflame-validate:
-    permissions:
-      contents: 'read'
+  # Strict format gate. This job holds no credentials and does not check
+  # out the repository, so a crafted tag cannot reach a token or a write
+  # permission. Every later job needs this one.
+  highflame-tag-gate:
+    permissions: {}
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-          persist-credentials: true
-
-      # Tag format gate. The original workflow gated this on
-      # `steps.validate_branch.outputs.enable_branch_build == 'true'`,
-      # but `validate_branch` was never a real step in this job — the
-      # gate evaluated to false and the validation silently skipped on
-      # every release. Removed; the format check now actually runs.
       - name: Validate Release Tag
         id: validate_tag
         shell: bash
@@ -43,8 +34,35 @@ jobs:
             exit 1
           fi
 
+  highflame-validate:
+    needs:
+      - highflame-tag-gate
+    permissions:
+      contents: 'read'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Validate Release Tag
+        id: validate_tag
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ env.RELEASE_TAG }}
+          REGEX_PATTERN: ${{ env.REGEX_PATTERN }}
+        run: |-
+          if [[ "${RELEASE_TAG}" =~ ${REGEX_PATTERN} ]] ; then
+            echo "Valid version format: ${RELEASE_TAG}"
+          else
+            echo "Invalid version format: ${RELEASE_TAG}"
+            exit 1
+          fi
+
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
       - name: Setup Golang Version
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -150,6 +168,7 @@ jobs:
 
   tag-submodules:
     needs:
+      - highflame-tag-gate
       - highflame-validate
     permissions:
       contents: write
@@ -167,7 +186,7 @@ jobs:
           fi
 
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: true
@@ -209,24 +228,25 @@ jobs:
 
   highflame-sast:
     needs:
+      - highflame-tag-gate
       - highflame-validate
     permissions:
       contents: read
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Setup Golang Version
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
 
       - name: Cache Go modules and build cache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/go/pkg/mod
@@ -248,6 +268,7 @@ jobs:
 
   highflame-goreleaser:
     needs:
+      - highflame-tag-gate
       - highflame-validate
       - highflame-sast
     permissions:
@@ -266,19 +287,19 @@ jobs:
           fi
 
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: true
 
       - name: Setup Golang Version
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
 
       - name: Cache Go modules and build cache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/go/pkg/mod
@@ -288,7 +309,7 @@ jobs:
             go-${{ runner.os }}-${{ env.GO_VER }}-
 
       - name: Create APP token
-        uses: actions/create-github-app-token@v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         id: token
         with:
           client-id: ${{ secrets.HIGHFLAME_GITHUB_APP_ID }}
@@ -298,7 +319,7 @@ jobs:
           permission-contents: write
 
       - name: Run GoReleaser
-        uses: goreleaser/goreleaser-action@v7
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         env:
           GITHUB_TOKEN: ${{ steps.token.outputs.token }}
         with:
@@ -308,6 +329,7 @@ jobs:
 
   highflame-trigger:
     needs:
+      - highflame-tag-gate
       - highflame-validate
       - highflame-sast
     permissions:
@@ -327,7 +349,7 @@ jobs:
           fi
 
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -335,7 +357,7 @@ jobs:
         run: sudo apt install gh -y
 
       - name: Create APP token
-        uses: actions/create-github-app-token@v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         id: token
         with:
           client-id: ${{ secrets.HIGHFLAME_GITHUB_APP_ID }}
