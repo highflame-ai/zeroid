@@ -10,6 +10,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -335,6 +337,93 @@ type IdentityUpdate struct {
 	// that many children that are not deactivated. For a write that brings
 	// a deactivated child back. Zero checks nothing.
 	MaxChildren int
+	// Prior is the identity as the caller read it, before its changes, taken
+	// with SnapshotIdentity. When set, Update writes only the columns whose
+	// value differs from Prior, so a concurrent write to any other column is
+	// kept rather than overwritten with the value this caller read. Two writes
+	// to the same column still resolve to the later one. When nil, Update
+	// writes every column.
+	Prior *domain.Identity
+}
+
+// SnapshotIdentity returns a copy of identity that shares no slice, map or
+// pointer with it, for IdentityUpdate.Prior: a change the caller then makes in
+// place, such as appending to a list, still shows as a change.
+func SnapshotIdentity(identity *domain.Identity) *domain.Identity {
+	out := *identity
+	v := reflect.ValueOf(&out).Elem()
+	for i := range v.NumField() {
+		f := v.Field(i)
+		if !f.CanSet() {
+			continue
+		}
+		switch f.Kind() {
+		case reflect.Slice:
+			if f.IsNil() {
+				continue
+			}
+			c := reflect.MakeSlice(f.Type(), f.Len(), f.Len())
+			reflect.Copy(c, f)
+			f.Set(c)
+		case reflect.Map:
+			if f.IsNil() {
+				continue
+			}
+			c := reflect.MakeMapWithSize(f.Type(), f.Len())
+			iter := f.MapRange()
+			for iter.Next() {
+				c.SetMapIndex(iter.Key(), iter.Value())
+			}
+			f.Set(c)
+		case reflect.Pointer:
+			if f.IsNil() {
+				continue
+			}
+			c := reflect.New(f.Type().Elem())
+			c.Elem().Set(f.Elem())
+			f.Set(c)
+		}
+	}
+	return &out
+}
+
+// whereIdentityPairsUnchanged guards the columns a partial write leaves out
+// but that the caller validated together with a column it writes. The write
+// goes through only while they are still as the caller read them (prior);
+// otherwise Update returns ErrIdentityChanged. sub_type and status are always
+// guarded (PriorSubType, PriorStatus).
+//   - identity_type with sub_type: the pair must stay valid, and a write of
+//     one would otherwise land next to a type another write changed.
+//   - owner_user_id with status: adoption and activation need an owner, so a
+//     status write must not land after the owner was cleared.
+//   - source_id with itself: a source is claimed only while the row still has
+//     the one read, so a connector never takes back a row that a release or
+//     another connector changed after the read.
+func whereIdentityPairsUnchanged(q *bun.UpdateQuery, cols []string, prior *domain.Identity) *bun.UpdateQuery {
+	if slices.Contains(cols, "identity_type") || slices.Contains(cols, "sub_type") {
+		q = q.Where("identity_type = ?", string(prior.IdentityType))
+	}
+	if slices.Contains(cols, "status") {
+		q = q.Where("COALESCE(owner_user_id, '') = ?", prior.OwnerUserID)
+	}
+	if slices.Contains(cols, "source_id") {
+		q = q.Where("COALESCE(source_id, '') = ?", prior.SourceID)
+	}
+	return q
+}
+
+// changedIdentityColumns returns the columns of identity whose value differs
+// from prior. The primary key is never among them.
+func (r *IdentityRepository) changedIdentityColumns(identity, prior *domain.Identity) []string {
+	table := r.db.Table(reflect.TypeOf(*identity))
+	now, before := reflect.ValueOf(identity).Elem(), reflect.ValueOf(prior).Elem()
+	var cols []string
+	for _, f := range table.DataFields {
+		if !reflect.DeepEqual(f.Value(now).Interface(), f.Value(before).Interface()) {
+			cols = append(cols, f.Name)
+		}
+	}
+	return cols
 }
 
 // identityKeyColumns hold an identity's public key and the record of how it
@@ -342,12 +431,13 @@ type IdentityUpdate struct {
 // WriteKey, and ReplacePublicKey).
 var identityKeyColumns = []string{"public_key_pem", "public_key_channel_trusted"}
 
-// Update writes every column of identity except cascade_pending_at (which
-// only MarkCascadePending, the walk and its cleanup change) and, unless
-// u.WriteKey, the public key columns, provided its status is still
-// u.PriorStatus and its sub_type u.PriorSubType. A whole-row write would
-// otherwise put back a status that a concurrent write, such as a deactivation
-// cascade, changed in between.
+// Update writes identity, provided its status is still u.PriorStatus and its
+// sub_type u.PriorSubType. With u.Prior it writes only the columns that differ
+// from u.Prior; without it, every column. Neither way writes cascade_pending_at
+// (which only MarkCascadePending, the walk and its cleanup change) or, unless
+// u.WriteKey, the public key columns. A whole-row write would otherwise put
+// back a value that a concurrent write, such as a deactivation cascade or an
+// operator's edit, changed in between.
 func (r *IdentityRepository) Update(ctx context.Context, identity *domain.Identity, u IdentityUpdate) error {
 	if u.PriorStatus == "" {
 		return errors.New("failed to update identity: the prior status is required")
@@ -388,10 +478,30 @@ func (r *IdentityRepository) Update(ctx context.Context, identity *domain.Identi
 		if err := lockChannelPolicy(ctx, db, identity); err != nil {
 			return err
 		}
-		q := db.NewUpdate().Model(identity).ExcludeColumn("cascade_pending_at")
+		q := db.NewUpdate().Model(identity)
+		if u.Prior != nil {
+			cols := []string{"modified_by"}
+			if u.WriteKey {
+				// The key columns go together, and with the copies a key write
+				// makes, even when the caller resent the key it read.
+				cols = append(cols, identityKeyColumns...)
+			}
+			for _, c := range r.changedIdentityColumns(identity, u.Prior) {
+				if c == "modified_by" || c == "cascade_pending_at" || slices.Contains(identityKeyColumns, c) {
+					continue
+				}
+				cols = append(cols, c)
+			}
+			q = q.Column(cols...)
+			q = whereIdentityPairsUnchanged(q, cols, u.Prior)
+		} else {
+			q = q.ExcludeColumn("cascade_pending_at")
+			if !u.WriteKey {
+				q = q.ExcludeColumn(identityKeyColumns...)
+			}
+		}
 		if !u.WriteKey {
-			q = q.ExcludeColumn(identityKeyColumns...).
-				Returning(strings.Join(identityKeyColumns, ", "))
+			q = q.Returning(strings.Join(identityKeyColumns, ", "))
 		}
 		if u.MarkCascadePending {
 			q = q.Set("cascade_pending_at = now()")
