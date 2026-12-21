@@ -9,7 +9,7 @@ restricts. The field is not deprecated.
 ## What the scopes are
 
 `allowed_scopes` holds ZeroID scope strings: the vocabulary of the resource
-servers that accept ZeroID tokens, such as `tools:execute`, `nhi:manage` or
+servers that accept ZeroID tokens, such as `tools:execute`, `orders:read` or
 `session:dispatch`. It is chosen by whoever registers the identity (an admin, a
 platform that mints agents at runtime, or a developer through the SDK) and is
 not derived from any user or downstream provider.

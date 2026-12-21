@@ -120,6 +120,8 @@ type ListIdentitiesInput struct {
 	IsActive      string   `query:"is_active" doc:"Filter by active status"`
 	Search        string   `query:"search" doc:"Search by name or external_id"`
 	Metadata      string   `query:"metadata" doc:"Filter by metadata: \"key\" (key present) or \"key:value\" (containment), e.g. redteam_target"`
+	MetadataAny   []string `query:"metadata_any,explode" doc:"Any-of metadata filter. Repeat as metadata_any=key:value (not comma-separated: a value may contain commas). Keeps identities where, for at least one term, metadata[key] is the string value or an array containing it. Terms are OR'ed together; the group is AND'ed with every other filter. At most 1000 terms (400 too_many_metadata_any_values); a term without a non-empty key and value, or with invalid UTF-8 or a NUL byte, is 400 invalid_metadata_any."`
+	MetadataNone  []string `query:"metadata_none,explode" doc:"None-of metadata filter. Repeat as metadata_none=key:value. Drops identities where, for any term, metadata[key] is the string value or an array containing it (same matching as metadata_any). AND'ed with every other filter, metadata_any included. At most 1000 terms (400 too_many_metadata_none_values); a term without a non-empty key and value, or with invalid UTF-8 or a NUL byte, is 400 invalid_metadata_none."`
 	IdentityClass string   `query:"identity_class" doc:"Filter by identity class: \"custom\" (user-created) or \"code_agent\" (auto-registered by hooks)"`
 	Origin        string   `query:"origin" doc:"Filter by provenance: an exact ecosystem (e.g. okta) or \"external\" for any discovered (non-native) identity"`
 	Status        []string `query:"status,explode" doc:"Filter by exact lifecycle status. Repeat or comma-separate for multiple (e.g. discovered,pending,active)."`
@@ -285,7 +287,7 @@ func (a *API) registerIdentityRoutes(api huma.API) {
 		Method:      http.MethodPost,
 		Path:        "/identities/discovered",
 		Summary:     "Ingest (idempotent upsert) an identity discovered in an external IdP",
-		Description: "Idempotent on (account, project, external_id): a re-sync reconciles to the same row rather than 409ing. Creates the identity in the `discovered` state (owner-optional, credential-less, not usable). Called by the discovery connector framework, not end users.",
+		Description: "Reconciled across the account on (origin, external_id): if the agent has rows that are not `discovered` in any project, all of them are refreshed (descriptive fields only) and nothing is created; else its one `discovered` row is refreshed where it is; else the per-project lookup by external_id applies. Only a new agent is created, in the `discovered` state (owner-optional, credential-less, not usable), in the request's project. 409 when the ingest keeps losing races with concurrent writes of the same agent (the connector retries on its next sync), or when external_id belongs to a native identity of the project. Called by the discovery connector framework, not end users.",
 		Tags:        []string{"Identities"},
 	}, a.ingestDiscoveredIdentityOp)
 
@@ -302,8 +304,8 @@ func (a *API) registerIdentityRoutes(api huma.API) {
 		OperationID: "dismiss-identity",
 		Method:      http.MethodPost,
 		Path:        "/identities/{id}/dismiss",
-		Summary:     "Dismiss a discovered identity as out-of-scope (discovered → deactivated)",
-		Description: "Archives a discovered identity an operator has marked out of scope (audit-retained, never hard-deleted). Idempotent. Only valid for identities still in the `discovered` state.",
+		Summary:     "Dismiss a discovered identity (discovered → deactivated) or revert an adoption (pending → discovered)",
+		Description: "On a `discovered` identity: archives it as out of scope (audit-retained, never hard-deleted); any body is ignored. Idempotent. On a `pending` identity: reverts the adoption (owner and adopted_at cleared, the project's default policy). With `return_to_project_id` set and different from the current project (X-Project-ID), the identity also moves there in the same transaction, WIMSE URI rebuilt and that project's default policy, refused with 409 identity_has_credentials, identity_has_relatives, identity_is_approval_channel or external_id_taken as adopt-into-project is, and 400 invalid_field for a return_to_project_id that is not a WIMSE path segment. Another discovered identity of the same agent in the account is merged into the returning one; one that holds a credential, has relatives, has an enabled issuer binding or is an approval channel refuses the dismiss (409 identity_has_credentials, identity_has_relatives, identity_has_enabled_binding, identity_is_approval_channel). A policy deleted meanwhile is 400 credential_policy_not_found; a concurrent change is 409 identity_changed. A pending approval channel (sub_type approval_channel) is reverted only on a trusted write, and nothing is merged into it (409 identity_is_approval_channel). A request authenticated as an identity is refused (403 caller_identity_not_allowed) when the dismiss would move the identity or merge another row. Active, suspended and expired identities are refused.",
 		Tags:        []string{"Identities"},
 	}, a.dismissIdentityOp)
 
@@ -324,7 +326,7 @@ func (a *API) registerIdentityRoutes(api huma.API) {
 		Method:      http.MethodPost,
 		Path:        "/identities/discovered/prune",
 		Summary:     "Deactivate discovered identities a sync no longer sees (offboarding)",
-		Description: "Scoped to one (origin, source_id): deactivates only still-`discovered` rows last seen before `not_seen_since`. Never touches adopted/active identities, and never another connector's rows. The offboarding half of a connector reconcile.",
+		Description: "Scoped to one (origin, source_id), in every project of the account: deactivates only still-`discovered` rows last seen before `not_seen_since`. Never touches adopted/active identities, and never another connector's rows. The offboarding half of a connector reconcile.",
 		Tags:        []string{"Identities"},
 	}, a.pruneStaleDiscoveredOp)
 
@@ -333,7 +335,7 @@ func (a *API) registerIdentityRoutes(api huma.API) {
 		Method:      http.MethodPost,
 		Path:        "/identities/discovered/release-source",
 		Summary:     "Unclaim a deleted connector's discovered identities so another can adopt them",
-		Description: "Scoped to one (origin, source_id): clears source_id on still-`discovered` rows so a future connector's reconcile can claim them. Called when a connector is DELETED — otherwise its rows stay bound to a source that never syncs again, and prune (which is source-scoped) can never reach them. Does NOT deactivate: adopt/dismiss remains a human decision. Adopted and dismissed rows keep their source_id as provenance.",
+		Description: "Scoped to one (origin, source_id), in every project of the account: clears source_id on still-`discovered` rows so a future connector's reconcile can claim them. Called when a connector is DELETED — otherwise its rows stay bound to a source that never syncs again, and prune (which is source-scoped) can never reach them. Does NOT deactivate: adopt/dismiss remains a human decision. Adopted and dismissed rows keep their source_id as provenance.",
 		Tags:        []string{"Identities"},
 	}, a.releaseDiscoveredSourceOp)
 
@@ -342,9 +344,11 @@ func (a *API) registerIdentityRoutes(api huma.API) {
 		Method:      http.MethodPost,
 		Path:        "/identities/discovered/purge-source",
 		Summary:     "Remove a deleted connector's discovered identities",
-		Description: "Scoped to one (origin, source_id): hard-deletes still-`discovered` rows so no stale agents remain visible after a connector is removed. Identities a human has acted on — pending/active/suspended — are left alone; retiring those is a deliberate identity decision. A delete rather than a deactivation because `deactivated` is terminal, so a deactivated row could never be rediscovered if the connector were re-added. The audit trigger records the removal.",
+		Description: "Scoped to one (origin, source_id), in every project of the account: hard-deletes still-`discovered` rows so no stale agents remain visible after a connector is removed. Identities a human has acted on — pending/active/suspended — are left alone; retiring those is a deliberate identity decision. A delete rather than a deactivation because `deactivated` is terminal, so a deactivated row could never be rediscovered if the connector were re-added. The audit trigger records the removal.",
 		Tags:        []string{"Identities"},
 	}, a.purgeDiscoveredSourceOp)
+
+	registerIdentityInboxRoutes(api, a)
 }
 
 type IdentitySchemaOutput struct {
@@ -549,12 +553,16 @@ func (a *API) listIdentitiesOp(ctx context.Context, input *ListIdentitiesInput) 
 	if input.Ownerless != "" && input.Ownerless != "true" && input.Ownerless != "false" {
 		return nil, huma.Error400BadRequest("invalid ownerless filter: must be true or false")
 	}
+	metadataTerms, err := metadataTermFilter(input.MetadataAny, input.MetadataNone)
+	if err != nil {
+		return nil, err
+	}
 	parentID, herr := a.listParentFilter(ctx, tenant.AccountID, tenant.ProjectID, input.ParentID)
 	if herr != nil {
 		return nil, herr
 	}
 
-	identities, total, err := a.identitySvc.ListIdentities(ctx, tenant.AccountID, tenant.ProjectID, identityTypes, input.Label, trustLevels, input.IsActive, input.Search, input.Metadata, input.IdentityClass, input.Origin, statuses, input.OwnerUserID, input.Ownerless, parentID, limit, offset)
+	identities, total, err := a.identitySvc.ListIdentities(ctx, tenant.AccountID, tenant.ProjectID, identityTypes, input.Label, trustLevels, input.IsActive, input.Search, input.Metadata, metadataTerms, input.IdentityClass, input.Origin, statuses, input.OwnerUserID, input.Ownerless, parentID, limit, offset)
 	if err != nil {
 		log.Error().Err(err).Msg("failed to list identities")
 		return nil, huma.Error500InternalServerError("failed to list identities")
@@ -791,14 +799,16 @@ type CreateDiscoveredIdentityInput struct {
 		// attribution against the tenant directory this sync;
 		// only then does a reconcile apply owner_user_id/trust_level to a
 		// still-discovered row (declaratively, clearing included).
-		OwnerResolved bool            `json:"owner_resolved,omitempty" doc:"Attests owner_user_id/trust_level carry a definitive directory-verification result for this sync; applies them to still-discovered rows on reconcile"`
-		Framework     string          `json:"framework,omitempty" doc:"Agent framework"`
-		Version       string          `json:"version,omitempty" doc:"Agent version string"`
-		Publisher     string          `json:"publisher,omitempty" doc:"Agent publisher or organization"`
-		Description   string          `json:"description,omitempty" doc:"Human-readable description"`
-		Capabilities  json.RawMessage `json:"capabilities,omitempty" doc:"JSON array of capabilities"`
-		Labels        json.RawMessage `json:"labels,omitempty" doc:"JSON object of key-value labels"`
-		Metadata      json.RawMessage `json:"metadata,omitempty" doc:"Product-specific metadata"`
+		OwnerResolved bool `json:"owner_resolved,omitempty" doc:"Attests owner_user_id/trust_level carry a definitive directory-verification result for this sync; applies them to still-discovered rows on reconcile"`
+		// OwnerOverridesAdoption: see DiscoveredAgentItem.
+		OwnerOverridesAdoption bool            `json:"owner_overrides_adoption,omitempty" doc:"With owner_resolved and a non-empty owner_user_id, also sets that owner on an adopted (pending or active) identity, never its trust level, and never clears an owner. Only on the deployer's trusted owner path; 403 otherwise."`
+		Framework              string          `json:"framework,omitempty" doc:"Agent framework"`
+		Version                string          `json:"version,omitempty" doc:"Agent version string"`
+		Publisher              string          `json:"publisher,omitempty" doc:"Agent publisher or organization"`
+		Description            string          `json:"description,omitempty" doc:"Human-readable description"`
+		Capabilities           json.RawMessage `json:"capabilities,omitempty" doc:"JSON array of capabilities"`
+		Labels                 json.RawMessage `json:"labels,omitempty" doc:"JSON object of key-value labels"`
+		Metadata               json.RawMessage `json:"metadata,omitempty" doc:"Product-specific metadata"`
 	}
 }
 
@@ -846,25 +856,26 @@ func (a *API) ingestDiscoveredIdentityOp(ctx context.Context, input *CreateDisco
 	}
 
 	identity, created, err := a.identitySvc.UpsertDiscoveredIdentity(ctx, service.DiscoveredIdentityRequest{
-		AccountID:     tenant.AccountID,
-		ProjectID:     tenant.ProjectID,
-		ExternalID:    input.Body.ExternalID,
-		Origin:        origin,
-		SourceID:      input.Body.SourceID,
-		Name:          input.Body.Name,
-		IdentityType:  identityType,
-		SubType:       subType,
-		TrustLevel:    trustLevel,
-		OwnerUserID:   input.Body.OwnerUserID,
-		OwnerResolved: input.Body.OwnerResolved,
-		Framework:     input.Body.Framework,
-		Version:       input.Body.Version,
-		Publisher:     input.Body.Publisher,
-		Description:   input.Body.Description,
-		Capabilities:  input.Body.Capabilities,
-		Labels:        input.Body.Labels,
-		Metadata:      input.Body.Metadata,
-		CreatedBy:     internalMiddleware.GetCallerName(ctx),
+		AccountID:              tenant.AccountID,
+		ProjectID:              tenant.ProjectID,
+		ExternalID:             input.Body.ExternalID,
+		Origin:                 origin,
+		SourceID:               input.Body.SourceID,
+		Name:                   input.Body.Name,
+		IdentityType:           identityType,
+		SubType:                subType,
+		TrustLevel:             trustLevel,
+		OwnerUserID:            input.Body.OwnerUserID,
+		OwnerResolved:          input.Body.OwnerResolved,
+		OwnerOverridesAdoption: input.Body.OwnerOverridesAdoption,
+		Framework:              input.Body.Framework,
+		Version:                input.Body.Version,
+		Publisher:              input.Body.Publisher,
+		Description:            input.Body.Description,
+		Capabilities:           input.Body.Capabilities,
+		Labels:                 input.Body.Labels,
+		Metadata:               input.Body.Metadata,
+		CreatedBy:              internalMiddleware.GetCallerName(ctx),
 	})
 	if err != nil {
 		if herr := approvalChannelWriteError(err); herr != nil {
@@ -876,8 +887,14 @@ func (a *API) ingestDiscoveredIdentityOp(ctx context.Context, input *CreateDisco
 		if errors.Is(err, service.ErrIdentityAlreadyExists) {
 			return nil, huma.Error409Conflict("external_id already belongs to a native identity in this tenant")
 		}
+		if errors.Is(err, service.ErrIdentityChanged) {
+			return nil, huma.Error409Conflict(err.Error())
+		}
 		if errors.Is(err, service.ErrInvalidIdentityField) {
 			return nil, huma.Error400BadRequest(err.Error())
+		}
+		if errors.Is(err, service.ErrOwnerWriteNotTrusted) {
+			return nil, huma.Error403Forbidden(err.Error())
 		}
 		log.Error().Err(err).Str("external_id", input.Body.ExternalID).Str("origin", input.Body.Origin).Msg("failed to ingest discovered identity")
 		return nil, huma.Error500InternalServerError("failed to ingest discovered identity")
@@ -918,14 +935,30 @@ func (a *API) adoptIdentityOp(ctx context.Context, input *AdoptIdentityInput) (*
 	return &IdentityOutput{Body: identity}, nil
 }
 
-func (a *API) dismissIdentityOp(ctx context.Context, input *IdentityIDInput) (*IdentityOutput, error) {
+// DismissIdentityInput is POST /identities/{id}/dismiss. The body is optional:
+// without it a pending identity is reverted in place, as before.
+type DismissIdentityInput struct {
+	ID   string `path:"id" doc:"Identity UUID"`
+	Body *struct {
+		ReturnToProjectID string `json:"return_to_project_id,omitempty" maxLength:"255" doc:"On a pending identity: the project it returns to as discovered (the deployer's inbox), moved in the same transaction with its WIMSE URI rebuilt and that project's default policy. Ignored on a discovered identity. Omitted or equal to the current project: reverted in place."`
+	}
+}
+
+func (a *API) dismissIdentityOp(ctx context.Context, input *DismissIdentityInput) (*IdentityOutput, error) {
 	tenant, err := internalMiddleware.GetTenant(ctx)
 	if err != nil {
 		return nil, huma.Error401Unauthorized("missing tenant context")
 	}
+	returnTo := ""
+	if input.Body != nil {
+		returnTo = input.Body.ReturnToProjectID
+	}
 
-	identity, err := a.identitySvc.DismissIdentity(ctx, input.ID, tenant.AccountID, tenant.ProjectID)
+	identity, err := a.identitySvc.DismissIdentity(ctx, input.ID, tenant.AccountID, tenant.ProjectID, returnTo)
 	if err != nil {
+		if herr := moveProblemFrom(err); herr != nil {
+			return nil, herr
+		}
 		if errors.Is(err, service.ErrInvalidIdentityField) {
 			return nil, huma.Error400BadRequest(err.Error())
 		}
@@ -950,14 +983,17 @@ type DiscoveredAgentItem struct {
 	TrustLevel   string `json:"trust_level,omitempty" enum:"unverified,verified_third_party" doc:"Trust level (default unverified). first_party is not assertable on the discovery path."`
 	OwnerUserID  string `json:"owner_user_id,omitempty" doc:"Optional owner"`
 	// See CreateDiscoveredIdentityInput.OwnerResolved.
-	OwnerResolved bool            `json:"owner_resolved,omitempty" doc:"Attests owner_user_id/trust_level carry a definitive directory-verification result for this sync"`
-	Framework     string          `json:"framework,omitempty" doc:"Agent framework"`
-	Version       string          `json:"version,omitempty" doc:"Agent version"`
-	Publisher     string          `json:"publisher,omitempty" doc:"Agent publisher"`
-	Description   string          `json:"description,omitempty" doc:"Description"`
-	Capabilities  json.RawMessage `json:"capabilities,omitempty" doc:"Capabilities"`
-	Labels        json.RawMessage `json:"labels,omitempty" doc:"Key-value labels"`
-	Metadata      json.RawMessage `json:"metadata,omitempty" doc:"Product-specific metadata"`
+	OwnerResolved bool `json:"owner_resolved,omitempty" doc:"Attests owner_user_id/trust_level carry a definitive directory-verification result for this sync"`
+	// OwnerOverridesAdoption is for a connector whose platform records who
+	// created the agent: the verified creator stays its owner after adoption.
+	OwnerOverridesAdoption bool            `json:"owner_overrides_adoption,omitempty" doc:"With owner_resolved and a non-empty owner_user_id, also sets that owner on an adopted (pending or active) identity, never its trust level, and never clears an owner. Only on the deployer's trusted owner path; refused per item otherwise."`
+	Framework              string          `json:"framework,omitempty" doc:"Agent framework"`
+	Version                string          `json:"version,omitempty" doc:"Agent version"`
+	Publisher              string          `json:"publisher,omitempty" doc:"Agent publisher"`
+	Description            string          `json:"description,omitempty" doc:"Description"`
+	Capabilities           json.RawMessage `json:"capabilities,omitempty" doc:"Capabilities"`
+	Labels                 json.RawMessage `json:"labels,omitempty" doc:"Key-value labels"`
+	Metadata               json.RawMessage `json:"metadata,omitempty" doc:"Product-specific metadata"`
 }
 
 type BatchDiscoveredInput struct {
@@ -983,25 +1019,26 @@ func (a *API) ingestDiscoveredBatchOp(ctx context.Context, input *BatchDiscovere
 	reqs := make([]service.DiscoveredIdentityRequest, 0, len(input.Body.Agents))
 	for _, item := range input.Body.Agents {
 		reqs = append(reqs, service.DiscoveredIdentityRequest{
-			AccountID:     tenant.AccountID,
-			ProjectID:     tenant.ProjectID,
-			ExternalID:    item.ExternalID,
-			Origin:        domain.Origin(item.Origin),
-			SourceID:      item.SourceID,
-			Name:          item.Name,
-			IdentityType:  domain.IdentityType(item.IdentityType),
-			SubType:       domain.SubType(item.SubType),
-			TrustLevel:    domain.TrustLevel(item.TrustLevel),
-			OwnerUserID:   item.OwnerUserID,
-			OwnerResolved: item.OwnerResolved,
-			Framework:     item.Framework,
-			Version:       item.Version,
-			Publisher:     item.Publisher,
-			Description:   item.Description,
-			Capabilities:  item.Capabilities,
-			Labels:        item.Labels,
-			Metadata:      item.Metadata,
-			CreatedBy:     createdBy,
+			AccountID:              tenant.AccountID,
+			ProjectID:              tenant.ProjectID,
+			ExternalID:             item.ExternalID,
+			Origin:                 domain.Origin(item.Origin),
+			SourceID:               item.SourceID,
+			Name:                   item.Name,
+			IdentityType:           domain.IdentityType(item.IdentityType),
+			SubType:                domain.SubType(item.SubType),
+			TrustLevel:             domain.TrustLevel(item.TrustLevel),
+			OwnerUserID:            item.OwnerUserID,
+			OwnerResolved:          item.OwnerResolved,
+			OwnerOverridesAdoption: item.OwnerOverridesAdoption,
+			Framework:              item.Framework,
+			Version:                item.Version,
+			Publisher:              item.Publisher,
+			Description:            item.Description,
+			Capabilities:           item.Capabilities,
+			Labels:                 item.Labels,
+			Metadata:               item.Metadata,
+			CreatedBy:              createdBy,
 		})
 	}
 
@@ -1021,9 +1058,10 @@ func (a *API) ingestDiscoveredBatchOp(ctx context.Context, input *BatchDiscovere
 
 type PruneDiscoveredInput struct {
 	Body struct {
-		Origin       string `json:"origin" required:"true" minLength:"1" doc:"External ecosystem to prune within (e.g. okta)"`
-		SourceID     string `json:"source_id" required:"true" minLength:"1" doc:"Discovery source instance (connector) whose sweep this is — scopes the prune to one source"`
-		NotSeenSince string `json:"not_seen_since" required:"true" doc:"RFC3339 timestamp (the sync start). Still-discovered rows of this source last updated before this are deactivated."`
+		Origin        string   `json:"origin" required:"true" minLength:"1" doc:"External ecosystem to prune within (e.g. okta)"`
+		SourceID      string   `json:"source_id" required:"true" minLength:"1" doc:"Discovery source instance (connector) whose sweep this is — scopes the prune to one source"`
+		NotSeenSince  string   `json:"not_seen_since" required:"true" doc:"RFC3339 timestamp (the sync start). Still-discovered rows of this source last updated before this are deactivated."`
+		AgentSubtypes []string `json:"agent_subtypes,omitempty" required:"false" maxItems:"32" doc:"Optional. Prunes only rows whose metadata.agent_subtype is one of these values (e.g. oauth_app), for a sync that read some of the connector's surfaces and failed others. A row with no agent_subtype is left alone. Absent or empty prunes every subtype."`
 	}
 }
 
@@ -1047,7 +1085,7 @@ func (a *API) pruneStaleDiscoveredOp(ctx context.Context, input *PruneDiscovered
 		return nil, huma.Error400BadRequest("invalid not_seen_since: must be an RFC3339 timestamp")
 	}
 
-	n, err := a.identitySvc.PruneStaleDiscovered(ctx, tenant.AccountID, tenant.ProjectID, domain.Origin(input.Body.Origin), input.Body.SourceID, notSeenSince)
+	n, err := a.identitySvc.PruneStaleDiscovered(ctx, tenant.AccountID, domain.Origin(input.Body.Origin), input.Body.SourceID, notSeenSince, input.Body.AgentSubtypes)
 	if err != nil {
 		if errors.Is(err, service.ErrInvalidIdentityField) {
 			return nil, huma.Error400BadRequest(err.Error())
@@ -1083,7 +1121,7 @@ func (a *API) releaseDiscoveredSourceOp(ctx context.Context, input *ReleaseDisco
 		return nil, huma.Error401Unauthorized("missing tenant context")
 	}
 
-	n, err := a.identitySvc.ReleaseDiscoveredSource(ctx, tenant.AccountID, tenant.ProjectID, domain.Origin(input.Body.Origin), input.Body.SourceID)
+	n, err := a.identitySvc.ReleaseDiscoveredSource(ctx, tenant.AccountID, domain.Origin(input.Body.Origin), input.Body.SourceID)
 	if err != nil {
 		if errors.Is(err, service.ErrInvalidIdentityField) {
 			return nil, huma.Error400BadRequest(err.Error())
@@ -1119,7 +1157,7 @@ func (a *API) purgeDiscoveredSourceOp(ctx context.Context, input *PurgeDiscovere
 		return nil, huma.Error401Unauthorized("missing tenant context")
 	}
 
-	n, err := a.identitySvc.PurgeDiscoveredSource(ctx, tenant.AccountID, tenant.ProjectID, domain.Origin(input.Body.Origin), input.Body.SourceID)
+	n, err := a.identitySvc.PurgeDiscoveredSource(ctx, tenant.AccountID, domain.Origin(input.Body.Origin), input.Body.SourceID)
 	if err != nil {
 		if errors.Is(err, service.ErrInvalidIdentityField) {
 			return nil, huma.Error400BadRequest(err.Error())

@@ -10,6 +10,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/uptrace/bun"
@@ -41,10 +42,12 @@ var ErrTooManyChildren = errors.New("the parent identity has as many children as
 // an identity above the one being written is not active and unexpired.
 var ErrAncestorNotActive = errors.New("an identity above this one in the registration tree is not active")
 
-// ErrIdentityChanged is returned by Update when the row's status is no longer
-// the one the caller read: a concurrent write (a deactivation cascade, for
-// one) changed it first, and this write would have overwritten it.
-var ErrIdentityChanged = errors.New("the identity's status changed while this write was in progress")
+// ErrIdentityChanged is returned by Update and ReplacePublicKey when the row
+// no longer has what the caller read and the write is conditional on (its
+// status, its sub_type, and for ReplacePublicKey its public key): a
+// concurrent write (a deactivation cascade, for one) changed it first, and
+// this write would have overwritten it.
+var ErrIdentityChanged = errors.New("the identity changed while this write was in progress")
 
 // TreeLimits bounds a registration tree at insert time. Zero fields are not
 // limits; the service layer fills its defaults.
@@ -305,6 +308,19 @@ type IdentityUpdate struct {
 	// it still has that status; otherwise Update returns ErrIdentityChanged
 	// and writes nothing. Required.
 	PriorStatus domain.IdentityStatus
+	// PriorSubType is the sub_type the caller read (NULL and '' are the
+	// same). The row is written only if it still has that sub_type;
+	// otherwise Update returns ErrIdentityChanged and writes nothing. A
+	// whole-row write would otherwise put back a sub_type a concurrent
+	// trusted write set or cleared, marking or un-marking an approval
+	// channel without one. Required.
+	PriorSubType domain.SubType
+	// WriteKey writes the public key columns (identityKeyColumns) with the
+	// rest of the row, for a write that sets the key. Without it they are
+	// left as stored, and read back into identity: a write that read the row
+	// before a concurrent change of the key would otherwise put the replaced
+	// key back.
+	WriteKey bool
 	// MarkCascadePending sets cascade_pending_at in the same UPDATE, for a
 	// write that retires the identity. Otherwise the column is left as it is.
 	MarkCascadePending bool
@@ -321,11 +337,17 @@ type IdentityUpdate struct {
 	MaxChildren int
 }
 
+// identityKeyColumns hold an identity's public key and the record of how it
+// was written. Only a write that sets the key writes them (Update with
+// WriteKey, and ReplacePublicKey).
+var identityKeyColumns = []string{"public_key_pem", "public_key_channel_trusted"}
+
 // Update writes every column of identity except cascade_pending_at (which
-// only MarkCascadePending, the walk and its cleanup change), provided its
-// status is still u.PriorStatus. A whole-row write would otherwise put back a
-// status that a concurrent write, such as a deactivation cascade, changed in
-// between.
+// only MarkCascadePending, the walk and its cleanup change) and, unless
+// u.WriteKey, the public key columns, provided its status is still
+// u.PriorStatus and its sub_type u.PriorSubType. A whole-row write would
+// otherwise put back a status that a concurrent write, such as a deactivation
+// cascade, changed in between.
 func (r *IdentityRepository) Update(ctx context.Context, identity *domain.Identity, u IdentityUpdate) error {
 	if u.PriorStatus == "" {
 		return errors.New("failed to update identity: the prior status is required")
@@ -364,12 +386,17 @@ func (r *IdentityRepository) Update(ctx context.Context, identity *domain.Identi
 			}
 		}
 		q := db.NewUpdate().Model(identity).ExcludeColumn("cascade_pending_at")
+		if !u.WriteKey {
+			q = q.ExcludeColumn(identityKeyColumns...).
+				Returning(strings.Join(identityKeyColumns, ", "))
+		}
 		if u.MarkCascadePending {
 			q = q.Set("cascade_pending_at = now()")
 		}
 		res, err := q.
 			Where("id = ? AND account_id = ? AND project_id = ?", identity.ID, identity.AccountID, identity.ProjectID).
 			Where("status = ?", string(u.PriorStatus)).
+			Where("COALESCE(sub_type, '') = ?", string(u.PriorSubType)).
 			Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("failed to update identity: %w", err)
@@ -390,6 +417,34 @@ func (r *IdentityRepository) Update(ctx context.Context, identity *domain.Identi
 	return r.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		return write(ctx, tx)
 	})
+}
+
+// ReplacePublicKey writes identity's key columns (identityKeyColumns) and
+// modified_by, and no other column, so a concurrent edit of another column
+// stays. It writes only while the row still has identity's status and
+// sub_type and the key priorKeyPEM ("" for none), so a key change checked
+// against one key never replaces a key written since; otherwise it returns
+// ErrIdentityChanged and writes nothing. identity is refreshed from the row.
+// Joins the caller's transaction when ctx carries one.
+func (r *IdentityRepository) ReplacePublicKey(ctx context.Context, identity *domain.Identity, priorKeyPEM string) error {
+	identity.ModifiedBy = middleware.GetCallerName(ctx)
+	res, err := dbOrTx(ctx, r.db).NewUpdate().Model(identity).
+		Column(append([]string{"modified_by"}, identityKeyColumns...)...).
+		Where("id = ? AND account_id = ? AND project_id = ?", identity.ID, identity.AccountID, identity.ProjectID).
+		Where("status = ?", string(identity.Status)).
+		Where("COALESCE(sub_type, '') = ?", string(identity.SubType)).
+		Where("COALESCE(public_key_pem, '') = ?", priorKeyPEM).
+		Returning("*").
+		Exec(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to replace the identity's public key: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return fmt.Errorf("failed to replace the identity's public key: %w", err)
+	} else if n == 0 {
+		return ErrIdentityChanged
+	}
+	return nil
 }
 
 // ListChildren returns the identities registered by any of parentIDs (their

@@ -81,6 +81,10 @@ type OAuthService struct {
 	// disabled instance) means CIMD is off and the auth-code paths use only the
 	// client registry. Wired after construction via SetCIMDService.
 	cimdSvc *CIMDService
+	// cimdAdmissionSvc holds each account's CIMD admission policy. The
+	// refresh_token grant re-checks it for a CIMD client, against the refresh
+	// token's account. Nil admits every client.
+	cimdAdmissionSvc *CIMDAdmissionService
 	// idJAGReplayStore is the single-use ledger for redeemed MCP ID-JAG jti
 	// values. The ID-JAG path consumes the jti here LAST (after
 	// every other check passes) so a replayed ID-JAG is rejected with
@@ -111,6 +115,10 @@ type OAuthService struct {
 	// jwks_uri client then fails closed with a server error rather than
 	// skipping verification.
 	clientJWKS *ClientJWKSCache
+	// identityKeyLookup loads the identity whose key verifies a client that
+	// uses its identity's key (identityKeySet). Nil reads it from the
+	// identity store; a test sets it to stand one in.
+	identityKeyLookup func(ctx context.Context, identityID string) (*domain.Identity, error)
 	// requireTokenInspectionAuth, when true, makes the introspection (RFC 7662)
 	// and revocation (RFC 7009) endpoints reject anonymous callers — a caller
 	// MUST present client credentials. When false the endpoints accept-and-
@@ -210,6 +218,9 @@ var reservedClaims = map[string]bool{
 	"user_email": true, "user_name": true,
 	// ZeroID internal claims
 	"act": true, "token_exchange": true, "trusted_by": true, "user_id_iss": true,
+	// grant_profile names the authorization grant profile a token was minted
+	// from (a Workload Authorization Grant); only that grant writes it.
+	GrantProfileClaim: true,
 	// The IdP's issuer and subject for a person ZeroID resolved to the
 	// deployer's user; only the federated grants write them.
 	"user_idp_iss": true, "user_idp_sub": true,
@@ -327,16 +338,6 @@ var reservedClaims = map[string]bool{
 // one server-defined scope profile (never caller-supplied scopes).
 const audienceCodeoid = "codeoid"
 
-// audienceAgentSandbox is the audience profile for provisioning a per-sandbox
-// workload identity. A trusted broker requests it on the
-// user_session exchange to obtain a short-lived, user-identity token that
-// registers a per-sandbox agent identity (POST /agents/register) in the user's
-// OWN tenant — the workload-identity mint. Deliberately harness-
-// AGNOSTIC (any agent workspace, not just codeoid) and scoped to just
-// `nhi:manage` — the ONE capability the register call needs; the registered
-// badge's own scopes are set separately in the register request.
-const audienceAgentSandbox = "agent-sandbox"
-
 // defaultAudienceScopeProfiles is the BUILT-IN fallback map of audience name →
 // the fixed scope set minted for that audience on the trusted external-principal
 // exchange. Deployers ADD or OVERRIDE profiles via config
@@ -376,11 +377,6 @@ var defaultAudienceScopeProfiles = map[string][]string{
 		"settings:write",
 		"fleet:read",
 	},
-	// agent-sandbox: just `nhi:manage` — the one capability a broker's token needs
-	// to register a per-sandbox identity on the user's behalf.
-	audienceAgentSandbox: {
-		"nhi:manage",
-	},
 }
 
 // allowedProfileScopes bounds what ANY audience profile (built-in default OR
@@ -399,7 +395,6 @@ var allowedProfileScopes = map[string]bool{
 	"session:read":      true,
 	"session:dispatch":  true,
 	"fs:read":           true,
-	"nhi:manage":        true,
 	"pipeline:read":     true,
 	"pipeline:create":   true,
 	"pipeline:answer":   true,
@@ -615,6 +610,35 @@ func (s *OAuthService) verifyRequestingToken(ctx context.Context, tokenStr strin
 // instance leaves CIMD off — the auth-code paths use only the client registry.
 func (s *OAuthService) SetCIMDService(c *CIMDService) {
 	s.cimdSvc = c
+}
+
+// SetCIMDAdmissionService wires the per-account CIMD admission policy into the
+// refresh_token grant. /oauth2/authorize checks it in the handler, after
+// principal resolution; see CIMDAdmissionService.
+func (s *OAuthService) SetCIMDAdmissionService(c *CIMDAdmissionService) {
+	s.cimdAdmissionSvc = c
+}
+
+// checkCIMDRefreshAdmission refuses a refresh_token grant for a CIMD client
+// that the refresh token's account no longer admits.
+// draft-ietf-oauth-client-id-metadata-document-03 §6.1 answers a client
+// rejected on trust grounds with invalid_client at the token endpoint. It
+// allows, but does not require, revoking the client's tokens; they are kept,
+// so an account that admits the client again makes them usable again.
+func (s *OAuthService) checkCIMDRefreshAdmission(ctx context.Context, accountID, clientID string) error {
+	decision, err := s.cimdAdmissionSvc.Check(ctx, accountID, clientID, "")
+	if err != nil {
+		return oauthServerError("failed to read the account's client admission policy", err)
+	}
+	if !decision.Admitted {
+		log.Warn().
+			Str("client_id", clientID).
+			Str("account_id", accountID).
+			Str("reason", decision.Reason).
+			Msg("refresh_token grant refused: the account does not admit this CIMD client")
+		return oauthUnauthorized(decision.Description(), nil)
+	}
+	return nil
 }
 
 // cimdOAuthError maps a CIMD resolution error sentinel to the RFC 6749 §5.2
@@ -865,6 +889,16 @@ func (s *OAuthService) Token(ctx context.Context, req TokenRequest) (tok *domain
 	if len(req.Resource) > 0 && !grantSupportsResource(req.GrantType) && !s.customGrantResource[req.GrantType] {
 		return nil, rejectUnsupportedResource(req, req.GrantType)
 	}
+	// An exchange-only resource is refused here, before any grant spends a
+	// single-use code or assertion, so the client can retry with another
+	// resource. IssueCredential checks the signed aud again, which also
+	// covers the on-behalf exchange skipped here and audiences that do not
+	// come from this parameter.
+	if !s.isOnBehalfCandidate(req) {
+		if err := s.credentialSvc.checkExchangeOnly("", req.Resource); err != nil {
+			return nil, err
+		}
+	}
 
 	switch req.GrantType {
 	case "client_credentials":
@@ -928,11 +962,19 @@ func (s *OAuthService) clientCredentials(ctx context.Context, req TokenRequest) 
 	// the request: a caller could otherwise name any tenant it likes.
 
 	// A client_assertion from a trusted workload issuer authenticates the
-	// agent with no registered client.
-	if entry, ok, err := s.workloadIssuerFor(ctx, req); err != nil {
-		return nil, err
-	} else if ok {
-		return s.federatedClientCredentials(ctx, req, entry)
+	// agent with no registered client. Not for a reserved client id: that
+	// names one of the deployment's own clients, which authenticates as
+	// itself (a workload_token service client presents a platform token
+	// too). Otherwise any account that added the deployment's cluster as
+	// a workload issuer row would capture its services' requests here.
+	if !s.isReservedClientID(req.ClientID) {
+		entry, ok, err := s.workloadIssuerFor(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			return s.federatedClientCredentials(ctx, req, entry)
+		}
 	}
 
 	// Authenticate the client with whatever its REGISTERED method requires —
@@ -944,6 +986,15 @@ func (s *OAuthService) clientCredentials(ctx context.Context, req TokenRequest) 
 	client, err := s.authenticateRegisteredClient(ctx, req, false)
 	if err != nil {
 		return nil, err
+	}
+	// A workload_token client is only ever a service client: linked to a
+	// usable service identity in the service tenant. Its token, good for
+	// minutes, must never mint for an identity outside it (the other service
+	// grants already require this).
+	if client.TokenEndpointAuthMethod == ClientAuthMethodWorkloadToken {
+		if _, err := s.requireServiceClient(ctx, client, s.serviceTokenCfg()); err != nil {
+			return nil, err
+		}
 	}
 	trace.setClient(client)
 
@@ -1159,8 +1210,15 @@ func (s *OAuthService) jwtBearer(ctx context.Context, req TokenRequest) (*domain
 	// work so the two validation modes stay cleanly separate (D2: the branch
 	// must be unambiguous). Every other (non-ID-JAG) assertion keeps the exact
 	// NHI self-signed behavior below.
-	if isIDJAGAssertion(req.Assertion) {
-		return s.idJAGBearer(ctx, req)
+	// A Workload Authorization Grant (typ oauth-wag+jwt) is likewise verified
+	// against its WIP's workload issuer row, not this path's key (oauth_wag.go).
+	if hdr, ok := decodeJWTHeader(req.Assertion); ok {
+		switch hdr.Typ {
+		case idJAGTyp:
+			return s.idJAGBearer(ctx, req)
+		case WAGTyp:
+			return s.wagBearer(ctx, req)
+		}
 	}
 
 	// `resource` is honoured on the ID-JAG profile only, where it narrows the
@@ -1781,6 +1839,13 @@ func (s *OAuthService) ExternalPrincipalExchange(ctx context.Context, req TokenR
 		client, _, err := s.authenticateServiceClient(ctx, req, s.serviceTokenCfg(), "")
 		if err != nil {
 			return nil, err
+		}
+		// A refresh token outlives the workload token the broker presented
+		// (minutes) by hours and rotates without client authentication, so a
+		// keyless broker may start a session but never mint one.
+		if client.TokenEndpointAuthMethod == ClientAuthMethodWorkloadToken && req.IssueRefreshToken {
+			return nil, oauthBadRequest(oautherror.InvalidRequest,
+				"a session broker that authenticates with a workload token cannot request a refresh token")
 		}
 		serviceName, brokerClientID = client.ClientID, client.ClientID
 	} else {
@@ -3524,6 +3589,9 @@ func (s *OAuthService) refreshToken(ctx context.Context, req TokenRequest) (*dom
 	// lists its scopes when the deployer's trusted path created it.
 	trace := scopeTraceFrom(ctx)
 	var accessTTL, refreshTokenTTL int
+	// refreshingCIMDClient is set when the client resolved from its metadata
+	// document; its account's admission policy is checked on the peek below.
+	var refreshingCIMDClient, cimdAdmissionChecked, refreshPeeked bool
 	if audienceRefreshToken != nil {
 		// Client-less audience-profile token. The refreshed access token is
 		// re-issued short-lived (same 15-minute TTL as the original external
@@ -3573,6 +3641,7 @@ func (s *OAuthService) refreshToken(ctx context.Context, req TokenRequest) (*dom
 			return nil, oauthBadRequest(oautherror.UnauthorizedClient,
 				"client metadata document no longer permits the refresh_token grant")
 		}
+		refreshingCIMDClient = true
 		trace.setClient(oauthClient)
 	} else if viaCIMD {
 		// Resolution failure fails closed WITHOUT consuming the token (we're
@@ -3624,6 +3693,20 @@ func (s *OAuthService) refreshToken(ctx context.Context, req TokenRequest) (*dom
 		// mismatch does not consume the token.
 		if peeked.ClientID != req.ClientID {
 			return nil, oauthBadRequest(oautherror.InvalidGrant, "client_id mismatch")
+		}
+		refreshPeeked = true
+
+		// The family's account must still admit this CIMD client. Checked on
+		// the peek, so a refusal does not consume the token: an account that
+		// admits the client again makes the same token usable again.
+		// draft-ietf-oauth-client-id-metadata-document-03 §6.1 answers a
+		// client rejected on trust grounds with invalid_client at the token
+		// endpoint; it allows, but does not require, revoking its tokens.
+		if refreshingCIMDClient {
+			if err := s.checkCIMDRefreshAdmission(ctx, peeked.AccountID, req.ClientID); err != nil {
+				return nil, err
+			}
+			cimdAdmissionChecked = true
 		}
 
 		// Resource selection is validated HERE, on the peek, for the same
@@ -3748,6 +3831,25 @@ func (s *OAuthService) refreshToken(ctx context.Context, req TokenRequest) (*dom
 				Msg("Failed to restore refresh token after a failed refresh; the client's retry will be treated as reuse")
 		}
 	}()
+
+	// If the peek missed (a transient read error, or a row that activated
+	// between peek and claim), the client_id binding was never checked, and
+	// everything below issues for oldToken.ClientID. Check it now against the
+	// claimed row; a mismatch returns before issuance, so the deferred
+	// restore puts the presented token back.
+	if !refreshPeeked && oldToken.ClientID != req.ClientID {
+		return nil, oauthBadRequest(oautherror.InvalidGrant, "client_id mismatch")
+	}
+
+	// The admission check is never skipped. If the peek missed, run it now
+	// against the claimed row, whose client is req.ClientID (checked above);
+	// a refusal here returns before issuance, so the deferred restore puts
+	// the presented token back.
+	if refreshingCIMDClient && !cimdAdmissionChecked {
+		if err := s.checkCIMDRefreshAdmission(ctx, oldToken.AccountID, req.ClientID); err != nil {
+			return nil, err
+		}
+	}
 
 	// The peek-time identity resolution is the authoritative one. If the peek
 	// missed (rare: a benign race where the row activated between peek and
@@ -4273,6 +4375,9 @@ var implementedClientAuthMethods = map[string]bool{
 	"client_secret_post":          true,
 	"client_secret_basic":         true,
 	clientAuthMethodPrivateKeyJWT: true,
+	// A seeded service client's platform-signed token, verified by
+	// verifyWorkloadTokenClient. Registrable only by seeding.
+	ClientAuthMethodWorkloadToken: true,
 }
 
 // rejectUnimplementedClientAuth refuses a client whose REGISTERED
@@ -4337,9 +4442,9 @@ func (s *OAuthService) verifyConfidentialClientAuth(ctx context.Context, client 
 	if err := s.enforceRegisteredClientAuthMethod(ctx, client, clientID, clientSecret, assertion, assertionType); err != nil {
 		return err
 	}
-	// private_key_jwt is fully authenticated by the assertion — the secret
-	// paths below do not apply to it.
-	if client.TokenEndpointAuthMethod == clientAuthMethodPrivateKeyJWT {
+	// private_key_jwt and workload_token are fully authenticated by the
+	// assertion — the secret paths below do not apply to them.
+	if authenticatedByAssertion(client) {
 		return nil
 	}
 	// Credential-less (public PKCE) clients pass through — they prove
@@ -4429,11 +4534,14 @@ func (s *OAuthService) VerifyPresentedClientAuth(ctx context.Context, clientID, 
 		if err := rejectUnimplementedClientAuth(client); err != nil {
 			return err
 		}
-		if client.TokenEndpointAuthMethod != clientAuthMethodPrivateKeyJWT {
-			return oauthUnauthorized(
-				"client is not registered for private_key_jwt and cannot authenticate with a client_assertion", nil)
+		switch client.TokenEndpointAuthMethod {
+		case clientAuthMethodPrivateKeyJWT:
+			return s.verifyClientAssertion(ctx, client, clientID, assertion, assertionType)
+		case ClientAuthMethodWorkloadToken:
+			return s.verifyWorkloadTokenClient(ctx, client, clientID, assertion, assertionType)
 		}
-		return s.verifyClientAssertion(ctx, client, clientID, assertion, assertionType)
+		return oauthUnauthorized(
+			"client is not registered for private_key_jwt or workload_token and cannot authenticate with a client_assertion", nil)
 	}
 
 	// Anonymous call — no credential of any kind presented.
@@ -4512,9 +4620,9 @@ func (s *OAuthService) VerifyPresentedClientAuth(ctx context.Context, clientID, 
 		//
 		// Key-based clients authenticate here through the client_assertion branch
 		// at the top of this function, never through this one.
-		if publicClient.TokenEndpointAuthMethod == clientAuthMethodPrivateKeyJWT {
+		if authenticatedByAssertion(publicClient) {
 			return oauthUnauthorized(
-				"client is registered for private_key_jwt and must authenticate with a client_assertion (RFC 7523 §2.2)", nil)
+				"client is registered for "+publicClient.TokenEndpointAuthMethod+" and must authenticate with a client_assertion", nil)
 		}
 		return nil
 	}

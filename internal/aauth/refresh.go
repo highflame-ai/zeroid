@@ -342,6 +342,16 @@ func (p *Provider) enroll(ctx context.Context, jkt string, wa *service.WorkloadA
 	if policy == nil || root == nil || !slices.Contains(policy.AllowedGrantTypes, string(domain.GrantTypeAAuthRefresh)) {
 		return
 	}
+	// An enrollment refreshes for enrollment_ttl_seconds, outliving the token
+	// it came from. Not from a Workload Authorization Grant, whose draft
+	// forbids refresh (draft-carleton-workload-authz-grant §5.2), nor from a
+	// token for the row's accepted_audience, the workload's credential on its
+	// own platform. The agent comes back with a fresh token instead.
+	if wa.WAG || wa.PlatformAudience {
+		log.Debug().Str("identity_id", identity.ID).Bool("wag", wa.WAG).Bool("platform_audience", wa.PlatformAudience).
+			Msg("aauth: not enrolling a key for refresh from this platform token")
+		return
+	}
 	claims, err := json.Marshal(wa.Claims)
 	if err != nil {
 		log.Warn().Err(err).Str("identity_id", identity.ID).Msg("aauth: could not record the enrollment; this key cannot refresh")

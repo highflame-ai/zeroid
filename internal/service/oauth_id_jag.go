@@ -29,19 +29,6 @@ const idJAGTyp = "oauth-id-jag+jwt"
 // the AS metadata's authorization_grant_profiles_supported field.
 const idJAGGrantProfile = "urn:ietf:params:oauth:grant-profile:id-jag"
 
-// isIDJAGAssertion reports whether the compact JWS in assertion carries the
-// ID-JAG typ header. An unreadable header returns false — such an assertion
-// falls through to the NHI self-signed jwt-bearer path, which then rejects it
-// during its own parse/validate (fail closed; never silently treated as
-// external).
-func isIDJAGAssertion(assertion string) bool {
-	hdr, ok := decodeJWTHeader(assertion)
-	if !ok {
-		return false
-	}
-	return hdr.Typ == idJAGTyp
-}
-
 // buildIDJAGCustomClaims assembles the custom claim set for an ID-JAG-minted
 // access token. Extracted from idJAGBearer so the claim set — notably the
 // RFC 8707 resource binding, which is security-load-bearing — is unit-testable
@@ -93,6 +80,59 @@ func buildIDJAGCustomClaims(
 	customClaims["resource"] = resources
 
 	return customClaims
+}
+
+// idJAGScopes returns the scopes an ID-JAG redemption asks for: the ID-JAG's
+// scope claim, or the narrower set the request names. The claim NAME is
+// configurable via ClaimMapping["scope"] (some IdPs emit it under a
+// non-standard name, e.g. Microsoft Entra's `scp`), defaulting to "scope"; the
+// value may be a space-delimited string (standard) or an array.
+//
+// The claim is the IdP's grant, so each scope the request names must be one of
+// them, and the token then carries exactly what was named. A named scope the
+// ID-JAG does not grant is refused rather than dropped: a token silently
+// narrower than the request would leave the client believing it holds
+// authority it does not.
+func idJAGScopes(rawClaims map[string]any, cfg domain.ExternalIssuerConfig, rawRequested string) ([]string, error) {
+	scopeClaim := cfg.ClaimMapping["scope"]
+	if scopeClaim == "" {
+		scopeClaim = "scope"
+	}
+
+	granted, _ := extractMappedClaimStrings(rawClaims, scopeClaim)
+
+	requested := parseScopeString(rawRequested)
+	if len(requested) == 0 {
+		return granted, nil
+	}
+
+	return narrowIDJAGScopes(requested, granted)
+}
+
+// narrowIDJAGScopes returns the scopes a redemption names, in order and
+// without duplicates, when the ID-JAG grants every one of them. Otherwise it
+// returns invalid_scope naming the first scope the ID-JAG does not grant.
+func narrowIDJAGScopes(requested, granted []string) ([]string, error) {
+	allowed := make(map[string]bool, len(granted))
+	for _, sc := range granted {
+		allowed[sc] = true
+	}
+
+	out := make([]string, 0, len(requested))
+	seen := make(map[string]bool, len(requested))
+
+	for _, sc := range requested {
+		if !allowed[sc] {
+			return nil, oauthBadRequest(oautherror.InvalidScope, fmt.Sprintf("scope %q is not granted by the ID-JAG", sc))
+		}
+
+		if !seen[sc] {
+			seen[sc] = true
+			out = append(out, sc)
+		}
+	}
+
+	return out, nil
 }
 
 // idJAGActors returns the RFC 8693 §4.1 actor chain for an ID-JAG-minted
@@ -410,6 +450,14 @@ func (s *OAuthService) idJAGBearer(ctx context.Context, req TokenRequest) (*doma
 		return nil, err
 	}
 
+	// A redemption may name scopes of its own (RFC 7521 §4.1, RFC 6749 §3.3).
+	// Placed with the resource narrowing, BEFORE first contact and the
+	// single-use jti, so a bad `scope` does not burn the grant either.
+	scopes, err := idJAGScopes(rawClaims, cfg, req.Scope)
+	if err != nil {
+		return nil, err
+	}
+
 	// First contact: the person is resolved before anything is written, so a
 	// person the resolver refuses leaves no identity and no binding behind,
 	// and an agent awaiting a standing adoption stays discovered. Then the jti
@@ -470,21 +518,13 @@ func (s *OAuthService) idJAGBearer(ctx context.Context, req TokenRequest) (*doma
 	}
 
 	// Scopes come from the ID-JAG's scope claim — the IdP already evaluated
-	// policy and scoped the grant. The minted token's scopes are
-	// that set, gated through the identity-policy ceiling as defense in depth
-	// (a real identity row enforces it via IssueCredential; the synthetic
-	// service-identity carrier is governed by the tenant default policy through
-	// ResolveIdentityPolicy below). The value may be a space-delimited string
-	// (standard) or an array — extractMappedClaimStrings handles both. The claim
-	// NAME is configurable via ClaimMapping["scope"] (some IdPs emit it under a
-	// non-standard name, e.g. Microsoft Entra's `scp`), defaulting to "scope".
-	scopeClaim := cfg.ClaimMapping["scope"]
-	if scopeClaim == "" {
-		scopeClaim = "scope"
-	}
-	scopes, _ := extractMappedClaimStrings(rawClaims, scopeClaim)
-	// The ID-JAG's scope claim is what this redemption asks for: an IdP's
-	// grant is a request to this server, not a listing it controls.
+	// policy and scoped the grant — or the narrower set the redemption named
+	// (idJAGScopes, above). The minted token's scopes are that set, gated
+	// through the identity-policy ceiling as defense in depth (a real identity
+	// row enforces it via IssueCredential; the synthetic service-identity
+	// carrier is governed by the tenant default policy through
+	// ResolveIdentityPolicy below). An IdP's grant is a request to this server,
+	// not a listing it controls.
 	trace.setIdentity(identity)
 	trace.ask(scopes, true)
 

@@ -28,8 +28,18 @@ import (
 // ErrOAuthClientNotFound is returned when a client lookup fails.
 var ErrOAuthClientNotFound = errors.New("oauth client not found")
 
+// ErrOAuthClientConflict is returned when a client changed between a caller's
+// read and its credential write (a concurrent re-key or secret rotation). The
+// write did not happen; the caller may read again and retry.
+var ErrOAuthClientConflict = errors.New("oauth client changed concurrently")
+
 // ErrOAuthClientAlreadyExists is returned when a client with the same client_id already exists.
 var ErrOAuthClientAlreadyExists = errors.New("oauth client already exists")
+
+// ErrLinkedIdentityNotInTenant is returned when the identity a new client
+// links to left the tenant it was checked in before the client was written
+// (a concurrent move to another project).
+var ErrLinkedIdentityNotInTenant = errors.New("identity_id not found in this tenant")
 
 // ErrInvalidClientSecret is returned when secret verification fails.
 var ErrInvalidClientSecret = errors.New("invalid client secret")
@@ -210,6 +220,17 @@ type RegisterClientRequest struct {
 	// IDOR validation happens at the handler boundary before this struct is
 	// built. Empty = plain human-session client.
 	IdentityID string
+	// IdentityAccountID and IdentityProjectID are the tenant IdentityID was
+	// checked in. When set, the insert locks the identity FOR SHARE there and
+	// is refused (ErrLinkedIdentityNotInTenant) if it has moved since.
+	IdentityAccountID string
+	IdentityProjectID string
+	// UsesIdentityKey registers a client with no key of its own: it
+	// authenticates with the current public key of the identity IdentityID
+	// names, and JWKS is a copy of that key (domain.OAuthClient
+	// UsesIdentityKey). Requires IdentityID, private_key_jwt and no JWKSURI.
+	// Only a credential binding sets it.
+	UsesIdentityKey bool
 
 	// CIBA ping/push endpoint. Must be HTTPS when non-empty; validated at registration.
 	ClientNotificationEndpoint string
@@ -301,7 +322,21 @@ func (s *OAuthClientService) RegisterClient(ctx context.Context, req RegisterCli
 	// registration by a server that could not enforce it — a typo like
 	// "private-key-jwt" landed just as silently and left the client
 	// unauthenticatable with no error at any point.
-	if err := validateClientAuthMethod(authMethod, req.JWKS, req.JWKSURI, s.allowPrivateJWKSEndpoints); err != nil {
+	if authMethod == ClientAuthMethodWorkloadToken {
+		// Seeding only: no tenant-reachable registration may create a client
+		// that authenticates with the deployment's own workload issuer.
+		if !req.AllowReservedClientID {
+			return nil, "", fmt.Errorf("%w: token_endpoint_auth_method %q is not supported",
+				ErrInvalidClientMetadata, authMethod)
+		}
+		if !s.IsReservedClientID(req.ClientID) {
+			return nil, "", fmt.Errorf("%w: a %s client's id must be reserved (reserved_client_ids)",
+				ErrInvalidClientMetadata, authMethod)
+		}
+		if err := validateWorkloadTokenClient(req.Confidential, req.JWKS, req.JWKSURI, req.UsesIdentityKey); err != nil {
+			return nil, "", err
+		}
+	} else if err := validateClientAuthMethod(authMethod, req.JWKS, req.JWKSURI, s.allowPrivateJWKSEndpoints); err != nil {
 		return nil, "", err
 	}
 	// A key-based client is CONFIDENTIAL, whichever path registered it
@@ -318,8 +353,9 @@ func (s *OAuthClientService) RegisterClient(ctx context.Context, req RegisterCli
 	//
 	// No migration accompanies this: a census of dev1 and prod at the time of
 	// zeroid#206 found every client registered token_endpoint_auth_method=none,
-	// so no key-based row exists to backfill.
-	if authMethod == clientAuthMethodPrivateKeyJWT {
+	// so no key-based row exists to backfill. A workload_token client holds a
+	// credential its platform signs, so it is confidential too.
+	if authMethod == clientAuthMethodPrivateKeyJWT || authMethod == ClientAuthMethodWorkloadToken {
 		clientType = "confidential"
 	}
 	// A key-based client must NOT also carry a secret. `confidential` and
@@ -367,10 +403,17 @@ func (s *OAuthClientService) RegisterClient(ctx context.Context, req RegisterCli
 				"issued and the client could never authenticate",
 			ErrInvalidClientMetadata, authMethod)
 	}
+	if req.UsesIdentityKey {
+		if err := validateUsesIdentityKey(req.IdentityID != "", authMethod, req.JWKSURI); err != nil {
+			return nil, "", err
+		}
+	}
 
 	grantTypes := req.GrantTypes
 	if len(grantTypes) == 0 {
-		if req.Confidential {
+		// A workload_token client is a service: it can never run
+		// authorization_code (MayObtainAuthorizationCode is false).
+		if req.Confidential || authMethod == ClientAuthMethodWorkloadToken {
 			grantTypes = []string{"client_credentials"}
 		} else {
 			grantTypes = []string{"authorization_code"}
@@ -396,7 +439,7 @@ func (s *OAuthClientService) RegisterClient(ctx context.Context, req RegisterCli
 		identityID = &id
 	}
 
-	source := "internal"
+	source := domain.RegistrationSourceInternal
 	if req.AllowReservedClientID {
 		source = domain.RegistrationSourceSeed
 	}
@@ -422,6 +465,7 @@ func (s *OAuthClientService) RegisterClient(ctx context.Context, req RegisterCli
 		Contacts:                     contacts,
 		Metadata:                     req.Metadata,
 		IdentityID:                   identityID,
+		UsesIdentityKey:              req.UsesIdentityKey,
 		ClientNotificationEndpoint:   req.ClientNotificationEndpoint,
 		BackchannelTokenDeliveryMode: deliveryMode,
 		RegistrationSource:           source,
@@ -431,7 +475,16 @@ func (s *OAuthClientService) RegisterClient(ctx context.Context, req RegisterCli
 		UpdatedAt:                    now,
 	}
 
-	if err := s.repo.Create(ctx, client); err != nil {
+	var createErr error
+	if identityID != nil && req.IdentityProjectID != "" {
+		createErr = s.repo.CreateLinked(ctx, client, req.IdentityAccountID, req.IdentityProjectID)
+	} else {
+		createErr = s.repo.Create(ctx, client)
+	}
+	if err := createErr; err != nil {
+		if errors.Is(err, postgres.ErrLinkedIdentityNotInTenant) {
+			return nil, "", ErrLinkedIdentityNotInTenant
+		}
 		if isDuplicateKeyError(err) {
 			return nil, "", ErrOAuthClientAlreadyExists
 		}
@@ -553,10 +606,10 @@ func (s *OAuthClientService) RotateSecret(ctx context.Context, id string) (*doma
 	// grants that enforce the registered method, and usable on the ones that
 	// verify it directly. There is no legitimate reason to rotate a secret a
 	// private_key_jwt client should not have.
-	if client.TokenEndpointAuthMethod == clientAuthMethodPrivateKeyJWT {
+	if authenticatedByAssertion(client) {
 		return nil, "", fmt.Errorf(
-			"%w: client is registered for private_key_jwt and has no client_secret to rotate; "+
-				"rotate its key material instead", ErrInvalidClientMetadata)
+			"%w: client is registered for %s and has no client_secret to rotate",
+			ErrInvalidClientMetadata, client.TokenEndpointAuthMethod)
 	}
 
 	plainSecret, err := generateSecureToken(32)
@@ -567,14 +620,15 @@ func (s *OAuthClientService) RotateSecret(ctx context.Context, id string) (*doma
 	if err != nil {
 		return nil, "", err
 	}
+	read := client.UpdatedAt
 	client.ClientSecret = hashed
 	client.UpdatedAt = time.Now()
-	if err := s.repo.Update(ctx, client); err != nil {
-		// Deleted since it was read: the new secret was never stored.
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, "", ErrOAuthClientNotFound
-		}
-		return nil, "", fmt.Errorf("failed to update client secret: %w", err)
+	// Conditional on the row being unchanged since it was read: a re-key that
+	// landed in between (SetIdentityClientKeys: private_key_jwt, secret
+	// deleted) must not be overwritten by this full-row write, which would put
+	// the client back on a secret.
+	if err := s.writeIfUnmodified(ctx, client, read); err != nil {
+		return nil, "", err
 	}
 
 	return client, plainSecret, nil
@@ -590,8 +644,30 @@ func (s *OAuthClientService) RotateSecret(ctx context.Context, id string) (*doma
 // cannot also carry a secret" true at the ROOT, rather than at two of the three
 // callers of that write.
 func (s *OAuthClientService) UpdateClient(ctx context.Context, client *domain.OAuthClient) error {
+	if err := s.validateClientUpdate(client); err != nil {
+		return err
+	}
+	return s.repo.Update(ctx, client)
+}
+
+// validateClientUpdate is UpdateClient's validation and normalisation,
+// shared with UpdateClientIfUnmodified.
+func (s *OAuthClientService) validateClientUpdate(client *domain.OAuthClient) error {
 	if client == nil {
 		return fmt.Errorf("%w: client is nil", ErrInvalidClientMetadata)
+	}
+	if client.TokenEndpointAuthMethod == ClientAuthMethodWorkloadToken {
+		// Only a seeded row may carry it (EnsureClient reconciling the
+		// operator's config), and it carries no credential of its own.
+		if client.RegistrationSource != domain.RegistrationSourceSeed || !s.IsReservedClientID(client.ClientID) {
+			return fmt.Errorf("%w: token_endpoint_auth_method %q is only for seeded clients with a reserved id",
+				ErrInvalidClientMetadata, client.TokenEndpointAuthMethod)
+		}
+		if err := validateWorkloadTokenClient(client.ClientSecret != "", client.JWKS, client.JWKSURI, client.UsesIdentityKey); err != nil {
+			return err
+		}
+		client.ClientType = "confidential"
+		return nil
 	}
 	if err := validateClientAuthMethod(client.TokenEndpointAuthMethod, client.JWKS, client.JWKSURI, s.allowPrivateJWKSEndpoints); err != nil {
 		return err
@@ -599,6 +675,12 @@ func (s *OAuthClientService) UpdateClient(ctx context.Context, client *domain.OA
 	if client.TokenEndpointAuthMethod == clientAuthMethodPrivateKeyJWT && client.ClientSecret != "" {
 		return fmt.Errorf(
 			"%w: a private_key_jwt client cannot also carry a client_secret", ErrInvalidClientMetadata)
+	}
+	if client.UsesIdentityKey {
+		hasIdentity := client.IdentityID != nil && *client.IdentityID != ""
+		if err := validateUsesIdentityKey(hasIdentity, client.TokenEndpointAuthMethod, client.JWKSURI); err != nil {
+			return err
+		}
 	}
 	// Same convergence RegisterClient applies, for the same reason (RFC 6749
 	// §2.1: a key holder maintains the confidentiality of its credentials).
@@ -612,7 +694,37 @@ func (s *OAuthClientService) UpdateClient(ctx context.Context, client *domain.OA
 	if client.TokenEndpointAuthMethod == clientAuthMethodPrivateKeyJWT {
 		client.ClientType = "confidential"
 	}
-	return s.repo.Update(ctx, client)
+	return nil
+}
+
+// UpdateClientIfUnmodified is UpdateClient for a read-modify-write that
+// rewrites a client's credentials: it validates the same way and writes only
+// while the row still carries unmodified as its updated_at (the value the
+// caller read). ErrOAuthClientConflict if the row changed, ErrOAuthClientNotFound
+// if it is gone.
+func (s *OAuthClientService) UpdateClientIfUnmodified(ctx context.Context, client *domain.OAuthClient, unmodified time.Time) error {
+	if err := s.validateClientUpdate(client); err != nil {
+		return err
+	}
+	return s.writeIfUnmodified(ctx, client, unmodified)
+}
+
+// writeIfUnmodified writes client only while its row still carries unmodified
+// as its updated_at. When nothing was written it reads again to tell a row
+// that is gone (ErrOAuthClientNotFound) from one changed concurrently
+// (ErrOAuthClientConflict); either way the new values were never stored.
+func (s *OAuthClientService) writeIfUnmodified(ctx context.Context, client *domain.OAuthClient, unmodified time.Time) error {
+	written, err := s.repo.UpdateIfUnmodified(ctx, client, unmodified)
+	if err != nil {
+		return fmt.Errorf("failed to update oauth client: %w", err)
+	}
+	if written {
+		return nil
+	}
+	if _, err := s.clientByID(ctx, client.ID); errors.Is(err, ErrOAuthClientNotFound) {
+		return ErrOAuthClientNotFound
+	}
+	return ErrOAuthClientConflict
 }
 
 // DeleteClient removes an OAuth2 client. A client registered by a trusted
@@ -709,6 +821,33 @@ func validateClientAuthMethod(authMethod string, jwks json.RawMessage, jwksURI s
 	return nil
 }
 
+// validateWorkloadTokenClient is the registration contract of a
+// workload_token client: it authenticates with its platform's token only, so
+// it has no secret, no key set of its own and no identity key. A stray
+// credential would be one the method never checks, usable on whichever path
+// happened to read it.
+func validateWorkloadTokenClient(hasSecret bool, jwks json.RawMessage, jwksURI string, usesIdentityKey bool) error {
+	switch {
+	case hasSecret:
+		return fmt.Errorf("%w: a %s client cannot carry a client_secret", ErrInvalidClientMetadata, ClientAuthMethodWorkloadToken)
+	case HasInlineJWKS(jwks) || jwksURI != "":
+		return fmt.Errorf("%w: a %s client cannot carry jwks or jwks_uri", ErrInvalidClientMetadata, ClientAuthMethodWorkloadToken)
+	case usesIdentityKey:
+		return fmt.Errorf("%w: a %s client cannot use its identity's key", ErrInvalidClientMetadata, ClientAuthMethodWorkloadToken)
+	}
+	return nil
+}
+
+// ValidatePrivateKeyJWTSet applies the registration-time checks for an inline
+// private_key_jwt key set (validateKeyMaterial) to jwks, so a caller can refuse
+// one before doing anything else. Errors wrap ErrInvalidClientMetadata.
+func ValidatePrivateKeyJWTSet(jwks json.RawMessage) error {
+	if err := validateKeyMaterial(jwks, "", true, keyMaterialRules{}); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidClientMetadata, err)
+	}
+	return nil
+}
+
 // keyMaterialRules parameterises the policy differences between the paths that
 // accept client key material. The RULES differ; the CHECKS must not, which is
 // why they live in validateKeyMaterial rather than being written out twice. Any
@@ -794,7 +933,15 @@ func validateKeyMaterial(jwks json.RawMessage, jwksURI string, requireKeys bool,
 	// Reject an inline JWKS that is not a parseable key set NOW rather than at
 	// first authentication. The parse is cheap and the failure is the client
 	// developer's to fix.
+	//
+	// The key-material check runs FIRST, on the raw members: a set carrying a
+	// private exponent or a symmetric secret must never be stored, and whether
+	// the parser keeps or drops such a member is not something to depend on.
+	// The stored value is the raw document, not a re-encoding of the parse.
 	if hasInline {
+		if err := validatePublicSigningJWKS(jwks); err != nil {
+			return err
+		}
 		set, err := jwk.Parse(jwks)
 		if err != nil {
 			return fmt.Errorf("jwks is not a valid JWK Set: %v", err)
@@ -839,7 +986,12 @@ func validateDCRSubmittedFields(grantTypes []string, authMethod string, jwks jso
 		// client_secret_post; we conform to the published spec for
 		// interoperability with standards-compliant clients that omit
 		// the field expecting the spec default.
-		return "client_secret_basic", nil
+		//
+		// Applied and then validated like any other value — NOT returned
+		// early. The submitted jwks/jwks_uri are stored whatever the method,
+		// so returning here stored an unchecked key set, private key
+		// material included, for every request that omitted the field.
+		authMethod = "client_secret_basic"
 	}
 	if !dcrAllowedAuthMethods[authMethod] {
 		return "", fmt.Errorf("token_endpoint_auth_method %q is not permitted for dynamically-registered clients", authMethod)

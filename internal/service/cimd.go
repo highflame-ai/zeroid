@@ -573,32 +573,6 @@ func (s *CIMDService) resolveUncached(
 	return client, nil
 }
 
-// redirectHostsAllowed enforces the allow-list on https redirect destinations,
-// not just on the host that published the document.
-//
-// The allow-list is what lets a CIMD client be redirected to at all — see
-// API.refusesRedirectTo. That gate reads "an allow-listed publisher is a vetted
-// party", and the two only mean the same thing if the destination is vetted too.
-// Without this check they come apart on any host where more than one party can
-// publish a path: a user-content path, a raw-file CDN, a bucket with broad
-// write, a shared internal app host. Publish a document there naming
-// redirect_uri https://evil.example/cb and the deployment 302s an
-// unauthenticated caller to evil.example — and worse, sends a victim through
-// the real login page first, so the code arrives after a genuine sign-in. That
-// is exactly what the self-asserted carve-out was added to prevent, reachable
-// through the switch that is supposed to lift it safely.
-//
-// Same host as the client_id passes without being listed: a document may always
-// name callbacks on the host that published it, which is the ordinary case and
-// needs no extra configuration.
-//
-// Loopback http and private-use schemes are exempt. Their destination is the
-// caller's own machine, not a host anybody publishes to, so a deployment-wide
-// host allow-list has nothing to say about them — and they are the native and
-// MCP client shape, which must keep working.
-//
-// In open mode (no allow-list) domainAllowed admits everything, so this is a
-// no-op — correctly, since open mode refuses these redirects outright.
 // cimdDisplayURI returns uri when it is safe to put in front of a human, and
 // "" otherwise.
 //
@@ -627,6 +601,29 @@ func cimdDisplayURI(uri string) string {
 	return uri
 }
 
+// redirectHostsAllowed enforces the deployment allow-list on https redirect
+// destinations, not just on the host that published the document.
+//
+// An allow-listed publisher reads as a vetted party, and that only holds if
+// the destination is vetted too. Without this check the two come apart on any
+// host where more than one party can publish a path: a user-content path, a
+// raw-file CDN, a bucket with broad write, a shared internal app host. Publish
+// a document there naming redirect_uri https://evil.example/cb and the
+// deployment sends a victim through the real login page and then to
+// evil.example with a code from a genuine sign-in.
+//
+// Same host as the client_id passes without being listed: a document may always
+// name callbacks on the host that published it, which is the ordinary case and
+// needs no extra configuration.
+//
+// Loopback http and private-use schemes are exempt. Their destination is the
+// caller's own machine, not a host anybody publishes to, so a deployment-wide
+// host allow-list has nothing to say about them — and they are the native and
+// MCP client shape, which must keep working.
+//
+// In open mode (no allow-list) domainAllowed admits everything, so this is a
+// no-op. Each account's CIMD admission policy (EvaluateCIMDAdmission) then
+// applies the same host rule per account, after the user signs in.
 func (s *CIMDService) redirectHostsAllowed(clientIDHost string, redirectURIs []string) error {
 	for _, raw := range redirectURIs {
 		u, err := url.Parse(raw)

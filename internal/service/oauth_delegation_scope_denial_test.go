@@ -159,16 +159,16 @@ func TestDelegationScopeDenial_RowNarrowerThanPolicyBlamesTheRegistration(t *tes
 	// binds even though the policy restricts, so the registration is the
 	// thing to widen.
 	err := delegationScopeDenial(
-		[]string{"nhi:manage"},
-		map[string]bool{"nhi:manage": true},
-		[]string{"nhi:manage", "tools:read"},
+		[]string{"orders:read"},
+		map[string]bool{"orders:read": true},
+		[]string{"orders:read", "tools:read"},
 		[]string{"tools:read"},
 		false,
 		false,
 	)
 
 	desc := denialText(t, err)
-	assert.Contains(t, desc, "the actor identity is not registered for [nhi:manage]")
+	assert.Contains(t, desc, "the actor identity is not registered for [orders:read]")
 	assert.NotContains(t, desc, "credential policy")
 }
 
@@ -212,13 +212,13 @@ func TestGrantScopes(t *testing.T) {
 		{"no ceiling, explicit request passes through", "a b", [][]string{nil, {}}, []string{"a", "b"}, false},
 		{"omitted request defaults to the single ceiling", "", [][]string{{"a", "b"}}, []string{"a", "b"}, false},
 		{"row narrower than policy yields the intersection", "",
-			[][]string{{"nhi:manage", "tools:read"}, {"tools:read"}}, []string{"tools:read"}, false},
+			[][]string{{"orders:read", "tools:read"}, {"tools:read"}}, []string{"tools:read"}, false},
 		{"empty ceilings are skipped, not treated as denials", "",
 			[][]string{nil, {"a", "b"}, {}, {"b"}}, []string{"b"}, false},
 		{"explicit request narrowed by every ceiling", "a b c",
 			[][]string{{"a", "b"}, {"b", "c"}}, []string{"b"}, false},
 		{"disjoint ceilings deny an omitted request instead of minting a scopeless token", "",
-			[][]string{{"nhi:manage"}, {"tools:read"}}, nil, true},
+			[][]string{{"orders:read"}, {"tools:read"}}, nil, true},
 		{"an earlier denial is not reset by a later ceiling", "",
 			[][]string{{"a"}, {"b"}, {"a", "b"}}, nil, true},
 		{"explicit request outside every ceiling is denied", "z",

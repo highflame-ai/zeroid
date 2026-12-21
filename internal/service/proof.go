@@ -25,6 +25,16 @@ type ProofService struct {
 	jwksSvc   *signing.JWKSService
 	proofRepo *postgres.ProofRepository
 	issuer    string
+	// audiences, when set, refuses a proof token for an exchange-only
+	// resource: a proof token is signed with the same key as an access token
+	// and carries project_id, so it must not mint such an audience either.
+	audiences *CredentialService
+}
+
+// GuardAudiences makes GenerateProofToken refuse an audience that cred lists
+// as an exchange-only resource (service_tokens.exchange_only_resources).
+func (s *ProofService) GuardAudiences(cred *CredentialService) {
+	s.audiences = cred
 }
 
 // NewProofService creates a new ProofService.
@@ -45,6 +55,12 @@ func (s *ProofService) GenerateProofToken(ctx context.Context, identity *domain.
 	}
 	if identity.IsExpired() {
 		return "", fmt.Errorf("%w: identity %s expired at %s", domain.ErrIdentityExpired, identity.ID, identity.ExpiresAt.Format(time.RFC3339))
+	}
+
+	if s.audiences != nil {
+		if err := s.audiences.checkExchangeOnly("", []string{audience}); err != nil {
+			return "", err
+		}
 	}
 
 	now := time.Now()

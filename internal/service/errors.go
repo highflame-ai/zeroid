@@ -14,6 +14,15 @@ func isDuplicateKeyError(err error) bool {
 	return errors.As(err, &pgErr) && pgErr.Field('C') == "23505"
 }
 
+// isCredentialPolicyGoneError reports whether err is the foreign key
+// violation (SQLSTATE 23503) of an identity write naming a credential policy
+// that was deleted after it was checked.
+func isCredentialPolicyGoneError(err error) bool {
+	var pgErr pgdriver.Error
+	return errors.As(err, &pgErr) && pgErr.Field('C') == "23503" &&
+		pgErr.Field('n') == "identities_credential_policy_id_fkey"
+}
+
 // ErrInvalidOwnerArgument marks a caller-fixable owner/account argument on the
 // owner-scoped destructive paths (OffboardOwner, RevokeAllActiveForOwner): an
 // empty, whitespace-only, or unpadded-vs-stored owner is a malformed request —

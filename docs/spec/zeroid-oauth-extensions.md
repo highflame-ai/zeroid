@@ -582,7 +582,11 @@ control. Rotation of an already-enrolled key additionally **REQUIRES** a
 `current_key_proof` signed by the *incumbent* key, carrying an `nkt` claim
 (base64url SHA-256 thumbprint of the new key's SPKI DER) binding old key to
 new — so possession of a stolen access token alone cannot swap an enrolled
-key.
+key. Either change is applied only while the identity still has the key the
+request was checked against (no key, for a first enrollment). If another key
+was written after the request read the identity, by an administrator for
+instance, the request is refused with `409`, writes nothing, and the other key
+stays.
 
 An administrator can also supply the key as `public_key_pem` on
 `POST /agents/register`, `POST /identities`, `PATCH /agents/registry/{id}`
@@ -775,7 +779,8 @@ and nothing else.
 
 A **service client** is a client that:
 
-- authenticates with `private_key_jwt`;
+- authenticates with `private_key_jwt`, or with its platform's workload token
+  (`workload_token`, §5.8.2);
 - has a reserved client id (`reserved_client_ids`), so no tenant could have
   registered it;
 - was registered by `Server.EnsureClient` and is linked to a usable
@@ -794,7 +799,8 @@ tenant's `account_id`.
 **On-behalf exchange.** RFC 8693 token exchange with no `actor_token`, a
 `subject_token_type` of `urn:ietf:params:oauth:token-type:access_token` and a
 service client authentication. The request takes this route only once its
-`private_key_jwt` assertion verifies; a request that merely names a
+client assertion (`private_key_jwt`, or a `workload_token` client's platform
+token) verifies; a request that merely names a
 `client_id`, or whose assertion fails for a client id that is not reserved,
 keeps the external-principal route (§5.5). A reserved client whose assertion
 fails is refused with `invalid_client`. The client MUST list
@@ -860,6 +866,21 @@ server that must know the tenant was proven refuses any token carrying
 `tenant_source`. The client list is server configuration only; no
 registration route sets it.
 
+**Exchange-only resources.** `service_tokens.exchange_only_resources` maps a
+service client to resources that reach a token's `aud` only through that
+client's on-behalf exchange. An entry ending in `/` covers every resource
+under it, as in `served_resources`, so a deployment can reserve a gateway
+namespace once and keep each integration's audience under it out of the
+config. ZeroID refuses, with
+`invalid_target`, every other issuance whose `aud` would contain one, in any
+position: another client's on-behalf exchange, `client_credentials`, the
+asserted-tenant grant, every session and agent grant, the admin issue route,
+custom claims, and proof tokens (`400`). No entry may overlap another
+client's, and each client id must be covered by `reserved_client_ids`. This is
+for a third party that trusts ZeroID tokens by `iss`, `aud` and a subject
+claim, such as a cloud platform's workload federation policy, and must only
+see tokens the service obtained for a verified caller.
+
 ### 5.8.1 What a resource server checks
 
 1. Verify the token (`pkg/authjwt`), issuer pinned, and require its own
@@ -873,10 +894,90 @@ registration route sets it.
    wherever the tenant must be proven. Serve delegated credentials only for
    `resolved_user_id`.
 
+### 5.8.2 Workload-token service clients
+
+A service running on a platform that signs a token for it, such as the
+projected Kubernetes service-account token in its pod, can authenticate as
+its service client with that token instead of a private key. Nothing is
+generated, stored or rotated per service, so a control plane installs the
+same way wherever it runs.
+
+The operator names the platform once and maps each such client to the only
+subject its token may carry:
+
+```yaml
+service_tokens:
+  workload_issuer:
+    issuer: "https://oidc.eks.us-east-1.amazonaws.com/id/EXAMPLE"
+    jwks_uri: "https://oidc.eks.us-east-1.amazonaws.com/id/EXAMPLE/keys"
+    max_token_age_seconds: 600   # default; at most 3600
+  workload_clients:
+    svc-edge-sync: "system:serviceaccount:platform:edge-sync"
+```
+
+and seeds the client with `Server.EnsureClient` and
+`TokenEndpointAuthMethod: zeroid.ClientAuthMethodWorkloadToken` (no `JWKS`,
+no secret). Only seeding may register `workload_token`: the admin route and
+dynamic registration refuse it, and it is not advertised in
+`token_endpoint_auth_methods_supported`. Switching an existing seeded client
+to it drops the client's key set and secret.
+
+The client sends its `client_id` (required: the token's `iss` names the
+cluster, not the client) and the platform token as `client_assertion`
+(`client_assertion_type` jwt-bearer). Project the token with **audience =
+this server's issuer**, the configured `token.issuer` exactly (RFC 7523bis
+names the issuer as the only audience); the token endpoint URL built from
+that issuer is accepted too. ZeroID accepts it when:
+
+- it verifies against `workload_issuer`'s keys, with an asymmetric algorithm,
+  and its `iss` is exactly `workload_issuer.issuer`;
+- its `sub` is exactly the client's `workload_clients` subject;
+- `aud` is exactly one value, this server's issuer or token endpoint;
+- `exp`, `iat` and its whole lifetime (`iat` to `exp`) are within
+  `max_token_age_seconds`;
+- it is not a Workload Authorization Grant (`typ` `oauth-wag+jwt`).
+
+A token that fails any of these checks is `invalid_client` with the generic
+description, and the reason goes to the log. An unreachable JWKS is a 5xx.
+The client id must be reserved (`reserved_client_ids`): `Config.Validate`,
+registration and verification all refuse one that is not. The same client
+authentication is accepted at introspection and revocation. A client id used
+as a `workload_clients` key must not contain ".".
+
+The JWKS is fetched with the SSRF-guarded client, which trusts the system CA
+roots and sends no credential. A publicly served issuer (EKS's
+`https://oidc.eks.<region>.amazonaws.com/id/<id>/keys`) works as is. An
+issuer reachable only in-cluster (`https://kubernetes.default.svc`) also needs
+`allow_private_endpoints`, the cluster CA in the process's trust store
+(`SSL_CERT_FILE`), and unauthenticated issuer discovery
+(`system:service-account-issuer-discovery`), or a JWKS mirror.
+
+A `workload_token` client mints only for a usable service identity in the
+service tenant, never redeems a person's ID token, and as a session broker
+cannot request a refresh token. No identity in the service tenant, nor any
+token issued to a `workload_token` client, can enroll a key through
+`POST /agents/self/public-key`. A captured workload token therefore cannot be
+turned into a credential that outlives it. An embedder that keeps agent
+identities in the service tenant loses self-key enrollment for them.
+
+**Not single use.** Unlike an agent's federated client assertion
+([external issuers](../external-issuers.md#the-workload-path-federated-client-assertions)), the
+token may be presented many times until it expires. A platform reuses one
+token for minutes (the kubelet refreshes a projected token at 80% of its
+life) and cannot sign one per request, while a service mints many tokens in
+that time. What bounds a captured token is that it verifies only for one
+subject, only at this server, and only for `max_token_age_seconds`.
+
+The workload issuer is operator configuration, not an account's issuer row,
+so no tenant can add, change or disable it. A reserved `client_id` is never
+routed to the federated agent path, so an account that adds the same cluster
+as its own workload issuer captures none of the deployment's requests.
+
 ## 6. CIBA Extensions
 
 ZeroID implements OpenID CIBA Core 1.0 (poll / ping / push) and extends the
 `POST /oauth2/bc-authorize` request as follows.
+
 
 ### 6.1 `group_hint` — role/group-targeted approval
 
@@ -1262,7 +1363,15 @@ AWS, and Azure follow the same configuration shape.
 > still cannot be used as an authorization signal: any tenant principal may
 > request any value, so a relying party **MUST NOT** treat a matching `aud` as
 > evidence that the token was minted for it. Authorize on the `resource` claim,
-> the scopes, and the principal. The `audience` parameter is a separate
+> the scopes, and the principal.
+>
+> A credential policy can restrict that choice. When its `allowed_resources`
+> lists resources, every token issued under it (as the identity's policy or the
+> API key's) must be bound to resources from the list, compared byte for byte:
+> a request naming another resource, or none, is refused with `invalid_target`,
+> because an unbound token is honoured everywhere. The list must be within the
+> identity policy's when an API key's policy sets one. Empty means no
+> restriction. The `audience` parameter is a separate
 > scope-profile mechanism, exposed only on the trusted external-principal
 > exchange and mutually exclusive with `resource`.
 
@@ -1512,8 +1621,8 @@ overrides the document.
   publishers it otherwise does not. Loopback `http://` and private-use schemes are
   exempt — they resolve on the caller's own device, not at a published host. With
   an empty allow-list (open mode) this check does not run and any `https://`
-  destination is accepted; that is the open-redirect surface Section 12.5
-  describes.
+  destination is accepted at resolution. The account's admission policy
+  (Section 12.9) applies the same host rule per account after sign-in.
 - `response_types`, when present, **MUST** include `code`.
 - Outer-shape validation only, by default. Per-type schema validation is opt-in
   through the `RegisterAuthorizationDetailValidator`-style hook pattern.
@@ -1525,26 +1634,33 @@ arrays (Section 11.1) applies to *registered* public clients only.
 ### 12.5 Error reporting and redirects for CIMD clients
 
 RFC 6749 §4.1.2.1 requires most authorization-endpoint failures to be reported by
-redirecting to the client's `redirect_uri`. ZeroID does that for registered and
-CIMD clients alike, on GET, once the client and `redirect_uri` have been
-validated (step 3.5 of `/oauth2/authorize`). The interactive-authentication
-redirect (`ErrPrincipalInteractionRequired`, GET only) follows the same rule, and
-so does the `access_denied` redirect for a resource owner's explicit denial
-(`ErrPrincipalAccessDenied`), which is the one error also redirected on POST.
-Everything else is answered with an RFC 6749 §5.2 JSON body: the two §4.1.2.1
-exemptions (a `client_id` that does not resolve, a `redirect_uri` that is missing
-or not registered for the client), and every other failure on POST.
+redirecting to the client's `redirect_uri`. ZeroID does that for registered
+clients on GET, once the client and `redirect_uri` have been validated (step 3.5
+of `/oauth2/authorize`). The interactive-authentication redirect
+(`ErrPrincipalInteractionRequired`, GET only) goes to the deployer's own login
+surface, and so applies to every client. The `access_denied` redirect for a
+resource owner's explicit denial (`ErrPrincipalAccessDenied`) is the one error
+also redirected on POST. Everything else is answered with an RFC 6749 §5.2 JSON
+body: the two §4.1.2.1 exemptions (a `client_id` that does not resolve, a
+`redirect_uri` that is missing or not registered for the client), and every
+other failure on POST.
 
-`cimd.allowed_domains` (Section 12.7) is enforced in exactly one place: document
-resolution. A host that is not listed never resolves, so a CIMD client that reaches
-a redirect has already been admitted by the deployer's policy; gating the redirect
-again would ask the same question twice.
+A CIMD client differs in one way. Until the resource owner's account has
+admitted the client (Section 12.9) in the request, an error is **not**
+redirected to a remote `https://` `redirect_uri`; ZeroID answers with the JSON
+body instead. Loopback `http://` and private-use `redirect_uri`s, which deliver
+to the resource owner's own device, are redirected as for any client. After
+admission, errors are redirected as for any client.
 
-What the open-ecosystem default gives up: with an empty allow-list, any public
-https host may publish a document naming any destination, so an unauthenticated
-caller can make `/oauth2/authorize` emit a §4.1.2.1 error redirect to a host they
-chose. That is the open-redirect surface an open ecosystem has. A deployer who
-does not want it sets `cimd.allowed_domains`.
+The reason: a CIMD client's `redirect_uris` are chosen by whoever published the
+document. Before sign-in the only check that has run is `cimd.allowed_domains`,
+which is empty by default, so redirecting then would let an unauthenticated
+caller make `/oauth2/authorize` send a browser to a host they chose. The
+explicit-denial redirect is not held: it follows a consent decision by the
+resource owner, not an automatic error.
+
+A refusal by the account's admission policy is never redirected
+(draft-03 §6.1).
 
 ### 12.6 Caching
 
@@ -1600,6 +1716,44 @@ actually serve the `authorization_code` flow. It is omitted otherwise: a
 discovery document that names a flow the endpoint cannot complete is worse than
 one that stays silent, since a CIMD-aware client gates its whole onboarding path
 on reading this field.
+
+### 12.9 Per-account admission
+
+A deployment that serves many accounts lets each account decide which CIMD
+clients its resource owners may authorize. The policy is checked once the
+account is known, because a CIMD client carries no account and an account named
+in the request is chosen by the caller.
+
+- **Policy.** `mode` is `any` (the default, and the value when an account has
+  stored no policy) or `listed`. `domains` holds at most 100 entries, each a
+  host or a `*.`-prefixed wildcard. A wildcard matches every host below its
+  domain, at any depth, and not the domain itself. ZeroID refuses an entry with
+  a scheme, port, path or IP address, a single-label name, a `*` anywhere other
+  than the first label, and a wildcard whose domain is a public suffix or
+  is covered by a wildcard rule of the Public Suffix List (draft-03 §10.8
+  names `*.example.com` allow-lists; a wildcard on a public suffix would
+  admit every registrant below it).
+- **Rule in `listed` mode.** The `client_id` host **MUST** match an entry. Every
+  `https://` `redirect_uri` in the request **MUST** be on the `client_id` host or
+  match an entry (draft-03 §4.4, §10.2). Loopback `http://` and private-use
+  schemes are exempt. With no entries, no client is admitted.
+- **Order.** `cimd.allowed_domains` (Section 12.7) runs first, before the fetch.
+  A client must pass both.
+- **`/oauth2/authorize`.** Checked after the principal resolver returns the
+  resource owner and before a code is issued. A refusal is HTTP 403
+  `unauthorized_client`, answered with the JSON body and never redirected
+  (draft-03 §6.1). A policy that cannot be read is HTTP 503 `server_error`,
+  also not redirected.
+- **`refresh_token` grant.** Checked against the refresh token's account. A
+  refusal is HTTP 401 `invalid_client`. The token is not revoked (draft-03 §6.1
+  allows but does not require it), so it works again if the account admits the
+  client again.
+- **Administration.** `GET` and `PUT /cimd-admission` read and replace the
+  caller's tenant account's policy on the admin router. `POST
+  /cimd-admission/check` evaluates a `client_id` and `redirect_uri` without a
+  fetch, so a consent screen can explain a refusal before the resource owner
+  approves. ZeroID does not decide who may change a policy; the deployer's admin
+  authorization does. See `docs/cimd.md` for request and response shapes.
 
 ## 13. Security Considerations
 

@@ -54,7 +54,7 @@ func DefaultAllowedGrantTypes() []string {
 
 // CredentialPolicy defines governance constraints enforced at token issuance time.
 // Policies are reusable templates assigned to API keys via credential_policy_id.
-// When an API key is used for token exchange, ZeroID checks all six constraints
+// When an API key is used for token exchange, ZeroID checks every constraint
 // before signing the JWT.
 type CredentialPolicy struct {
 	bun.BaseModel `bun:"table:credential_policies,alias:cp"`
@@ -104,6 +104,13 @@ type CredentialPolicy struct {
 	// that grant is itself bounded (a delegated user chain, ID-JAG,
 	// authorization_code and refresh); see IssueRequest.UserGrantBounded.
 	UserGrantScopes []string `bun:"user_grant_scopes,array" json:"user_grant_scopes,omitempty"`
+	// AllowedResources lists the resource servers (RFC 8707 resource
+	// indicators) a token governed by this policy may be bound to, compared
+	// byte for byte. When set, every token must carry a resource binding drawn
+	// from it: a request naming another resource, or none, is refused with
+	// invalid_target, since an unbound token is accepted everywhere. Empty
+	// means no restriction.
+	AllowedResources []string `bun:"allowed_resources,array" json:"allowed_resources,omitempty"`
 	// AAuthPersonServer is the AAuth person server of the agents this policy
 	// governs: the ps claim of the agent tokens they are issued, and where
 	// ZeroID revokes those tokens (protocol draft, "Token Revocation"). An

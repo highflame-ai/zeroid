@@ -43,6 +43,24 @@ type WorkloadAssertion struct {
 	// (iss, sub, jti), because a Kubernetes subject repeats across clusters,
 	// so the subject alone does not name one client.
 	ReplayKey string
+	// WAG is true when the assertion's signed JWS typ marks it as a Workload
+	// Authorization Grant (oauth-wag+jwt). The AAuth Agent Provider reads it
+	// to keep such an enrollment from outliving the platform's grant.
+	WAG bool
+	// PlatformAudience is true when aud was the row's accepted_audience, not
+	// a name of this server: the token is the workload's own credential on
+	// its platform. The AAuth Agent Provider enrolls no refresh key from it.
+	PlatformAudience bool
+}
+
+// errUnverifiedWorkload marks the generic refusal of a workload assertion
+// before its signature has verified, which answers in client_credentials'
+// terms. A caller with its own generic answer recognizes it with errors.Is.
+var errUnverifiedWorkload = errors.New("workload assertion refused before verification")
+
+// unverifiedWorkload is that refusal.
+func unverifiedWorkload(cause error) error {
+	return oauthUnauthorized("invalid client credentials", errors.Join(errUnverifiedWorkload, cause))
 }
 
 // LookupWorkloadIssuer and the pre-verification refusals keep the
@@ -51,8 +69,9 @@ type WorkloadAssertion struct {
 // own single generic answer, so the wording never reaches their clients.
 //
 // The accepted audiences are this server's issuer and token endpoint at every
-// caller: platforms mint for "ZeroID", not for one of its endpoints, and the
-// shared single-use namespace is what stops one token being redeemed at two.
+// caller, plus a row's own accepted_audience under that row alone: platforms
+// mint for "ZeroID", not for one of its endpoints, and the shared single-use
+// namespace is what stops one token being redeemed at two.
 
 // LookupWorkloadIssuer reports whether assertion was issued by an enabled
 // workload issuer row, and returns its entry. An assertion whose iss names no
@@ -85,7 +104,7 @@ func (s *OAuthService) LookupWorkloadIssuer(ctx context.Context, assertion strin
 		// gets: a distinct answer would tell an unsigned probe which issuers,
 		// and which claim values, an account trusts. The reason goes to the log.
 		log.Info().Str("issuer", iss).Err(err).Msg("federated client assertion refused before verification")
-		return nil, false, oauthUnauthorized("invalid client credentials", err)
+		return nil, false, unverifiedWorkload(err)
 	}
 }
 
@@ -99,7 +118,8 @@ func (s *OAuthService) LookupWorkloadIssuer(ctx context.Context, assertion strin
 //
 // extraAudiences are further values that name this server, accepted as aud
 // beside its issuer and token endpoint: the AAuth Agent Provider's issuer,
-// when it has its own host.
+// when it has its own host. The row's accepted_audience, when set, is
+// accepted too, under this row alone.
 func (s *OAuthService) VerifyWorkloadAssertion(ctx context.Context, assertion string, entry *ExternalIssuerEntry,
 	field string, afterAudience func(sub string) error, extraAudiences ...string,
 ) (*WorkloadAssertion, error) {
@@ -108,12 +128,17 @@ func (s *OAuthService) VerifyWorkloadAssertion(ctx context.Context, assertion st
 	}
 	row := entry.Row
 
+	// The row's accepted_audience passes both audience checks below.
+	rowAudiences := s.serverAudienceAliases(entry.Config.AudienceList())
+	if row.AcceptedAudience != "" {
+		rowAudiences = append(rowAudiences, row.AcceptedAudience)
+	}
+
 	// Signature against the row's JWKS, iss, the row's audiences, its claim
 	// constraints, sub, exp and iat present, and the row's token-age cap. A row
 	// that lists this server's issuer also accepts its token endpoint, and the
 	// reverse: both name this server (serverAudienceAliases).
-	verified, err := validateExternalAssertion(ctx, assertion, entry, field, requirePlainSub,
-		s.serverAudienceAliases(entry.Config.AudienceList())...)
+	verified, err := validateExternalAssertion(ctx, assertion, entry, field, requirePlainSub, rowAudiences...)
 	if err != nil {
 		var oe *OAuthError
 		if errors.As(err, &oe) && oe.HTTPStatus >= http.StatusInternalServerError {
@@ -139,12 +164,18 @@ func (s *OAuthService) VerifyWorkloadAssertion(ctx context.Context, assertion st
 	// D8: aud is single-valued and names this server: its issuer or its
 	// token endpoint (RFC 7523 §3). STS lets one token carry up to ten
 	// audiences, and a token minted for several servers, or for a broad
-	// audience such as a cluster's API server, can be replayed at each.
+	// audience such as a cluster's API server, can be replayed at each. The
+	// one exception is the row's own accepted_audience, still single-valued.
 	aud, _ := verified.Audience()
 	if len(aud) != 1 {
 		return nil, oauthUnauthorized(field+" aud must name exactly one audience", nil)
 	}
-	if !s.acceptedClientAssertionAudiences()[aud[0]] && !slices.Contains(extraAudiences, aud[0]) {
+	namesServer := s.acceptedClientAssertionAudiences()[aud[0]] || slices.Contains(extraAudiences, aud[0])
+	// A value naming this server (in any spelling) is never a platform
+	// audience, even on a row written before accepted_audience refused one.
+	rowAccepts := row.AcceptedAudience != "" && aud[0] == row.AcceptedAudience &&
+		!domain.NamesServer(aud[0], append([]string{s.issuer}, extraAudiences...)...)
+	if !rowAccepts && !namesServer {
 		return nil, oauthUnauthorized(field+" aud must be this server's issuer or token endpoint", nil)
 	}
 
@@ -188,11 +219,13 @@ func (s *OAuthService) VerifyWorkloadAssertion(ctx context.Context, assertion st
 	}
 
 	return &WorkloadAssertion{
-		Entry:     entry,
-		Subject:   sub,
-		ExpiresAt: exp,
-		Claims:    tokenClaimsAsMap(verified),
-		ReplayKey: clientAssertionReplayKey("federated\x00"+row.Issuer+"\x00"+sub, jti),
+		Entry:            entry,
+		Subject:          sub,
+		ExpiresAt:        exp,
+		Claims:           tokenClaimsAsMap(verified),
+		ReplayKey:        clientAssertionReplayKey("federated\x00"+row.Issuer+"\x00"+sub, jti),
+		WAG:              isWAGAssertion(assertion),
+		PlatformAudience: rowAccepts,
 	}, nil
 }
 
@@ -203,7 +236,7 @@ func (s *OAuthService) VerifyWorkloadAssertion(ctx context.Context, assertion st
 func refuseUnverifiedWorkload(row *domain.ExternalIssuer, reason string, cause error) error {
 	log.Info().Str("issuer", row.Issuer).Str("reason", reason).Err(cause).
 		Msg("federated client assertion refused before verification")
-	return oauthUnauthorized("invalid client credentials", cause)
+	return unverifiedWorkload(cause)
 }
 
 // ReleaseWorkloadAssertion forgets a spent assertion after a server-side
@@ -242,7 +275,7 @@ type WorkloadGrant struct {
 
 // ResolveWorkloadGrant narrows requestedScope to identity's policy and row
 // ceilings. With neither set it refuses: a workload with no scope limit would
-// otherwise be issued whatever the request names, nhi:manage included. With
+// otherwise be issued whatever the request names, an admin scope included. With
 // token.scope_rules=enforce on a request whose scope trace was started (the
 // federated client assertion), rules A and B bound it instead: a request
 // that names no scope is issued an identity-only token, and a named scope

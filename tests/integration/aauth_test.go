@@ -59,6 +59,24 @@ type aauthFed struct {
 	*workloadFed
 }
 
+// newAAuthIdP starts a mock IdP under a per-instance path, as
+// newDBFederationWith does. Workload issuer rows are unique across accounts,
+// these tests share one database that outlives each test, and httptest reuses
+// loopback ports: a bare https://127.0.0.1:<port>/k8s collides with a row an
+// earlier test left once its port comes round again, and the test fails with
+// 409 issuer_already_trusted.
+func newAAuthIdP(t *testing.T) (*mockidp.IdP, *httptest.Server, string) {
+	t.Helper()
+	idp, err := mockidp.New("https://placeholder")
+	require.NoError(t, err)
+	prefix := "/" + uid("idp")
+	srv := httptest.NewTLSServer(http.StripPrefix(prefix, idp.Handler()))
+	t.Cleanup(srv.Close)
+	idp.SetBaseURL(srv.URL + prefix)
+
+	return idp, srv, srv.URL + prefix
+}
+
 func newAAuthFed(t *testing.T, grantTypes ...string) *aauthFed {
 	t.Helper()
 	return newAAuthFedWith(t, nil, grantTypes...)
@@ -70,12 +88,8 @@ func newAAuthFedWith(t *testing.T, mutate func(*zeroid.Config), grantTypes ...st
 	if len(grantTypes) == 0 {
 		grantTypes = []string{"aauth_agent", "aauth_bridge", "client_credentials"}
 	}
-	idp, err := mockidp.New("https://placeholder")
-	require.NoError(t, err)
-	idpSrv := httptest.NewTLSServer(idp.Handler())
-	t.Cleanup(idpSrv.Close)
-	idp.SetBaseURL(idpSrv.URL)
-	f := &dbFederation{idp: idp, idpSrv: idpSrv, members: map[string]string{}}
+	idp, idpSrv, idpURL := newAAuthIdP(t)
+	f := &dbFederation{idp: idp, idpSrv: idpSrv, idpURL: idpURL, members: map[string]string{}}
 	f.srv, f.http = newAAuthServer(t, mutate)
 
 	w := &workloadFed{f: f, tn: newTITenant(t)}
@@ -599,7 +613,7 @@ func TestAAuthBridge(t *testing.T) {
 
 	t.Run("a scope outside the ceiling is invalid_scope, not a bad agent token", func(t *testing.T) {
 		k, agentToken := newAgentToken(t)
-		res := a.bridge(t, agentToken, &k, map[string]any{"scope": "nhi:manage"})
+		res := a.bridge(t, agentToken, &k, map[string]any{"scope": "orders:read"})
 		assert.Equal(t, http.StatusBadRequest, res.status, "body=%v", res.body)
 		assert.Equal(t, "invalid_scope", res.body["error"])
 	})
@@ -703,12 +717,8 @@ func TestAAuthTokenConfusion(t *testing.T) {
 // take, lists defaultGrants.
 func newAAuthFirstContactFed(t *testing.T, settings func(fcTenant) map[string]any, defaultGrants ...string) (*aauthFed, fcTenant) {
 	t.Helper()
-	idp, err := mockidp.New("https://placeholder")
-	require.NoError(t, err)
-	idpSrv := httptest.NewTLSServer(idp.Handler())
-	t.Cleanup(idpSrv.Close)
-	idp.SetBaseURL(idpSrv.URL)
-	f := &dbFederation{idp: idp, idpSrv: idpSrv, members: map[string]string{}}
+	idp, idpSrv, idpURL := newAAuthIdP(t)
+	f := &dbFederation{idp: idp, idpSrv: idpSrv, idpURL: idpURL, members: map[string]string{}}
 	f.srv, f.http = newAAuthServer(t, nil)
 
 	tn := newFCTenant(t)
@@ -1312,6 +1322,20 @@ func TestAAuthRefresh(t *testing.T) {
 		assert.Equal(t, http.StatusOK, again.status, "body=%v", again.body)
 	})
 
+	t.Run("a key bootstrapped with a token for the row's accepted audience does not refresh", func(t *testing.T) {
+		status, body := a.patchRow(t, map[string]any{"accepted_audience": platformAudience}, a.tn.headers)
+		require.Equal(t, http.StatusOK, status, "body=%v", body)
+		t.Cleanup(func() { a.patchRow(t, map[string]any{"accepted_audience": ""}, a.tn.headers) })
+
+		durable := newAgentKey(t)
+		res := a.bootstrap(t, durable, a.assertion(t, map[string]any{"aud": platformAudience}))
+		require.Equal(t, http.StatusOK, res.status, "the agent token is still issued: body=%v", res.body)
+		eph := newAgentKey(t)
+		refused := a.refresh(t, eph, namingJWT(t, durable, eph, time.Now().Add(5*time.Minute)))
+		assert.Equal(t, http.StatusForbidden, refused.status, "no key was enrolled")
+		assert.Equal(t, "denied", refused.body["error"])
+	})
+
 	t.Run("a naming JWT is single use", func(t *testing.T) {
 		durable, _ := enroll(t, a, "")
 		eph := newAgentKey(t)
@@ -1563,12 +1587,8 @@ func TestAAuthConcurrency(t *testing.T) {
 // life). Each customer's row pins its own service accounts; a token resolves
 // to the row that pins its email, and is single use by its claims.
 func TestAAuthSharedWorkloadIssuer(t *testing.T) {
-	idp, err := mockidp.New("https://placeholder")
-	require.NoError(t, err)
-	idpSrv := httptest.NewTLSServer(idp.Handler())
-	t.Cleanup(idpSrv.Close)
-	idp.SetBaseURL(idpSrv.URL)
-	f := &dbFederation{idp: idp, idpSrv: idpSrv, members: map[string]string{}}
+	idp, idpSrv, idpURL := newAAuthIdP(t)
+	f := &dbFederation{idp: idp, idpSrv: idpSrv, idpURL: idpURL, members: map[string]string{}}
 	f.srv, f.http = newAAuthServer(t, func(c *zeroid.Config) {
 		c.Federation.SharedIssuers = append(slices.Clone(domain.DefaultSharedIssuers),
 			domain.SharedIssuer{Issuer: idp.K8sIssuer(), PinClaim: "hd", WorkloadPinClaim: "email"})

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -78,6 +79,9 @@ type ExternalIssuerServiceConfig struct {
 	Store IssuerStore
 	// SelfIssuer is ZeroID's own issuer, which no row may trust.
 	SelfIssuer string
+	// ServerAliases are other issuers that name this server: the AAuth Agent
+	// Provider's, when it has its own host. No row may accept one.
+	ServerAliases []string
 	// SharedIssuers may appear in several accounts, each pinned on its claim.
 	SharedIssuers []domain.SharedIssuer
 	// AllowPrivateEndpoints admits private addresses and http URLs.
@@ -94,6 +98,24 @@ type ExternalIssuerServiceConfig struct {
 	// first-contact mapping names (*postgres.CredentialPolicyRepository);
 	// nil refuses a write that names one.
 	CredentialPolicies IssuerPolicyReader
+	// IdentityForShare reads a binding's identity in the binding's
+	// transaction and holds a share lock on it until the transaction ends
+	// (*postgres.IdentityRepository.GetByIDInAccountForShare), so the OAuth
+	// client the binding creates or links copies the key the identity has
+	// when it commits. Nil uses the identity as read before the transaction.
+	IdentityForShare func(ctx context.Context, id, accountID string) (*domain.Identity, error)
+	// WorkloadAssertions verifies and spends a platform token proof the way
+	// a federated sign-in does (*OAuthService), so both share one
+	// single-use store. Nil refuses platform_token mode.
+	WorkloadAssertions WorkloadAssertionVerifier
+}
+
+// WorkloadAssertionVerifier is what a platform token proof needs from the
+// federated sign-in path; *OAuthService.
+type WorkloadAssertionVerifier interface {
+	VerifyWorkloadAssertion(ctx context.Context, assertion string, entry *ExternalIssuerEntry,
+		field string, afterAudience func(sub string) error, extraAudiences ...string) (*WorkloadAssertion, error)
+	SpendSingleUse(ctx context.Context, key string, expiresAt time.Time) error
 }
 
 // IssuerPolicyReader reads the credential policy an issuer row's first-contact
@@ -166,6 +188,9 @@ type IssuerInput struct {
 	MaxTokenAge      int
 	JWKSCacheTTL     int
 	TrustEmail       bool
+	// AcceptedAudience is a workload row's one further accepted aud. Empty
+	// accepts none.
+	AcceptedAudience string
 	Source           domain.IssuerSource
 	SourceRef        string
 	Enabled          *bool
@@ -189,6 +214,9 @@ type IssuerPatch struct {
 	MaxTokenAge      *int
 	JWKSCacheTTL     *int
 	TrustEmail       *bool
+	// AcceptedAudience replaces the row's accepted audience. An empty string
+	// clears it.
+	AcceptedAudience *string
 	Enabled          *bool
 	// FirstContact and its mapping. An empty string clears a mapping field.
 	// Setting FirstContact to anything but adopt also clears the credential
@@ -223,6 +251,7 @@ func (s *ExternalIssuerService) Create(ctx context.Context, accountID, actor str
 		MaxTokenAgeSeconds:  in.MaxTokenAge,
 		JWKSCacheTTLSeconds: in.JWKSCacheTTL,
 		TrustEmail:          in.TrustEmail,
+		AcceptedAudience:    in.AcceptedAudience,
 		Source:              in.Source,
 		SourceRef:           in.SourceRef,
 		Enabled:             in.Enabled == nil || *in.Enabled,
@@ -241,6 +270,7 @@ func (s *ExternalIssuerService) Create(ctx context.Context, accountID, actor str
 	row.Normalize()
 	row.MarkHeld(time.Now())
 	stampFirstContact(row, nil, actor)
+	stampAcceptedAudience(row, nil, actor)
 	// Trusting ZeroID's own issuer would let its tokens (or ID-JAGs it might
 	// be tricked into signing) federate back in as an external person.
 	if s.cfg.SelfIssuer != "" && domain.CanonicalIssuer(row.Issuer) == domain.CanonicalIssuer(s.cfg.SelfIssuer) {
@@ -248,7 +278,7 @@ func (s *ExternalIssuerService) Create(ctx context.Context, accountID, actor str
 			"this is ZeroID's own issuer; it cannot be trusted as an external issuer")
 	}
 	pin := s.sharedPin(row.Issuer, row.Kind)
-	if err := row.Validate(domain.IssuerValidation{AllowHTTP: s.cfg.AllowPrivateEndpoints, PinClaim: pin, JWKSURIPending: true}); err != nil {
+	if err := row.Validate(s.issuerValidation(pin, true)); err != nil {
 		return nil, nil, validationToAPIError(err)
 	}
 	// Answered before anything is fetched; the transaction below reads the
@@ -479,6 +509,7 @@ func (s *ExternalIssuerService) Update(ctx context.Context, accountID, id, actor
 		r.Normalize()
 		r.MarkHeld(time.Now())
 		stampFirstContact(r, &before, actor)
+		stampAcceptedAudience(r, &before, actor)
 		// A rename, a disable or a first-contact change touches nothing
 		// uniqueness or the token checks decide on. Skipping both keeps such
 		// rows manageable when the deployment's rules moved under them (an
@@ -486,7 +517,7 @@ func (s *ExternalIssuerService) Update(ctx context.Context, accountID, id, actor
 		// accounts); the first-contact fields are still checked on their own.
 		if !p.onlyNameFirstContactOrDisable() {
 			pin := s.sharedPin(r.Issuer, r.Kind)
-			if err := r.Validate(domain.IssuerValidation{AllowHTTP: s.cfg.AllowPrivateEndpoints, PinClaim: pin}); err != nil {
+			if err := r.Validate(s.issuerValidation(pin, false)); err != nil {
 				return validationToAPIError(err)
 			}
 			r.ConstraintsKey = r.UniquenessKey(pin)
@@ -523,14 +554,39 @@ func (s *ExternalIssuerService) Update(ctx context.Context, accountID, id, actor
 	return row, check, nil
 }
 
+// issuerValidation is what row validation needs from this deployment, so
+// Create and Update can never pass it differently.
+func (s *ExternalIssuerService) issuerValidation(pin string, jwksURIPending bool) domain.IssuerValidation {
+	return domain.IssuerValidation{AllowHTTP: s.cfg.AllowPrivateEndpoints, PinClaim: pin, JWKSURIPending: jwksURIPending, SelfIssuers: append([]string{s.cfg.SelfIssuer}, s.cfg.ServerAliases...)}
+}
+
 // onlyNameFirstContactOrDisable reports whether p changes nothing but
 // display_name and the first-contact settings and, at most, disables the
 // row. An enable is re-checked: re-enabling a row stranded in conflict would
-// make grants for both accounts ambiguous.
+// make grants for both accounts ambiguous. So is setting an accepted_audience:
+// it widens what the row trusts. Clearing one only narrows it, like a
+// disable, so it is never refused on a row the deployment's rules moved under.
 func (p IssuerPatch) onlyNameFirstContactOrDisable() bool {
 	return p.Audiences == nil && p.Algorithms == nil && p.ClaimMapping == nil && p.PropagateClaims == nil &&
 		p.ClaimConstraints == nil && p.MaxTokenAge == nil && p.JWKSCacheTTL == nil && p.TrustEmail == nil &&
-		(p.Enabled == nil || !*p.Enabled)
+		(p.AcceptedAudience == nil || *p.AcceptedAudience == "") && (p.Enabled == nil || !*p.Enabled)
+}
+
+// stampAcceptedAudience names actor as the last to change r's accepted
+// audience, when the write changes it from before (a new row is compared with
+// none, before == nil). Accepting a platform's own audience widens what the
+// row trusts, so who did it is kept on the row as well as in the audit log.
+func stampAcceptedAudience(r, before *domain.ExternalIssuer, actor string) {
+	prev := ""
+	if before != nil {
+		prev = before.AcceptedAudience
+	}
+	if r.AcceptedAudience == prev {
+		return
+	}
+	now := time.Now().UTC()
+	r.AcceptedAudienceUpdatedBy = actor
+	r.AcceptedAudienceUpdatedAt = &now
 }
 
 // stampFirstContact names actor as the last to change r's first-contact mode
@@ -626,6 +682,9 @@ func applyIssuerPatch(r *domain.ExternalIssuer, p IssuerPatch) {
 	}
 	if p.TrustEmail != nil {
 		r.TrustEmail = *p.TrustEmail
+	}
+	if p.AcceptedAudience != nil {
+		r.AcceptedAudience = *p.AcceptedAudience
 	}
 	if p.Enabled != nil {
 		r.Enabled = *p.Enabled
@@ -732,43 +791,27 @@ type openIDConfiguration struct {
 }
 
 // discover fetches iss's OpenID discovery document through the SSRF-guarded
-// client, refusing redirects and bodies over maxDiscoveryBytes. The
-// document's issuer must equal iss exactly (OpenID Connect Discovery §4.3),
-// so a document served elsewhere cannot vouch for it, and its jwks_uri must
-// be usable. The other endpoints are returned unchecked; a caller that uses
-// one validates it.
+// client, refusing redirects and bodies over maxDiscoveryBytes. An issuer
+// that publishes none may publish RFC 8414 authorization server metadata
+// instead, as a Workload Identity Provider that is an OAuth server but not an
+// OpenID Provider does (draft-carleton-workload-authz-grant §6): that is read
+// when the OpenID document cannot be. Either way the document's issuer must
+// equal iss exactly (OpenID Connect Discovery §4.3, RFC 8414 §3.3), so a
+// document served elsewhere cannot vouch for it, and its jwks_uri must be
+// usable. The other endpoints are returned unchecked; a caller that uses one
+// validates it.
 func (s *ExternalIssuerService) discover(ctx context.Context, iss string) (*openIDConfiguration, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	unreachable := issuerErr(http.StatusUnprocessableEntity, "discovery_unreachable",
 		"the issuer's OpenID discovery document could not be fetched")
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(iss, "/")+"/.well-known/openid-configuration", nil)
-	if err != nil {
-		return nil, unreachable
-	}
-	req.Header.Set("Accept", "application/json")
-	// Discovery is served at the issuer itself (Entra and Okta do not
-	// redirect), so a redirect is refused rather than followed.
-	noRedirect := *s.httpClient
-	noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	resp, err := noRedirect.Do(req)
-	if err != nil {
-		// A private address is reported as unreachable: a distinct answer
-		// would let an admin probe internal DNS. The log keeps the reason.
-		reason := "unreachable"
-		if errors.Is(err, attestation.ErrPrivateAttestationEndpoint) {
-			reason = "private_address"
+	body, ok := s.fetchDiscovery(ctx, iss, strings.TrimRight(iss, "/")+"/.well-known/openid-configuration")
+	if !ok {
+		if metadataURL, err := oauthServerMetadataURL(iss); err == nil {
+			body, ok = s.fetchDiscovery(ctx, iss, metadataURL)
 		}
-		log.Info().Err(err).Str("issuer", iss).Str("reason", reason).Msg("issuer discovery failed")
-		return nil, unreachable
 	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		log.Info().Str("issuer", iss).Int("status", resp.StatusCode).Msg("issuer discovery failed")
-		return nil, unreachable
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDiscoveryBytes+1))
-	if err != nil || len(body) > maxDiscoveryBytes {
+	if !ok {
 		return nil, unreachable
 	}
 	var doc openIDConfiguration
@@ -785,6 +828,57 @@ func (s *ExternalIssuerService) discover(ctx context.Context, iss string) (*open
 			"the issuer's discovery document names an unusable jwks_uri")
 	}
 	return &doc, nil
+}
+
+// oauthServerMetadataURL is where RFC 8414 §3.1 publishes iss's authorization
+// server metadata: the well-known path inserted between the host and any path
+// the issuer has.
+func oauthServerMetadataURL(iss string) (string, error) {
+	u, err := url.Parse(iss)
+	if err != nil || u.Host == "" {
+		return "", fmt.Errorf("issuer %q is not an absolute URL", iss)
+	}
+	u.Path = "/.well-known/oauth-authorization-server" + strings.TrimRight(u.Path, "/")
+	u.RawPath = ""
+	u.RawQuery, u.Fragment = "", ""
+	return u.String(), nil
+}
+
+// fetchDiscovery GETs one discovery document for iss, without following
+// redirects, and returns its body when it answered 200 within
+// maxDiscoveryBytes. Every failure is logged and reported only as !ok: a
+// distinct answer would let an admin probe internal DNS.
+func (s *ExternalIssuerService) fetchDiscovery(ctx context.Context, iss, documentURL string) ([]byte, bool) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, documentURL, nil)
+	if err != nil {
+		return nil, false
+	}
+	req.Header.Set("Accept", "application/json")
+	// Discovery is served at the issuer itself (Entra and Okta do not
+	// redirect), so a redirect is refused rather than followed.
+	noRedirect := *s.httpClient
+	noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := noRedirect.Do(req)
+	if err != nil {
+		// A private address is reported as unreachable: a distinct answer
+		// would let an admin probe internal DNS. The log keeps the reason.
+		reason := "unreachable"
+		if errors.Is(err, attestation.ErrPrivateAttestationEndpoint) {
+			reason = "private_address"
+		}
+		log.Info().Err(err).Str("issuer", iss).Str("document", documentURL).Str("reason", reason).Msg("issuer discovery failed")
+		return nil, false
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		log.Info().Str("issuer", iss).Str("document", documentURL).Int("status", resp.StatusCode).Msg("issuer discovery failed")
+		return nil, false
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDiscoveryBytes+1))
+	if err != nil || len(body) > maxDiscoveryBytes {
+		return nil, false
+	}
+	return body, true
 }
 
 // requireJWKS probes and turns an unusable key set into a 422.
@@ -937,7 +1031,11 @@ func (s *ExternalIssuerService) CreateBinding(ctx context.Context, accountID, is
 			return bindingWriteError(err)
 		}
 		if in.Client != nil {
-			res, err := s.ensurePresentingClient(ctx, identity, in.Client, in.SubjectKey)
+			current, err := s.identityForClient(ctx, identity)
+			if err != nil {
+				return err
+			}
+			res, err := s.ensurePresentingClient(ctx, current, in.Client, in.SubjectKey)
 			if err != nil {
 				return err
 			}
@@ -966,7 +1064,10 @@ func bindingWriteError(err error) error {
 
 // ensurePresentingClient creates, or confirms, the OAuth client an agent
 // presents on P1b/P1c: private_key_jwt with the identity's registered key,
-// linked to the identity, allowed token-exchange and jwt-bearer.
+// linked to the identity, allowed token-exchange and jwt-bearer. The client it
+// creates uses its identity's key (domain.OAuthClient.UsesIdentityKey): it
+// authenticates with the key the identity has at that moment, not the one it
+// had when the client was created.
 func (s *ExternalIssuerService) ensurePresentingClient(ctx context.Context, identity *domain.Identity, in *BindingClientInput, subjectKey string) (*BindingClientResult, error) {
 	clientID := strings.TrimSpace(in.ClientID)
 	if clientID == "" {
@@ -984,6 +1085,12 @@ func (s *ExternalIssuerService) ensurePresentingClient(ctx context.Context, iden
 	switch {
 	case err == nil:
 		if existing.IdentityID != nil && *existing.IdentityID == identity.ID && existing.TokenEndpointAuthMethod == clientAuthMethodPrivateKeyJWT {
+			// Linking again leaves no copy of a replaced key behind: the
+			// clients that use the identity's key are given its current
+			// key. A client registered with keys of its own keeps them.
+			if err := s.syncIdentityKeyCopies(ctx, identity); err != nil {
+				return nil, err
+			}
 			return &BindingClientResult{ClientID: clientID}, nil
 		}
 		return nil, issuerErr(http.StatusConflict, "client_conflict",
@@ -1003,6 +1110,9 @@ func (s *ExternalIssuerService) ensurePresentingClient(ctx context.Context, iden
 		JWKS:                    jwks,
 		GrantTypes:              []string{grantTypeTokenExchangeURN, grantTypeJWTBearerURN},
 		IdentityID:              identity.ID,
+		IdentityAccountID:       identity.AccountID,
+		IdentityProjectID:       identity.ProjectID,
+		UsesIdentityKey:         true,
 	})
 	if err != nil {
 		if errors.Is(err, ErrOAuthClientAlreadyExists) {
@@ -1016,27 +1126,37 @@ func (s *ExternalIssuerService) ensurePresentingClient(ctx context.Context, iden
 	return &BindingClientResult{ClientID: clientID, Created: true}, nil
 }
 
-// identityJWKS renders an identity's registered public key as a JWK Set.
-func identityJWKS(identity *domain.Identity) (json.RawMessage, error) {
-	if identity.PublicKeyPEM == "" {
-		return nil, errors.New("no public key")
-	}
-	pub, err := parseECPublicKeyPEM(identity.PublicKeyPEM)
+// syncIdentityKeyCopies gives the clients that use identity's key a copy of
+// its current key. An identity with no usable key is left alone: such a
+// client authenticates with nothing until the identity has one.
+func (s *ExternalIssuerService) syncIdentityKeyCopies(ctx context.Context, identity *domain.Identity) error {
+	jwks, err := identityJWKS(identity)
 	if err != nil {
-		return nil, err
+		if !errors.Is(err, errIdentityHasNoKey) {
+			log.Warn().Err(err).Str("identity_id", identity.ID).
+				Msg("the identity's public key is not a valid EC P-256 key; its clients authenticate with nothing")
+		}
+		return nil
 	}
-	key, err := jwk.Import[jwk.Key](pub)
+	_, err = s.oauthClientSvc.SyncIdentityKeyCopies(ctx, identity.ID, jwks)
+	return err
+}
+
+// identityForClient reads identity again for the presenting client, inside
+// the binding's transaction and under a share lock that holds until it ends.
+// The client copies the identity's key, and the lock keeps a key change from
+// committing between that read and the client write: the change commits first
+// and is read here, or it waits and then rewrites the copy.
+func (s *ExternalIssuerService) identityForClient(ctx context.Context, identity *domain.Identity) (*domain.Identity, error) {
+	if s.cfg.IdentityForShare == nil {
+		return identity, nil
+	}
+	locked, err := s.cfg.IdentityForShare(ctx, identity.ID, identity.AccountID)
 	if err != nil {
-		return nil, err
+		return nil, notFoundOr(err, issuerErr(http.StatusUnprocessableEntity, "identity_not_found",
+			"identity_id names no identity in this account"))
 	}
-	_ = key.Set(jwk.KeyIDKey, identity.ID)
-	_ = key.Set(jwk.AlgorithmKey, jwa.ES256())
-	_ = key.Set(jwk.KeyUsageKey, jwk.ForSignature)
-	set := jwk.NewSet()
-	if err := set.AddKey(key); err != nil {
-		return nil, err
-	}
-	return json.Marshal(set)
+	return locked, nil
 }
 
 // ListBindings returns an issuer's bindings, or only identityID's when it

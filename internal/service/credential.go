@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -27,7 +29,11 @@ import (
 // CredentialService handles JWT issuance, rotation, and revocation.
 type CredentialService struct {
 	reserved *ReservedScopes
-	repo     *postgres.CredentialRepository
+	// exchangeOnly lists each exchange-only resource (or namespace) and the
+	// one service client that may obtain it on the on-behalf exchange; nil
+	// lists none (see exchange_only.go).
+	exchangeOnly atomic.Pointer[[]exchangeOnlyEntry]
+	repo         *postgres.CredentialRepository
 	// principalRefreshRevoker revokes a principal's refresh families during
 	// per-principal revocation. Optional; see SetPrincipalRefreshRevoker.
 	principalRefreshRevoker PrincipalRefreshRevoker
@@ -54,6 +60,9 @@ type CredentialService struct {
 	// personGrant is the deployer's person-grant ceiling,
 	// consulted for every person root. Nil-safe: unset, nothing changes.
 	personGrant personGrantState
+	// sweeps are the revocation sweeps not yet run (sweepLater), stopped by
+	// StopSweeps.
+	sweeps sweepSet
 	// tree reads registration-tree ancestors and credential lineages for
 	// the issuance and introspection guards (SetIdentityTree). Unset, every
 	// check that needs it refuses: the guards fail closed.
@@ -308,6 +317,12 @@ type IssueRequest struct {
 	// applied the reserved-scope rules (see ReservedScopes). Without it,
 	// IssueCredential refuses any reserved scope.
 	ReservedScopesAuthorized bool
+
+	// onBehalfClientID is the service client of an on-behalf exchange, set
+	// only by onBehalfExchange. Only it may put a resource listed under that
+	// client in service_tokens.exchange_only_resources into aud. Unexported,
+	// so no caller outside this package can claim it.
+	onBehalfClientID string
 
 	// MaxTTL caps the token's lifetime in seconds after every other clamp.
 	// 0 = no extra cap. Set by the api_key grant for reserved scopes.
@@ -893,6 +908,7 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 			DelegationDepth:  req.DelegationDepth,
 			PrincipalType:    principal.Type,
 			UserGrantBounded: req.UserGrantBounded,
+			Resources:        boundResources(req.CustomClaims),
 		}
 
 		// Identity policy — governance ceiling.
@@ -1240,6 +1256,14 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 	// kid lets verifiers pick the right key from the JWKS. jwx doesn't default
 	// typ, so it is always set explicitly (see accessTokenTyp).
 	typ := accessTokenTyp(identityPolicy)
+	// Checked on the assembled token, after CustomClaims, so the aud a third
+	// party will match is the one checked, however it got there.
+	if req.AgentTokenSigner == nil {
+		signedAud, _ := token.Audience()
+		if err := s.checkExchangeOnly(req.onBehalfClientID, signedAud); err != nil {
+			return nil, nil, err
+		}
+	}
 	var signed []byte
 	var signErr error
 	if req.AgentTokenSigner != nil {
@@ -1389,6 +1413,11 @@ func (s *CredentialService) RevokeCredential(ctx context.Context, id, accountID,
 		return ErrCredentialNotFound
 	}
 	s.dispatchRevocations(ctx, revoked, reason)
+	// Nothing can be issued under a revoked token afterwards (its row is
+	// locked at a child's insert), so whatever this finds was in flight.
+	s.sweepLater(reason, func(context.Context) ([]postgres.CredentialRef, error) {
+		return []postgres.CredentialRef{{ID: id, AccountID: accountID, ProjectID: projectID}}, nil
+	})
 	return nil
 }
 
@@ -1441,6 +1470,9 @@ func (s *CredentialService) RevokeAllActiveForIdentity(ctx context.Context, iden
 		return 0, err
 	}
 	s.dispatchRevocations(ctx, revoked, reason)
+	s.sweepInFlight(ctx, reason, func(ctx context.Context, t time.Time) ([]postgres.CredentialRef, error) {
+		return s.repo.LiveForIdentityInsertedBefore(ctx, identityID, t)
+	})
 	return int64(len(revoked)), nil
 }
 
@@ -1517,6 +1549,9 @@ func (s *CredentialService) RevokeAllActiveForOwner(ctx context.Context, ownerUs
 		return 0, err
 	}
 	s.dispatchRevocations(ctx, revoked, reason)
+	s.sweepInFlight(ctx, reason, func(ctx context.Context, t time.Time) ([]postgres.CredentialRef, error) {
+		return s.repo.LiveForOwnerInsertedBefore(ctx, ownerUserID, accountID, t)
+	})
 	return int64(len(revoked)), nil
 }
 
@@ -1617,6 +1652,9 @@ func (s *CredentialService) RevokeAllActiveForPrincipal(
 	}
 
 	s.dispatchRevocations(ctx, revoked, reason)
+	s.sweepInFlight(ctx, reason, func(ctx context.Context, t time.Time) ([]postgres.CredentialRef, error) {
+		return s.repo.LiveForPrincipalInsertedBefore(ctx, accountID, principalIss, principalSub, t)
+	})
 
 	// Refresh families after the access tokens, not before: if this fails, the
 	// access tokens are already dead and the caller retries an idempotent call.
@@ -1708,6 +1746,108 @@ func (s *CredentialService) RevokeAllActiveForPrincipalSubject(
 	}
 
 	return total, issuers, nil
+}
+
+// RevocationSweepDelay is how long after a revocation ZeroID looks again
+// for credentials an issuance in flight when it ran inserted after its
+// walk: longer than any request runs (server write timeout 15 s by
+// default). Tests shorten it.
+//
+// ponytail: an in-process timer; a restart within the delay loses the
+// sweep. A stored sweep the cleanup worker runs, if that window matters.
+var RevocationSweepDelay = 30 * time.Second
+
+// sweepInFlight sweeps, after RevocationSweepDelay, what a bulk revocation
+// that has just ended missed: the live credentials find returns that were
+// inserted before now by the database's clock, so in flight while it ran.
+// One issued after it ended, even a second later, is left alone. If the
+// database's clock can't be read, the revocation stands without a sweep.
+func (s *CredentialService) sweepInFlight(ctx context.Context, reason string, find func(context.Context, time.Time) ([]postgres.CredentialRef, error)) {
+	t, err := s.repo.Now(ctx)
+	if err != nil {
+		log.Warn().Err(err).Str("reason", reason).Msg("revocation sweep: could not read the database's clock; no sweep")
+		return
+	}
+	s.sweepLater(reason, func(ctx context.Context) ([]postgres.CredentialRef, error) { return find(ctx, t) })
+}
+
+// sweepLater revokes, after RevocationSweepDelay, the live credentials find
+// returns (each with its subtree), with the revocation's reason, and
+// notifies as any revocation does. A revocation walks its set in one
+// snapshot, so a credential whose insert was in flight when it ran is
+// missed; by then the insert has committed and this finds it.
+func (s *CredentialService) sweepLater(reason string, find func(context.Context) ([]postgres.CredentialRef, error)) {
+	s.sweeps.after(RevocationSweepDelay, func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		refs, err := find(ctx)
+		if err != nil {
+			log.Warn().Err(err).Str("reason", reason).Msg("revocation sweep: could not look for credentials issued during the revocation")
+			return
+		}
+		n := 0
+		for _, ref := range refs {
+			revoked, err := s.repo.Revoke(ctx, ref.ID, ref.AccountID, ref.ProjectID, reason)
+			if err != nil {
+				log.Warn().Err(err).Str("credential_id", ref.ID).Msg("revocation sweep: could not revoke a credential issued during the revocation")
+				continue
+			}
+			s.dispatchRevocations(ctx, revoked, reason)
+			n += len(revoked)
+		}
+		if n > 0 {
+			log.Info().Int("count", n).Str("reason", reason).Msg("revocation sweep: revoked credentials issued while the revocation ran")
+		}
+	})
+}
+
+// StopSweeps stops the revocation sweeps not yet run, waits for those
+// running, and refuses new ones: a server shutting down revokes nothing
+// after its database closes. As with a restart, a sweep stopped here is
+// lost.
+func (s *CredentialService) StopSweeps() { s.sweeps.stop() }
+
+// sweepSet runs functions after a delay until stopped.
+type sweepSet struct {
+	mu      sync.Mutex
+	pending map[*time.Timer]struct{}
+	stopped bool
+	running sync.WaitGroup
+}
+
+func (w *sweepSet) after(d time.Duration, fn func()) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.stopped {
+		return
+	}
+	if w.pending == nil {
+		w.pending = map[*time.Timer]struct{}{}
+	}
+	w.running.Add(1)
+	var t *time.Timer
+	// Held until t is recorded, so a timer that fires at once finds it.
+	t = time.AfterFunc(d, func() {
+		defer w.running.Done()
+		w.mu.Lock()
+		delete(w.pending, t)
+		w.mu.Unlock()
+		fn()
+	})
+	w.pending[t] = struct{}{}
+}
+
+func (w *sweepSet) stop() {
+	w.mu.Lock()
+	w.stopped = true
+	for t := range w.pending {
+		if t.Stop() {
+			w.running.Done()
+		}
+	}
+	clear(w.pending)
+	w.mu.Unlock()
+	w.running.Wait()
 }
 
 // dispatchRevocations maps the repository's affected-row projection into
@@ -1881,4 +2021,12 @@ func clampDefaultTTLToPolicy(ttl int, requested bool, policy *domain.CredentialP
 // answer "revoked" because the database blinked (the AAuth endpoints).
 func (s *CredentialService) CredentialByJTI(ctx context.Context, jti string) (*domain.IssuedCredential, error) {
 	return s.repo.GetByJTI(ctx, jti)
+}
+
+// boundResources returns the RFC 8707 resource binding a token will carry:
+// its reserved `resource` claim, set by bindResourceOnIssue or the ID-JAG
+// grant. Nil when the token is unbound.
+func boundResources(claims map[string]any) []string {
+	r, _ := claims["resource"].([]string)
+	return r
 }

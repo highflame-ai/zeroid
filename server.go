@@ -399,6 +399,9 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	attestationPolicySvc := attestation.NewPolicyService(attestationPolicyRepo, attestationVerifiers).SetAllowPrivate(cfg.Attestation.AllowPrivateIssuerEndpoints)
 	attestationSvc := service.NewAttestationService(attestationRepo, credentialSvc, identitySvc, attestationVerifiers, attestationPolicySvc, db, cfg.Attestation.AllowUnsafeDevStub)
 	oauthClientSvc := service.NewOAuthClientService(oauthClientRepo)
+	// A change of an identity's key rewrites, in the same transaction, the
+	// copy of it held by the OAuth clients that authenticate with that key.
+	identitySvc.SetIdentityKeyCopies(oauthClientRepo)
 	apiKeySvc := service.NewAPIKeyService(apiKeyRepo, credentialPolicySvc, identitySvc)
 	reservedScopes := &service.ReservedScopes{}
 	apiKeySvc.SetReservedScopes(reservedScopes)
@@ -485,8 +488,9 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 		// somebody says so at boot.
 		if effectiveDomains == 0 {
 			log.Warn().Msg("CIMD: cimd.allowed_domains is empty — any public HTTPS host may publish a client_id metadata document. " +
-				"Set an allowlist to run CIMD as a closed ecosystem. Until then CIMD clients also get no error redirect and no " +
-				"interactive-login redirect (RFC 6749 4.1.2.1 carve-out), so a browser-driven CIMD client cannot sign a user in.")
+				"Set an allowlist to run CIMD as a closed ecosystem, or have each account set a CIMD admission policy " +
+				"(PUT /cimd-admission). Until an account admits a CIMD client, an error on its remote https redirect_uri " +
+				"is answered here and not redirected (RFC 6749 4.1.2.1).")
 		}
 	}
 
@@ -576,6 +580,7 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	oauthSvc.SetClientJWKSCache(clientJWKSCache)
 
 	proofSvc := service.NewProofService(jwksSvc, proofRepo, cfg.Token.Issuer)
+	proofSvc.GuardAudiences(credentialSvc)
 	// DelegationService is read-only over credentialRepo / delegationRepo /
 	// identityRepo and has no service dependencies of its own.
 	// Created before AgentService so depths can be included in agent list responses.
@@ -613,6 +618,14 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	// tenant. Validate() already refused a half-configured block.
 	oauthSvc.SetAuditLogRepository(auditRepo)
 	oauthSvc.SetServiceTokens(serviceTokenSettings(cfg.ServiceTokens))
+	// SetServiceTokens may start the workload issuer's JWKS refresh; a
+	// failure below returns no Server to shut it down, so stop it here.
+	built := false
+	defer func() {
+		if !built {
+			oauthSvc.StopServiceTokens()
+		}
+	}()
 	if cfg.ServiceTokens.AccountID != "" && len(cfg.ReservedClientIDs.Names)+len(cfg.ReservedClientIDs.Prefixes) == 0 {
 		log.Warn().Msg("service_tokens is set but reserved_client_ids is empty: no client can use the internal service " +
 			"grants until the services' client ids are reserved")
@@ -655,14 +668,21 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 			AllowPrivateEndpoints: cfg.Federation.AllowPrivateEndpoints,
 			StaticIssuers:         cfg.ExternalIssuers,
 			SelfIssuer:            cfg.Token.Issuer,
+			ServerAliases:         []string{cfg.AAuthAgentProviderIssuer()},
 			HTTPClient:            options.externalIssuerHTTPClient,
 			Registry:              externalIssuerRegistry, // VerifyIDToken needs db mode; EntryForRow refuses a static registry
 			CredentialPolicies:    credentialPolicyRepo,   // an adopt row's first-contact credential policy
+			IdentityForShare:      identityRepo.GetByIDInAccountForShare,
+			WorkloadAssertions:    oauthSvc, // a platform token proof is spent where sign-ins are
 		}))
-	// An allow-list is the deployer vetting which hosts may publish a metadata
-	// document, which is what lets a CIMD client be redirected to at all. The
-	// EFFECTIVE count, for the same reason the startup log uses it: the raw
-	// slice counts entries the service already dropped.
+	// Per-account CIMD admission: each account decides which client_id hosts
+	// its members may authorize, after the deployment allow-list above. The
+	// authorize endpoint checks it once the user is known, and the
+	// refresh_token grant checks it again. deployment_restricted reports the
+	// EFFECTIVE allow-list count, for the same reason the startup log uses it.
+	cimdAdmissionSvc := service.NewCIMDAdmissionService(postgres.NewCIMDAdmissionRepository(db))
+	oauthSvc.SetCIMDAdmissionService(cimdAdmissionSvc)
+	apiHandler.SetCIMDAdmissionService(cimdAdmissionSvc, cimdSvc.AllowedDomainCount() > 0)
 
 	// Shared middleware state — closures reference these holders; the actual functions
 	// are set after NewServer returns (before Start) via setter methods.
@@ -890,6 +910,7 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	// Wired here (not in NewAPI) so srv exists for the method binding.
 	apiHandler.SetPrincipalResolverFunc(srv.resolvePrincipal)
 
+	built = true
 	return srv, nil
 }
 
@@ -988,8 +1009,15 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	// AFTER the listener has drained. Closing before http.Shutdown lets an
 	// in-flight private_key_jwt verification repopulate the cache on its way
 	// out and spawn a refresh goroutine that nothing will ever close.
+	// The workload issuer's JWKS refresh (service_tokens.workload_issuer).
+	s.oauthSvc.StopServiceTokens()
 	if s.clientJWKSCache != nil {
 		s.clientJWKSCache.Close()
+	}
+	// Once no request can start a revocation: the delayed revocation sweeps
+	// must not run against a closed database.
+	if s.credentialSvc != nil {
+		s.credentialSvc.StopSweeps()
 	}
 	if err := s.db.Close(); err != nil && firstErr == nil {
 		firstErr = err
@@ -1128,14 +1156,30 @@ func (s *Server) SetServiceTokens(cfg ServiceTokensConfig) {
 
 // serviceTokenSettings converts the config block to the service's settings.
 func serviceTokenSettings(cfg ServiceTokensConfig) service.ServiceTokenSettings {
-	return service.ServiceTokenSettings{
+	st := service.ServiceTokenSettings{
 		AccountID:             cfg.AccountID,
 		ProjectID:             cfg.ProjectID,
 		AssertedTenantClients: cfg.AssertedTenantClients,
 		SessionBrokerClients:  cfg.SessionBrokerClients,
 		ServedResources:       cfg.ServedResources,
+		ExchangeOnlyResources: cfg.ExchangeOnlyResources,
+		WorkloadClients:       cfg.WorkloadClients,
 	}
+	if wi := cfg.WorkloadIssuer; wi.Issuer != "" {
+		st.WorkloadIssuer = &service.ServiceWorkloadIssuer{
+			Issuer:                wi.Issuer,
+			JWKSURI:               wi.JWKSURI,
+			AllowPrivateEndpoints: wi.AllowPrivateEndpoints,
+			MaxTokenAge:           time.Duration(wi.MaxTokenAgeSeconds) * time.Second,
+		}
+	}
+	return st
 }
+
+// ClientAuthMethodWorkloadToken is the token_endpoint_auth_method for a client
+// seeded with EnsureClient that authenticates with its platform's workload
+// token (service_tokens.workload_issuer and workload_clients), not a key.
+const ClientAuthMethodWorkloadToken = service.ClientAuthMethodWorkloadToken
 
 // OnClaimsIssue registers a claims enricher.
 //
@@ -2108,6 +2152,16 @@ func (s *Server) EnsureClient(ctx context.Context, cfg OAuthClientConfig) error 
 		existing.TokenEndpointAuthMethod = cfg.TokenEndpointAuthMethod
 		updated = true
 	}
+	// A service moving to its platform's workload token drops every credential
+	// it held before: a key set or secret left on the row is one the new
+	// method never checks. Dropping one only removes a way in.
+	if existing.TokenEndpointAuthMethod == ClientAuthMethodWorkloadToken {
+		if len(existing.JWKS) > 0 || existing.JWKSURI != "" || existing.ClientSecret != "" {
+			existing.JWKS, existing.JWKSURI = nil, ""
+			existing.ClientSecret, existing.ClientSecretExpiresAt = "", nil
+			updated = true
+		}
+	}
 	if len(cfg.JWKS) > 0 && !bytes.Equal(cfg.JWKS, existing.JWKS) {
 		existing.JWKS = cfg.JWKS
 		updated = true
@@ -2147,11 +2201,34 @@ type ServiceIdentityConfig struct {
 	ExternalID string
 	// Name is the display name. Empty uses ExternalID.
 	Name string
-	// OwnerUserID is the person accountable for the identity. Required, as
-	// for every native identity.
+	// OwnerUserID is accountable for the identity. Required, as for every
+	// native identity. An existing identity is updated to it.
 	OwnerUserID string
 	// TrustLevel defaults to first_party.
 	TrustLevel domain.TrustLevel
+}
+
+// reconcileServiceIdentity brings an existing service identity's owner in
+// line with the deployment's config: the deployer's admin routes may not reach
+// the tenant it lives in, so this is the only way to change it. An identity
+// that is not active is logged, not reactivated: someone switched it off, and
+// every token for that service is refused until someone looks.
+func (s *Server) reconcileServiceIdentity(ctx context.Context, id *domain.Identity, cfg ServiceIdentityConfig) (*domain.Identity, error) {
+	if id.Status != domain.IdentityStatusActive {
+		log.Warn().Str("external_id", id.ExternalID).Str("status", string(id.Status)).
+			Msg("service identity is not active: every token for this service is refused")
+	}
+	if cfg.OwnerUserID == "" || cfg.OwnerUserID == id.OwnerUserID {
+		return id, nil
+	}
+	updated, err := s.identitySvc.UpdateIdentity(ctx, id.ID, id.AccountID, id.ProjectID,
+		service.UpdateIdentityRequest{OwnerUserID: cfg.OwnerUserID})
+	if err != nil {
+		return nil, fmt.Errorf("ensure service identity %q: update owner: %w", id.ExternalID, err)
+	}
+	log.Info().Str("external_id", id.ExternalID).Str("from", id.OwnerUserID).Str("to", cfg.OwnerUserID).
+		Msg("service identity owner updated to the configured owner")
+	return updated, nil
 }
 
 // ErrServiceIdentityConflict is returned by EnsureServiceIdentity when an
@@ -2189,7 +2266,7 @@ func (s *Server) EnsureServiceIdentity(ctx context.Context, cfg ServiceIdentityC
 	}
 	existing, err := get()
 	if err == nil {
-		return existing, nil
+		return s.reconcileServiceIdentity(ctx, existing, cfg)
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
@@ -2214,8 +2291,12 @@ func (s *Server) EnsureServiceIdentity(ctx context.Context, cfg ServiceIdentityC
 		CreatedBy:    cfg.OwnerUserID,
 	})
 	if errors.Is(err, service.ErrIdentityAlreadyExists) {
-		// Another replica registered it first.
-		return get()
+		// Another replica registered it first, perhaps with another owner.
+		existing, err := get()
+		if err != nil {
+			return nil, err
+		}
+		return s.reconcileServiceIdentity(ctx, existing, cfg)
 	}
 	return created, err
 }
@@ -2314,13 +2395,20 @@ func slicesEqual(a, b []string) bool {
 // Internal helpers
 // ──────────────────────────────────────────────────────────────────────────────
 
+// callerLogging adds the caller to the global logger once per process: a
+// process may build several servers (tests, embedders), and reassigning
+// log.Logger on each would stack a caller hook per server and race any
+// goroutine still logging (zerolog's level is set atomically; the logger
+// is not).
+var callerLogging sync.Once
+
 func initLogging(logLevel string) {
 	level, err := zerolog.ParseLevel(logLevel)
 	if err != nil {
 		level = zerolog.InfoLevel
 	}
 	zerolog.SetGlobalLevel(level)
-	log.Logger = log.With().Caller().Logger()
+	callerLogging.Do(func() { log.Logger = log.With().Caller().Logger() })
 }
 
 func initDatabase(databaseURL string, maxOpenConns, maxIdleConns int) (*bun.DB, error) {

@@ -211,15 +211,16 @@ export function makeJWT(opts: FakeJWTOptions = {}): string {
 }
 
 /**
- * msw handler for the admin-token mint the SDK (≥0.3.23) performs before its
- * first admin-plane call when constructed with an apiKey. Pass to
+ * msw handler for the token mint the SDK performs before its first
+ * authenticated call when constructed with an apiKey. The SDK asks for no
+ * scope, so the token carries the identity's own scopes. Pass to
  * setupServer() so it survives resetHandlers(); per-test server.use()
  * handlers for /oauth2/token still take precedence.
  */
 export function tokenMintHandler() {
   return http.post(`${BASE_URL}/oauth2/token`, () =>
     HttpResponse.json({
-      access_token: makeJWT({ scopes: ["nhi:manage"] }),
+      access_token: makeJWT({ scopes: ["orders:read"] }),
       token_type: "Bearer",
       expires_in: 900,
     }),

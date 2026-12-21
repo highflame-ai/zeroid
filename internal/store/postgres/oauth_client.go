@@ -3,7 +3,10 @@ package postgres
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"time"
 
 	"github.com/uptrace/bun"
 
@@ -18,6 +21,47 @@ type OAuthClientRepository struct {
 // NewOAuthClientRepository creates a new OAuthClientRepository.
 func NewOAuthClientRepository(db *bun.DB) *OAuthClientRepository {
 	return &OAuthClientRepository{db: db}
+}
+
+// ErrLinkedIdentityNotInTenant: the identity an OAuth client links to is no
+// longer in the account and project its link was checked in (it moved, or
+// is gone).
+var ErrLinkedIdentityNotInTenant = errors.New("the linked identity is not in this account and project")
+
+// CreateLinked inserts client, which links to identity client.IdentityID,
+// in one transaction with a FOR SHARE lock on that identity scoped to
+// (accountID, projectID). A concurrent move of the identity to another
+// project (which locks it FOR UPDATE) either commits first, and the identity
+// is no longer found here (ErrLinkedIdentityNotInTenant, nothing inserted),
+// or waits for this insert, and the move then refuses an identity that holds
+// a credential. client_credentials resolves a linked identity by id alone,
+// so the link must never outlive a move.
+func (r *OAuthClientRepository) CreateLinked(ctx context.Context, client *domain.OAuthClient, accountID, projectID string) error {
+	if client.IdentityID == nil || *client.IdentityID == "" {
+		return errors.New("failed to create oauth client: no linked identity")
+	}
+	insert := func(ctx context.Context) error {
+		var id string
+		err := dbOrTx(ctx, r.db).NewSelect().TableExpr("identities").Column("id").
+			Where("id = ?", *client.IdentityID).
+			Where("account_id = ?", accountID).
+			Where("project_id = ?", projectID).
+			For("SHARE").
+			Scan(ctx, &id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrLinkedIdentityNotInTenant
+		}
+		if err != nil {
+			return fmt.Errorf("failed to lock the linked identity: %w", err)
+		}
+		return r.Create(ctx, client)
+	}
+	if hasTx(ctx) {
+		return insert(ctx)
+	}
+	return r.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		return insert(WithTx(ctx, tx))
+	})
 }
 
 // Create inserts a new OAuth2 client.
@@ -122,6 +166,70 @@ func (r *OAuthClientRepository) Update(ctx context.Context, client *domain.OAuth
 		return fmt.Errorf("failed to update oauth client: %w", sql.ErrNoRows)
 	}
 	return nil
+}
+
+// UpdateIfUnmodified persists changes to an OAuth2 client only while its row
+// still carries the updated_at the caller read (unmodified), and reports
+// whether it wrote. It is the optimistic lock of a read-modify-write that
+// rewrites a client's credentials (a re-key, a secret rotation): two of those
+// racing on full rows would otherwise let the later write resurrect what the
+// earlier one replaced, such as a secret a re-key had just deleted.
+func (r *OAuthClientRepository) UpdateIfUnmodified(ctx context.Context, client *domain.OAuthClient, unmodified time.Time) (bool, error) {
+	res, err := r.db.NewUpdate().Model(client).
+		Where("id = ?", client.ID).
+		Where("updated_at = ?", unmodified).
+		Exec(ctx)
+	if err != nil {
+		return false, fmt.Errorf("failed to update oauth client: %w", err)
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// bindingClientShapeSQL holds for an OAuth client that is exactly what a
+// credential binding creates for the identity it is linked to: private_key_jwt,
+// registered through the admin path ('internal'), named 'IdP client for <...>',
+// allowed exactly the token-exchange and jwt-bearer grants, no jwks_uri, and an
+// inline set of one EC P-256 key whose kid is that identity's id. Migration 088
+// marks existing clients by the same test. jsonb -> and ->> yield NULL on a
+// type mismatch, so no jwks value makes it raise an error.
+const bindingClientShapeSQL = `token_endpoint_auth_method = 'private_key_jwt'
+	AND registration_source = 'internal'
+	AND COALESCE(jwks_uri, '') = ''
+	AND name LIKE 'IdP client for %'
+	AND grant_types @> ARRAY['urn:ietf:params:oauth:grant-type:token-exchange',
+	                         'urn:ietf:params:oauth:grant-type:jwt-bearer']::text[]
+	AND grant_types <@ ARRAY['urn:ietf:params:oauth:grant-type:token-exchange',
+	                         'urn:ietf:params:oauth:grant-type:jwt-bearer']::text[]
+	AND jwks -> 'keys' -> 1 IS NULL
+	AND jwks -> 'keys' -> 0 ->> 'kid' = identity_id::text
+	AND jwks -> 'keys' -> 0 ->> 'kty' = 'EC'
+	AND jwks -> 'keys' -> 0 ->> 'crv' = 'P-256'`
+
+// SyncIdentityKeyCopies writes jwks, the JWK Set of identityID's current
+// public key, to every client linked to identityID that authenticates with
+// that key (uses_identity_key). It also marks, and writes the key to, every
+// unmarked client linked to identityID that is exactly what a credential
+// binding creates (bindingClientShapeSQL): one a binary that predates the mark
+// created, after migration 088 ran. A client registered with keys of its own is
+// not touched. Run it in the transaction that changes the identity's key, so no
+// client row outlives the change holding the old key. It reports how many
+// clients it wrote.
+func (r *OAuthClientRepository) SyncIdentityKeyCopies(ctx context.Context, identityID string, jwks json.RawMessage) (int64, error) {
+	res, err := dbOrTx(ctx, r.db).NewUpdate().
+		TableExpr("oauth_clients").
+		Set("jwks = ?::jsonb", string(jwks)).
+		Set("uses_identity_key = true").
+		Set("updated_at = now()").
+		Where("identity_id = ?", identityID).
+		Where("(uses_identity_key OR ("+bindingClientShapeSQL+"))").
+		// A copy that is already this key is left alone, updated_at included.
+		Where("(NOT uses_identity_key OR jwks IS DISTINCT FROM ?::jsonb)", string(jwks)).
+		Exec(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("failed to sync the identity's key to its oauth clients: %w", err)
+	}
+	return res.RowsAffected()
 }
 
 // UpgradeSecretHash swaps a client's stored secret hash from oldHash to

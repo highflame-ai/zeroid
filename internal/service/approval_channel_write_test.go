@@ -10,8 +10,7 @@ import (
 )
 
 // cibaApproveScope is the scope string ZeroID once treated specially. It is
-// written out rather than taken from domain.ScopeCIBAApprove, which is
-// deprecated.
+// now an ordinary scope, so ZeroID defines no constant for it.
 const cibaApproveScope = "ciba:approve"
 
 func TestApprovalChannelSubTypeValidOnlyForService(t *testing.T) {

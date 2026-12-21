@@ -14,6 +14,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/highflame-ai/zeroid/domain"
 )
 
 func pkixPEM(t *testing.T, pub any) string {
@@ -85,7 +87,7 @@ func TestRegisterAndUpdateIdentity_RejectBadPublicKeyBeforeStore(t *testing.T) {
 			})
 			require.True(t, errors.Is(err, ErrInvalidIdentityField), "UpdateIdentity: %v", err)
 
-			_, err = svc.SetPublicKey(context.Background(), "id-1", "acct", "proj", tc.pem)
+			_, err = svc.SetPublicKey(context.Background(), &domain.Identity{ID: "id-1"}, tc.pem)
 			require.True(t, errors.Is(err, ErrInvalidIdentityField), "SetPublicKey: %v", err)
 			require.Equal(t, 1, strings.Count(err.Error(), ErrInvalidIdentityField.Error()), "sentinel must not be wrapped twice: %v", err)
 		})
