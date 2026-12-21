@@ -5,8 +5,12 @@ import (
 	"maps"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/highflame-ai/zeroid/domain"
+	"github.com/highflame-ai/zeroid/internal/store/postgres"
 )
 
 // A credential policy that a live approval channel depends on changes only
@@ -157,4 +161,48 @@ func TestApprovalChannelPolicyNeedsTrustedWrite(t *testing.T) {
 			map[string]any{"status": "deactivated"}, trusted(h)), http.StatusOK, "deactivate the channel")
 		requireStatus(t, patchPolicy(t, pol, map[string]any{"max_ttl_seconds": 60}, h), http.StatusOK, "after deactivation")
 	})
+}
+
+// TestChannelReactivationWaitsForAPolicyWrite pins the lock order: a write
+// that makes an identity a live approval channel without changing its policy
+// (a reactivation here; a promotion is the same write) waits for a policy
+// write that holds the policy row, so that policy write's channel check
+// cannot miss it.
+func TestChannelReactivationWaitsForAPolicyWrite(t *testing.T) {
+	ctx := context.Background()
+	h := channelPolicyTenant(t)
+	pol := createPolicyIn(t, uid("chan-lock"), h)
+	ch := createChannel(t, pol, h)
+	requireStatus(t, doRequest(t, http.MethodPatch, adminPath("/identities/"+ch),
+		map[string]any{"status": "deactivated"}, trusted(h)), http.StatusOK, "deactivate the channel")
+
+	repo := postgres.NewIdentityRepository(testDB)
+	channel, err := repo.GetByID(ctx, ch, h["X-Account-ID"], h["X-Project-ID"])
+	require.NoError(t, err)
+
+	// A policy write holds the policy row, as UpdateGuarded does.
+	tx, err := testDB.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	_, err = tx.ExecContext(ctx, "SELECT id FROM credential_policies WHERE id = ? FOR UPDATE", pol)
+	require.NoError(t, err)
+
+	done := make(chan error, 1)
+	go func() {
+		prior := channel.Status
+		channel.Status = domain.IdentityStatusActive
+		done <- repo.Update(ctx, channel, postgres.IdentityUpdate{PriorStatus: prior, PriorSubType: channel.SubType})
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("the reactivation did not wait for the policy write (err %v)", err)
+	case <-time.After(500 * time.Millisecond):
+	}
+	require.NoError(t, tx.Commit())
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the reactivation did not finish after the policy write committed")
+	}
 }

@@ -218,6 +218,44 @@ func (r *CredentialPolicyRepository) UpdateGuarded(ctx context.Context, id, acco
 	return policy, nil
 }
 
+// liveApprovalChannel reports whether identity is an approval channel that
+// counts for approvalChannelDependsOn: not deactivated and not expired.
+func liveApprovalChannel(identity *domain.Identity) bool {
+	return identity.SubType == domain.SubTypeApprovalChannel &&
+		identity.Status != domain.IdentityStatusDeactivated &&
+		identity.Status != domain.IdentityStatusExpired
+}
+
+// lockChannelPolicy takes a share lock on the credential policy that identity
+// depends on when the write leaves identity a live approval channel: the
+// policy it names, or the tenant default when it names none. A write that
+// makes an existing identity a channel, or brings a channel back, leaves
+// credential_policy_id as it was, so the foreign key takes no lock on the
+// policy row. Without this lock, an untrusted policy write could check for
+// channels (UpdateGuarded, Delete, which hold that row FOR UPDATE), find
+// none, and commit after the identity became a channel. db must be a
+// transaction for the lock to last until the write commits.
+func lockChannelPolicy(ctx context.Context, db bun.IDB, identity *domain.Identity) error {
+	if !liveApprovalChannel(identity) {
+		return nil
+	}
+	q := db.NewSelect().
+		Model((*domain.CredentialPolicy)(nil)).
+		Column("id").
+		Where("account_id = ?", identity.AccountID).
+		Where("project_id = ?", identity.ProjectID)
+	if identity.CredentialPolicyID != "" {
+		q = q.Where("id = ?", identity.CredentialPolicyID)
+	} else {
+		q = q.Where("name = ?", domain.DefaultPolicyName)
+	}
+	var ids []string
+	if err := q.For("SHARE").Scan(ctx, &ids); err != nil {
+		return fmt.Errorf("failed to lock the credential policy of an approval channel: %w", err)
+	}
+	return nil
+}
+
 // approvalChannelDependsOn reports whether a live approval channel in p's
 // tenant depends on p, by the rules ZeroID uses when it issues the channel a
 // token: the channel names p as its credential policy, an active API key of
@@ -229,8 +267,10 @@ func (r *CredentialPolicyRepository) UpdateGuarded(ctx context.Context, id, acco
 // A channel counts until it is deactivated or expired; neither mints.
 //
 // A channel that starts to name p, or a key of one that does, holds a
-// key-share lock on p's row (the foreign key's check), so the caller's FOR
-// UPDATE on that row orders this check after that write commits. ZeroID
+// key-share lock on p's row (the foreign key's check), and a write that makes
+// an identity a live channel takes a share lock on its policy
+// (lockChannelPolicy), so the caller's FOR UPDATE on that row orders this
+// check after that write commits. ZeroID
 // stores the resolved policy id on every identity it creates or changes, so a
 // channel that names no policy is a row from before that; it still resolves
 // to the default at token time, and so it still counts here.
