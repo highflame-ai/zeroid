@@ -956,7 +956,11 @@ the identity or whose `client_id` is its `external_id`, admin `/credentials/issu
 deleting, or revoking a client or API key registered under the mark. Discovery ingest and
 the discovery source sweeps (prune, release, purge) leave approval channels unchanged.
 Clients declared in configuration are registered under the mark only when
-`Server.EnsureClient` is called with a marked context.
+`Server.EnsureClient` is called with a marked context. The mark is also required to change
+or delete a credential policy that a live approval channel depends on: the policy the
+channel names, a policy one of its active API keys names, or the tenant `default` policy
+when the channel names none. A channel counts until it is deactivated or expired. The
+check and the write run in one transaction, under a lock on the policy row.
 
 | Method | Path | Description |
 |--------|------|-------------|

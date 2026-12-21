@@ -475,6 +475,9 @@ func (r *IdentityRepository) Update(ctx context.Context, identity *domain.Identi
 				}
 			}
 		}
+		if err := lockChannelPolicy(ctx, db, identity); err != nil {
+			return err
+		}
 		q := db.NewUpdate().Model(identity)
 		if u.Prior != nil {
 			cols := []string{"modified_by"}
@@ -518,7 +521,7 @@ func (r *IdentityRepository) Update(ctx context.Context, identity *domain.Identi
 		}
 		return nil
 	}
-	if !u.RequireActiveAncestors {
+	if !u.RequireActiveAncestors && !liveApprovalChannel(identity) {
 		return write(ctx, dbOrTx(ctx, r.db))
 	}
 	if tx, ok := txFromContext(ctx); ok {
