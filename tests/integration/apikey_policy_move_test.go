@@ -270,6 +270,29 @@ func TestRefreshFollowsIdentityPolicyMove(t *testing.T) {
 	assert.Equal(t, http.StatusOK, status, "%v", body)
 }
 
+// A key that stores no policy of its own is held to its identity's policy, so
+// a key whose identity cannot be loaded gets no token. Before, the grant fell
+// back to a stand-in identity that no policy governs.
+func TestAPIKeyGrant_UnloadableIdentityRefused(t *testing.T) {
+	narrow := movePolicy(t, "unloadable-narrow", []string{"data:read"}, []string{"api_key"}, 900)
+	agent := registerAgentUnderPolicy(t, narrow, "")
+
+	// Point the key at an identity of another tenant: the key's tenant
+	// lookup cannot find it, as when the read fails.
+	other := registerIdentityWithPolicy(t, uid("unloadable-other"), "", "", nil,
+		tenantHeaders(uid("acct-unloadable"), uid("proj-unloadable")))
+	_, err := testDB.NewUpdate().Table("service_keys").
+		Set("identity_id = ?", other).
+		Where("identity_id = ?", agent.AgentID).
+		Exec(context.Background())
+	require.NoError(t, err)
+
+	status, body := apiKeyToken(t, agent.APIKey, "data:read data:write")
+	assert.Equal(t, http.StatusBadRequest, status, "%v", body)
+	assert.Equal(t, "invalid_grant", body["error"])
+	assert.NotContains(t, body, "access_token")
+}
+
 // Migration 096 drops the stored policy from every key whose policy is its
 // identity's own (or, for an identity with none, its tenant default), and
 // keeps a key's policy that differs from its identity's, with an audit row

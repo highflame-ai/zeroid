@@ -2308,8 +2308,9 @@ type apiKeyContext struct {
 // Returns:
 //   - (*APIKeyResolution, nil) on a valid, active, non-expired key.
 //   - (nil, *OAuthError) with code invalid_grant and HTTP 400 when the
-//     key is unknown, deactivated, or linked to a suspended/expired
-//     identity. Error is shaped for direct return from the
+//     key is unknown, deactivated, or linked to a suspended/expired or
+//     unknown identity, and server_error when that identity cannot be
+//     read. Error is shaped for direct return from the
 //     /oauth2/authorize handler.
 //
 // Identity-state checks (IsUsable / IsExpired) match what apiKeyGrant
@@ -2331,9 +2332,11 @@ func (s *OAuthService) ResolveAPIKey(ctx context.Context, apiKey string) (*APIKe
 // surface.
 //
 // The function never returns a nil Identity on success — it builds a
-// synthetic identity from the key's tenant scalars when the key has no
-// linked identity row, matching the established api_key behaviour. This
-// lets downstream callers always assume Identity is populated.
+// synthetic identity from the key's tenant scalars when the key names no
+// identity, matching the established api_key behaviour. This lets
+// downstream callers always assume Identity is populated. A key that names
+// an identity which cannot be read is refused rather than given that
+// synthetic identity, which no credential policy governs.
 func (s *OAuthService) resolveAPIKeyContext(ctx context.Context, apiKey string) (*apiKeyContext, error) {
 	if apiKey == "" {
 		return nil, oauthBadRequest(oautherror.InvalidRequest, "api_key is required")
@@ -2356,10 +2359,15 @@ func (s *OAuthService) resolveAPIKeyContext(ctx context.Context, apiKey string) 
 	var identity *domain.Identity
 	if sk.IdentityID != "" {
 		// Key is linked to an identity — look up the full record.
+		// A key is governed by its identity's credential policy, and a key
+		// with no policy of its own by that alone, so a key whose identity
+		// cannot be read gets nothing: a stand-in identity would carry no
+		// policy at all.
 		identity, err = s.identitySvc.repo.GetByID(ctx, sk.IdentityID, sk.AccountID, sk.ProjectID)
-		if err != nil {
-			log.Warn().Str("identity_id", sk.IdentityID).Str("key_id", sk.ID).Msg("API key linked to unknown identity_id, issuing without identity")
-			identity = nil
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, oauthBadRequestCause(oautherror.InvalidGrant, "api key is linked to an unknown identity", err)
+		} else if err != nil {
+			return nil, oauthServerError("failed to load the API key's identity", err)
 		} else if !identity.Status.IsUsable() {
 			return nil, oauthBadRequest(oautherror.InvalidGrant, "identity is suspended or deactivated")
 		} else if identity.IsExpired() {
@@ -2368,7 +2376,8 @@ func (s *OAuthService) resolveAPIKeyContext(ctx context.Context, apiKey string) 
 	}
 
 	if identity == nil {
-		// No identity — build a minimal one from the API key metadata.
+		// A key with no linked identity (written before every key had one) —
+		// build a minimal one from the API key metadata.
 		// ID is left empty so identity_id is stored as NULL in issued_credentials.
 		identity = &domain.Identity{
 			AccountID: sk.AccountID,
