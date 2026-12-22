@@ -445,13 +445,13 @@ func applyPolicyUpdate(policy *domain.CredentialPolicy, req UpdatePolicyRequest)
 	}
 	if req.AAuthConsentTTL != nil {
 		if err := validateAAuthConsentTTL(*req.AAuthConsentTTL); err != nil {
-			return nil, err
+			return err
 		}
 		policy.AAuthConsentTTLSeconds = *req.AAuthConsentTTL
 	}
 	if req.AAuthAllowedResources != nil {
 		if err := validateAAuthAllowedResources(req.AAuthAllowedResources); err != nil {
-			return nil, err
+			return err
 		}
 		policy.AAuthAllowedResources = req.AAuthAllowedResources
 	}

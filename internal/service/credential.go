@@ -1260,7 +1260,7 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 	typ := accessTokenTyp(identityPolicy)
 	// Checked on the assembled token, after CustomClaims, so the aud a third
 	// party will match is the one checked, however it got there.
-	if req.AgentTokenSigner == nil {
+	if req.AAuthTokenSigner == nil {
 		signedAud, _ := token.Audience()
 		if err := s.checkExchangeOnly(req.onBehalfClientID, signedAud); err != nil {
 			return nil, nil, err
