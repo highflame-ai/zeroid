@@ -259,6 +259,9 @@ func (a *API) deletePolicyOp(ctx context.Context, input *PolicyIDInput) (*struct
 	}
 
 	if err := a.credentialPolicySvc.DeletePolicy(ctx, input.ID, tenant.AccountID, tenant.ProjectID); err != nil {
+		if herr := approvalChannelWriteError(err); herr != nil {
+			return nil, herr
+		}
 		if errors.Is(err, service.ErrPolicyInUse) {
 			// Safe to surface: the detail names only the kind of reference
 			// (keys, a first-contact mapping, identities), never a count or

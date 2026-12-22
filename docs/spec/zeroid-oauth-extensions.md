@@ -582,7 +582,11 @@ control. Rotation of an already-enrolled key additionally **REQUIRES** a
 `current_key_proof` signed by the *incumbent* key, carrying an `nkt` claim
 (base64url SHA-256 thumbprint of the new key's SPKI DER) binding old key to
 new — so possession of a stolen access token alone cannot swap an enrolled
-key.
+key. Either change is applied only while the identity still has the key the
+request was checked against (no key, for a first enrollment). If another key
+was written after the request read the identity, by an administrator for
+instance, the request is refused with `409`, writes nothing, and the other key
+stays.
 
 An administrator can also supply the key as `public_key_pem` on
 `POST /agents/register`, `POST /identities`, `PATCH /agents/registry/{id}`
@@ -861,6 +865,21 @@ issuance, and revokes the token if the row cannot be written. A resource
 server that must know the tenant was proven refuses any token carrying
 `tenant_source`. The client list is server configuration only; no
 registration route sets it.
+
+**Exchange-only resources.** `service_tokens.exchange_only_resources` maps a
+service client to resources that reach a token's `aud` only through that
+client's on-behalf exchange. An entry ending in `/` covers every resource
+under it, as in `served_resources`, so a deployment can reserve a gateway
+namespace once and keep each integration's audience under it out of the
+config. ZeroID refuses, with
+`invalid_target`, every other issuance whose `aud` would contain one, in any
+position: another client's on-behalf exchange, `client_credentials`, the
+asserted-tenant grant, every session and agent grant, the admin issue route,
+custom claims, and proof tokens (`400`). No entry may overlap another
+client's, and each client id must be covered by `reserved_client_ids`. This is
+for a third party that trusts ZeroID tokens by `iss`, `aud` and a subject
+claim, such as a cloud platform's workload federation policy, and must only
+see tokens the service obtained for a verified caller.
 
 ### 5.8.1 What a resource server checks
 

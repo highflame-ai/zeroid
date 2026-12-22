@@ -34,6 +34,11 @@ var ErrCredentialPolicyIdentityReference = errors.New("credential policy is the 
 // agent it adopts.
 var ErrCredentialPolicyFirstContactReference = errors.New("credential policy is the first-contact credential policy of an issuer row")
 
+// ErrCredentialPolicyApprovalChannel is returned by UpdateGuarded and Delete
+// when a live approval channel depends on the policy and the caller did not
+// allow such a write. The policy is left intact.
+var ErrCredentialPolicyApprovalChannel = errors.New("credential policy is used by an approval channel")
+
 // CredentialPolicyRepository handles database operations for credential policies.
 //
 // Every method participates in a caller-provided transaction via
@@ -162,6 +167,138 @@ func (r *CredentialPolicyRepository) Update(ctx context.Context, policy *domain.
 	return nil
 }
 
+// UpdateGuarded reads the policy under a row lock, applies apply to it, and
+// writes the result, in one transaction. Unless allowApprovalChannel is set,
+// it refuses with ErrCredentialPolicyApprovalChannel, and writes nothing, when
+// a live approval channel depends on the policy before or after the change
+// (approvalChannelDependsOn): a rename can make a policy the tenant default,
+// which binds every channel that names no policy, or stop it being one.
+//
+// The row lock also serializes the read-modify-write against a concurrent
+// update of the same policy, so one update does not write back fields that
+// the other changed after it read them. An error from apply is returned as is.
+func (r *CredentialPolicyRepository) UpdateGuarded(ctx context.Context, id, accountID, projectID string, allowApprovalChannel bool, apply func(*domain.CredentialPolicy) error) (*domain.CredentialPolicy, error) {
+	if !hasTx(ctx) {
+		var out *domain.CredentialPolicy
+		err := r.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			var err error
+			out, err = r.UpdateGuarded(WithTx(ctx, tx), id, accountID, projectID, allowApprovalChannel, apply)
+			return err
+		})
+		return out, err
+	}
+	db := dbOrTx(ctx, r.db)
+	policy := &domain.CredentialPolicy{}
+	err := db.NewSelect().Model(policy).
+		Where("id = ? AND account_id = ? AND project_id = ?", id, accountID, projectID).
+		For("UPDATE").
+		Scan(ctx)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrCredentialPolicyNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to lock credential policy: %w", err)
+	}
+	wasDefault := policy.Name == domain.DefaultPolicyName
+	if err := apply(policy); err != nil {
+		return nil, err
+	}
+	if !allowApprovalChannel {
+		used, err := approvalChannelDependsOn(ctx, db, policy, wasDefault || policy.Name == domain.DefaultPolicyName)
+		if err != nil {
+			return nil, err
+		}
+		if used {
+			return nil, ErrCredentialPolicyApprovalChannel
+		}
+	}
+	if err := r.Update(ctx, policy); err != nil {
+		return nil, err
+	}
+	return policy, nil
+}
+
+// liveApprovalChannel reports whether identity is an approval channel that
+// counts for approvalChannelDependsOn: not deactivated and not expired.
+func liveApprovalChannel(identity *domain.Identity) bool {
+	return identity.SubType == domain.SubTypeApprovalChannel &&
+		identity.Status != domain.IdentityStatusDeactivated &&
+		identity.Status != domain.IdentityStatusExpired
+}
+
+// lockChannelPolicy takes a share lock on the credential policy that identity
+// depends on when the write leaves identity a live approval channel: the
+// policy it names, or the tenant default when it names none. A write that
+// makes an existing identity a channel, or brings a channel back, leaves
+// credential_policy_id as it was, so the foreign key takes no lock on the
+// policy row. Without this lock, an untrusted policy write could check for
+// channels (UpdateGuarded, Delete, which hold that row FOR UPDATE), find
+// none, and commit after the identity became a channel. db must be a
+// transaction for the lock to last until the write commits.
+func lockChannelPolicy(ctx context.Context, db bun.IDB, identity *domain.Identity) error {
+	if !liveApprovalChannel(identity) {
+		return nil
+	}
+	q := db.NewSelect().
+		Model((*domain.CredentialPolicy)(nil)).
+		Column("id").
+		Where("account_id = ?", identity.AccountID).
+		Where("project_id = ?", identity.ProjectID)
+	if identity.CredentialPolicyID != "" {
+		q = q.Where("id = ?", identity.CredentialPolicyID)
+	} else {
+		q = q.Where("name = ?", domain.DefaultPolicyName)
+	}
+	var ids []string
+	if err := q.For("SHARE").Scan(ctx, &ids); err != nil {
+		return fmt.Errorf("failed to lock the credential policy of an approval channel: %w", err)
+	}
+	return nil
+}
+
+// approvalChannelDependsOn reports whether a live approval channel in p's
+// tenant depends on p, by the rules ZeroID uses when it issues the channel a
+// token: the channel names p as its credential policy, an active API key of
+// the channel names p, or, when asDefault, the channel names no policy. Pass
+// asDefault when p is the tenant default (named DefaultPolicyName) before or
+// after the write. It is matched by name alone, active or not, which errs
+// toward refusing: activating it would bind the channel again.
+//
+// A channel counts until it is deactivated or expired; neither mints.
+//
+// A channel that starts to name p, or a key of one that does, holds a
+// key-share lock on p's row (the foreign key's check), and a write that makes
+// an identity a live channel takes a share lock on its policy
+// (lockChannelPolicy), so the caller's FOR UPDATE on that row orders this
+// check after that write commits. ZeroID
+// stores the resolved policy id on every identity it creates or changes, so a
+// channel that names no policy is a row from before that; it still resolves
+// to the default at token time, and so it still counts here.
+func approvalChannelDependsOn(ctx context.Context, db bun.IDB, p *domain.CredentialPolicy, asDefault bool) (bool, error) {
+	used, err := db.NewSelect().
+		TableExpr("identities AS i").
+		Where("i.account_id = ?", p.AccountID).
+		Where("i.project_id = ?", p.ProjectID).
+		Where("i.sub_type = ?", string(domain.SubTypeApprovalChannel)).
+		Where("i.status NOT IN (?)", bun.List([]string{
+			string(domain.IdentityStatusDeactivated), string(domain.IdentityStatusExpired),
+		})).
+		WhereGroup(" AND ", func(q *bun.SelectQuery) *bun.SelectQuery {
+			q = q.Where("i.credential_policy_id = ?", p.ID).
+				WhereOr("EXISTS (SELECT 1 FROM service_keys AS k WHERE k.identity_id = i.id AND k.state = ? AND k.credential_policy_id = ?)",
+					domain.APIKeyStateActive, p.ID)
+			if asDefault {
+				q = q.WhereOr("i.credential_policy_id IS NULL")
+			}
+			return q
+		}).
+		Exists(ctx)
+	if err != nil {
+		return false, fmt.Errorf("failed to check approval channels of credential policy: %w", err)
+	}
+	return used, nil
+}
+
 // GetDefaultByTenant retrieves the "default" credential policy for a tenant.
 // Returns nil, nil if no default policy exists.
 func (r *CredentialPolicyRepository) GetDefaultByTenant(ctx context.Context, accountID, projectID string) (*domain.CredentialPolicy, error) {
@@ -204,27 +341,41 @@ func (r *CredentialPolicyRepository) GetDefaultByTenant(ctx context.Context, acc
 // before recording it: either that writer waits for this delete and then
 // finds no policy, or this delete waits for the writer and then counts its
 // reference.
-func (r *CredentialPolicyRepository) Delete(ctx context.Context, id, accountID, projectID string) error {
+//
+// Unless allowApprovalChannel is set, Delete also refuses, with
+// ErrCredentialPolicyApprovalChannel, a policy that a live approval channel
+// depends on (approvalChannelDependsOn). That check runs first, so a channel's
+// policy is reported as the channel's rather than as merely in use.
+func (r *CredentialPolicyRepository) Delete(ctx context.Context, id, accountID, projectID string, allowApprovalChannel bool) error {
 	if !hasTx(ctx) {
 		return r.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-			return r.Delete(WithTx(ctx, tx), id, accountID, projectID)
+			return r.Delete(WithTx(ctx, tx), id, accountID, projectID, allowApprovalChannel)
 		})
 	}
 	db := dbOrTx(ctx, r.db)
-	var lockedID string
+	locked := &domain.CredentialPolicy{}
 	err := db.NewSelect().
-		Model((*domain.CredentialPolicy)(nil)).
-		Column("id").
+		Model(locked).
+		Column("id", "account_id", "project_id", "name", "is_active").
 		Where("id = ?", id).
 		Where("account_id = ?", accountID).
 		Where("project_id = ?", projectID).
 		For("UPDATE").
-		Scan(ctx, &lockedID)
+		Scan(ctx)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrCredentialPolicyNotFound
 	}
 	if err != nil {
 		return fmt.Errorf("failed to lock credential policy: %w", err)
+	}
+	if !allowApprovalChannel {
+		used, err := approvalChannelDependsOn(ctx, db, locked, locked.Name == domain.DefaultPolicyName)
+		if err != nil {
+			return err
+		}
+		if used {
+			return ErrCredentialPolicyApprovalChannel
+		}
 	}
 
 	// Check whether any active service key still references this policy. Use

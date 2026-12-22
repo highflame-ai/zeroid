@@ -281,7 +281,7 @@ func TestAAuthPersonServerRemoteAgentProvider(t *testing.T) {
 	})
 }
 
-// TestAAuthPersonServerMigration applies migration 093's down and up scripts
+// TestAAuthPersonServerMigration applies migration 096's down and up scripts
 // inside a transaction that is rolled back: down must undo every change,
 // with an Agent Provider row and its bindings present, and up redo them.
 func TestAAuthPersonServerMigration(t *testing.T) {
@@ -289,7 +289,7 @@ func TestAAuthPersonServerMigration(t *testing.T) {
 	k, token := r.ap.enroll(t) // first contact binds the agent under the row
 	pendingID(t, r.person(t, k, token, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`))
 	ctx := context.Background()
-	const name = "093_aauth_person_server"
+	const name = "096_aauth_person_server"
 	up, err := fs.ReadFile(zeroid.MigrationFiles(), name+".up.sql")
 	require.NoError(t, err)
 	down, err := fs.ReadFile(zeroid.MigrationFiles(), name+".down.sql")
