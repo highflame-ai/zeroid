@@ -353,14 +353,39 @@ type UpdatePolicyRequest struct {
 	AAuthAllowedResources []string
 }
 
-// UpdatePolicy updates mutable fields of an existing credential policy.
+// UpdatePolicy updates mutable fields of an existing credential policy. It
+// reads and writes the policy under a row lock in one transaction, and refuses
+// with ErrApprovalChannelWriteNotTrusted a change to a policy that a live
+// approval channel depends on, unless ctx is marked with
+// WithTrustedApprovalChannelWrite.
 func (s *CredentialPolicyService) UpdatePolicy(ctx context.Context, id, accountID, projectID string, req UpdatePolicyRequest) (*domain.CredentialPolicy, error) {
 	defer memoForget(ctx)
-	policy, err := s.repo.GetByID(ctx, id, accountID, projectID)
-	if err != nil {
+	var updated *domain.CredentialPolicy
+	err := s.repo.Audited(ctx, middleware.GetCallerName(ctx), func(ctx context.Context) error {
+		var err error
+		updated, err = s.repo.UpdateGuarded(ctx, id, accountID, projectID, TrustedApprovalChannelWrite(ctx),
+			func(policy *domain.CredentialPolicy) error {
+				if err := applyPolicyUpdate(policy, req); err != nil {
+					return err
+				}
+				policy.UpdatedAt = time.Now()
+				return nil
+			})
+		return err
+	})
+	switch {
+	case errors.Is(err, postgres.ErrCredentialPolicyNotFound):
 		return nil, ErrPolicyNotFound
+	case errors.Is(err, postgres.ErrCredentialPolicyApprovalChannel):
+		return nil, ErrApprovalChannelWriteNotTrusted
+	case err != nil:
+		return nil, err
 	}
+	return updated, nil
+}
 
+// applyPolicyUpdate validates req and applies the fields it sets to policy.
+func applyPolicyUpdate(policy *domain.CredentialPolicy, req UpdatePolicyRequest) error {
 	if req.Name != "" {
 		policy.Name = req.Name
 	}
@@ -369,7 +394,7 @@ func (s *CredentialPolicyService) UpdatePolicy(ctx context.Context, id, accountI
 	}
 	if req.MaxTTLSeconds != nil {
 		if *req.MaxTTLSeconds <= 0 {
-			return nil, fmt.Errorf("max_ttl_seconds must be positive")
+			return fmt.Errorf("max_ttl_seconds must be positive")
 		}
 		policy.MaxTTLSeconds = *req.MaxTTLSeconds
 	}
@@ -377,7 +402,7 @@ func (s *CredentialPolicyService) UpdatePolicy(ctx context.Context, id, accountI
 		normalized := normalizeGrantTypes(req.AllowedGrantTypes)
 		for _, gt := range normalized {
 			if !isValidGrantType(gt) {
-				return nil, fmt.Errorf("invalid grant type: %s", gt)
+				return fmt.Errorf("invalid grant type: %s", gt)
 			}
 		}
 		policy.AllowedGrantTypes = normalized
@@ -387,13 +412,13 @@ func (s *CredentialPolicyService) UpdatePolicy(ctx context.Context, id, accountI
 	}
 	if req.RequiredTrustLevel != nil {
 		if *req.RequiredTrustLevel != "" && domain.TrustLevelRank(*req.RequiredTrustLevel) < 0 {
-			return nil, fmt.Errorf("invalid required_trust_level: %s", *req.RequiredTrustLevel)
+			return fmt.Errorf("invalid required_trust_level: %s", *req.RequiredTrustLevel)
 		}
 		policy.RequiredTrustLevel = *req.RequiredTrustLevel
 	}
 	if req.RequiredAttestation != nil {
 		if *req.RequiredAttestation != "" && !domain.AttestationLevel(*req.RequiredAttestation).Valid() {
-			return nil, fmt.Errorf("invalid required_attestation: %s", *req.RequiredAttestation)
+			return fmt.Errorf("invalid required_attestation: %s", *req.RequiredAttestation)
 		}
 		policy.RequiredAttestation = *req.RequiredAttestation
 	}
@@ -402,19 +427,19 @@ func (s *CredentialPolicyService) UpdatePolicy(ctx context.Context, id, accountI
 	}
 	if req.JWTTyp != nil {
 		if !domain.ValidJWTTyp(*req.JWTTyp) {
-			return nil, fmt.Errorf("%w: invalid jwt_typ %q (must be %s or %s)", ErrInvalidPolicyField, *req.JWTTyp, domain.JWTTypAccessToken, domain.JWTTypJWT)
+			return fmt.Errorf("%w: invalid jwt_typ %q (must be %s or %s)", ErrInvalidPolicyField, *req.JWTTyp, domain.JWTTypAccessToken, domain.JWTTypJWT)
 		}
 		policy.JWTTyp = *req.JWTTyp
 	}
 	if req.RequiredPrincipalType != nil {
 		if err := validateRequiredPrincipalType(*req.RequiredPrincipalType); err != nil {
-			return nil, err
+			return err
 		}
 		policy.RequiredPrincipalType = *req.RequiredPrincipalType
 	}
 	if req.AAuthPersonServer != nil {
 		if err := validateAAuthPersonServer(*req.AAuthPersonServer); err != nil {
-			return nil, err
+			return err
 		}
 		policy.AAuthPersonServer = *req.AAuthPersonServer
 	}
@@ -436,7 +461,7 @@ func (s *CredentialPolicyService) UpdatePolicy(ctx context.Context, id, accountI
 	if req.AllowedResources != nil {
 		allowed, err := validateAllowedResources(req.AllowedResources)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		policy.AllowedResources = allowed
 	}
@@ -446,7 +471,7 @@ func (s *CredentialPolicyService) UpdatePolicy(ctx context.Context, id, accountI
 	if req.ExpiresAt != nil {
 		t, cleared, err := parseExpiresAtPatch(*req.ExpiresAt)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrInvalidPolicyField, err)
+			return fmt.Errorf("%w: %w", ErrInvalidPolicyField, err)
 		}
 		if cleared {
 			policy.ExpiresAt = nil
@@ -455,14 +480,7 @@ func (s *CredentialPolicyService) UpdatePolicy(ctx context.Context, id, accountI
 		}
 	}
 
-	policy.UpdatedAt = time.Now()
-	if err := s.repo.Audited(ctx, middleware.GetCallerName(ctx), func(ctx context.Context) error {
-		return s.repo.Update(ctx, policy)
-	}); err != nil {
-		return nil, err
-	}
-
-	return policy, nil
+	return nil
 }
 
 // DeletePolicy deletes a credential policy if nothing references it: no
@@ -479,7 +497,7 @@ func (s *CredentialPolicyService) UpdatePolicy(ctx context.Context, id, accountI
 func (s *CredentialPolicyService) DeletePolicy(ctx context.Context, id, accountID, projectID string) error {
 	defer memoForget(ctx)
 	err := s.repo.Audited(ctx, middleware.GetCallerName(ctx), func(ctx context.Context) error {
-		return s.repo.Delete(ctx, id, accountID, projectID)
+		return s.repo.Delete(ctx, id, accountID, projectID, TrustedApprovalChannelWrite(ctx))
 	})
 	return policyDeleteError(err)
 }
@@ -489,6 +507,8 @@ func policyDeleteError(err error) error {
 	switch {
 	case err == nil:
 		return nil
+	case errors.Is(err, postgres.ErrCredentialPolicyApprovalChannel):
+		return ErrApprovalChannelWriteNotTrusted
 	case errors.Is(err, postgres.ErrCredentialPolicyFirstContactReference):
 		return fmt.Errorf("%w: %w: %w", ErrPolicyInUse, ErrPolicyInUseByFirstContact, err)
 	case errors.Is(err, postgres.ErrCredentialPolicyIdentityReference):

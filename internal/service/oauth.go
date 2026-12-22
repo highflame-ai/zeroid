@@ -889,6 +889,16 @@ func (s *OAuthService) Token(ctx context.Context, req TokenRequest) (tok *domain
 	if len(req.Resource) > 0 && !grantSupportsResource(req.GrantType) && !s.customGrantResource[req.GrantType] {
 		return nil, rejectUnsupportedResource(req, req.GrantType)
 	}
+	// An exchange-only resource is refused here, before any grant spends a
+	// single-use code or assertion, so the client can retry with another
+	// resource. IssueCredential checks the signed aud again, which also
+	// covers the on-behalf exchange skipped here and audiences that do not
+	// come from this parameter.
+	if !s.isOnBehalfCandidate(req) {
+		if err := s.credentialSvc.checkExchangeOnly("", req.Resource); err != nil {
+			return nil, err
+		}
+	}
 
 	switch req.GrantType {
 	case "client_credentials":

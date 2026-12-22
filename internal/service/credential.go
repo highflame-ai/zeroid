@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -28,7 +29,11 @@ import (
 // CredentialService handles JWT issuance, rotation, and revocation.
 type CredentialService struct {
 	reserved *ReservedScopes
-	repo     *postgres.CredentialRepository
+	// exchangeOnly lists each exchange-only resource (or namespace) and the
+	// one service client that may obtain it on the on-behalf exchange; nil
+	// lists none (see exchange_only.go).
+	exchangeOnly atomic.Pointer[[]exchangeOnlyEntry]
+	repo         *postgres.CredentialRepository
 	// principalRefreshRevoker revokes a principal's refresh families during
 	// per-principal revocation. Optional; see SetPrincipalRefreshRevoker.
 	principalRefreshRevoker PrincipalRefreshRevoker
@@ -312,6 +317,12 @@ type IssueRequest struct {
 	// applied the reserved-scope rules (see ReservedScopes). Without it,
 	// IssueCredential refuses any reserved scope.
 	ReservedScopesAuthorized bool
+
+	// onBehalfClientID is the service client of an on-behalf exchange, set
+	// only by onBehalfExchange. Only it may put a resource listed under that
+	// client in service_tokens.exchange_only_resources into aud. Unexported,
+	// so no caller outside this package can claim it.
+	onBehalfClientID string
 
 	// MaxTTL caps the token's lifetime in seconds after every other clamp.
 	// 0 = no extra cap. Set by the api_key grant for reserved scopes.
@@ -1247,6 +1258,14 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 	// kid lets verifiers pick the right key from the JWKS. jwx doesn't default
 	// typ, so it is always set explicitly (see accessTokenTyp).
 	typ := accessTokenTyp(identityPolicy)
+	// Checked on the assembled token, after CustomClaims, so the aud a third
+	// party will match is the one checked, however it got there.
+	if req.AgentTokenSigner == nil {
+		signedAud, _ := token.Audience()
+		if err := s.checkExchangeOnly(req.onBehalfClientID, signedAud); err != nil {
+			return nil, nil, err
+		}
+	}
 	var signed []byte
 	var signErr error
 	if req.AAuthTokenSigner != nil {

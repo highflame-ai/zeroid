@@ -337,5 +337,6 @@ func issuanceRefusal(err error) bool {
 		errors.Is(err, domain.ErrIdentityExpired) ||
 		errors.Is(err, domain.ErrIdentityNotUsable) ||
 		errors.Is(err, domain.ErrCredentialExpired) ||
-		errors.Is(err, domain.ErrParentRevoked)
+		errors.Is(err, domain.ErrParentRevoked) ||
+		errors.Is(err, ErrExchangeOnlyResource)
 }

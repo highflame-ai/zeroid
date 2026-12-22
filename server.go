@@ -582,6 +582,7 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	oauthSvc.SetClientJWKSCache(clientJWKSCache)
 
 	proofSvc := service.NewProofService(jwksSvc, proofRepo, cfg.Token.Issuer)
+	proofSvc.GuardAudiences(credentialSvc)
 	// DelegationService is read-only over credentialRepo / delegationRepo /
 	// identityRepo and has no service dependencies of its own.
 	// Created before AgentService so depths can be included in agent list responses.
@@ -1193,6 +1194,7 @@ func serviceTokenSettings(cfg ServiceTokensConfig) service.ServiceTokenSettings 
 		AssertedTenantClients: cfg.AssertedTenantClients,
 		SessionBrokerClients:  cfg.SessionBrokerClients,
 		ServedResources:       cfg.ServedResources,
+		ExchangeOnlyResources: cfg.ExchangeOnlyResources,
 		WorkloadClients:       cfg.WorkloadClients,
 	}
 	if wi := cfg.WorkloadIssuer; wi.Issuer != "" {
@@ -2252,11 +2254,34 @@ type ServiceIdentityConfig struct {
 	ExternalID string
 	// Name is the display name. Empty uses ExternalID.
 	Name string
-	// OwnerUserID is the person accountable for the identity. Required, as
-	// for every native identity.
+	// OwnerUserID is accountable for the identity. Required, as for every
+	// native identity. An existing identity is updated to it.
 	OwnerUserID string
 	// TrustLevel defaults to first_party.
 	TrustLevel domain.TrustLevel
+}
+
+// reconcileServiceIdentity brings an existing service identity's owner in
+// line with the deployment's config: the deployer's admin routes may not reach
+// the tenant it lives in, so this is the only way to change it. An identity
+// that is not active is logged, not reactivated: someone switched it off, and
+// every token for that service is refused until someone looks.
+func (s *Server) reconcileServiceIdentity(ctx context.Context, id *domain.Identity, cfg ServiceIdentityConfig) (*domain.Identity, error) {
+	if id.Status != domain.IdentityStatusActive {
+		log.Warn().Str("external_id", id.ExternalID).Str("status", string(id.Status)).
+			Msg("service identity is not active: every token for this service is refused")
+	}
+	if cfg.OwnerUserID == "" || cfg.OwnerUserID == id.OwnerUserID {
+		return id, nil
+	}
+	updated, err := s.identitySvc.UpdateIdentity(ctx, id.ID, id.AccountID, id.ProjectID,
+		service.UpdateIdentityRequest{OwnerUserID: cfg.OwnerUserID})
+	if err != nil {
+		return nil, fmt.Errorf("ensure service identity %q: update owner: %w", id.ExternalID, err)
+	}
+	log.Info().Str("external_id", id.ExternalID).Str("from", id.OwnerUserID).Str("to", cfg.OwnerUserID).
+		Msg("service identity owner updated to the configured owner")
+	return updated, nil
 }
 
 // ErrServiceIdentityConflict is returned by EnsureServiceIdentity when an
@@ -2294,7 +2319,7 @@ func (s *Server) EnsureServiceIdentity(ctx context.Context, cfg ServiceIdentityC
 	}
 	existing, err := get()
 	if err == nil {
-		return existing, nil
+		return s.reconcileServiceIdentity(ctx, existing, cfg)
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
@@ -2319,8 +2344,12 @@ func (s *Server) EnsureServiceIdentity(ctx context.Context, cfg ServiceIdentityC
 		CreatedBy:    cfg.OwnerUserID,
 	})
 	if errors.Is(err, service.ErrIdentityAlreadyExists) {
-		// Another replica registered it first.
-		return get()
+		// Another replica registered it first, perhaps with another owner.
+		existing, err := get()
+		if err != nil {
+			return nil, err
+		}
+		return s.reconcileServiceIdentity(ctx, existing, cfg)
 	}
 	return created, err
 }
