@@ -885,10 +885,11 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 	// call (not just AssumeRole) — "session policies cannot grant more
 	// permissions than those allowed by the identity-based policy."
 	//
-	// The extra cost is one GetPolicy lookup per token, and we skip even
-	// that when the key inherits the identity policy verbatim (the common
-	// case: CredentialPolicyID == IdentityPolicyID), so the hot path pays
-	// for exactly one enforcement pass.
+	// The extra cost is one GetPolicy lookup per token, and only for a key
+	// with a policy of its own: a key governed by its identity's policy alone
+	// stores none (the common case), and one that names the identity's
+	// policy is skipped too, so the hot path pays for exactly one
+	// enforcement pass.
 	//
 	// The identity's governing policy, kept for choices beyond enforcement
 	// (the token's typ header). Nil when no identity policy governs the grant.

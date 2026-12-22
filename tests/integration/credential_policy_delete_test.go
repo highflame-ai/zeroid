@@ -368,6 +368,13 @@ func TestDeleteCredentialPolicy_IdentityAndRevokedKey(t *testing.T) {
 	policyID := createCredentialPolicy(t, uid("del-ident-key-cp"), headers)
 	identityID := registerIdentityWithPolicy(t, uid("del-ident-key"), policyID, "", nil, headers)
 	keyID := createPolicyKey(t, policyID, identityID, headers)
+	// A key naming its identity's policy stores none. Give it P as keys
+	// written before migration 096 stored it, so the key holds P itself.
+	_, err := testDB.NewUpdate().Table("service_keys").
+		Set("credential_policy_id = ?", policyID).
+		Where("id = ?", keyID).
+		Exec(context.Background())
+	require.NoError(t, err)
 
 	status, body := deletePolicy(t, policyID, headers)
 	require.Equal(t, http.StatusConflict, status, "%v", body)

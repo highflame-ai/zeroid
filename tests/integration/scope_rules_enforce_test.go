@@ -515,8 +515,10 @@ func TestScopeRulesEnforce_Listing(t *testing.T) {
 		require.Equal(t, http.StatusOK, run.today["status"])
 		assert.Equal(t, "sr:manage", run.today["scope"], "precondition: today an unlisted scope is granted")
 
+		// The key has no credential policy of its own, so the hint does not
+		// name one.
 		requireInvalidScope(t, run.enforced, `scope sr:manage is not granted: no scope ceiling an administrator controls lists it; `+
-			`list it in the API key's scopes, the API key's credential policy's allowed_scopes, the identity's allowed_scopes `+
+			`list it in the API key's scopes, the identity's allowed_scopes `+
 			`or the identity's credential policy's allowed_scopes`)
 		line := enforceLine(t, run.records)
 		assert.Equal(t, "listing", line["rule"])

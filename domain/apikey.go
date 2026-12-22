@@ -22,6 +22,10 @@ const (
 
 // APIKey represents an API key used for SDK/CLI authentication.
 // Keys are SHA-256 hashed — plaintext is shown once at creation, never stored.
+//
+// A key is governed by its identity's current credential policy.
+// CredentialPolicyID is the key's own policy, narrower than its identity's,
+// when it was given one; empty when the identity's policy alone governs it.
 type APIKey struct {
 	bun.BaseModel `bun:"table:service_keys,alias:sk"`
 
@@ -49,7 +53,7 @@ type APIKey struct {
 	UsageCount         int64           `bun:"usage_count"              json:"usage_count"`
 	Metadata           json.RawMessage `bun:"metadata,type:jsonb"      json:"metadata,omitempty"`
 	IPAllowlist        []string        `bun:"ip_allowlist,array"       json:"ip_allowlist,omitempty"`
-	CredentialPolicyID string          `bun:"credential_policy_id,type:uuid" json:"credential_policy_id"`
+	CredentialPolicyID string          `bun:"credential_policy_id,type:uuid,nullzero" json:"credential_policy_id"`
 	RateLimitRPS       int             `bun:"rate_limit_rps"           json:"rate_limit_rps,omitempty"`
 	ReplacedBy         string          `bun:"replaced_by,type:uuid,nullzero" json:"replaced_by,omitempty"`
 	// ChannelTrusted records that the key was created by a caller marked with
