@@ -312,14 +312,14 @@ func TestExternalIssuerDiscovery_RFC8414Fallback(t *testing.T) {
 
 	t.Run("metadata at the RFC 8414 location is used", func(t *testing.T) {
 		srv := server(t, func(base string) string { return base + "/wip" })
-		got, err := svc.Check(ctx, srv.URL+"/wip")
+		got, err := svc.Check(ctx, srv.URL+"/wip", "")
 		require.NoError(t, err)
 		require.True(t, got.Reachable, "check = %+v", got)
 		require.Equal(t, srv.URL+"/wip/keys", got.JWKSURI)
 	})
 	t.Run("its issuer must still be the issuer", func(t *testing.T) {
 		srv := server(t, func(string) string { return "https://victim.example" })
-		got, _ := svc.Check(ctx, srv.URL+"/wip")
+		got, _ := svc.Check(ctx, srv.URL+"/wip", "")
 		require.Equal(t, "discovery_issuer_mismatch", got.Error)
 	})
 }

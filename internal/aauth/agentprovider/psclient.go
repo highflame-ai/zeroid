@@ -1,4 +1,4 @@
-package aauth
+package agentprovider
 
 // The person server client: discovery of its revocation_endpoint, and the
 // signed revocation request (protocol draft, "Token Revocation").
@@ -6,7 +6,7 @@ package aauth
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -15,11 +15,9 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/highflame-ai/zeroid/internal/aauth"
 	"github.com/highflame-ai/zeroid/internal/attestation"
 )
-
-// PersonServerMetadataDWK is the person server's metadata document.
-const PersonServerMetadataDWK = "aauth-person.json"
 
 // maxPSPollWait bounds how long one revocation waits on a 202 before it is
 // left for a later pass (re-sending is idempotent at the person server).
@@ -49,7 +47,7 @@ func classifyTransport(err error) (string, error) {
 
 // revokeAtPersonServer posts the revocation to endpoint, signed as this
 // Agent Provider. It returns a terminal outcome, or an *errPSRetry.
-func (p *Provider) revokeAtPersonServer(ctx context.Context, endpoint string, r pendingPSRevocation) (string, error) {
+func (p *Server) revokeAtPersonServer(ctx context.Context, endpoint string, r pendingPSRevocation) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, maxPSPollWait+15*time.Second)
 	defer cancel()
 	endpointURL, err := url.Parse(endpoint)
@@ -127,8 +125,8 @@ func (p *Provider) revokeAtPersonServer(ctx context.Context, endpoint string, r 
 // psRevocationEndpoint reads the person server's metadata document and
 // returns its revocation_endpoint ("" when it publishes none). The document's
 // issuer must equal the person server's identifier byte for byte.
-func (p *Provider) psRevocationEndpoint(ctx context.Context, ps string) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ps+"/.well-known/"+PersonServerMetadataDWK, nil)
+func (p *Server) psRevocationEndpoint(ctx context.Context, ps string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ps+"/.well-known/"+aauth.PersonMetadataDWK, nil)
 	if err != nil {
 		return "", err
 	}
@@ -144,7 +142,7 @@ func (p *Provider) psRevocationEndpoint(ctx context.Context, ps string) (string,
 		Issuer             string `json:"issuer"`
 		RevocationEndpoint string `json:"revocation_endpoint"`
 	}
-	if err := json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&md); err != nil {
+	if err := json.UnmarshalRead(io.LimitReader(res.Body, 64<<10), &md); err != nil {
 		return "", &errPSRetry{err: fmt.Errorf("person server metadata: %w", err)}
 	}
 	switch {

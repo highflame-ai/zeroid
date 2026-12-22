@@ -34,6 +34,49 @@ func keySetJSON(t *testing.T, kid string) []byte {
 	return raw
 }
 
+// TestRefreshIfMissingErr_ReportsAnOutage: a failed fetch for an unknown kid
+// is an error, inside the rate-limit interval too, and clears once a fetch
+// succeeds.
+func TestRefreshIfMissingErr_ReportsAnOutage(t *testing.T) {
+	var down atomic.Bool
+	body := keySetJSON(t, "k1")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if down.Load() {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write(body)
+	}))
+	defer srv.Close()
+	c, err := New(srv.URL, WithOnDemandRefreshInterval(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	ctx := context.Background()
+
+	down.Store(true)
+	if _, err := c.RefreshIfMissingErr(ctx, "k2"); err == nil {
+		t.Fatal("a failed fetch reported no error")
+	}
+	if _, err := c.RefreshIfMissingErr(ctx, "k3"); err == nil {
+		t.Fatal("inside the interval, the failed fetch is still reported")
+	}
+	if _, err := c.RefreshIfMissingErr(ctx, "k1"); err != nil {
+		t.Fatalf("a kid the cached set has needs no fetch: %v", err)
+	}
+
+	down.Store(false)
+	c3, err := New(srv.URL, WithOnDemandRefreshInterval(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c3.Close()
+	if found, err := c3.RefreshIfMissingErr(ctx, "k2"); found || err != nil {
+		t.Fatalf("a key set that lacks the kid: found=%v err=%v, want false, nil", found, err)
+	}
+}
+
 // TestRefreshIfMissing_RateLimitedAndSingleFlight: unknown kids from
 // unverified tokens cannot drive one upstream fetch each.
 func TestRefreshIfMissing_RateLimitedAndSingleFlight(t *testing.T) {

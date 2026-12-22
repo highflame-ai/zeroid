@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"crypto/sha512"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"net/http"
@@ -34,14 +34,18 @@ const (
 	HeaderAcceptSignatureAlg    = "Accept-Signature-Alg"
 )
 
-// signatureLabel is the label AAuth agents sign under.
-const signatureLabel = "sig"
+// SignatureLabel is the label AAuth agents sign under.
+const SignatureLabel = "sig"
 
 // DefaultSignatureWindow is the profile's default validity window for created.
 const DefaultSignatureWindow = 60 * time.Second
 
 // baseComponents are covered by every AAuth signature.
 var baseComponents = []string{"@method", "@authority", "@path", "signature-key"}
+
+// BaseComponents returns a copy of the components every AAuth signature
+// covers, so no caller can loosen what VerifyRequest requires.
+func BaseComponents() []string { return slices.Clone(baseComponents) }
 
 // Signature-Error codes (draft-hardt-httpbis-signature-key §5.4).
 const (
@@ -70,7 +74,8 @@ type SigError struct {
 
 func (e *SigError) Error() string { return e.Code + ": " + e.Detail }
 
-func sigErr(code, format string, args ...any) *SigError {
+// SigErr is a SigError with a formatted detail.
+func SigErr(code, format string, args ...any) *SigError {
 	return &SigError{Code: code, Detail: fmt.Sprintf(format, args...)}
 }
 
@@ -119,20 +124,20 @@ func VerifyRequest(r *http.Request, body []byte, opt VerifyOptions) (*Verified, 
 	sigValues := r.Header.Values(HeaderSignature)
 	sigKey := r.Header.Values(HeaderSignatureKey)
 	if len(sigInput) == 0 || len(sigValues) == 0 || len(sigKey) == 0 {
-		return nil, sigErr(ErrCodeInvalidSignature, "Signature, Signature-Input and Signature-Key are all required")
+		return nil, SigErr(ErrCodeInvalidSignature, "Signature, Signature-Input and Signature-Key are all required")
 	}
 	inputs, err := httpsfv.UnmarshalDictionary(sigInput)
 	if err != nil {
-		return nil, sigErr(ErrCodeInvalidSignature, "Signature-Input is not a structured dictionary")
+		return nil, SigErr(ErrCodeInvalidSignature, "Signature-Input is not a structured dictionary")
 	}
-	label, ok := selectLabel(inputs)
+	label, ok := SelectLabel(inputs)
 	if !ok {
-		return nil, sigErr(ErrCodeInvalidSignature, "Signature-Input has no %q signature", signatureLabel)
+		return nil, SigErr(ErrCodeInvalidSignature, "Signature-Input has no %q signature", SignatureLabel)
 	}
 	member, _ := inputs.Get(label)
 	il, ok := member.(httpsfv.InnerList)
 	if !ok {
-		return nil, sigErr(ErrCodeInvalidSignature, "Signature-Input %q is not an inner list", label)
+		return nil, SigErr(ErrCodeInvalidSignature, "Signature-Input %q is not an inner list", label)
 	}
 
 	// 2. Covered components.
@@ -140,20 +145,20 @@ func VerifyRequest(r *http.Request, body []byte, opt VerifyOptions) (*Verified, 
 	for _, it := range il.Items {
 		name, isString := it.Value.(string)
 		if !isString || name == "" {
-			return nil, sigErr(ErrCodeInvalidInput, "a covered component is not a string")
+			return nil, SigErr(ErrCodeInvalidInput, "a covered component is not a string")
 		}
 		if it.Params != nil && len(it.Params.Names()) > 0 {
-			return nil, sigErr(ErrCodeInvalidInput, "component parameters are not supported (%q)", name)
+			return nil, SigErr(ErrCodeInvalidInput, "component parameters are not supported (%q)", name)
 		}
 		if name != strings.ToLower(name) {
-			return nil, sigErr(ErrCodeInvalidInput, "component %q is not lower case", name)
+			return nil, SigErr(ErrCodeInvalidInput, "component %q is not lower case", name)
 		}
 		if slices.Contains(covered, name) {
-			return nil, sigErr(ErrCodeInvalidInput, "component %q is covered twice", name)
+			return nil, SigErr(ErrCodeInvalidInput, "component %q is covered twice", name)
 		}
 		covered = append(covered, name)
 	}
-	required := slices.Clone(baseComponents)
+	required := BaseComponents()
 	required = append(required, opt.RequiredComponents...)
 	if opt.RequireBodyCoverage && len(body) > 0 {
 		required = append(required, "content-digest", "content-type")
@@ -172,7 +177,7 @@ func VerifyRequest(r *http.Request, body []byte, opt VerifyOptions) (*Verified, 
 	// 3. created, within the window; expires, if present, in the future.
 	created, err := intParam(il.Params, "created")
 	if err != nil {
-		return nil, sigErr(ErrCodeInvalidSignature, "created: %v", err)
+		return nil, SigErr(ErrCodeInvalidSignature, "created: %v", err)
 	}
 	window := opt.Window
 	if window <= 0 {
@@ -184,33 +189,33 @@ func VerifyRequest(r *http.Request, body []byte, opt VerifyOptions) (*Verified, 
 	}
 	createdAt := time.Unix(created, 0)
 	if now.Sub(createdAt) > window {
-		return nil, sigErr(ErrCodeInvalidSignature, "created is older than the %s window", window)
+		return nil, SigErr(ErrCodeInvalidSignature, "created is older than the %s window", window)
 	}
 	if createdAt.Sub(now) > window {
-		return nil, sigErr(ErrCodeClockSkew, "created is ahead of the server clock by more than %s", window)
+		return nil, SigErr(ErrCodeClockSkew, "created is ahead of the server clock by more than %s", window)
 	}
 	if _, present := paramValue(il.Params, "expires"); present {
 		expires, err := intParam(il.Params, "expires")
 		if err != nil {
-			return nil, sigErr(ErrCodeInvalidSignature, "expires: %v", err)
+			return nil, SigErr(ErrCodeInvalidSignature, "expires: %v", err)
 		}
 		if !now.Before(time.Unix(expires, 0)) {
-			return nil, sigErr(ErrCodeInvalidSignature, "the signature has expired")
+			return nil, SigErr(ErrCodeInvalidSignature, "the signature has expired")
 		}
 	}
 
 	// 4. The Signature-Key member for this label, and its scheme.
 	keys, err := httpsfv.UnmarshalDictionary(sigKey)
 	if err != nil {
-		return nil, sigErr(ErrCodeInvalidSignature, "Signature-Key is not a structured dictionary")
+		return nil, SigErr(ErrCodeInvalidSignature, "Signature-Key is not a structured dictionary")
 	}
 	km, ok := keys.Get(label)
 	if !ok {
-		return nil, sigErr(ErrCodeInvalidSignature, "Signature-Key has no member for %q", label)
+		return nil, SigErr(ErrCodeInvalidSignature, "Signature-Key has no member for %q", label)
 	}
 	kItem, ok := km.(httpsfv.Item)
 	if !ok {
-		return nil, sigErr(ErrCodeInvalidSignature, "Signature-Key %q is not an item", label)
+		return nil, SigErr(ErrCodeInvalidSignature, "Signature-Key %q is not an item", label)
 	}
 	schemeTok, ok := kItem.Value.(httpsfv.Token)
 	if !ok || !slices.Contains(opt.Schemes, string(schemeTok)) {
@@ -226,66 +231,69 @@ func VerifyRequest(r *http.Request, body []byte, opt VerifyOptions) (*Verified, 
 
 	// 5. The key.
 	if opt.ResolveKey == nil {
-		return nil, sigErr(ErrCodeInvalidKey, "no key resolver")
+		return nil, SigErr(ErrCodeInvalidKey, "no key resolver")
 	}
 	jwk, err := opt.ResolveKey(string(schemeTok), params)
 	if err != nil {
 		var se *SigError
-		if errors.As(err, &se) {
+		switch {
+		case errors.Is(err, ErrUnavailable):
+			return nil, err
+		case errors.As(err, &se):
 			return nil, se
 		}
-		return nil, sigErr(ErrCodeInvalidKey, "%v", err)
+		return nil, SigErr(ErrCodeInvalidKey, "%v", err)
 	}
 
 	// 6. The algorithm, from the key.
 	pub, err := jwk.PublicKey()
 	switch {
 	case errors.Is(err, errUnsupportedAlg):
-		return nil, sigErr(ErrCodeUnsupportedAlgorithm, "%v", err)
+		return nil, SigErr(ErrCodeUnsupportedAlgorithm, "%v", err)
 	case err != nil:
-		return nil, sigErr(ErrCodeInvalidKey, "%v", err)
+		return nil, SigErr(ErrCodeInvalidKey, "%v", err)
 	}
 
 	// Content-Digest, when covered, must match the body.
 	if slices.Contains(covered, "content-digest") {
 		if err := checkContentDigest(r.Header.Values("Content-Digest"), body); err != nil {
-			return nil, sigErr(ErrCodeInvalidSignature, "%v", err)
+			return nil, SigErr(ErrCodeInvalidSignature, "%v", err)
 		}
 	}
 
 	// 7. The signature over the signature base.
-	base, err := signatureBase(r, covered, label, inputs, opt.Authority)
+	base, err := SignatureBase(r, covered, label, inputs, opt.Authority)
 	if err != nil {
-		return nil, sigErr(ErrCodeInvalidSignature, "%v", err)
+		return nil, SigErr(ErrCodeInvalidSignature, "%v", err)
 	}
 	sigs, err := httpsfv.UnmarshalDictionary(sigValues)
 	if err != nil {
-		return nil, sigErr(ErrCodeInvalidSignature, "Signature is not a structured dictionary")
+		return nil, SigErr(ErrCodeInvalidSignature, "Signature is not a structured dictionary")
 	}
 	sm, ok := sigs.Get(label)
 	if !ok {
-		return nil, sigErr(ErrCodeInvalidSignature, "Signature has no member for %q", label)
+		return nil, SigErr(ErrCodeInvalidSignature, "Signature has no member for %q", label)
 	}
 	sItem, ok := sm.(httpsfv.Item)
 	if !ok {
-		return nil, sigErr(ErrCodeInvalidSignature, "Signature %q is not an item", label)
+		return nil, SigErr(ErrCodeInvalidSignature, "Signature %q is not an item", label)
 	}
 	sig, ok := sItem.Value.([]byte)
 	if !ok {
-		return nil, sigErr(ErrCodeInvalidSignature, "Signature %q is not a byte sequence", label)
+		return nil, SigErr(ErrCodeInvalidSignature, "Signature %q is not a byte sequence", label)
 	}
 	if jwsbb.Verify(pub, jwk.Alg(), base, sig) != nil {
-		return nil, sigErr(ErrCodeInvalidSignature, "the signature does not verify")
+		return nil, SigErr(ErrCodeInvalidSignature, "the signature does not verify")
 	}
 	return &Verified{Key: jwk, Scheme: string(schemeTok), Params: params, Created: createdAt}, nil
 }
 
-// selectLabel picks the signature to verify: the AAuth label "sig", or the
-// only signature present.
-func selectLabel(inputs *httpsfv.Dictionary) (string, bool) {
+// SelectLabel picks the signature to verify from a Signature-Input
+// dictionary: the AAuth label "sig", or the only signature present.
+func SelectLabel(inputs *httpsfv.Dictionary) (string, bool) {
 	names := inputs.Names()
-	if slices.Contains(names, signatureLabel) {
-		return signatureLabel, true
+	if slices.Contains(names, SignatureLabel) {
+		return SignatureLabel, true
 	}
 	if len(names) == 1 {
 		return names[0], true
@@ -312,10 +320,10 @@ func intParam(p *httpsfv.Params, name string) (int64, error) {
 	return n, nil
 }
 
-// signatureBase builds the RFC 9421 §2.5 signature base: one line per
+// SignatureBase builds the RFC 9421 §2.5 signature base: one line per
 // covered component, then @signature-params as the label's inner list
 // serialized back from the parsed Signature-Input.
-func signatureBase(r *http.Request, covered []string, label string, inputs *httpsfv.Dictionary, authority string) ([]byte, error) {
+func SignatureBase(r *http.Request, covered []string, label string, inputs *httpsfv.Dictionary, authority string) ([]byte, error) {
 	var b strings.Builder
 	for _, c := range covered {
 		v, err := componentValue(r, c, authority)
@@ -414,22 +422,22 @@ func checkContentDigest(values []string, body []byte) error {
 // (draft-hardt-httpbis-signature-key §3.4). kid must not be present.
 func ResolveHWK(params map[string]any) (JWK, error) {
 	if _, ok := params["kid"]; ok {
-		return JWK{}, sigErr(ErrCodeInvalidKey, "hwk must not carry kid")
+		return JWK{}, SigErr(ErrCodeInvalidKey, "hwk must not carry kid")
 	}
 	str := func(name string) string {
 		v, _ := params[name].(string)
 		return v
 	}
 	if str("kty") == "" {
-		return JWK{}, sigErr(ErrCodeInvalidKey, "hwk needs kty")
+		return JWK{}, SigErr(ErrCodeInvalidKey, "hwk needs kty")
 	}
 	b, err := json.Marshal(params)
 	if err != nil {
-		return JWK{}, sigErr(ErrCodeInvalidKey, "hwk is unreadable")
+		return JWK{}, SigErr(ErrCodeInvalidKey, "hwk is unreadable")
 	}
 	var k JWK
 	if err := json.Unmarshal(b, &k); err != nil {
-		return JWK{}, sigErr(ErrCodeInvalidKey, "hwk is unreadable")
+		return JWK{}, SigErr(ErrCodeInvalidKey, "hwk is unreadable")
 	}
 	return k, nil
 }
@@ -437,7 +445,7 @@ func ResolveHWK(params map[string]any) (JWK, error) {
 // WriteSigError answers a signature failure: 401, the Signature-Error
 // header, the Accept-Signature-* header the code calls for, and the AAuth
 // error body.
-func WriteSigError(w http.ResponseWriter, e *SigError) {
+func WriteSigError(w http.ResponseWriter, r *http.Request, e *SigError) {
 	errDict := httpsfv.NewDictionary()
 	errDict.Add("error", httpsfv.NewItem(httpsfv.Token(e.Code)))
 	if len(e.RequiredInput) > 0 {
@@ -458,5 +466,5 @@ func WriteSigError(w http.ResponseWriter, e *SigError) {
 	}
 	// The Signature-Error header is what agents act on; the body only
 	// repeats it in the AAuth error format.
-	writeError(w, http.StatusUnauthorized, e.Code, e.Detail)
+	WriteError(w, r, http.StatusUnauthorized, e.Code, e.Detail)
 }

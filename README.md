@@ -886,7 +886,7 @@ graph TD
 | **DPoP-bound** (any grant + `DPoP` header) | — (modifier) | — (inherits grant) | — (inherits grant) | adds `cnf.jkt` claim; response `token_type: "DPoP"` |
 | **DCR client_credentials** | ES256 | 1 hour | DCR client's WIMSE URI (when bound) | identical claims to internal `client_credentials`; client's `registration_source` distinguishes provenance for audit |
 
-**Moving off ES256:** set `keys.sign_with_rsa: true` to sign every new token in this table with RS256. ES256 tokens already issued keep verifying. After they expire, set `keys.retire_ec_key: true` to stop publishing and trusting the P-256 key. Both default to `false`, and neither affects AAuth agent tokens, which have their own key. Your verifiers must accept RS256 (`pkg/authjwt` does) and must not use `alg` to tell agents from people.
+**Moving off ES256:** set `keys.sign_with_rsa: true` to sign every new token in this table with RS256. ES256 tokens already issued keep verifying. After they expire, set `keys.retire_ec_key: true` to stop publishing and trusting the P-256 key. Both default to `false`, and neither affects AAuth tokens, which have their own keys. Your verifiers must accept RS256 (`pkg/authjwt` does) and must not use `alg` to tell agents from people.
 
 **Refresh token rotation:** every `refresh_token` grant rotates — the presented refresh token is consumed and a new one is returned, in the same token family. A refresh token can be used once. Presenting one that has already been rotated is treated as a sign that the family has leaked ([RFC 9700 §4.14.2](https://www.rfc-editor.org/rfc/rfc9700#section-4.14.2)): ZeroID revokes every refresh token in the family, including the newest, along with the access tokens issued from the family (and their delegated descendants), and answers `invalid_grant`, the same response as any other unusable refresh token. The exception is a short grace window after each rotation, `token.refresh_reuse_grace_seconds` (env `ZEROID_REFRESH_REUSE_GRACE_SECONDS`, default 10, range 0–300): within it, a second presentation of the rotated-out token is refused with `invalid_grant` as a concurrent retry and nothing is revoked, so tabs or processes that share one refresh token and refresh at the same moment keep their session. The grace covers only rotation — a token whose family was revoked (reuse detection, RFC 7009 revocation, authorization-code replay) is refused outright — and its cost is that a stolen rotated-out token used within the window does not revoke the family. Set it to 0 for strict RFC 9700 behaviour, in which two concurrent refreshes with one token leave the family revoked. Clients should still serialise refreshes and keep only the newest refresh token. If the server fails after consuming the token but before answering, it puts the presented token back, so retrying with it rotates normally. To end a session, revoke the refresh token at `/oauth2/token/revoke` (RFC 7009): that revokes the family and its access tokens.
 
@@ -914,6 +914,11 @@ graph TD
 | GET | `/oauth2/token/verify` | Forward-auth endpoint for reverse proxies (nginx `auth_request`, Caddy `forward_auth`) |
 | POST | `/ap/token`, `/ap/subagent`, `/ap/refresh` | AAuth Agent Provider: enrollment, sub-agents, two-key refresh. Signed requests (RFC 9421); only when `aauth.agent_provider.enabled` ([reference](docs/aauth/agent-provider.md)) |
 | GET | `/ap/jwks.json`, `/.well-known/aauth-agent.json` | AAuth Agent Provider signing keys and metadata |
+| POST | `/ps/person` | AAuth Person Server person token endpoint: a person token once the agent's person approves, else `202` with a pending URL. Signed requests (RFC 9421); only when `aauth.person_server.enabled` ([reference](docs/aauth/person-server.md)) |
+| GET, DELETE | `/ps/pending/{id}` | Poll or cancel a request waiting on a person; only the agent that made it |
+| POST | `/ps/token` | AAuth Person Server auth token endpoint: authenticates the agent and issues nothing yet (`501`) |
+| POST | `/ps/revoke` | AAuth Person Server revocation endpoint: a trusted remote Agent Provider revokes an agent token it issued (signed, `jwks_uri` scheme) |
+| GET | `/ps/jwks.json`, `/.well-known/aauth-person.json` | AAuth Person Server signing keys and metadata |
 
 ### Admin (protect at network layer)
 
@@ -988,6 +993,9 @@ check and the write run in one transaction, under a lock on the policy row.
 | PATCH | `/credential-policies/{id}` | Update credential policy |
 | DELETE | `/credential-policies/{id}` | Delete credential policy. 409 while an active service key holds it (`credential_policy_id`; a key past its `expires_at` holds it until it is revoked), while an identity of any status has it as its own policy (`credential_policy_id`; a delete would otherwise move the identity onto the tenant default policy), or while a trusted issuer's first-contact mapping names it (`first_contact_credential_policy_id`, see [docs/external-issuers.md](docs/external-issuers.md#first-contact)). A revoked key does not hold it: the delete clears the `credential_policy_id` of each revoked key that names it and keeps the key, with an `UPDATE_KEY_POLICY` audit row that records the policy it had and who deleted it |
 | POST | `/credentials/{id}/revoke` | Revoke credential |
+| GET | `/aauth/person-server/pending/{id}` | A request waiting on an agent's person, for the product's consent page ([reference](docs/aauth/person-server.md#the-decision-api)). These three routes are refused to a calling identity |
+| POST | `/aauth/person-server/pending/lookup` | Find that request by the interaction code the person brought |
+| POST | `/aauth/person-server/pending/{id}/decision` | Approve or deny it, as the agent's person only |
 | POST | `/attestation/submit` | Submit attestation proof |
 | POST | `/attestation/verify` | Verify proof + promote trust + issue credential |
 | GET | `/attestation/{id}` | Get attestation record |

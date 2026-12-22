@@ -1,14 +1,23 @@
-package aauth
+// Package agentprovider is ZeroID's AAuth Agent Provider: it turns a workload's
+// platform identity token into an AAuth agent token (aa-agent+jwt) bound to
+// the agent's own key, and lets that agent token be exchanged for a
+// DPoP-bound OAuth access token at the token endpoint (bridge.go).
+//
+// It reuses ZeroID rather than running beside it: the workload checks are
+// the federated grant's (service.VerifyWorkloadAssertion), and agent tokens
+// are issued through IssueCredential, so they are ordinary issued_credentials
+// rows that policy, listing, revocation and audit already cover.
+package agentprovider
 
 import (
 	"context"
-	"encoding/json"
+	"database/sql"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -16,7 +25,7 @@ import (
 	"github.com/uptrace/bun"
 
 	"github.com/highflame-ai/zeroid/domain"
-	"github.com/highflame-ai/zeroid/internal/middleware"
+	"github.com/highflame-ai/zeroid/internal/aauth"
 	"github.com/highflame-ai/zeroid/internal/service"
 	"github.com/highflame-ai/zeroid/pkg/dpop"
 )
@@ -24,9 +33,9 @@ import (
 // Paths the Agent Provider serves. /ap/token and /ap/jwks.json follow
 // aauth-go's agentprovider defaults; the metadata path is fixed by the spec.
 const (
-	PathToken                 = "/ap/token"
-	PathJWKS                  = "/ap/jwks.json"
-	PathAgentProviderMetadata = "/.well-known/" + AgentProviderMetadataDWK
+	pathToken    = "/ap/token"
+	pathJWKS     = "/ap/jwks.json"
+	pathMetadata = "/.well-known/" + aauth.AgentMetadataDWK
 )
 
 // maxBootstrapBody bounds the /ap/token body: one platform JWT and little else.
@@ -43,7 +52,7 @@ const minAgentTokenTTL = 300
 
 // agentTokenTTL is the configured agent token lifetime in seconds, capped by
 // the credential policy's max_ttl_seconds when it sets one.
-func (p *Provider) agentTokenTTL(policy *domain.CredentialPolicy) int {
+func (p *Server) agentTokenTTL(policy *domain.CredentialPolicy) int {
 	ttl := int(p.cfg.AgentTokenTTL / time.Second)
 	if policy != nil && policy.MaxTTLSeconds > 0 && policy.MaxTTLSeconds < ttl {
 		ttl = policy.MaxTTLSeconds
@@ -53,7 +62,7 @@ func (p *Provider) agentTokenTTL(policy *domain.CredentialPolicy) int {
 
 // keyRevoked reports whether an agent token identity was issued for key jkt
 // at /ap/token, or one refreshed from such a token, has been revoked.
-func (p *Provider) keyRevoked(ctx context.Context, identityID, jkt string) (bool, error) {
+func (p *Server) keyRevoked(ctx context.Context, identityID, jkt string) (bool, error) {
 	agent := string(domain.GrantTypeAAuthAgent)
 	issued := p.db.NewSelect().Table("issued_credentials").Column("jti").
 		Where("identity_id = ? AND dpop_key_thumbprint = ? AND grant_type = ?", identityID, jkt, agent)
@@ -66,29 +75,29 @@ func (p *Provider) keyRevoked(ctx context.Context, identityID, jkt string) (bool
 }
 
 // personServer is the agent's AAuth person server: its own, else its
-// credential policy's, else none.
-func personServer(identity *domain.Identity, policy *domain.CredentialPolicy) string {
+// credential policy's, else the co-hosted Person Server, else none.
+func (p *Server) personServer(identity *domain.Identity, policy *domain.CredentialPolicy) string {
 	if identity.AAuthPersonServer != "" {
 		return identity.AAuthPersonServer
 	}
-	if policy != nil {
+	if policy != nil && policy.AAuthPersonServer != "" {
 		return policy.AAuthPersonServer
 	}
-	return ""
+	return p.cfg.PersonServer
 }
 
 // agentID is the agent identifier for a local part on this provider.
-func (p *Provider) agentID(local string) string { return "aauth:" + local + "@" + p.authority }
+func (p *Server) agentID(local string) string { return "aauth:" + local + "@" + p.authority }
 
-// DefaultAgentTokenTTL is the agent token's lifetime when none is configured:
+// defaultAgentTokenTTL is the agent token's lifetime when none is configured:
 // the 15 minutes ZeroID gives every externally authenticated token, inside
 // the bootstrap draft's 15–30 minute range for higher-assurance deployments.
-const DefaultAgentTokenTTL = 15 * time.Minute
+const defaultAgentTokenTTL = 15 * time.Minute
 
-// MaxAgentTokenTTL is the longest agent token the protocol allows: it SHOULD
+// maxAgentTokenTTL is the longest agent token the protocol allows: it SHOULD
 // NOT exceed 24 hours (protocol draft, "Agent Token"). New refuses a longer
 // AgentTokenTTL, and a credential policy can only shorten it.
-const MaxAgentTokenTTL = 24 * time.Hour
+const maxAgentTokenTTL = 24 * time.Hour
 
 // Config configures the Agent Provider.
 type Config struct {
@@ -103,39 +112,29 @@ type Config struct {
 	// PKIX public PEM), still published and accepted so that rotating the
 	// signing key does not invalidate outstanding agent tokens. Keep one for
 	// the longest agent token lifetime after it stops signing, then drop it.
-	// RetiredSigningKeyIDs are their kids, in the same order; a missing or
-	// empty one means the key's thumbprint.
+	// Each one's kid is its JWK's kid, else its thumbprint.
 	RetiredSigningKeyPaths []string
-	RetiredSigningKeyIDs   []string
 	// AgentTokenTTL is the agent token's lifetime, held to the identity's
-	// credential policy. Zero means DefaultAgentTokenTTL.
+	// credential policy. Zero means defaultAgentTokenTTL.
 	AgentTokenTTL time.Duration
 	// MaxLiveSubagents bounds one parent agent token's live sub-agent
-	// tokens. Zero means DefaultMaxLiveSubagents.
+	// tokens. Zero means defaultMaxLiveSubagents.
 	MaxLiveSubagents int
 	// EnrollmentTTL is how long a key that enrolled at /ap/token may refresh
 	// at /ap/refresh before it must enroll again. Zero means
-	// DefaultEnrollmentTTL.
+	// defaultEnrollmentTTL.
 	EnrollmentTTL time.Duration
 	// RequestsPerMinute bounds one workload subject's /ap/token requests,
 	// one parent agent token's /ap/subagent requests and one enrolled key's
-	// /ap/refresh requests. Zero means DefaultRequestsPerMinute.
+	// /ap/refresh requests. Zero means aauth.DefaultRequestsPerMinute.
 	RequestsPerMinute int
 	// Display are the optional display members of the metadata document,
 	// validated by the caller. Empty values are left out.
-	Display DisplayMetadata
-}
-
-// DisplayMetadata are the optional display members of the Agent Provider's
-// metadata document.
-type DisplayMetadata struct {
-	Name             string `json:"name,omitempty"`
-	Description      string `json:"description,omitempty"`
-	LogoURI          string `json:"logo_uri,omitempty"`
-	LogoDarkURI      string `json:"logo_dark_uri,omitempty"`
-	DocumentationURI string `json:"documentation_uri,omitempty"`
-	TOSURI           string `json:"tos_uri,omitempty"`
-	PolicyURI        string `json:"policy_uri,omitempty"`
+	Display aauth.DisplayMetadata
+	// PersonServer is the co-hosted Person Server's issuer, when it is on:
+	// the ps of agents whose identity and policy name none. Revoking such an
+	// agent's token needs no request to it: it reads the credential row.
+	PersonServer string
 }
 
 // Deps are the ZeroID services the Agent Provider builds on.
@@ -151,8 +150,8 @@ type Deps struct {
 	RevocationClient *http.Client
 }
 
-// Provider is ZeroID's AAuth Agent Provider.
-type Provider struct {
+// Server is ZeroID's AAuth Agent Provider.
+type Server struct {
 	cfg              Config
 	authority        string // the issuer's host: the domain of every agent identifier
 	key              *signingKey
@@ -162,53 +161,39 @@ type Provider struct {
 	redemptions      *redemptions
 	db               *bun.DB
 	revocationClient *http.Client
-	limits           *limiter
+	limits           *aauth.Limiter
 	now              func() time.Time
 }
 
 // New builds the Agent Provider. It refuses to start without a usable key or
 // with an issuer that is not an AAuth server identifier: there is no
 // ephemeral fallback.
-func New(cfg Config, deps Deps) (*Provider, error) {
+func New(cfg Config, deps Deps) (*Server, error) {
 	host, err := domain.ValidateServerIdentifier(cfg.Issuer)
 	if err != nil {
 		return nil, fmt.Errorf("aauth: the Agent Provider issuer %q (aauth.agent_provider.issuer, else token.issuer) is not an AAuth server identifier: %w", cfg.Issuer, err)
 	}
-	if cfg.AgentTokenTTL > MaxAgentTokenTTL {
-		return nil, fmt.Errorf("aauth: the agent token lifetime %s is over the protocol's %s", cfg.AgentTokenTTL, MaxAgentTokenTTL)
+	if cfg.AgentTokenTTL > maxAgentTokenTTL {
+		return nil, fmt.Errorf("aauth: the agent token lifetime %s is over the protocol's %s", cfg.AgentTokenTTL, maxAgentTokenTTL)
 	}
-	if cfg.SigningKeyPath == "" {
-		return nil, errors.New("aauth: signing_key_path is required")
-	}
-	key, err := loadSigningKey(cfg.SigningKeyPath, cfg.SigningKeyID)
+	k, err := aauth.LoadSigningKeys(cfg.SigningKeyPath, cfg.SigningKeyID, cfg.RetiredSigningKeyPaths)
 	if err != nil {
 		return nil, fmt.Errorf("aauth: %w", err)
 	}
-	if len(cfg.RetiredSigningKeyIDs) > len(cfg.RetiredSigningKeyPaths) {
-		return nil, errors.New("aauth: more retired_signing_key_ids than retired_signing_key_paths")
-	}
-	for i, path := range cfg.RetiredSigningKeyPaths {
-		kid := ""
-		if i < len(cfg.RetiredSigningKeyIDs) {
-			kid = cfg.RetiredSigningKeyIDs[i]
-		}
-		if err := key.addRetired(path, kid); err != nil {
-			return nil, fmt.Errorf("aauth: %w", err)
-		}
-	}
+	key := &signingKey{k}
 	if deps.OAuth == nil || deps.Credentials == nil || deps.Identities == nil || deps.DB == nil || deps.RevocationClient == nil {
 		return nil, errors.New("aauth: missing dependencies")
 	}
 	if cfg.AgentTokenTTL <= 0 {
-		cfg.AgentTokenTTL = DefaultAgentTokenTTL
+		cfg.AgentTokenTTL = defaultAgentTokenTTL
 	}
 	if cfg.EnrollmentTTL <= 0 {
-		cfg.EnrollmentTTL = DefaultEnrollmentTTL
+		cfg.EnrollmentTTL = defaultEnrollmentTTL
 	}
 	if cfg.MaxLiveSubagents <= 0 {
-		cfg.MaxLiveSubagents = DefaultMaxLiveSubagents
+		cfg.MaxLiveSubagents = defaultMaxLiveSubagents
 	}
-	p := &Provider{
+	p := &Server{
 		cfg:              cfg,
 		authority:        host,
 		key:              key,
@@ -220,87 +205,132 @@ func New(cfg Config, deps Deps) (*Provider, error) {
 		revocationClient: deps.RevocationClient,
 		now:              time.Now,
 	}
-	p.limits = newLimiter(cfg.RequestsPerMinute, func() time.Time { return p.now() })
+	p.limits = aauth.NewLimiter(cfg.RequestsPerMinute, func() time.Time { return p.now() })
 	p.registerBridge(deps.OAuth)
 	return p, nil
 }
 
 // Mount registers the Agent Provider's routes. (The bridge grant is
 // registered on the token endpoint by New.)
-func (p *Provider) Mount(r chi.Router) {
-	r.Post(PathToken, observed("token", p.handleToken))
-	r.Post(PathSubagent, observed("subagent", p.handleSubagent))
-	r.Post(PathRefresh, observed("refresh", p.handleRefresh))
-	r.Get(PathJWKS, p.handleJWKS)
-	r.Get(PathAgentProviderMetadata, p.handleMetadata)
+func (p *Server) Mount(r chi.Router) {
+	r.Post(pathToken, aauth.Observed("token", p.handleToken))
+	r.Post(pathSubagent, aauth.Observed("subagent", p.handleSubagent))
+	r.Post(pathRefresh, aauth.Observed("refresh", p.handleRefresh))
+	r.Get(pathJWKS, p.handleJWKS)
+	r.Get(pathMetadata, p.handleMetadata)
 }
 
-func (p *Provider) handleMetadata(w http.ResponseWriter, _ *http.Request) {
-	writeCacheableJSON(w, struct {
+// VerifyAgentToken verifies an agent token this Agent Provider issued, for
+// the co-hosted Person Server.
+// Issuer is the Agent Provider's issuer: the iss of its agent tokens.
+func (p *Server) Issuer() string { return p.cfg.Issuer }
+
+func (p *Server) VerifyAgentToken(raw string, now time.Time) (*aauth.AgentClaims, error) {
+	return p.key.verify(raw, p.cfg.Issuer, now)
+}
+
+// agentRow returns an agent token's credential row: the row, not only the
+// signature, so a revoked or unknown token is refused (revoked_jwt), and a
+// row of another kind of token is not an agent token (invalid_jwt). A
+// storage failure is returned as is: fail closed.
+func (p *Server) agentRow(ctx context.Context, jti string) (*domain.IssuedCredential, error) {
+	row, err := p.creds.CredentialByJTI(ctx, jti)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return nil, aauth.SigErr(aauth.ErrCodeRevokedJWT, "the agent token is revoked or unknown")
+	case err != nil:
+		return nil, fmt.Errorf("reading the agent token: %w", err)
+	case row.IsRevoked:
+		return nil, aauth.SigErr(aauth.ErrCodeRevokedJWT, "the agent token is revoked")
+	case row.GrantType != domain.GrantTypeAAuthAgent || row.IdentityID == nil:
+		return nil, aauth.SigErr(aauth.ErrCodeInvalidJWT, "not an agent token")
+	}
+	return row, nil
+}
+
+// LiveAgent returns a verified agent token's credential row and identity,
+// for the co-hosted Person Server: refused as agentRow refuses, and with
+// revoked_jwt when the identity is gone or not active.
+func (p *Server) LiveAgent(ctx context.Context, jti string) (*domain.IssuedCredential, *domain.Identity, error) {
+	row, err := p.agentRow(ctx, jti)
+	if err != nil {
+		return nil, nil, err
+	}
+	identity, err := p.identities.GetIdentity(ctx, *row.IdentityID, row.AccountID, row.ProjectID)
+	switch {
+	case errors.Is(err, sql.ErrNoRows) || err == nil && identity.Status != domain.IdentityStatusActive:
+		return nil, nil, aauth.SigErr(aauth.ErrCodeRevokedJWT, "the agent is no longer active")
+	case err != nil:
+		return nil, nil, fmt.Errorf("reading the agent's identity: %w", err)
+	}
+	return row, identity, nil
+}
+
+func (p *Server) handleMetadata(w http.ResponseWriter, _ *http.Request) {
+	aauth.WriteCacheableJSON(w, struct {
 		Issuer  string   `json:"issuer"`
 		JWKSURI string   `json:"jwks_uri"`
 		Algs    []string `json:"accept_signature_algs"`
-		DisplayMetadata
-	}{p.cfg.Issuer, p.cfg.Issuer + PathJWKS, SupportedAlgs, p.cfg.Display})
+		aauth.DisplayMetadata
+	}{p.cfg.Issuer, p.cfg.Issuer + pathJWKS, aauth.SupportedAlgs, p.cfg.Display})
 }
 
-func (p *Provider) handleJWKS(w http.ResponseWriter, _ *http.Request) {
-	writeCacheableJSON(w, p.key.jwks())
+func (p *Server) handleJWKS(w http.ResponseWriter, _ *http.Request) {
+	aauth.WriteCacheableJSON(w, p.key.JWKS())
 }
 
-func writeCacheableJSON(w http.ResponseWriter, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "public, max-age=300")
-	_ = json.NewEncoder(w).Encode(v)
-}
-
-// requestAuthority is @authority as this server was reached, from the URL
-// RequestURLMiddleware recorded (which honours the configured forwarded-header
-// trust), lower case and without a default port.
-//
-// :443 is dropped whatever scheme was recorded: the Agent Provider is https
-// by definition, and a TLS-terminating proxy whose forwarded scheme isn't
-// trusted still forwards Host with it.
-func requestAuthority(r *http.Request) string {
-	host := r.Host
-	if eff := middleware.EffectiveRequestURL(r.Context()); eff != "" {
-		if u, err := url.Parse(eff); err == nil && u.Host != "" {
-			host = u.Host
-		}
-	}
-	return normalizeAuthority(host)
-}
-
-// normalizeAuthority is @authority as the profile compares it: lower case,
-// without the https default port.
-func normalizeAuthority(host string) string {
-	host = strings.ToLower(host)
-	if h, port, ok := strings.Cut(host, ":"); ok && port == "443" {
-		return h
-	}
-	return host
-}
-
-// bootstrapRequest is the /ap/token body. attestation is the workload's
-// platform token: the member aauth-go's agentprovider client sends evidence in.
+// bootstrapRequest is the /ap/token body. The bootstrap draft names no
+// members yet, so ZeroID reads two and keeps the rest: evidence lists the
+// workload's platform tokens (exactly one today), and attestation, the one
+// member aauth-go's agentprovider client sends, is accepted in its place.
+// Every other member is kept in extra, as sent, for a policy or a later
+// draft to act on.
 type bootstrapRequest struct {
-	Attestation string `json:"attestation"`
+	evidence string
+	extra    map[string]jsontext.Value
+}
+
+func parseBootstrapRequest(body []byte) (bootstrapRequest, error) {
+	var members map[string]jsontext.Value
+	if err := json.Unmarshal(body, &members); err != nil {
+		return bootstrapRequest{}, errors.New("the body must be a JSON object")
+	}
+	var tokens []string
+	if raw, ok := members["evidence"]; ok {
+		if err := json.Unmarshal(raw, &tokens); err != nil {
+			return bootstrapRequest{}, errors.New("evidence must be an array of platform tokens")
+		}
+		delete(members, "evidence")
+	}
+	if raw, ok := members["attestation"]; ok {
+		var token string
+		if err := json.Unmarshal(raw, &token); err != nil {
+			return bootstrapRequest{}, errors.New("attestation must be a platform token")
+		}
+		tokens = append(tokens, token)
+		delete(members, "attestation")
+	}
+	if len(tokens) != 1 || tokens[0] == "" {
+		return bootstrapRequest{}, errors.New(`send exactly one platform token: {"evidence": ["<platform token>"]}`)
+	}
+	return bootstrapRequest{evidence: tokens[0], extra: members}, nil
 }
 
 // handleToken is POST /ap/token: an hwk-signed request carrying a platform
-// token in "attestation" returns an agent token bound to the hwk key.
-func (p *Provider) handleToken(w http.ResponseWriter, r *http.Request) {
-	body, key, ok := p.verifySigned(w, r, maxBootstrapBody, "hwk", ResolveHWK)
+// token returns an agent token bound to the hwk key.
+func (p *Server) handleToken(w http.ResponseWriter, r *http.Request) {
+	body, key, ok := aauth.VerifySigned(w, r, maxBootstrapBody, p.authority, p.now(), "hwk", aauth.ResolveHWK)
 	if !ok {
 		return
 	}
-	var req bootstrapRequest
-	if err := json.Unmarshal(body, &req); err != nil || req.Attestation == "" {
-		writeError(w, http.StatusBadRequest, "invalid_request", `the body must be {"attestation": "<platform token>"}`)
+	req, err := parseBootstrapRequest(body)
+	if err != nil {
+		aauth.WriteError(w, r, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	token, ttl, err := p.bootstrap(r.Context(), req.Attestation, key)
-	respondIssued(w, token, ttl, err, failure{http.StatusServiceUnavailable, "temporarily_unavailable",
+	aauth.LogExtraMembers("/ap/token", req.extra)
+	token, ttl, err := p.bootstrap(r.Context(), req.evidence, key)
+	respondIssued(w, r, token, ttl, err, failure{http.StatusServiceUnavailable, "temporarily_unavailable",
 		"agent token issuance is temporarily unavailable", "bootstrap"})
 }
 
@@ -318,7 +348,7 @@ func (e *refusal) Error() string { return e.code + ": " + e.description }
 
 // write answers the refusal: after the signature verified, so its status
 // (403 by default) and never Signature-Error, with Retry-After when set.
-func (e *refusal) write(w http.ResponseWriter) {
+func (e *refusal) write(w http.ResponseWriter, r *http.Request) {
 	status := http.StatusForbidden
 	if e.status != 0 {
 		status = e.status
@@ -326,7 +356,7 @@ func (e *refusal) write(w http.ResponseWriter) {
 	if e.retryAfter > 0 {
 		w.Header().Set("Retry-After", strconv.Itoa(e.retryAfter))
 	}
-	writeError(w, status, e.code, e.description)
+	aauth.WriteError(w, r, status, e.code, e.description)
 }
 func (e *refusal) Unwrap() error { return e.cause }
 
@@ -352,7 +382,7 @@ func refusalOrFailure(err error) error {
 // bootstrap verifies the attestation, binds it to key, and mints the agent
 // token through IssueCredential. It returns the token and its lifetime in
 // seconds.
-func (p *Provider) bootstrap(ctx context.Context, attestation string, key JWK) (string, int, error) {
+func (p *Server) bootstrap(ctx context.Context, attestation string, key aauth.JWK) (string, int, error) {
 	jkt, err := key.Thumbprint()
 	if err != nil {
 		return "", 0, &refusal{code: "invalid_request", description: "the signing key has no thumbprint", cause: err}
@@ -380,14 +410,14 @@ func (p *Provider) bootstrap(ctx context.Context, attestation string, key JWK) (
 
 	// Limited per workload subject once the attestation has verified, and
 	// before anything is claimed or spent: a limited request changes nothing.
-	if ok, wait := p.limits.allow("token:" + wa.Entry.Row.Issuer + "\x00" + wa.Subject); !ok {
+	if ok, wait := p.limits.Allow("token:" + wa.Entry.Row.Issuer + "\x00" + wa.Subject); !ok {
 		return "", 0, rateLimited(wait)
 	}
 
 	// Bookkeeping after the claim must outlive the request: a client that
 	// disconnects mid-issuance must not leave its attestation half-redeemed.
 	bookkeeping := func() (context.Context, context.CancelFunc) {
-		return detached(ctx, 5*time.Second)
+		return aauth.Detached(ctx, 5*time.Second)
 	}
 
 	claim, age, err := p.redemptions.claim(ctx, wa.ReplayKey, jkt, wa.ExpiresAt.Add(service.SingleUseSkew))
@@ -477,6 +507,8 @@ func (p *Provider) bootstrap(ctx context.Context, attestation string, key JWK) (
 				description: "an agent token of this key was revoked; enroll with a fresh platform token"}
 		}
 	}
+	// One policy read for this resolve and the issuance's enforcement.
+	ctx = service.WithPolicyMemo(ctx)
 	policy, err := p.oauth.ResolveWorkloadPolicy(ctx, identity)
 	if err != nil {
 		cleanup()
@@ -492,19 +524,19 @@ func (p *Provider) bootstrap(ctx context.Context, attestation string, key JWK) (
 			description: fmt.Sprintf("the identity's credential policy allows tokens of at most %ds; an agent token needs over %ds", ttl, minAgentTokenTTL)})
 	}
 	sub := p.agentID(identity.ID)
-	ps := personServer(identity, policy)
+	ps := p.personServer(identity, policy)
 	// Issued on a detached context: a disconnect after the row commits must
 	// not run cleanup() and release a spend that already minted.
-	ictx, icancel := detached(ctx, 10*time.Second)
+	ictx, icancel := aauth.Detached(ctx, 10*time.Second)
 	defer icancel()
 	issued, issuedRow, err := p.creds.IssueCredential(ictx, service.IssueRequest{
 		Identity:         identity,
-		IdentityPolicyID: policyID(policy),
+		IdentityPolicyID: policy.GetID(),
 		TTL:              ttl,
 		GrantType:        domain.GrantTypeAAuthAgent,
 		// Recorded on the row as the key the token is bound to (its cnf.jwk).
 		DPoPKeyThumbprint: jkt,
-		AgentTokenSigner: p.signTracked(ictx, ps, func(jti string, iat, exp time.Time) (string, error) {
+		AAuthTokenSigner: p.signTracked(ictx, ps, func(jti string, iat, exp time.Time) (string, error) {
 			return p.key.sign(p.cfg.Issuer, sub, key, jti, iat, exp, tokenExtras{PS: ps})
 		}),
 	})
@@ -540,14 +572,7 @@ func isRefusal(err error) bool {
 	return errors.As(err, &r)
 }
 
-func policyID(p *domain.CredentialPolicy) string {
-	if p == nil {
-		return ""
-	}
-	return p.ID
-}
-
-func (p *Provider) forget(ctx context.Context, wa *service.WorkloadAssertion) {
+func (p *Server) forget(ctx context.Context, wa *service.WorkloadAssertion) {
 	if err := p.redemptions.forget(ctx, wa.ReplayKey); err != nil {
 		log.Warn().Err(err).Msg("aauth: could not forget a failed redemption; a retry by the same key will be refused")
 	}

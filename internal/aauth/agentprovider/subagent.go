@@ -1,11 +1,11 @@
-package aauth
+package agentprovider
 
 import (
 	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/base64"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"net/http"
@@ -14,15 +14,16 @@ import (
 	"time"
 
 	"github.com/highflame-ai/zeroid/domain"
+	"github.com/highflame-ai/zeroid/internal/aauth"
 	"github.com/highflame-ai/zeroid/internal/service"
 )
 
-// PathSubagent is where a parent agent asks for a sub-agent token.
-const PathSubagent = "/ap/subagent"
+// pathSubagent is where a parent agent asks for a sub-agent token.
+const pathSubagent = "/ap/subagent"
 
-// DefaultMaxLiveSubagents bounds one parent agent token's unexpired,
+// defaultMaxLiveSubagents bounds one parent agent token's unexpired,
 // unrevoked sub-agent tokens when none is configured.
-const DefaultMaxLiveSubagents = 16
+const defaultMaxLiveSubagents = 16
 
 // maxSubagentBody bounds the /ap/subagent body: one public JWK and a short
 // discriminator.
@@ -38,8 +39,8 @@ var discriminatorPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 // optionally the discriminator its identifier ends in. aauth-go's
 // agentprovider client sends these members.
 type subagentRequest struct {
-	JWK           *JWK   `json:"jwk"`
-	Discriminator string `json:"discriminator,omitempty"`
+	JWK           *aauth.JWK `json:"jwk"`
+	Discriminator string     `json:"discriminator,omitempty"`
 }
 
 // handleSubagent is POST /ap/subagent (protocol draft, "Sub-Agents";
@@ -50,34 +51,19 @@ type subagentRequest struct {
 // parent, cnf the sub-agent's own key, and an exp no later than the
 // parent's. It is the parent's child (parent_jti), so revoking the parent
 // revokes it. A sub-agent cannot have sub-agents.
-func (p *Provider) handleSubagent(w http.ResponseWriter, r *http.Request) {
+func (p *Server) handleSubagent(w http.ResponseWriter, r *http.Request) {
 	now := p.now()
-	var parent *agentClaims
-	body, _, ok := p.verifySigned(w, r, maxSubagentBody, "jwt", func(params map[string]any) (JWK, error) {
-		raw, err := jwtParam(params, "jwt")
-		if err != nil {
-			return JWK{}, err
-		}
-		claims, err := p.key.verify(raw, p.cfg.Issuer, now)
-		if errors.Is(err, errAgentTokenExpired) {
-			return JWK{}, sigErr(ErrCodeExpiredJWT, "the parent's agent token has expired")
-		}
-		if err != nil {
-			return JWK{}, sigErr(ErrCodeInvalidJWT, "not an agent token from this Agent Provider: %v", err)
-		}
-		parent = claims
-		return claims.Cnf, nil
-	})
+	body, parent, ok := aauth.VerifyAgentRequest(w, r, maxSubagentBody, p.authority, now, p.VerifyAgentToken)
 	if !ok {
 		return
 	}
 	token, ttl, err := p.subagent(r.Context(), parent, body, now)
-	respondIssued(w, token, ttl, err, failure{http.StatusInternalServerError, "server_error",
+	respondIssued(w, r, token, ttl, err, failure{http.StatusInternalServerError, "server_error",
 		"sub-agent token issuance failed", "sub-agent issuance"})
 }
 
 // subagent issues a sub-agent token to the verified parent.
-func (p *Provider) subagent(ctx context.Context, parent *agentClaims, body []byte, now time.Time) (string, int, error) {
+func (p *Server) subagent(ctx context.Context, parent *aauth.AgentClaims, body []byte, now time.Time) (string, int, error) {
 	// The protocol's single level: an Agent Provider MUST NOT issue a
 	// sub-agent token whose parent is itself a sub-agent. parent_agent is the
 	// authoritative marker, not the row's lineage (a refreshed agent token
@@ -88,21 +74,14 @@ func (p *Provider) subagent(ctx context.Context, parent *agentClaims, body []byt
 	// Per parent agent token: every agent of one identity shares its agent
 	// identifier, so keying on that would make the replicas of a workload
 	// share one budget.
-	if ok, wait := p.limits.allow("subagent:" + parent.JTI); !ok {
+	if ok, wait := p.limits.Allow("subagent:" + parent.JTI); !ok {
 		return "", 0, rateLimited(wait)
 	}
 	// The row, not only the signature: a revoked or unknown parent is
 	// refused, fail closed on a storage error.
-	row, err := p.creds.CredentialByJTI(ctx, parent.JTI)
-	switch {
-	case errors.Is(err, sql.ErrNoRows):
-		return "", 0, sigErr(ErrCodeRevokedJWT, "the parent's agent token is revoked or unknown")
-	case err != nil:
-		return "", 0, fmt.Errorf("reading the parent's agent token: %w", err)
-	case row.IsRevoked:
-		return "", 0, sigErr(ErrCodeRevokedJWT, "the parent's agent token is revoked")
-	case row.GrantType != domain.GrantTypeAAuthAgent || row.IdentityID == nil:
-		return "", 0, sigErr(ErrCodeInvalidJWT, "the parent's token is not an agent token")
+	row, err := p.agentRow(ctx, parent.JTI)
+	if err != nil {
+		return "", 0, err
 	}
 
 	var req subagentRequest
@@ -137,7 +116,7 @@ func (p *Provider) subagent(ctx context.Context, parent *agentClaims, body []byt
 	}
 	local, domainPart, ok := strings.Cut(strings.TrimPrefix(parent.Subject, "aauth:"), "@")
 	if !ok || domainPart != p.authority || strings.Contains(local, "+") {
-		return "", 0, sigErr(ErrCodeInvalidJWT, "the parent's agent identifier is not this Agent Provider's")
+		return "", 0, aauth.SigErr(aauth.ErrCodeInvalidJWT, "the parent's agent identifier is not this Agent Provider's")
 	}
 	sub := p.agentID(local + "+" + disc)
 
@@ -161,6 +140,8 @@ func (p *Provider) subagent(ctx context.Context, parent *agentClaims, body []byt
 	if err != nil {
 		return "", 0, fmt.Errorf("loading the parent's identity: %w", err)
 	}
+	// One policy read for this resolve and the issuance's enforcement.
+	ctx = service.WithPolicyMemo(ctx)
 	policy, err := p.oauth.ResolveWorkloadPolicy(ctx, identity)
 	if err != nil {
 		return "", 0, err
@@ -178,25 +159,25 @@ func (p *Provider) subagent(ctx context.Context, parent *agentClaims, body []byt
 	}
 	parentExp := parent.ExpiresAt
 
-	ictx, icancel := detached(ctx, 10*time.Second)
+	ictx, icancel := aauth.Detached(ctx, 10*time.Second)
 	defer icancel()
 	issued, issuedRow, err := p.creds.IssueCredential(ictx, service.IssueRequest{
 		Identity:            identity,
-		IdentityPolicyID:    policyID(policy),
+		IdentityPolicyID:    policy.GetID(),
 		TTL:                 ttl,
 		GrantType:           domain.GrantTypeAAuthSubagent,
 		ParentJTI:           parent.JTI, // revoking the parent revokes this token
 		MissionID:           row.MissionID,
 		CredentialExpiresAt: &parentExp,
 		DPoPKeyThumbprint:   childJKT,
-		AgentTokenSigner: p.signTracked(ictx, parent.PS, func(jti string, iat, exp time.Time) (string, error) {
+		AAuthTokenSigner: p.signTracked(ictx, parent.PS, func(jti string, iat, exp time.Time) (string, error) {
 			return p.key.sign(p.cfg.Issuer, sub, child, jti, iat, exp,
 				tokenExtras{PS: parent.PS, ParentAgent: parent.Subject}) // ps copied from the parent
 		}),
 	})
 	if err != nil {
 		if errors.Is(err, domain.ErrParentRevoked) {
-			return "", 0, sigErr(ErrCodeRevokedJWT, "the parent's agent token was revoked during issuance")
+			return "", 0, aauth.SigErr(aauth.ErrCodeRevokedJWT, "the parent's agent token was revoked during issuance")
 		}
 		if service.IsIssuanceRefusal(err) {
 			return "", 0, &refusal{code: "denied", description: err.Error(), cause: err}
@@ -211,7 +192,7 @@ func (p *Provider) subagent(ctx context.Context, parent *agentClaims, body []byt
 				return fmt.Errorf("re-checking the parent's agent token: %w", err)
 			}
 			if again.IsRevoked {
-				return sigErr(ErrCodeRevokedJWT, "the parent's agent token was revoked during issuance")
+				return aauth.SigErr(aauth.ErrCodeRevokedJWT, "the parent's agent token was revoked during issuance")
 			}
 			return nil
 		}); err != nil {
@@ -221,7 +202,7 @@ func (p *Provider) subagent(ctx context.Context, parent *agentClaims, body []byt
 }
 
 // liveSubagents counts parentJTI's unexpired, unrevoked sub-agent tokens.
-func (p *Provider) liveSubagents(ctx context.Context, parentJTI string, now time.Time) (int, error) {
+func (p *Server) liveSubagents(ctx context.Context, parentJTI string, now time.Time) (int, error) {
 	n, err := p.db.NewSelect().Table("issued_credentials").
 		Where("parent_jti = ?", parentJTI).
 		Where("grant_type = ?", string(domain.GrantTypeAAuthSubagent)).

@@ -1,5 +1,5 @@
-# ZeroID as an AAuth Agent Provider, end to end, on one machine and with
-# nothing leaving it. See README.md.
+# ZeroID as an AAuth Agent Provider and Person Server, end to end, on one
+# machine and with nothing leaving it. See README.md.
 #
 #   docker compose up --build --abort-on-container-exit demo-agent
 #
@@ -62,6 +62,12 @@ services:
       ZEROID_AAUTH_AGENT_PROVIDER_ENABLED: "true"
       ZEROID_AAUTH_AGENT_PROVIDER_SIGNING_KEY_PATH: /keys/aauth_ed25519.pem
       ZEROID_AAUTH_AGENT_PROVIDER_NAME: ZeroID demo Agent Provider
+      # The Person Server, on the same host with its own key. Your product's
+      # consent page would live at the interaction URL.
+      ZEROID_AAUTH_PERSON_SERVER_ENABLED: "true"
+      ZEROID_AAUTH_PERSON_SERVER_SIGNING_KEY_PATH: /keys/aauth_person_ed25519.pem
+      ZEROID_AAUTH_PERSON_SERVER_SUBJECT_SECRET: demo-only-subject-secret-0123456789abcdef
+      ZEROID_AAUTH_PERSON_SERVER_INTERACTION_URL: https://app.zeroid.test/consent
     volumes:
       - keys:/keys:ro
     healthcheck:
@@ -110,6 +116,8 @@ services:
       <<: *trust-caddy
       PLATFORM: mockidp
       KEY_FILE: /pod/agent.key
+      # The stand-in for your product approves through the admin API.
+      ZEROID_ADMIN_URL: http://zeroid:8899
     volumes:
       - caddy-data:/caddy:ro
       - pod:/pod
