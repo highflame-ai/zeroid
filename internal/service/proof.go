@@ -7,8 +7,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/lestrrat-go/jwx/v4/jwa"
-	"github.com/lestrrat-go/jwx/v4/jws"
 	"github.com/lestrrat-go/jwx/v4/jwt"
 
 	"github.com/highflame-ai/zeroid/domain"
@@ -78,12 +76,8 @@ func (s *ProofService) GenerateProofToken(ctx context.Context, identity *domain.
 	_ = token.Set("account_id", identity.AccountID)
 	_ = token.Set("project_id", identity.ProjectID)
 
-	// kid lets verifiers pick the right key from the JWKS; typ=JWT per
-	// JWT-SVID §3.
-	hdrs := jws.NewHeaders()
-	_ = hdrs.Set(jws.KeyIDKey, s.jwksSvc.KeyID())
-	_ = hdrs.Set(jws.TypeKey, "JWT")
-	signed, err := jwt.Sign(token, jwt.WithKey(jwa.ES256(), s.jwksSvc.PrivateKey(), jws.WithProtectedHeaders(hdrs)))
+	// typ=JWT per JWT-SVID §3.
+	signed, err := jwt.Sign(token, s.jwksSvc.SigningKey(false).Option("JWT"))
 	if err != nil {
 		return "", fmt.Errorf("failed to sign proof token: %w", err)
 	}
@@ -119,7 +113,9 @@ func (s *ProofService) VerifyProofToken(ctx context.Context, tokenStr, expectedA
 		return nil, fmt.Errorf("proof token validation failed: %w", err)
 	}
 	parsed, err := jwt.Parse([]byte(tokenStr),
-		jwt.WithKey(jwa.ES256(), s.jwksSvc.PublicKey()),
+		// The key set, not one key: the proof may predate a change of
+		// signing key.
+		jwt.WithKeySet(s.jwksSvc.KeySet()),
 		jwt.WithValidate(true),
 		jwt.WithAudience(expectedAudience),
 	)

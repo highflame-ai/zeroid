@@ -12,8 +12,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/lestrrat-go/jwx/v4/jwa"
-	"github.com/lestrrat-go/jwx/v4/jws"
 	"github.com/lestrrat-go/jwx/v4/jwt"
 	"github.com/rs/zerolog/log"
 
@@ -1252,9 +1250,8 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 		_ = token.Set("cnf", map[string]string{"jkt": req.DPoPKeyThumbprint})
 	}
 
-	// Sign: RS256 for api_key grant (compatible), ES256 for all agent/NHI flows.
-	// kid lets verifiers pick the right key from the JWKS. jwx doesn't default
-	// typ, so it is always set explicitly (see accessTokenTyp).
+	// Sign: RS256 for human/SDK flows, ES256 for agent/NHI flows unless
+	// keys.sign_with_rsa makes every token RS256. See accessTokenTyp for typ.
 	typ := accessTokenTyp(identityPolicy)
 	// Checked on the assembled token, after CustomClaims, so the aud a third
 	// party will match is the one checked, however it got there.
@@ -1275,16 +1272,8 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 			signErr = errors.New("agent token signer returned no token")
 		}
 		signed = []byte(agentToken)
-	} else if req.UseRS256 && s.jwksSvc.HasRSAKeys() {
-		hdrs := jws.NewHeaders()
-		_ = hdrs.Set(jws.KeyIDKey, s.jwksSvc.RSAKeyID())
-		_ = hdrs.Set(jws.TypeKey, typ)
-		signed, signErr = jwt.Sign(token, jwt.WithKey(jwa.RS256(), s.jwksSvc.RSAPrivateKey(), jws.WithProtectedHeaders(hdrs)))
 	} else {
-		hdrs := jws.NewHeaders()
-		_ = hdrs.Set(jws.KeyIDKey, s.jwksSvc.KeyID())
-		_ = hdrs.Set(jws.TypeKey, typ)
-		signed, signErr = jwt.Sign(token, jwt.WithKey(jwa.ES256(), s.jwksSvc.PrivateKey(), jws.WithProtectedHeaders(hdrs)))
+		signed, signErr = jwt.Sign(token, s.jwksSvc.SigningKey(req.UseRS256).Option(typ))
 	}
 	if signErr != nil {
 		return nil, nil, fmt.Errorf("failed to sign JWT: %w", signErr)

@@ -43,6 +43,15 @@ keys:
   rsa_private_key_path: "./keys/rsa_private.pem"
   rsa_public_key_path: "./keys/rsa_public.pem"
   rsa_key_id: "v1"
+  # Move issued tokens off ECDSA P-256, in two deploys. Both default to false.
+  # 1. Sign every new token RS256, agent flows included. The EC key stays
+  #    published, so ES256 tokens already issued keep verifying. Use an RSA key
+  #    of 3072 bits or more. If the RSA key is new, deploy it first and let
+  #    verifiers refresh their JWKS cache before turning this on.
+  # sign_with_rsa: true
+  # 2. Once the last ES256 token has expired, stop publishing and trusting the
+  #    EC key. Until then a verifier still accepts tokens signed with it.
+  # retire_ec_key: true
 
 token:
   # Issuer is the canonical URL of this AS — the JWT iss claim, the

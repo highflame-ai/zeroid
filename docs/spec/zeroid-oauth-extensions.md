@@ -219,7 +219,9 @@ reversible.
 ZeroID-issued access tokens are JWS-signed JWTs. NHI flows
 (`client_credentials`, `jwt_bearer`, `token_exchange`) sign with **ES256**;
 human / SDK flows (`api_key`, `authorization_code`, external-principal exchange,
-CIBA) sign with **RS256**. The claims below are emitted for the relevant NHI;
+CIBA) sign with **RS256**. A deployment **MAY** sign every flow with RS256
+(`keys.sign_with_rsa`), so a verifier **MUST NOT** infer the kind of principal
+from `alg`; use `identity_type` and `grant_type`. The claims below are emitted for the relevant NHI;
 the ones flagged *agent-shaped* characterise an Agent Identity
 (`identity_type = agent`, Section 3.2) and are normally absent on a plain
 service, application, or MCP-server NHI. The `kid` header selects the verifying key

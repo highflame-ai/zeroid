@@ -301,19 +301,9 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 		log.Info().Msg("Auto-migrate disabled — deployer manages schema migrations")
 	}
 
-	// Initialize JWKS service (loads ECDSA P-256 key pair).
-	jwksSvc, err := signing.NewJWKSService(cfg.Keys.PrivateKeyPath, cfg.Keys.PublicKeyPath, cfg.Keys.KeyID)
+	jwksSvc, err := newJWKSService(cfg.Keys)
 	if err != nil {
-		return nil, fmt.Errorf("failed to initialize JWKS service — run 'make setup-keys': %w", err)
-	}
-
-	// Load RSA keys for RS256 signing (optional — required for api_key grant).
-	if cfg.Keys.RSAPrivateKeyPath != "" && cfg.Keys.RSAPublicKeyPath != "" {
-		if err := jwksSvc.LoadRSAKeys(cfg.Keys.RSAPrivateKeyPath, cfg.Keys.RSAPublicKeyPath, cfg.Keys.RSAKeyID); err != nil {
-			return nil, fmt.Errorf("failed to load RSA keys for RS256 signing: %w", err)
-		}
-	} else {
-		log.Info().Msg("RSA keys not configured — api_key grant type will be unavailable")
+		return nil, err
 	}
 
 	// Initialize repositories.
@@ -2811,4 +2801,35 @@ func structuredLoggingMiddleware(next http.Handler) http.Handler {
 			Dur("duration", duration).
 			Msg("request.complete")
 	})
+}
+
+// newJWKSService loads the issuer's signing keys as cfg asks.
+func newJWKSService(cfg KeysConfig) (*signing.JWKSService, error) {
+	if cfg.RetireECKey {
+		svc, err := signing.NewRSAOnlyJWKSService(cfg.RSAPrivateKeyPath, cfg.RSAPublicKeyPath, cfg.RSAKeyID)
+		if err != nil {
+			return nil, fmt.Errorf("failed to initialize JWKS service without an EC key: %w", err)
+		}
+		return svc, nil
+	}
+
+	svc, err := signing.NewJWKSService(cfg.PrivateKeyPath, cfg.PublicKeyPath, cfg.KeyID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize JWKS service — run 'make setup-keys': %w", err)
+	}
+
+	// RSA keys are optional — required for the api_key grant and SignWithRSA.
+	if cfg.RSAPrivateKeyPath != "" && cfg.RSAPublicKeyPath != "" {
+		if err := svc.LoadRSAKeys(cfg.RSAPrivateKeyPath, cfg.RSAPublicKeyPath, cfg.RSAKeyID); err != nil {
+			return nil, fmt.Errorf("failed to load RSA keys for RS256 signing: %w", err)
+		}
+	} else {
+		log.Info().Msg("RSA keys not configured — api_key grant type will be unavailable")
+	}
+	if cfg.SignWithRSA {
+		if err := svc.SignWithRSA(); err != nil {
+			return nil, fmt.Errorf("keys.sign_with_rsa: %w", err)
+		}
+	}
+	return svc, nil
 }

@@ -11,13 +11,16 @@ import (
 
 	"github.com/lestrrat-go/jwx/v4/jwa"
 	"github.com/lestrrat-go/jwx/v4/jwk"
+	"github.com/lestrrat-go/jwx/v4/jws"
+	"github.com/lestrrat-go/jwx/v4/jwt"
 	"github.com/rs/zerolog/log"
 )
 
 // JWKSService manages signing key pairs (ECDSA P-256 for NHI, optional RSA for SDK/human)
 // and exposes a combined JWKS endpoint so verifiers can validate both token types.
 type JWKSService struct {
-	// ECDSA P-256 — always present, used for agent/NHI flows (ES256).
+	// ECDSA P-256 — used for agent/NHI flows (ES256). Nil only when the
+	// deployer retired it (NewRSAOnlyJWKSService).
 	ecPrivateKey *ecdsa.PrivateKey
 	ecPublicKey  *ecdsa.PublicKey
 	ecKeyID      string
@@ -27,7 +30,67 @@ type JWKSService struct {
 	rsaPublicKey  *rsa.PublicKey
 	rsaKeyID      string
 
+	// signWithRSA makes SigningKey return the RSA key for every token.
+	signWithRSA bool
+
 	keySet jwk.Set
+}
+
+// SigningKey is an issuer key with the alg and kid its tokens carry.
+type SigningKey struct {
+	Alg   jwa.SignatureAlgorithm
+	Key   crypto.Signer
+	KeyID string
+}
+
+// Option returns the jwt.Sign option for this key. kid lets verifiers pick the
+// right key from the JWKS; jwx doesn't default typ, so it is always set.
+func (k SigningKey) Option(typ string) jwt.SignOption {
+	hdrs := jws.NewHeaders()
+	_ = hdrs.Set(jws.KeyIDKey, k.KeyID)
+	_ = hdrs.Set(jws.TypeKey, typ)
+	return jwt.WithKey(k.Alg, k.Key, jws.WithProtectedHeaders(hdrs))
+}
+
+// SigningKey picks the key for a new token: the RSA key when the caller prefers
+// it and one is loaded, or for every token after SignWithRSA; else the EC key.
+func (s *JWKSService) SigningKey(preferRSA bool) SigningKey {
+	if s.signWithRSA || (preferRSA && s.HasRSAKeys()) {
+		return SigningKey{Alg: jwa.RS256(), Key: s.rsaPrivateKey, KeyID: s.rsaKeyID}
+	}
+	return SigningKey{Alg: jwa.ES256(), Key: s.ecPrivateKey, KeyID: s.ecKeyID}
+}
+
+// recommendedRSABits is the RSA modulus size CNSA 1.0 asks for.
+const recommendedRSABits = 3072
+
+// SignWithRSA makes every new token RS256. The EC key stays in the JWKS, so
+// tokens it already signed keep verifying.
+func (s *JWKSService) SignWithRSA() error {
+	if !s.HasRSAKeys() {
+		return fmt.Errorf("signing every token with RS256 requires RSA keys")
+	}
+	// A warning, not an error: refusing would force a key rotation, which
+	// invalidates live RS256 tokens, on anyone turning this on.
+	if bits := s.rsaPublicKey.N.BitLen(); bits < recommendedRSABits {
+		log.Warn().Int("bits", bits).Int("recommended_bits", recommendedRSABits).
+			Msg("RSA signing key is smaller than recommended")
+	}
+	s.signWithRSA = true
+	return nil
+}
+
+// NewRSAOnlyJWKSService builds a service with no EC key: nothing is signed with
+// ES256, and the JWKS neither publishes nor trusts an EC key.
+func NewRSAOnlyJWKSService(privateKeyPath, publicKeyPath, keyID string) (*JWKSService, error) {
+	s := &JWKSService{keySet: jwk.NewSet()}
+	if err := s.LoadRSAKeys(privateKeyPath, publicKeyPath, keyID); err != nil {
+		return nil, err
+	}
+	if err := s.SignWithRSA(); err != nil {
+		return nil, err
+	}
+	return s, nil
 }
 
 // NewJWKSService loads the ECDSA P-256 key pair from disk and builds a JWKS.
@@ -135,36 +198,6 @@ func (s *JWKSService) LoadRSAKeys(privateKeyPath, publicKeyPath, keyID string) e
 // HasRSAKeys returns true if RSA keys have been loaded.
 func (s *JWKSService) HasRSAKeys() bool {
 	return s.rsaPrivateKey != nil
-}
-
-// PrivateKey returns the ECDSA private key for ES256 JWT signing.
-func (s *JWKSService) PrivateKey() *ecdsa.PrivateKey {
-	return s.ecPrivateKey
-}
-
-// PublicKey returns the ECDSA public key.
-func (s *JWKSService) PublicKey() *ecdsa.PublicKey {
-	return s.ecPublicKey
-}
-
-// KeyID returns the ECDSA key ID (kid) used in JWT headers.
-func (s *JWKSService) KeyID() string {
-	return s.ecKeyID
-}
-
-// RSAPrivateKey returns the RSA private key for RS256 JWT signing.
-func (s *JWKSService) RSAPrivateKey() *rsa.PrivateKey {
-	return s.rsaPrivateKey
-}
-
-// RSAPublicKey returns the RSA public key.
-func (s *JWKSService) RSAPublicKey() *rsa.PublicKey {
-	return s.rsaPublicKey
-}
-
-// RSAKeyID returns the RSA key ID (kid) used in RS256 JWT headers.
-func (s *JWKSService) RSAKeyID() string {
-	return s.rsaKeyID
 }
 
 // KeySet returns the JWKS containing all public keys (EC + RSA if loaded).
