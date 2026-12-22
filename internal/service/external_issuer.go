@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"crypto"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,7 @@ import (
 	"github.com/uptrace/bun"
 
 	"github.com/highflame-ai/zeroid/domain"
+	"github.com/highflame-ai/zeroid/internal/aauth"
 	"github.com/highflame-ai/zeroid/internal/attestation"
 	"github.com/highflame-ai/zeroid/internal/store/postgres"
 )
@@ -302,12 +304,12 @@ func (s *ExternalIssuerService) Create(ctx context.Context, accountID, actor str
 	// The keys come from the issuer's own discovery document, never from the
 	// caller: a caller-chosen key set would let an admin sign tokens for any
 	// person their IdP's issuer names.
-	doc, err := s.discover(ctx, row.Issuer)
+	doc, err := s.discover(ctx, row.Issuer, row.Kind)
 	if err != nil {
 		return nil, nil, err
 	}
 	row.JWKSURI = doc.JWKSURI
-	check, err := s.requireJWKS(ctx, row.JWKSURI)
+	check, err := s.requireJWKS(ctx, row.JWKSURI, row.Kind)
 	if err != nil {
 		return nil, check, err
 	}
@@ -391,6 +393,9 @@ func uniquenessConflict(existing []*domain.ExternalIssuer, row *domain.ExternalI
 	if !row.Holds() {
 		return false
 	}
+	if row.Kind == domain.IssuerKindAAuthAgentProvider {
+		return agentProviderConflict(existing, row)
+	}
 	for _, e := range existing {
 		if e.ID == row.ID || !e.Holds() {
 			continue
@@ -408,6 +413,51 @@ func uniquenessConflict(existing []*domain.ExternalIssuer, row *domain.ExternalI
 		}
 	}
 	return false
+}
+
+// agentProviderConflict is the one-source rule for an AAuth Agent Provider.
+// Several accounts may trust one, a row each, while none of their rows has
+// first contact on: an agent's tenant is then the one whose binding names
+// its agent identifier, and an enabled binding names it in one account at
+// most (agentProviderBindingConflict). A row with first contact on registers
+// or adopts the provider's unknown agents into its own account, so it holds
+// the issuer alone, as a customer-unique issuer is held. Rows of other kinds
+// in other accounts conflict as for any customer-unique issuer.
+func agentProviderConflict(existing []*domain.ExternalIssuer, row *domain.ExternalIssuer) bool {
+	for _, e := range existing {
+		if e.ID == row.ID || !e.Holds() {
+			continue
+		}
+		switch {
+		case e.Kind != domain.IssuerKindAAuthAgentProvider:
+			if e.AccountID != row.AccountID {
+				return true
+			}
+		case e.AccountID == row.AccountID, row.FirstContact.On(), e.FirstContact.On():
+			return true
+		}
+	}
+	return false
+}
+
+// agentProviderBindingConflict refuses an enabled binding of an AAuth Agent
+// Provider's agent identifier when another account's row on the same
+// provider already has one: an agent belongs to one tenant. Run in the
+// binding's transaction, under the issuer's lock.
+func (s *ExternalIssuerService) agentProviderBindingConflict(ctx context.Context, row *domain.ExternalIssuer, subjectKey string) error {
+	canonical := domain.CanonicalIssuer(row.Issuer)
+	if err := s.repo.LockIssuer(ctx, canonical); err != nil {
+		return err
+	}
+	held, err := s.repo.AgentProviderBindingHeldElsewhere(ctx, canonical, subjectKey, row.AccountID)
+	if err != nil {
+		return err
+	}
+	if held {
+		return issuerErr(http.StatusConflict, "binding_held_elsewhere",
+			"another account's binding already maps this agent: an agent belongs to one tenant")
+	}
+	return nil
 }
 
 // List returns accountID's issuers. In config mode it returns the static
@@ -515,25 +565,30 @@ func (s *ExternalIssuerService) Update(ctx context.Context, accountID, id, actor
 		// rows manageable when the deployment's rules moved under them (an
 		// issuer dropped from the shared list leaves rows in several
 		// accounts); the first-contact fields are still checked on their own.
-		if !p.onlyNameFirstContactOrDisable() {
-			pin := s.sharedPin(r.Issuer, r.Kind)
+		full := !p.onlyNameFirstContactOrDisable()
+		pin := s.sharedPin(r.Issuer, r.Kind)
+		if full {
 			if err := r.Validate(s.issuerValidation(pin, false)); err != nil {
 				return validationToAPIError(err)
 			}
 			r.ConstraintsKey = r.UniquenessKey(pin)
-			existing, err := s.repo.ListByCanonicalIssuer(ctx, domain.CanonicalIssuer(r.Issuer))
-			if err != nil {
-				return err
-			}
-			if uniquenessConflict(existing, r, pin) {
-				return errIssuerAlreadyTrusted
-			}
 		} else {
 			if r.DisplayName = strings.TrimSpace(r.DisplayName); len(r.DisplayName) > 255 {
 				return issuerErr(http.StatusBadRequest, "invalid_request", "display_name is at most 255 characters")
 			}
 			if err := r.ValidateFirstContact(); err != nil {
 				return validationToAPIError(err)
+			}
+		}
+		// Turning first contact on decides who holds a shared Agent
+		// Provider: checked however small the patch.
+		if full || r.Kind == domain.IssuerKindAAuthAgentProvider {
+			existing, err := s.repo.ListByCanonicalIssuer(ctx, domain.CanonicalIssuer(r.Issuer))
+			if err != nil {
+				return err
+			}
+			if uniquenessConflict(existing, r, pin) {
+				return errIssuerAlreadyTrusted
 			}
 		}
 		if err := s.checkFirstContactPolicy(ctx, r, &before, true); err != nil {
@@ -731,12 +786,12 @@ func (s *ExternalIssuerService) Delete(ctx context.Context, accountID, id, actor
 // then the key set it names, through the SSRF-guarded client. A fetch
 // failure is a result (Reachable false, Error set), not an error; only an
 // invalid issuer URL is an error.
-func (s *ExternalIssuerService) Check(ctx context.Context, issuer string) (*JWKSCheck, error) {
+func (s *ExternalIssuerService) Check(ctx context.Context, issuer string, kind domain.IssuerKind) (*JWKSCheck, error) {
 	issuer = strings.TrimSpace(issuer)
 	if err := domain.ValidateIssuerURL(issuer, s.cfg.AllowPrivateEndpoints); err != nil {
 		return nil, validationToAPIError(err)
 	}
-	doc, err := s.discover(ctx, issuer)
+	doc, err := s.discover(ctx, issuer, kind)
 	if err != nil {
 		var apiErr *IssuerAPIError
 		if errors.As(err, &apiErr) {
@@ -744,7 +799,7 @@ func (s *ExternalIssuerService) Check(ctx context.Context, issuer string) (*JWKS
 		}
 		return nil, err
 	}
-	return s.probeJWKS(ctx, doc.JWKSURI), nil
+	return s.probeJWKS(ctx, doc.JWKSURI, kind), nil
 }
 
 // Refresh re-reads an issuer's discovery document and moves the row to the
@@ -754,12 +809,12 @@ func (s *ExternalIssuerService) Refresh(ctx context.Context, accountID, id, acto
 	if err != nil {
 		return nil, nil, err
 	}
-	doc, err := s.discover(ctx, row.Issuer)
+	doc, err := s.discover(ctx, row.Issuer, row.Kind)
 	if err != nil {
 		return nil, nil, err
 	}
 	jwksURI := doc.JWKSURI
-	check, err := s.requireJWKS(ctx, jwksURI)
+	check, err := s.requireJWKS(ctx, jwksURI, row.Kind)
 	if err != nil {
 		return nil, check, err
 	}
@@ -790,23 +845,28 @@ type openIDConfiguration struct {
 	TokenEndpoint         string `json:"token_endpoint"`
 }
 
-// discover fetches iss's OpenID discovery document through the SSRF-guarded
-// client, refusing redirects and bodies over maxDiscoveryBytes. An issuer
-// that publishes none may publish RFC 8414 authorization server metadata
-// instead, as a Workload Identity Provider that is an OAuth server but not an
-// OpenID Provider does (draft-carleton-workload-authz-grant §6): that is read
-// when the OpenID document cannot be. Either way the document's issuer must
-// equal iss exactly (OpenID Connect Discovery §4.3, RFC 8414 §3.3), so a
-// document served elsewhere cannot vouch for it, and its jwks_uri must be
-// usable. The other endpoints are returned unchecked; a caller that uses one
-// validates it.
-func (s *ExternalIssuerService) discover(ctx context.Context, iss string) (*openIDConfiguration, error) {
+// discover fetches iss's discovery document through the SSRF-guarded client,
+// refusing redirects and bodies over maxDiscoveryBytes. For an AAuth Agent
+// Provider that is its /.well-known/aauth-agent.json (protocol draft, "Agent
+// Provider Metadata"). For any other issuer it is the OpenID discovery
+// document or, when that cannot be fetched, RFC 8414 authorization server
+// metadata, as a Workload Identity Provider that is an OAuth server but not an
+// OpenID Provider publishes (draft-carleton-workload-authz-grant §6). Either
+// way the document's issuer must equal iss exactly (OpenID Connect Discovery
+// §4.3, RFC 8414 §3.3; the AAuth draft says the same), so a document served
+// elsewhere cannot vouch for it, and its jwks_uri must be usable. The other
+// endpoints are returned unchecked; a caller that uses one validates it.
+func (s *ExternalIssuerService) discover(ctx context.Context, iss string, kind domain.IssuerKind) (*openIDConfiguration, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	unreachable := issuerErr(http.StatusUnprocessableEntity, "discovery_unreachable",
 		"the issuer's OpenID discovery document could not be fetched")
-	body, ok := s.fetchDiscovery(ctx, iss, strings.TrimRight(iss, "/")+"/.well-known/openid-configuration")
-	if !ok {
+	base := strings.TrimRight(iss, "/") + "/.well-known/"
+	var body []byte
+	var ok bool
+	if kind == domain.IssuerKindAAuthAgentProvider {
+		body, ok = s.fetchDiscovery(ctx, iss, base+"aauth-agent.json")
+	} else if body, ok = s.fetchDiscovery(ctx, iss, base+"openid-configuration"); !ok {
 		if metadataURL, err := oauthServerMetadataURL(iss); err == nil {
 			body, ok = s.fetchDiscovery(ctx, iss, metadataURL)
 		}
@@ -882,8 +942,8 @@ func (s *ExternalIssuerService) fetchDiscovery(ctx context.Context, iss, documen
 }
 
 // requireJWKS probes and turns an unusable key set into a 422.
-func (s *ExternalIssuerService) requireJWKS(ctx context.Context, jwksURI string) (*JWKSCheck, error) {
-	check := s.probeJWKS(ctx, jwksURI)
+func (s *ExternalIssuerService) requireJWKS(ctx context.Context, jwksURI string, kind domain.IssuerKind) (*JWKSCheck, error) {
+	check := s.probeJWKS(ctx, jwksURI, kind)
 	if check.Error != "" {
 		msg := "the issuer's JWKS could not be fetched"
 		if check.Error == "jwks_empty" {
@@ -894,7 +954,7 @@ func (s *ExternalIssuerService) requireJWKS(ctx context.Context, jwksURI string)
 	return check, nil
 }
 
-func (s *ExternalIssuerService) probeJWKS(ctx context.Context, jwksURI string) *JWKSCheck {
+func (s *ExternalIssuerService) probeJWKS(ctx context.Context, jwksURI string, kind domain.IssuerKind) *JWKSCheck {
 	out := &JWKSCheck{JWKSURI: jwksURI, CheckedAt: time.Now().UTC(), KIDs: []string{}}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -930,7 +990,7 @@ func (s *ExternalIssuerService) probeJWKS(ctx context.Context, jwksURI string) *
 	}
 	for i := 0; i < set.Len(); i++ {
 		key, ok := set.Key(i)
-		if !ok || !signingKey(key) {
+		if !ok || !signingKey(key, kind) {
 			continue
 		}
 		out.KeyCount++
@@ -944,10 +1004,16 @@ func (s *ExternalIssuerService) probeJWKS(ctx context.Context, jwksURI string) *
 	return out
 }
 
-// signingKey reports whether a JWK can verify an RS256, ES256 or PS256 token.
-func signingKey(key jwk.Key) bool {
+// signingKey reports whether a JWK can verify a token of a row of kind: a
+// key of an algorithm AAuth supports (aauth.SupportedAlgs) for an AAuth
+// Agent Provider, else an RSA or EC key.
+func signingKey(key jwk.Key, kind domain.IssuerKind) bool {
 	if use, ok := key.KeyUsage(); ok && use != "" && use != string(jwk.ForSignature) {
 		return false
+	}
+	if kind == domain.IssuerKindAAuthAgentProvider {
+		pub, err := jwk.Export[crypto.PublicKey](key)
+		return err == nil && aauth.AlgFor(pub) != ""
 	}
 	switch key.KeyType() {
 	case jwa.RSA(), jwa.EC():
@@ -998,7 +1064,8 @@ func (s *ExternalIssuerService) CreateBinding(ctx context.Context, accountID, is
 	if !validUUID(in.IdentityID) {
 		return nil, nil, issuerErr(http.StatusUnprocessableEntity, "identity_not_found", "identity_id names no identity in this account")
 	}
-	if _, err := s.repo.Get(ctx, issuerID, accountID); err != nil {
+	row, err := s.repo.Get(ctx, issuerID, accountID)
+	if err != nil {
 		return nil, nil, notFoundOr(err, errIssuerNotFound)
 	}
 	identity, err := s.identityLookup(ctx, in.IdentityID, []string{accountID})
@@ -1021,6 +1088,14 @@ func (s *ExternalIssuerService) CreateBinding(ctx context.Context, accountID, is
 	}
 	var clientRes *BindingClientResult
 	err = s.inTx(ctx, actor, func(ctx context.Context) error {
+		// The issuer lock (taken by the conflict check) comes before the
+		// row lock, the order Update takes them in, so the two never wait
+		// on each other.
+		if b.Enabled && row.Kind == domain.IssuerKindAAuthAgentProvider {
+			if err := s.agentProviderBindingConflict(ctx, row, b.SubjectKey); err != nil {
+				return err
+			}
+		}
 		// Re-read the issuer locked: a delete committing between the read
 		// above and this insert would otherwise leave a live binding under
 		// a deleted issuer.
@@ -1218,10 +1293,19 @@ func (s *ExternalIssuerService) SetBindingEnabled(ctx context.Context, accountID
 				fmt.Sprintf("the identity is %s; a binding is enabled only for an active (adopted) identity", identity.Status))
 		}
 	}
+	row, err := s.repo.Get(ctx, issuerID, accountID)
+	if err != nil {
+		return nil, notFoundOr(err, errIssuerNotFound)
+	}
 	b.Enabled = enabled
 	b.ExplicitlyDisabled = !enabled
 	b.UpdatedBy = actor
 	err = s.inTx(ctx, actor, func(ctx context.Context) error {
+		if enabled && row.Kind == domain.IssuerKindAAuthAgentProvider {
+			if err := s.agentProviderBindingConflict(ctx, row, b.SubjectKey); err != nil {
+				return err
+			}
+		}
 		if err := s.repo.UpdateBinding(ctx, b, enabled && unlessExplicitlyDisabled); err != nil {
 			if errors.Is(err, postgres.ErrBindingExplicitlyDisabled) {
 				return issuerErr(http.StatusConflict, "binding_explicitly_disabled",
