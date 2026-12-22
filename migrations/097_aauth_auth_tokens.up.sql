@@ -1,4 +1,4 @@
--- 094_aauth_auth_tokens.up.sql
+-- 097_aauth_auth_tokens.up.sql
 -- AAuth Person Server auth tokens (POST /ps/token): a pending request and a
 -- remembered decision are for a kind of token, person or auth, and an auth
 -- token's for a scope. A pending auth request keeps what its verified

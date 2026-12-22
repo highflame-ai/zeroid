@@ -1,4 +1,4 @@
--- 094_aauth_auth_tokens.down.sql
+-- 097_aauth_auth_tokens.down.sql
 SET LOCAL lock_timeout = '3s';
 ALTER TABLE credential_policies DROP COLUMN IF EXISTS aauth_preapproved_scopes;
 

@@ -470,7 +470,7 @@ func applyPolicyUpdate(policy *domain.CredentialPolicy, req UpdatePolicyRequest)
 	}
 	if req.AAuthPreapprovedScopes != nil {
 		if err := validateAAuthPreapprovedScopes(req.AAuthPreapprovedScopes); err != nil {
-			return nil, err
+			return err
 		}
 		policy.AAuthPreapprovedScopes = req.AAuthPreapprovedScopes
 	}
