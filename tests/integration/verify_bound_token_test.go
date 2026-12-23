@@ -381,10 +381,20 @@ func TestForwardAuth_ClientCannotNameTheResource(t *testing.T) {
 func TestGenerateProof_OwnIdentityOnly(t *testing.T) {
 	token, own := issueClientCredentialsToken(t, "proof-own")
 	other := registerIdentity(t, uid("proof-other"), []string{"data:read"}).ID
-	for id, want := range map[string]int{own: http.StatusOK, other: http.StatusForbidden} {
-		resp := post(t, adminPath("/proof/generate"), map[string]any{"identity_id": id, "audience": "https://a.example.test"},
+	nonce := uid("nonce")
+	for _, tc := range []struct {
+		what, id, nonce string
+		want            int
+	}{
+		{"its own", own, "", http.StatusOK},
+		{"its own again: the nonce is optional", own, "", http.StatusOK},
+		{"another agent's", other, "", http.StatusForbidden},
+		{"with a nonce", own, nonce, http.StatusOK},
+		{"with a used nonce", own, nonce, http.StatusBadRequest},
+	} {
+		resp := post(t, adminPath("/proof/generate"), map[string]any{"identity_id": tc.id, "audience": "https://a.example.test", "nonce": tc.nonce},
 			map[string]string{"Authorization": "Bearer " + token})
 		_ = resp.Body.Close()
-		assert.Equal(t, want, resp.StatusCode)
+		assert.Equal(t, tc.want, resp.StatusCode, tc.what)
 	}
 }
