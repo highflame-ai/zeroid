@@ -11,6 +11,7 @@
 package personserver
 
 import (
+	"cmp"
 	"context"
 	"crypto"
 	"errors"
@@ -86,6 +87,10 @@ type Deps struct {
 	// AllowHTTPResources lets their jwks_uri be plain http (tests).
 	HTTPClient         *http.Client
 	AllowHTTPResources bool
+	// ResourceKeyRefetch is the least time between two fetches of one
+	// resource's key set; 0 means service.AAuthKeySetRefetchInterval, a
+	// minute (tests lower it).
+	ResourceKeyRefetch time.Duration
 }
 
 // AgentProvider is what the Person Server uses of the co-hosted Agent
@@ -116,8 +121,12 @@ type Prompt struct {
 	// Resource and Scope are the resource's own: verified as a server
 	// identifier for a person token, from its signed resource token for an
 	// auth token.
-	Resource      string
-	Scope         string
+	Resource string
+	Scope    string
+	// Account is the resource's account the grant is for (its resource
+	// token's account claim), or "": show it, since an approval covers
+	// that account alone.
+	Account       string
 	Justification string // the agent's own words, unverified
 	ExpiresAt     time.Time
 }
@@ -177,7 +186,8 @@ func New(cfg Config, ap AgentProvider, deps Deps) (*Server, error) {
 		client = attestation.NewSSRFGuardedHTTPClient(false)
 	}
 	s.resources = &resourceKeys{client: client, allowHTTP: deps.AllowHTTPResources, jwksURIs: map[string]string{},
-		sets: service.NewClientJWKSCache(maxResources, jwks.WithHTTPClient(client), jwks.WithRequestTimeout(5*time.Second))}
+		sets: service.NewClientJWKSCache(maxResources, jwks.WithHTTPClient(client), jwks.WithRequestTimeout(5*time.Second),
+			jwks.WithMinFetchInterval(cmp.Or(deps.ResourceKeyRefetch, service.AAuthKeySetRefetchInterval)))}
 	return s, nil
 }
 
@@ -257,12 +267,12 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (*agent, [
 	}
 	// The agent asks the Person Server its token names, and no other.
 	if claims.PS != s.cfg.Issuer {
-		aauth.WriteError(w, r, http.StatusForbidden, "invalid_request", "the agent token names another Person Server ("+claims.PS+")")
+		aauth.WriteError(w, r, http.StatusForbidden, "denied", "the agent token names another Person Server ("+claims.PS+")")
 		return nil, nil, false
 	}
 	// A sub-agent's parent requests for it (protocol draft, "Sub-Agents").
 	if claims.ParentAgent != "" {
-		aauth.WriteError(w, r, http.StatusBadRequest, "invalid_request", "a sub-agent may not call the Person Server; its parent requests for it")
+		aauth.WriteError(w, r, http.StatusForbidden, "denied", "a sub-agent may not call the Person Server; its parent requests for it")
 		return nil, nil, false
 	}
 	if remote != nil {
@@ -283,7 +293,7 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (*agent, [
 		var oe *service.OAuthError
 		switch {
 		case errors.As(err, &oe) && oe.HTTPStatus < http.StatusInternalServerError:
-			aauth.WriteError(w, r, http.StatusForbidden, "access_denied", oe.Description)
+			aauth.WriteError(w, r, http.StatusForbidden, "denied", oe.Description)
 			return nil, nil, false
 		case err != nil:
 			serverError(w, r, "resolving a remote agent", err)

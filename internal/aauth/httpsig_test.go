@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -139,20 +140,30 @@ func createdOf(t *testing.T, input string) int64 {
 // verifier's own signature base, which the vectors above pin to aauth-go's.
 func signHWK(t *testing.T, req *http.Request, body []byte, priv ed25519.PrivateKey, created time.Time, extra string) {
 	t.Helper()
+	signHWKAs(t, req, body, priv, created, extra, "sig", []string{"@method", "@authority", "@path", "signature-key", "content-digest", "content-type"})
+}
+
+// signHWKAs is signHWK under label, covering components.
+func signHWKAs(t *testing.T, req *http.Request, body []byte, priv ed25519.PrivateKey, created time.Time, extra, label string, components []string) {
+	t.Helper()
 	x := base64.RawURLEncoding.EncodeToString(priv.Public().(ed25519.PublicKey))
-	req.Header.Set(HeaderSignatureKey, fmt.Sprintf(`sig=hwk;kty="OKP";crv="Ed25519";x="%s";alg="Ed25519"%s`, x, extra))
+	req.Header.Set(HeaderSignatureKey, fmt.Sprintf(`%s=hwk;kty="OKP";crv="Ed25519";x="%s";alg="Ed25519"%s`, label, x, extra))
 	sum := sha256.Sum256(body)
 	req.Header.Set("Content-Digest", "sha-256=:"+base64.StdEncoding.EncodeToString(sum[:])+":")
-	req.Header.Set(HeaderSignatureInput, fmt.Sprintf(`sig=("@method" "@authority" "@path" "signature-key" "content-digest" "content-type");created=%d`, created.Unix()))
+	quoted := make([]string, len(components))
+	for i, c := range components {
+		quoted[i] = `"` + c + `"`
+	}
+	req.Header.Set(HeaderSignatureInput, fmt.Sprintf(`%s=(%s);created=%d`, label, strings.Join(quoted, " "), created.Unix()))
 	inputs, err := httpsfv.UnmarshalDictionary([]string{req.Header.Get(HeaderSignatureInput)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	base, err := SignatureBase(req, []string{"@method", "@authority", "@path", "signature-key", "content-digest", "content-type"}, "sig", inputs, "")
+	base, err := SignatureBase(req, components, label, inputs, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	req.Header.Set(HeaderSignature, "sig=:"+base64.StdEncoding.EncodeToString(ed25519.Sign(priv, base))+":")
+	req.Header.Set(HeaderSignature, label+"=:"+base64.StdEncoding.EncodeToString(ed25519.Sign(priv, base))+":")
 }
 
 func enrollRequest(t *testing.T, priv ed25519.PrivateKey, created time.Time, body string, extraKeyParams string) *http.Request {
@@ -234,6 +245,48 @@ func TestVerifyHWKEnrollment(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("a second Signature-Key member is invalid_signature", func(t *testing.T) {
+		// Signed with both members, so only the member count is wrong.
+		r := enrollRequest(t, priv, now, body, `, other=hwk;kty="OKP";crv="Ed25519";x="AAAA";alg="Ed25519"`)
+		_, err := VerifyRequest(r, []byte(body), hwkOptions(now))
+		if se, ok := err.(*SigError); !ok || se.Code != ErrCodeInvalidSignature {
+			t.Fatalf("expected invalid_signature, got %v", err)
+		}
+	})
+
+	withBody := []string{"@method", "@authority", "@path", "signature-key", "content-digest", "content-type"}
+	t.Run("a query the signature does not cover is invalid_input naming @query", func(t *testing.T) {
+		r := httptest.NewRequest(http.MethodPost, "https://ap.example/ap/token?x=1", strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		signHWK(t, r, []byte(body), priv, now, "")
+		_, err := VerifyRequest(r, []byte(body), hwkOptions(now))
+		se, ok := err.(*SigError)
+		if !ok || se.Code != ErrCodeInvalidInput || !slices.Contains(se.RequiredInput, "@query") {
+			t.Fatalf("expected invalid_input naming @query, got %v", err)
+		}
+	})
+
+	t.Run("a query the signature covers verifies", func(t *testing.T) {
+		r := httptest.NewRequest(http.MethodPost, "https://ap.example/ap/token?x=1", strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		signHWKAs(t, r, []byte(body), priv, now, "", "sig", append(slices.Clone(withBody), "@query"))
+		if _, err := VerifyRequest(r, []byte(body), hwkOptions(now)); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("the signature verified is the one the Signature-Key member names", func(t *testing.T) {
+		r := httptest.NewRequest(http.MethodPost, "https://ap.example/ap/token", strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		signHWKAs(t, r, []byte(body), priv, now, "", "agent", withBody)
+		// A proxy's own signature under "sig" rides along.
+		r.Header.Set(HeaderSignatureInput, r.Header.Get(HeaderSignatureInput)+fmt.Sprintf(`, sig=("@method");created=%d`, now.Unix()))
+		r.Header.Set(HeaderSignature, r.Header.Get(HeaderSignature)+`, sig=:AAAA:`)
+		if _, err := VerifyRequest(r, []byte(body), hwkOptions(now)); err != nil {
+			t.Fatal(err)
+		}
+	})
 
 	t.Run("hwk with a kid is refused", func(t *testing.T) {
 		_, err := VerifyRequest(enrollRequest(t, priv, now, body, `;kid="k1"`), []byte(body), hwkOptions(now))

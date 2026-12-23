@@ -298,6 +298,7 @@ function renderCards() {
       <div class="row"><span>vouched by</span><span>${esc(c.provider)}</span></div>
       <div class="row"><span>at</span><span>${esc(c.resource)}</span></div>
       ${what}
+      ${c.account ? `<div class="row"><span>account</span><span>${esc(c.account)}</span></div>` : ""}
       ${c.justification ? `<div class="says">The agent says: <b>“${esc(c.justification)}”</b><br><span class="tag">its own words, unverified</span></div>` : ""}
       <div class="tag">expires ${esc(new Date(c.expires_at).toLocaleTimeString([], { hour12: false }))}</div>`;
     const actions = document.createElement("div");

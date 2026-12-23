@@ -762,6 +762,14 @@ func (s *CredentialService) issueTTL(req IssueRequest) (ttl int, requested bool,
 	return ttl, requested, nil
 }
 
+// aauthAudience is the aud an AAuth token's row records, nil for any other.
+func aauthAudience(req IssueRequest) []string {
+	if req.AAuthTokenSigner == nil {
+		return nil
+	}
+	return req.Audience
+}
+
 // IssueCredential issues a short-lived JWT for an identity.
 //
 // Gate: identities not in a usable status never receive a fresh credential.
@@ -1312,6 +1320,7 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 		MissionID:           missionID,
 		RefreshFamilyID:     req.RefreshFamilyID,
 		DPoPKeyThumbprint:   req.DPoPKeyThumbprint,
+		Audience:            aauthAudience(req),
 		AuditRetentionUntil: &auditRetentionUntil,
 		// Persisted for every tenant, whatever its token profile, so a chain
 		// minted today is reachable by per-user revocation (phase 2).

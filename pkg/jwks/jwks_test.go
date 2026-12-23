@@ -135,6 +135,155 @@ func TestRefreshIfMissing_RateLimitedAndSingleFlight(t *testing.T) {
 	})
 }
 
+// TestMinFetchInterval: with WithMinFetchInterval, an unknown kid fetches
+// nothing until that long after the last fetch of any kind, the first one
+// included; WithOnDemandRefreshInterval alone would fetch at once.
+func TestMinFetchInterval(t *testing.T) {
+	var hits atomic.Int64
+	body := keySetJSON(t, "k1")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write(body)
+	}))
+	defer srv.Close()
+	c, err := New(srv.URL, WithOnDemandRefreshInterval(0), WithMinFetchInterval(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := c.EnsureLoaded(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	start := hits.Load()
+	if found, err := c.RefreshIfMissingErr(context.Background(), "k2"); found || err != nil {
+		t.Fatalf("found=%v err=%v", found, err)
+	}
+	if got := hits.Load() - start; got != 0 {
+		t.Fatalf("an unknown kid right after the first fetch caused %d fetches, want 0", got)
+	}
+
+	// Every path is held to it: retries of a failed first load return that
+	// failure without fetching, and a background refresh due sooner waits.
+	var down atomic.Bool
+	down.Store(true)
+	var hits2 atomic.Int64
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits2.Add(1)
+		if down.Load() {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write(body)
+	}))
+	defer srv2.Close()
+	// Set directly: WithRefreshInterval ignores anything under 30 seconds.
+	fastTicks := func(c *Client) { c.refreshInterval = 20 * time.Millisecond }
+	c3, err := New(srv2.URL, WithMinFetchInterval(time.Hour), fastTicks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c3.Close()
+	first := hits2.Load()
+	for range 3 {
+		if err := c3.EnsureLoaded(context.Background()); err == nil {
+			t.Fatal("a failed load reported no error")
+		}
+	}
+	down.Store(false)
+	time.Sleep(100 * time.Millisecond) // several background ticks
+	if got := hits2.Load() - first; got != 0 {
+		t.Fatalf("within the floor, retries and background refreshes fetched %d times, want 0", got)
+	}
+	// The same ticks fetch without the floor, so the check above saw them.
+	var hits3 atomic.Int64
+	srv3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits3.Add(1)
+		_, _ = w.Write(body)
+	}))
+	defer srv3.Close()
+	c4, err := New(srv3.URL, fastTicks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c4.Close()
+	base := hits3.Load()
+	time.Sleep(100 * time.Millisecond)
+	if hits3.Load() == base {
+		t.Fatal("background ticks fetched nothing without the floor: the test would prove nothing")
+	}
+
+	c2, err := New(srv.URL, WithOnDemandRefreshInterval(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+	_ = c2.EnsureLoaded(context.Background())
+	start = hits.Load()
+	c2.RefreshIfMissing(context.Background(), "k2")
+	if got := hits.Load() - start; got != 1 {
+		t.Fatalf("without it, an unknown kid fetched %d times, want 1", got)
+	}
+}
+
+// A call made while a fetch is in flight gets that fetch's result.
+func TestMinFetchIntervalWaitsForInFlightFetch(t *testing.T) {
+	k1, k2 := keySetJSON(t, "k1"), keySetJSON(t, "k2")
+	var rotated atomic.Bool
+	arrived, release := make(chan struct{}, 1), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if !rotated.Load() {
+			_, _ = w.Write(k1)
+			return
+		}
+		arrived <- struct{}{}
+		<-release
+		_, _ = w.Write(k2)
+	}))
+	defer srv.Close()
+	c, err := New(srv.URL, WithOnDemandRefreshInterval(0), WithMinFetchInterval(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	rotated.Store(true)
+	c.fetchMu.Lock()
+	c.lastFetchAt = time.Time{} // the floor has passed
+	c.fetchMu.Unlock()
+	go func() { _ = c.refresh(context.Background()) }() // a background refresh
+	<-arrived
+	go func() { time.Sleep(100 * time.Millisecond); close(release) }()
+	if found, err := c.RefreshIfMissingErr(context.Background(), "k2"); !found || err != nil {
+		t.Fatalf("found=%v err=%v: a call during the fetch did not get its result", found, err)
+	}
+}
+
+// A caller that has hung up does not fail the fetch for everyone else, whose
+// answer its result is until the interval passes.
+func TestRefreshIfMissing_CanceledCallerStillFetches(t *testing.T) {
+	k1, k2 := keySetJSON(t, "k1"), keySetJSON(t, "k2")
+	var rotated atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if rotated.Load() {
+			_, _ = w.Write(k2)
+			return
+		}
+		_, _ = w.Write(k1)
+	}))
+	defer srv.Close()
+	c, err := New(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	rotated.Store(true)
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	c.RefreshIfMissing(gone, "k2")
+	if !c.HasKID("k2") {
+		t.Fatal("a canceled caller's refresh fetched nothing, and no other is allowed until the interval passes")
+	}
+}
+
 // TestKeySetValidator: a document the validator refuses is never parsed into
 // the cache, the refusal is distinguishable from an unreachable endpoint, and
 // keys cached from an earlier good fetch are dropped rather than kept serving.

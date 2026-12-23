@@ -139,7 +139,7 @@ func TestAAuthPersonServerRemoteAgentProvider(t *testing.T) {
 		resource := "https://" + uid("res") + ".example"
 		res := r.person(t, k, token, resource, `,"capabilities":["interaction"]`)
 		id := pendingID(t, res)
-		code := strings.TrimSuffix(strings.SplitN(res.headers.Get("AAuth-Requirement"), `code="`, 2)[1], `"`)
+		code := requirementCode(t, res)
 		view := r.call(t, http.MethodPost, "/aauth/person-server/pending/lookup", map[string]any{"code": code}, http.StatusOK)
 		assert.Equal(t, remoteOwner, view["person_user_id"])
 
@@ -413,6 +413,6 @@ func TestAAuthPersonServerSharedAgentProvider(t *testing.T) {
 		r.call(t, http.MethodPatch, "/external-issuers/"+r.rowID, map[string]any{"enabled": false}, http.StatusOK)
 		res := ask(t, k, token)
 		assert.Equal(t, http.StatusForbidden, res.status, "body=%v", res.body)
-		assert.Equal(t, "access_denied", res.body["error"])
+		assert.Equal(t, "denied", res.body["error"])
 	})
 }

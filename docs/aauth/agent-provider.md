@@ -2,7 +2,7 @@
 
 ZeroID can act as an [AAuth](https://aauth.dev) **Agent Provider**: it turns a workload's platform identity token (a Kubernetes service account token, an AWS STS web identity token, a Google Cloud ID token, a SPIFFE JWT-SVID) into an AAuth agent token bound to a key the workload holds. No API key or client secret is stored or shipped. Resources that speak AAuth verify the agent token against ZeroID's published keys; resources that speak only OAuth get a DPoP-bound access token through the bridge grant.
 
-The baseline is `draft-hardt-oauth-aauth-protocol-11` and its bootstrap draft. Interop is tested against [aauth-go](https://github.com/aauth-dev/aauth-go), the reference implementation. For a hands-on walkthrough, see [the Agent Provider example](../../examples/aauth/agent-provider/README.md).
+The baseline is AAuth Protocol 1.0 (draft 00, `openid/aauth-protocol`) and its bootstrap draft. Interop is tested against [aauth-go](https://github.com/aauth-dev/aauth-go), the reference implementation. For a hands-on walkthrough, see [the Agent Provider example](../../examples/aauth/agent-provider/README.md).
 
 ---
 
