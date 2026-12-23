@@ -88,19 +88,19 @@ func TestTokenInspectionBranches_CIMDPublicDPoPBound(t *testing.T) {
 	access, _ := tok["access_token"].(string)
 	require.NotEmpty(t, access)
 
-	revoke := func(headers map[string]string) {
+	revoke := func(headers map[string]string, wantStatus int) {
 		s, b := postFormTo(t, srvURL, "/oauth2/token/revoke", url.Values{"token": {access}, "client_id": {clientID}}, headers)
-		require.Equal(t, http.StatusOK, s, "%v", b)
+		require.Equal(t, wantStatus, s, "%v", b)
 	}
 	proofBy := func(k *ecdsa.PrivateKey) map[string]string {
 		return map[string]string{"DPoP": buildDPoPProof(t, k, http.MethodPost, srvURL+"/oauth2/token/revoke", uuid.NewString())}
 	}
 
-	revoke(nil)
+	revoke(nil, http.StatusBadRequest)
 	assert.Equal(t, true, introspectAs(access)["active"], "no proof: nothing revoked")
-	revoke(proofBy(other))
+	revoke(proofBy(other), http.StatusBadRequest)
 	assert.Equal(t, true, introspectAs(access)["active"], "a proof for another key: nothing revoked")
-	revoke(proofBy(key))
+	revoke(proofBy(key), http.StatusOK)
 	assert.Equal(t, false, introspectAs(access)["active"], "a proof for the bound key revokes")
 }
 

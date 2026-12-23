@@ -83,6 +83,16 @@ func revokeAs(t *testing.T, body map[string]any, headers map[string]string) {
 	_ = resp.Body.Close()
 }
 
+// revokeRefusedForProof sends a revocation that must answer invalid_dpop_proof.
+func revokeRefusedForProof(t *testing.T, body map[string]any, headers map[string]string, msg string) {
+	t.Helper()
+	resp := post(t, "/oauth2/token/revoke", body, headers)
+	require.Equal(t, http.StatusBadRequest, resp.StatusCode, msg)
+	got := decode(t, resp)
+	assert.Equal(t, "invalid_dpop_proof", got["error"], msg)
+	assert.NotEqual(t, true, got["revoked"], msg)
+}
+
 func useLegacyPublicClientInspection(t *testing.T) {
 	t.Helper()
 	testZeroIDServer.SetLegacyPublicClientInspection(true)
@@ -255,10 +265,10 @@ func TestTokenInspectionCaller_PublicClientRevokeDPoPBound(t *testing.T) {
 			}
 			body := map[string]any{"token": tok, "token_type_hint": kind, "client_id": testMCPClientID}
 
-			revokeAs(t, body, nil)
+			revokeRefusedForProof(t, body, nil, "no proof")
 			assert.True(t, activeByConfidential(t, access, client), "no proof: nothing revoked")
 
-			revokeAs(t, body, proof(other))
+			revokeRefusedForProof(t, body, proof(other), "a proof for another key")
 			assert.True(t, activeByConfidential(t, access, client), "a proof for another key: nothing revoked")
 
 			revokeAs(t, body, proof(key))
@@ -268,14 +278,57 @@ func TestTokenInspectionCaller_PublicClientRevokeDPoPBound(t *testing.T) {
 
 	// A malformed proof is refused outright.
 	access, _ := publicClientTokens(t, key)
-	resp := post(t, "/oauth2/token/revoke", map[string]any{"token": access, "client_id": testMCPClientID},
-		map[string]string{"DPoP": "not-a-proof"})
-	require.Equal(t, http.StatusBadRequest, resp.StatusCode)
-	assert.Equal(t, "invalid_dpop_proof", decode(t, resp)["error"])
+	revokeRefusedForProof(t, map[string]any{"token": access, "client_id": testMCPClientID},
+		map[string]string{"DPoP": "not-a-proof"}, "a malformed proof")
 	assert.True(t, activeByConfidential(t, access, client))
 
 	// Legacy: no proof asked for, and the header is not read.
 	useLegacyPublicClientInspection(t)
 	revokeAs(t, map[string]any{"token": access, "client_id": testMCPClientID}, map[string]string{"DPoP": "not-a-proof"})
 	assert.False(t, activeByConfidential(t, access, client))
+}
+
+// The proof is read only when the token to revoke needs one: a bad DPoP header
+// does not stop an unbound token's revocation, say whether another client's
+// token is bound, hide a client authentication failure, or fail a revocation
+// that has nothing left to do.
+func TestTokenInspectionCaller_PublicClientProofReadOnlyWhenNeeded(t *testing.T) {
+	foreign, client := foreignToken(t)
+	badProof := map[string]string{"DPoP": "not-a-proof"}
+
+	access, _ := publicClientTokens(t, nil)
+	revokeAs(t, map[string]any{"token": access, "client_id": testMCPClientID}, badProof)
+	assert.False(t, activeByConfidential(t, access, client), "an unbound access token needs no proof")
+
+	access, refresh := publicClientTokens(t, nil)
+	revokeAs(t, map[string]any{"token": refresh, "token_type_hint": "refresh_token", "client_id": testMCPClientID}, badProof)
+	assert.False(t, activeByConfidential(t, access, client), "an unbound refresh token needs no proof")
+
+	revokeAs(t, map[string]any{"token": foreign, "client_id": testMCPClientID}, badProof)
+	assert.True(t, activeByConfidential(t, foreign, client))
+
+	resp := post(t, "/oauth2/token/revoke", map[string]any{"token": foreign, "client_id": "no-such-client"}, badProof)
+	require.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+	assert.Equal(t, "invalid_client", decode(t, resp)["error"])
+
+	key := generateKey(t)
+	bound, _ := publicClientTokens(t, key)
+	body := map[string]any{"token": bound, "client_id": testMCPClientID}
+	revokeAs(t, body, map[string]string{"DPoP": buildDPoPProof(t, key, http.MethodPost, testServer.URL+"/oauth2/token/revoke", uuid.NewString())})
+	require.False(t, activeByConfidential(t, bound, client))
+	revokeAs(t, body, nil) // already revoked: RFC 7009 §2.2
+}
+
+// A token that records no client (the api_key grant's) belongs to no other
+// client, so holding it is enough to revoke it, also where anonymous callers
+// are refused.
+func TestTokenInspectionCaller_PublicClientRevokesTokenWithNoClient(t *testing.T) {
+	_, client := foreignToken(t)
+	testZeroIDServer.SetRequireTokenInspectionAuth(true)
+	t.Cleanup(func() { testZeroIDServer.SetRequireTokenInspectionAuth(false) })
+
+	token := issueAPIKeyToken(t, uid("revoke-no-client"))
+	require.NotContains(t, decodeJWTPayload(t, token), "client_id")
+	revokeAs(t, map[string]any{"token": token, "client_id": testMCPClientID}, nil)
+	assert.False(t, activeByConfidential(t, token, client))
 }

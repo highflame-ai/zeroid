@@ -82,7 +82,9 @@ token:
   # back to Bearer. When true, proof-less issuance is refused with
   # invalid_dpop_proof and AS metadata advertises
   # dpop_bound_access_tokens_required: true. Turn on for a holder-of-key
-  # conformance posture (every issued credential proof-of-possession-bound).
+  # conformance posture (every issued credential proof-of-possession-bound,
+  # except a token for a service_tokens.exchange_only_resources audience, which
+  # is an assertion for a third party and is never bound to the caller's key).
   require_dpop: false
   # hmac_secret signs/verifies stateless authorization_code JWTs (HS256).
   # Only needed if the authorization_code grant is enabled. When set it
@@ -106,8 +108,8 @@ token:
   # legacy_public_client_inspection restores, for one release while callers
   # move, the earlier handling of a public client (client_id, no secret) on
   # introspection and revocation. false (default): introspection refuses a
-  # public client, and a public client revokes only tokens issued to it, a
-  # DPoP-bound one only with a proof for its key.
+  # public client, and a public client revokes only tokens issued to it (or
+  # that record no client), a DPoP-bound one only with a proof for its key.
   # Env override: ZEROID_LEGACY_PUBLIC_CLIENT_INSPECTION.
   legacy_public_client_inspection: false
 
