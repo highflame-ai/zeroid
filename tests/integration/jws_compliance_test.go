@@ -97,18 +97,6 @@ func resignWith(t *testing.T, token, typ string, alg jwa.SignatureAlgorithm, key
 // which signing path it actually exercised rather than assuming.
 func headerAlgOf(t *testing.T, token string) string {
 	t.Helper()
-	alg, _ := joseHeaderOf(t, token)
-	return alg
-}
-
-func headerKidOf(t *testing.T, token string) string {
-	t.Helper()
-	_, kid := joseHeaderOf(t, token)
-	return kid
-}
-
-func joseHeaderOf(t *testing.T, token string) (alg, kid string) {
-	t.Helper()
 	raw, err := base64.RawURLEncoding.DecodeString(strings.Split(token, ".")[0])
 	require.NoError(t, err)
 	var hdr struct {
@@ -117,7 +105,7 @@ func joseHeaderOf(t *testing.T, token string) (alg, kid string) {
 	}
 	require.NoError(t, json.Unmarshal(raw, &hdr))
 	require.NotEmpty(t, hdr.Kid, "every ZeroID-issued token must carry kid (RFC 7515 §4.1.4)")
-	return hdr.Alg, hdr.Kid
+	return hdr.Alg
 }
 
 // ── RFC 7515 §4.1.4 — the "kid" (Key ID) Header Parameter ───────────────────

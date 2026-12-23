@@ -47,5 +47,5 @@ func TestVerifyOnlyRSAKeyIsTrusted(t *testing.T) {
 	}, nil)
 	body = decode(t, resp)
 	require.Equal(t, http.StatusOK, resp.StatusCode, "token exchange: %v", body)
-	assert.Equal(t, "test-rsa-1", headerKidOf(t, body["access_token"].(string)), "a verify-only key must not sign")
+	assert.Equal(t, "test-rsa-1", joseHeader(t, body["access_token"].(string))["kid"], "a verify-only key must not sign")
 }

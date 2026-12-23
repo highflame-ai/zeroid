@@ -1,7 +1,6 @@
 package signing
 
 import (
-	"bytes"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/rsa"
@@ -164,14 +163,14 @@ func (s *JWKSService) LoadRSAKeys(privateKeyPath, publicKeyPath, keyID string) e
 
 // AddRSAVerifyKey publishes and trusts an RSA key that signs nothing: the next
 // signing key before it takes over, or an earlier one until its tokens expire.
-// path is a PEM or JWK file; only the public half is kept. keyID must be the kid
+// path is a PEM file; only the public half is kept. keyID must be the kid
 // the key signs or signed with.
 func (s *JWKSService) AddRSAVerifyKey(keyID, path string) error {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("failed to read RSA verify-only key %q: %w", keyID, err)
 	}
-	key, err := jwk.ParseKey(raw, jwk.WithX509(!bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{"))))
+	key, err := jwk.ParseKey(raw, jwk.WithX509(true))
 	if err != nil {
 		return fmt.Errorf("failed to parse RSA verify-only key %q: %w", keyID, err)
 	}
@@ -186,10 +185,7 @@ func (s *JWKSService) AddRSAVerifyKey(keyID, path string) error {
 
 	for i := range s.keySet.Len() {
 		have, _ := s.keySet.Key(i)
-		if kid, _ := have.KeyID(); kid == keyID {
-			return fmt.Errorf("RSA verify-only key %q repeats a published key ID", keyID)
-		}
-		if havePub, err := jwk.Export[*rsa.PublicKey](have); err == nil && havePub.Equal(rsaPub) {
+		if jwk.Equal(have, pub) {
 			return fmt.Errorf("RSA verify-only key %q is already published under another key ID", keyID)
 		}
 	}
@@ -221,6 +217,11 @@ func (s *JWKSService) KeySet() jwk.Set {
 // our verifier off WithKeySet to manual per-kid key lookup. Tracked as
 // the jwx-compatibility blocker on issue #43.
 func addToKeySet(set jwk.Set, pubKey crypto.PublicKey, keyID string, alg jwa.SignatureAlgorithm, use string) error {
+	// AddKey allows a repeated kid, and a verifier would then try only the first.
+	if _, dup := set.LookupKeyID(keyID); dup {
+		return fmt.Errorf("key ID %q is already published", keyID)
+	}
+
 	// jwx v4: Import[T Key] replaces the v2 FromRaw constructor. Using the
 	// Key interface as T yields a generic jwk.Key whose concrete type is
 	// chosen by the import dispatcher based on the raw key's Go type.

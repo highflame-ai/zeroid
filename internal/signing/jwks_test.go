@@ -95,18 +95,18 @@ func TestSigningKeyMigration(t *testing.T) {
 func TestRSAKeyRotation(t *testing.T) {
 	v1Priv, v1Pub := rsaFiles(t)
 	v2Priv, v2Pub := rsaFiles(t)
-	load := func(priv, pub, kid string, verifyOnly ...string) *JWKSService {
+	load := func(priv, pub, kid, verifyKid, verifyPath string) *JWKSService {
 		s := NewJWKSService()
 		require.NoError(t, s.LoadRSAKeys(priv, pub, kid))
-		for i := 0; i < len(verifyOnly); i += 2 {
-			require.NoError(t, s.AddRSAVerifyKey(verifyOnly[i], verifyOnly[i+1]))
+		if verifyKid != "" {
+			require.NoError(t, s.AddRSAVerifyKey(verifyKid, verifyPath))
 		}
 		return s
 	}
-	before := load(v1Priv, v1Pub, "v1")
+	before := load(v1Priv, v1Pub, "v1", "", "")
 	publish := load(v1Priv, v1Pub, "v1", "v2", v2Pub)
 	swap := load(v2Priv, v2Pub, "v2", "v1", v1Pub)
-	after := load(v2Priv, v2Pub, "v2")
+	after := load(v2Priv, v2Pub, "v2", "", "")
 
 	v1Token, _, kid := sign(t, publish)
 	require.Equal(t, "v1", kid, "a verify-only key must not sign")
@@ -145,8 +145,9 @@ func TestRSAKeyMistakesAreRefused(t *testing.T) {
 	s := NewJWKSService()
 	require.NoError(t, s.LoadECKeys(ecPriv, ecPub, "ec"))
 	require.NoError(t, s.LoadRSAKeys(v1Priv, v1Pub, "v1"))
-	require.ErrorContains(t, s.AddRSAVerifyKey("v1", v2Pub), "repeats a published key ID")
-	require.ErrorContains(t, s.AddRSAVerifyKey("ec", v2Pub), "repeats a published key ID")
+	require.ErrorContains(t, s.AddRSAVerifyKey("v1", v2Pub), "already published")
+	require.ErrorContains(t, s.LoadRSAKeys(v1Priv, v1Pub, "ec"), "already published")
+	require.ErrorContains(t, s.AddRSAVerifyKey("ec", v2Pub), "already published")
 	require.ErrorContains(t, s.AddRSAVerifyKey("v2", v1Pub), "already published")
 	require.ErrorContains(t, s.AddRSAVerifyKey("v2", ecPub), "is not RSA")
 	require.Error(t, s.AddRSAVerifyKey("v2", "missing.pem"))

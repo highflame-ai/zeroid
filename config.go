@@ -957,7 +957,7 @@ type KeysConfig struct {
 	// once those tokens have expired. Requires the RSA key. Default false.
 	RetireECKey bool `koanf:"retire_ec_key"`
 	// RSAVerifyOnlyKeys are RSA keys to publish and trust but never sign with,
-	// each "kid=path" (PEM or JWK), so the RSA key can be replaced without
+	// each "kid=path" (PEM), so the RSA key can be replaced without
 	// refusing live tokens: the next key goes here before it signs, and the old
 	// one afterwards, until its tokens expire. See docs/key-rotation.md.
 	RSAVerifyOnlyKeys []string `koanf:"rsa_verify_only_keys"`
@@ -968,12 +968,22 @@ func (k KeysConfig) hasRSA() bool {
 	return k.RSAPrivateKeyPath != "" && k.RSAPublicKeyPath != ""
 }
 
+// parseVerifyOnlyKey splits a keys.rsa_verify_only_keys entry. A space around
+// either half is refused: it would publish the key under an ID no token carries.
+func parseVerifyOnlyKey(entry string) (kid, path string, err error) {
+	kid, path, _ = strings.Cut(entry, "=")
+	if kid == "" || path == "" || kid != strings.TrimSpace(kid) || path != strings.TrimSpace(path) {
+		return "", "", fmt.Errorf("keys.rsa_verify_only_keys: %q must be kid=path, without spaces around either", entry)
+	}
+	return kid, path, nil
+}
+
 // validate checks that the configured signing keys exist and agree with the
 // signing options.
 func (k KeysConfig) validate() error {
 	for _, entry := range k.RSAVerifyOnlyKeys {
-		if kid, path, _ := strings.Cut(entry, "="); kid == "" || path == "" {
-			return fmt.Errorf("keys.rsa_verify_only_keys: %q must be kid=path", entry)
+		if _, _, err := parseVerifyOnlyKey(entry); err != nil {
+			return err
 		}
 	}
 	if k.RetireECKey {

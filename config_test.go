@@ -1589,6 +1589,9 @@ func TestValidateSigningKeyOptions(t *testing.T) {
 		"verify-only key without a kid": {func(k *KeysConfig) {
 			k.RSAVerifyOnlyKeys = []string{"old.pem"}
 		}, "must be kid=path"},
+		"verify-only key with a stray space": {func(k *KeysConfig) {
+			k.RSAVerifyOnlyKeys = []string{"v1 =old.pem"}
+		}, "must be kid=path"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg := baseValidConfig(t)

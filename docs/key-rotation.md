@@ -2,7 +2,7 @@
 
 ZeroID signs every token with one RSA key. `keys.rsa_verify_only_keys` lists other RSA keys it publishes in `/.well-known/jwks.json` and trusts, but never signs with. That lets you replace the signing key while tokens signed by the old one stay valid.
 
-Each entry is `kid=path`, where the path is a PEM or JWK file (the public key is enough). Set it in YAML as a list, or as a comma-separated `ZEROID_RSA_VERIFY_ONLY_KEYS`. ZeroID refuses to start if an entry repeats a published key ID or key.
+Each entry is `kid=path`, where the path is a PEM file (the public key is enough). Set it in YAML as a list, or as a comma-separated `ZEROID_RSA_VERIFY_ONLY_KEYS`. ZeroID refuses to start if an entry repeats a published key ID or key.
 
 The example replaces key `v1` with `v2`. **The new key needs a new key ID.** The old key must keep the ID it signed with, or its tokens stop verifying.
 
