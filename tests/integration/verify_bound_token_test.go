@@ -12,6 +12,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	zeroid "github.com/highflame-ai/zeroid"
 )
 
 // The places where ZeroID itself is the resource server (forward-auth and the
@@ -165,7 +167,9 @@ func TestExchangeOnlyAssertion_IsNotAnAccessToken(t *testing.T) {
 	assert.Equal(t, http.StatusOK, status, "the same exchange for any other resource still verifies")
 }
 
-func TestRotate_RefusesBoundAndDelegatedCredentials(t *testing.T) {
+// Rotation issues a plain token for the identity, so it refuses a credential
+// tied to a key, a parent token, a refresh family or a person.
+func TestRotate_RefusesCredentialsItCannotReplace(t *testing.T) {
 	credID := func(token string) string {
 		var id string
 		require.NoError(t, testDB.NewSelect().Table("issued_credentials").Column("id").
@@ -183,7 +187,33 @@ func TestRotate_RefusesBoundAndDelegatedCredentials(t *testing.T) {
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	delegated := decode(t, resp)["access_token"].(string)
 
-	for name, token := range map[string]string{"bound": bound, "delegated": delegated} {
+	// Linked to an identity: rotation needs one, whatever the token.
+	policy := createRichCredentialPolicy(t, map[string]any{
+		"name": uid("rotate"), "max_ttl_seconds": 3600, "allowed_grant_types": []string{"authorization_code"},
+	}, adminHeaders())
+	linked := registerIdentityWithPolicy(t, uid("rotate-app"), policy, "", []string{"data:read"}, adminHeaders())
+	signIn := func(grants ...string) string {
+		clientID := uid("rotate-client")
+		require.NoError(t, testZeroIDServer.EnsureClient(context.Background(), zeroid.OAuthClientConfig{
+			ClientID: clientID, Name: clientID, GrantTypes: grants, RedirectURIs: []string{testRedirectURI},
+		}))
+		_, err := testDB.NewUpdate().Table("oauth_clients").Set("identity_id = ?", linked).
+			Where("client_id = ?", clientID).Exec(context.Background())
+		require.NoError(t, err)
+		verifier, challenge := buildPKCEPair(t)
+		resp := post(t, "/oauth2/token", map[string]any{
+			"grant_type": "authorization_code", "client_id": clientID, "code_verifier": verifier, "redirect_uri": testRedirectURI,
+			"code": buildAuthCode(t, clientID, uid("rotate-user"), testRedirectURI, challenge, []string{"data:read"}),
+		}, nil)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		return decode(t, resp)["access_token"].(string)
+	}
+
+	for name, token := range map[string]string{
+		"bound": bound, "delegated": delegated,
+		"issued with a refresh token": signIn("authorization_code", "refresh_token"),
+		"acting for a person":         signIn("authorization_code"),
+	} {
 		t.Run(name, func(t *testing.T) {
 			resp := post(t, adminPath("/credentials/"+credID(token)+"/rotate"), nil, adminHeaders())
 			_ = resp.Body.Close()
