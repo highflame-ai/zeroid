@@ -1,8 +1,11 @@
 package integration_test
 
 import (
+	"context"
 	"crypto/ecdsa"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"net/http"
 	"net/url"
 	"testing"
@@ -323,6 +326,50 @@ func TestTokenInspectionCaller_PublicClientProofReadOnlyWhenNeeded(t *testing.T)
 	revokeAs(t, body, revokeProof(t, testServer.URL, key))
 	require.False(t, activeByConfidential(t, bound, client))
 	revokeAs(t, body, nil) // already revoked: RFC 7009 §2.2
+}
+
+// A bound refresh token needs a proof for as long as its family has anything
+// left to revoke, and none after that (RFC 7009 §2.2).
+func TestTokenInspectionCaller_PublicClientRevokesDeadBoundRefreshToken(t *testing.T) {
+	_, client := foreignToken(t)
+	key := generateKey(t)
+	refreshBody := func(tok string) map[string]any {
+		return map[string]any{"token": tok, "token_type_hint": "refresh_token", "client_id": testMCPClientID}
+	}
+	expire := func(tok string) {
+		sum := sha256.Sum256([]byte(tok))
+		res, err := testDB.ExecContext(context.Background(),
+			"UPDATE refresh_tokens SET expires_at = NOW() - interval '1 minute' WHERE token_hash = ?", hex.EncodeToString(sum[:]))
+		require.NoError(t, err)
+		n, err := res.RowsAffected()
+		require.NoError(t, err)
+		require.EqualValues(t, 1, n)
+	}
+
+	// Rotated out, but its successor is live.
+	_, rotated := publicClientTokens(t, key)
+	resp := post(t, "/oauth2/token", map[string]any{
+		"grant_type": "refresh_token", "client_id": testMCPClientID, "refresh_token": rotated,
+	}, map[string]string{"DPoP": buildDPoPProof(t, key, http.MethodPost, testServer.URL+"/oauth2/token", uuid.NewString())})
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	successor := decode(t, resp)["access_token"].(string)
+	revokeRefusedForProof(t, refreshBody(rotated), nil, "a rotated-out token of a live family")
+	assert.True(t, activeByConfidential(t, successor, client))
+
+	// Revoked with its proof: a retry, with none or the spent one, is a 200.
+	proof := revokeProof(t, testServer.URL, key)
+	revokeAs(t, refreshBody(rotated), proof)
+	assert.False(t, activeByConfidential(t, successor, client))
+	revokeAs(t, refreshBody(rotated), nil)
+	revokeAs(t, refreshBody(rotated), proof)
+
+	// Expired: the access token issued with it still needs the proof, and once
+	// that is gone nothing does.
+	access, expired := publicClientTokens(t, key)
+	expire(expired)
+	revokeRefusedForProof(t, refreshBody(expired), nil, "an expired refresh token with a live access token")
+	revokeAs(t, map[string]any{"token": access, "client_id": testMCPClientID}, revokeProof(t, testServer.URL, key))
+	revokeAs(t, refreshBody(expired), nil)
 }
 
 // A token that records no client (the api_key grant's) belongs to no other

@@ -4305,8 +4305,17 @@ func (s *OAuthService) revokeRefreshToken(ctx context.Context, tokenStr string, 
 			Msg("oauth2 revocation: refresh token not issued to the requesting client; nothing revoked")
 		return true, nil
 	}
-	if err := scope.checkProof(ctx, row.DPoPKeyThumbprint); err != nil {
-		return true, err
+	if scope.requireDPoP && row.DPoPKeyThumbprint != "" {
+		live, err := s.refreshFamilyLive(ctx, row.FamilyID)
+		if err != nil {
+			return true, fmt.Errorf("revocation: check refresh token family: %w", err)
+		}
+		if !live {
+			return true, nil // nothing left to revoke — success per RFC 7009 §2.2
+		}
+		if err := scope.checkProof(ctx, row.DPoPKeyThumbprint); err != nil {
+			return true, err
+		}
 	}
 
 	if _, err := s.refreshTokenSvc.RevokeFamily(ctx, row.FamilyID, "oauth2_revocation"); err != nil {
@@ -4318,6 +4327,19 @@ func (s *OAuthService) revokeRefreshToken(ctx context.Context, tokenStr string, 
 		}
 	}
 	return true, nil
+}
+
+// refreshFamilyLive reports whether revoking the family would still end
+// anything: a refresh token that can be used, or an access token issued from
+// it. Both count, so a revocation that failed between the two is not taken for
+// a finished one.
+func (s *OAuthService) refreshFamilyLive(ctx context.Context, familyID string) (bool, error) {
+	usable, err := s.refreshTokenSvc.repo.FamilyHasUsableToken(ctx, familyID)
+	if err != nil || usable || s.credentialSvc == nil {
+		return usable, err
+	}
+	access, err := s.credentialSvc.repo.ListActiveByRefreshFamily(ctx, familyID)
+	return len(access) > 0, err
 }
 
 // parseToken verifies a JWT against the JWKS keyset. The library matches

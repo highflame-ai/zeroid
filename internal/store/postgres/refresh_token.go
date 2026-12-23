@@ -177,6 +177,22 @@ func (r *RefreshTokenRepository) FamilyHasActiveToken(ctx context.Context, famil
 	return exists, nil
 }
 
+// FamilyHasUsableToken reports whether the family has a token that can still be
+// refreshed: active and not expired. See FamilyHasActiveToken for the check
+// that ignores expiry.
+func (r *RefreshTokenRepository) FamilyHasUsableToken(ctx context.Context, familyID string) (bool, error) {
+	exists, err := r.db.NewSelect().
+		Model((*domain.RefreshToken)(nil)).
+		Where("family_id = ?", familyID).
+		Where("state = ?", domain.RefreshTokenStateActive).
+		Where("expires_at > NOW()").
+		Exists(ctx)
+	if err != nil {
+		return false, fmt.Errorf("failed to check refresh token family: %w", err)
+	}
+	return exists, nil
+}
+
 // DeleteExpired removes refresh-token rows whose expires_at is strictly before
 // the given cutoff. The cutoff MUST be lagged behind now by at least the
 // configured reuse grace window (and never less than
