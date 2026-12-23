@@ -123,7 +123,9 @@ func ValidAgentIdentifier(s string) bool {
 		return false
 	}
 	for _, c := range local {
-		if !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || strings.ContainsRune("-_+.", c)) {
+		switch {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9', strings.ContainsRune("-_+.", c):
+		default:
 			return false
 		}
 	}
