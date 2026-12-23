@@ -4,6 +4,10 @@ go 1.27.0
 
 toolchain go1.27.4
 
+// Released without its nested modules: it needs a pkg/jwks function that the
+// version it requires (v1.49.0) does not have, so importers cannot build it.
+retract v1.50.0
+
 require (
 	github.com/danielgtaylor/huma/v2 v2.41.0
 	github.com/dunglas/httpsfv v1.1.2
