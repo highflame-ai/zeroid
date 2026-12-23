@@ -154,8 +154,9 @@ func (p *Server) psRevocationEndpoint(ctx context.Context, ps string) (string, e
 		return "", nil
 	}
 	u, err := url.Parse(md.RevocationEndpoint)
-	if err != nil || u.Scheme != "https" || u.Host == "" {
-		return "", &errPSRetry{err: fmt.Errorf("person server revocation_endpoint %q is not an https URL", md.RevocationEndpoint)}
+	// AAuth 1.0 "Endpoint and Other URLs": https, no query or fragment.
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return "", &errPSRetry{err: fmt.Errorf("person server revocation_endpoint %q is not an https URL without query or fragment", md.RevocationEndpoint)}
 	}
 	return md.RevocationEndpoint, nil
 }

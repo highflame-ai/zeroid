@@ -2094,8 +2094,10 @@ func validateInteractionURL(v string) error {
 		return nil
 	}
 	u, err := url.Parse(v)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
-		return fmt.Errorf("must be an https URL without userinfo or fragment, got %q", v)
+	// AAuth 1.0 "Interaction Required": the url MUST use https and MUST
+	// NOT carry a query or fragment.
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" || u.RawQuery != "" || u.ForceQuery {
+		return fmt.Errorf("must be an https URL without userinfo, query or fragment, got %q", v)
 	}
 	return nil
 }
