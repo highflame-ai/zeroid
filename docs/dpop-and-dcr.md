@@ -157,10 +157,9 @@ ZeroID checks the proof itself in three places: the agent endpoints that take an
 - A token that isn't bound is a Bearer token, and is refused under the `DPoP` scheme.
 - A token bound to another resource or audience is refused. For forward-auth, the proxy says which resource its upstream is (see below).
 - A revoked token is refused.
-- An agent gets proofs (`/proof/generate`) for its own identity only.
 - An assertion for a `service_tokens.exchange_only_resources` audience is refused. It was issued for a third party, which holds it. Its signed `exchange_only` claim marks it, so it stays refused after the audience is removed from the configuration. `pkg/authjwt` refuses it too, unless the verifier is configured with its audience.
 
-A refusal is `401` with a `WWW-Authenticate` challenge, except that the agent endpoints answer `403` for a token bound to another audience.
+A refusal is `401`, with a `WWW-Authenticate` challenge unless an agent endpoint refuses a revoked token. The agent endpoints answer `403` for a token bound to another audience, and `/proof/generate` for an identity other than the token's own.
 
 `/credentials/{id}/rotate` refuses a credential that is DPoP-bound, delegated, bound to an audience, issued from an API key or with a refresh token, or acting for a person with `409`, and leaves it active: rotation could only replace it with a token without that tie. Any other credential keeps its `client_id`. A credential issued before ZeroID recorded audiences is refused too, because it may have been bound to one; request a new token.
 
@@ -193,7 +192,7 @@ A token bound to a resource (RFC 8707 `resource`) or another audience is refused
 | Caddy | `uri /oauth2/token/verify?resource=https://orders.example.com/mcp` |
 | Traefik | `address: http://zeroid:8899/oauth2/token/verify?resource=https://orders.example.com/mcp` |
 
-For an upstream with no resource, end Caddy's `uri` with a `?` (`uri /oauth2/token/verify?`). Without one Caddy passes the client's own query on, and ZeroID ignores a query that is the same as the one in `X-Forwarded-Uri`, so that a client can't name the resource itself.
+Caddy passes the client's own query on when its `uri` has none. ZeroID ignores a query identical to the one in `X-Forwarded-Uri`, so a client can't name the resource itself.
 
 Percent-encode an identifier that contains `&`, `#`, `+` or `%`. Tokens bound to nothing, whose `aud` is the issuer, are accepted for any upstream. An upstream that must have a bound token checks the `resource` claim itself (`Claims.RequireResource` in `pkg/authjwt`).
 

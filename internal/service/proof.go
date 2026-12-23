@@ -42,8 +42,8 @@ func NewProofService(jwksSvc *signing.JWKSService, proofRepo *postgres.ProofRepo
 
 // GenerateProofToken generates a per-request WIMSE Proof Token for a given identity and target audience.
 // WPTs are short-lived (5 minutes) and bound to a specific audience URI.
-// The nonce, the token's jti when empty, must be unique; duplicates are rejected. The uniqueness guarantee is enforced
-// atomically by the database UNIQUE constraint on the nonce column — no pre-check is needed.
+// An empty nonce defaults to the token's jti. A used one is ErrNonceReplayed,
+// enforced by the UNIQUE constraint on the nonce column.
 func (s *ProofService) GenerateProofToken(ctx context.Context, identity *domain.Identity, audience, nonce string) (string, error) {
 	if identity == nil {
 		return "", fmt.Errorf("identity is required")
@@ -65,7 +65,7 @@ func (s *ProofService) GenerateProofToken(ctx context.Context, identity *domain.
 	expiresAt := now.Add(5 * time.Minute)
 	jti := uuid.New().String()
 	if nonce == "" {
-		nonce = jti // optional for the caller, but unique in the table
+		nonce = jti
 	}
 
 	token := jwt.New()

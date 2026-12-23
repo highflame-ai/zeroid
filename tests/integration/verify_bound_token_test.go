@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"net/http"
 	"net/url"
+	"sync"
 	"testing"
 	"time"
 
@@ -397,4 +398,40 @@ func TestGenerateProof_OwnIdentityOnly(t *testing.T) {
 		_ = resp.Body.Close()
 		assert.Equal(t, tc.want, resp.StatusCode, tc.what)
 	}
+}
+
+// A credential revoked while it is being rotated, here by another rotation,
+// must not come back as a new one.
+func TestRotate_OnceUnderConcurrency(t *testing.T) {
+	token, identityID := issueClientCredentialsToken(t, "rotate-race")
+	path := adminPath("/credentials/" + credentialIDOf(t, jtiOf(t, token)) + "/rotate")
+
+	const workers = 8
+	requests := make([]*http.Request, workers)
+	for i := range requests {
+		requests[i] = newRequest(t, http.MethodPost, path, nil, adminHeaders())
+	}
+	statuses := make([]int, workers)
+	var wg sync.WaitGroup
+	for i, req := range requests {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if resp, err := http.DefaultClient.Do(req); err == nil {
+				statuses[i] = resp.StatusCode
+				_ = resp.Body.Close()
+			}
+		}()
+	}
+	wg.Wait()
+
+	count := map[int]int{}
+	for _, status := range statuses {
+		count[status]++
+	}
+	assert.Equal(t, map[int]int{http.StatusCreated: 1, http.StatusConflict: workers - 1}, count)
+	live, err := testDB.NewSelect().Table("issued_credentials").
+		Where("identity_id = ? AND NOT is_revoked", identityID).Count(context.Background())
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, live, "the replacements nobody received are revoked")
 }

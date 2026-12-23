@@ -662,10 +662,7 @@ func (s *CredentialService) resolvePrincipal(req IssueRequest) resolvedPrincipal
 var ErrGrantTypeNotIssuable = errors.New("grant type is issued only by its own endpoint")
 
 // ErrCredentialNotRotatable is returned for a credential that rotation would
-// turn into a different kind of token: AAuth tokens, which are re-issued by
-// their own endpoints, and any token bound to a DPoP key, a parent token, an
-// API key, a refresh family, an audience or a person, which rotation could only
-// replace with one that is not.
+// turn into a different kind of token. See RotateCredential.
 var ErrCredentialNotRotatable = errors.New("credential cannot be rotated")
 
 // checkAAuthIssuance keeps the AAuth grant types to their own endpoints, so
@@ -1930,7 +1927,7 @@ func (s *CredentialService) resolveIdentityPolicyID(ctx context.Context, identit
 }
 
 // RotateCredential issues a new credential for the same identity and revokes the existing one.
-// The new credential inherits the scopes and TTL of the old one unless overridden.
+// The new credential has the old one's scopes, TTL, grant type and client.
 func (s *CredentialService) RotateCredential(ctx context.Context, credID, accountID, projectID string, identity *domain.Identity) (*domain.AccessToken, *domain.IssuedCredential, error) {
 	old, err := s.repo.GetByID(ctx, credID, accountID, projectID)
 	if err != nil {
@@ -1992,14 +1989,16 @@ func (s *CredentialService) RotateCredential(ctx context.Context, credID, accoun
 	if err != nil {
 		return nil, nil, err
 	}
-	// Revoke the old credential (cascades to descendants and fires the
-	// RevocationNotifier per affected JTI, same as any other revoke path).
-	revoked, err := s.repo.Revoke(ctx, credID, accountID, projectID, "rotated")
-	if err != nil {
-		// The new token is never returned, so nobody holds it.
+	if err := s.RevokeCredential(ctx, credID, accountID, projectID, "rotated"); err != nil {
+		// Nobody receives the new token, but it is live until revoked.
+		if rerr := s.RevokeCredential(ctx, issued.ID, accountID, projectID, "rotation_failed"); rerr != nil {
+			log.Error().Err(rerr).Str("jti", issued.JTI).Msg("failed to revoke the replacement of a credential that could not be rotated")
+		}
+		if errors.Is(err, ErrCredentialNotFound) { // revoked or expired since it was read above
+			return nil, nil, fmt.Errorf("%w: issue a new credential instead of rotating", domain.ErrCredentialAlreadyRevoked)
+		}
 		return nil, nil, fmt.Errorf("failed to revoke old credential during rotation: %w", err)
 	}
-	s.dispatchRevocations(ctx, revoked, "rotated")
 	return token, issued, nil
 }
 

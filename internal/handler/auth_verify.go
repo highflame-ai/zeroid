@@ -96,7 +96,7 @@ func tokenHasPrincipalType(token string) bool {
 //
 //	# Caddy (sets X-Forwarded-Method and X-Forwarded-Uri itself, as Traefik does)
 //	forward_auth zeroid:8899 {
-//	  uri /oauth2/token/verify?   # the ? drops the client's own query
+//	  uri /oauth2/token/verify
 //	  copy_headers X-Forwarded-User X-Zeroid-Subject X-Zeroid-Principal-Type X-Zeroid-Actor X-Zeroid-Identity-Type X-Zeroid-Trust-Level X-Zeroid-Account-ID X-Zeroid-Project-ID
 //	}
 //
