@@ -172,7 +172,9 @@ func newAAuthServer(t *testing.T, mutate func(*zeroid.Config)) (*zeroid.Server, 
 	srv, err := zeroid.NewServer(cfg,
 		zeroid.WithExternalIssuerHTTPClient(insecure),
 		zeroid.WithExternalIssuerJWKSOption(authjwt.WithHTTPClient(insecure)),
-		zeroid.WithAAuthRevocationHTTPClient(insecure))
+		zeroid.WithAAuthRevocationHTTPClient(insecure),
+		// Tests rotate a resource's keys within seconds of fetching them.
+		zeroid.WithAAuthKeySetRefetchInterval(time.Millisecond))
 	require.NoError(t, err)
 	httpSrv := httptest.NewServer(srv.Router())
 	t.Cleanup(httpSrv.Close)

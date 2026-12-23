@@ -11,6 +11,7 @@
 package personserver
 
 import (
+	"cmp"
 	"context"
 	"crypto"
 	"errors"
@@ -86,6 +87,10 @@ type Deps struct {
 	// AllowHTTPResources lets their jwks_uri be plain http (tests).
 	HTTPClient         *http.Client
 	AllowHTTPResources bool
+	// ResourceKeyRefetch is the least time between two fetches of one
+	// resource's key set; 0 means service.AAuthKeySetRefetchInterval, a
+	// minute (tests lower it).
+	ResourceKeyRefetch time.Duration
 }
 
 // AgentProvider is what the Person Server uses of the co-hosted Agent
@@ -183,7 +188,8 @@ func New(cfg Config, ap AgentProvider, deps Deps) (*Server, error) {
 		client = attestation.NewSSRFGuardedHTTPClient(false)
 	}
 	s.resources = &resourceKeys{client: client, allowHTTP: deps.AllowHTTPResources, jwksURIs: map[string]string{},
-		sets: service.NewAAuthJWKSCache(maxResources, jwks.WithHTTPClient(client), jwks.WithRequestTimeout(5*time.Second))}
+		sets: service.NewAAuthJWKSCache(maxResources, jwks.WithHTTPClient(client), jwks.WithRequestTimeout(5*time.Second),
+			jwks.WithMinFetchInterval(cmp.Or(deps.ResourceKeyRefetch, service.AAuthKeySetRefetchInterval)))}
 	return s, nil
 }
 

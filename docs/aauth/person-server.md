@@ -197,7 +197,7 @@ ZeroID checks, in this order, and answers `400` with the code shown:
 | No `interaction` claim (a resource's own interaction step is not supported yet) | `invalid_request` |
 | The agent's person, read again after the resource's keys are fetched, is still the one the presented token named | `revoked_presented_token` |
 
-The presented token is checked first, against ZeroID's own keys and rows, so ZeroID only ever fetches keys from a resource the agent's person has approved it for. A failure to fetch them is a `500`, never a refusal: it may be ZeroID's network. Metadata the resource serves but that can't be used (another `issuer`, no usable `jwks_uri`) is `400` `invalid_resource_token`, and a resource token whose `iat` is more than 60 seconds (the signature validity window) ahead of ZeroID's clock is `400` `clock_skew`. Resource keys are fetched through the SSRF-guarded client.
+The presented token is checked first, against ZeroID's own keys and rows, so ZeroID only ever fetches keys from a resource the agent's person has approved it for. A failure to fetch them is a `500`, never a refusal: it may be ZeroID's network. Metadata the resource serves but that can't be used (another `issuer`, no usable `jwks_uri`) is `400` `invalid_resource_token`, and a resource token whose `iat` is more than 60 seconds (the signature validity window) ahead of ZeroID's clock is `400` `clock_skew`. Resource keys are fetched through the SSRF-guarded client, and a resource's key set at most once a minute (AAuth 1.0): a resource token naming a key published since is refused until then. A remote Agent Provider's key set has the same floor.
 
 Then, before anyone is asked:
 

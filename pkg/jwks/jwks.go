@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lestrrat-go/jwx/v4/jwk"
@@ -55,6 +56,11 @@ type Client struct {
 	lastOnDemand     time.Time
 	lastOnDemandErr  error
 	onDemandInterval time.Duration
+	// minFetchInterval, when set, spaces an on-demand fetch from the last
+	// fetch of any kind (lastFetch, unix nanoseconds). See
+	// WithMinFetchInterval.
+	minFetchInterval time.Duration
+	lastFetch        atomic.Int64
 
 	// validate, when set, inspects the raw fetched document before it is
 	// parsed. See WithKeySetValidator.
@@ -96,6 +102,17 @@ func WithRefreshInterval(d time.Duration) Option {
 func WithOnDemandRefreshInterval(d time.Duration) Option {
 	return func(c *Client) {
 		c.onDemandInterval = d
+	}
+}
+
+// WithMinFetchInterval spaces an on-demand fetch (RefreshIfMissing) at
+// least d after the last fetch of any kind: the first, a background
+// refresh or an earlier on-demand one. WithOnDemandRefreshInterval spaces
+// on-demand fetches only from each other. For protocols that bound how
+// often an issuer's set is fetched at all (AAuth: once per minute).
+func WithMinFetchInterval(d time.Duration) Option {
+	return func(c *Client) {
+		c.minFetchInterval = d
 	}
 }
 
@@ -306,6 +323,9 @@ func (c *Client) RefreshIfMissingErr(ctx context.Context, kid string) (bool, err
 	if c.onDemandInterval > 0 && time.Since(c.lastOnDemand) < c.onDemandInterval {
 		return false, c.lastOnDemandErr
 	}
+	if c.minFetchInterval > 0 && time.Since(time.Unix(0, c.lastFetch.Load())) < c.minFetchInterval {
+		return false, c.lastOnDemandErr
+	}
 	c.lastOnDemand = time.Now()
 
 	c.logger.Info().Str("kid", kid).Msg("unknown kid, refreshing JWKS")
@@ -325,6 +345,7 @@ func (c *Client) Close() {
 }
 
 func (c *Client) refresh(ctx context.Context) error {
+	c.lastFetch.Store(time.Now().UnixNano())
 	fetchCtx, cancel := context.WithTimeout(ctx, c.requestTimeout)
 	defer cancel()
 

@@ -179,6 +179,11 @@ func (e *ExternalIssuerEntry) PublicKey(ctx context.Context, kid string) (crypto
 	return JWKSPublicKey(ctx, e.JWKS, kid)
 }
 
+// AAuthKeySetRefetchInterval is the least time between two fetches of one
+// AAuth party's key set (AAuth 1.0 "JWKS Discovery and Caching": at most
+// once per minute), when a kid it does not know asks for a new one.
+const AAuthKeySetRefetchInterval = time.Minute
+
 // JWKSPublicKey returns the key with kid that c's key set publishes,
 // fetching the set once more when kid is unknown (rate-limited by the
 // client): nil and no error for a kid it doesn't have, an error for a
@@ -400,7 +405,13 @@ func (c *issuerJWKSCache) get(row *domain.ExternalIssuer) (*jwks.Client, error) 
 	c.mu.Unlock()
 
 	// Outside the lock: jwks.New fetches synchronously.
-	opts := append(append([]jwks.Option{}, c.opts...), jwks.WithRefreshInterval(time.Duration(row.JWKSCacheTTLSeconds)*time.Second))
+	var opts []jwks.Option
+	if row.Kind == domain.IssuerKindAAuthAgentProvider {
+		// AAuth 1.0 "JWKS Discovery and Caching": an issuer's set is fetched
+		// at most once a minute. First, so a test's option can lower it.
+		opts = append(opts, jwks.WithMinFetchInterval(AAuthKeySetRefetchInterval))
+	}
+	opts = append(append(opts, c.opts...), jwks.WithRefreshInterval(time.Duration(row.JWKSCacheTTLSeconds)*time.Second))
 	client, err := c.newClient(row.JWKSURI, opts...)
 
 	c.mu.Lock()

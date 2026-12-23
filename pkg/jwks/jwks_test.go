@@ -135,6 +135,46 @@ func TestRefreshIfMissing_RateLimitedAndSingleFlight(t *testing.T) {
 	})
 }
 
+// TestMinFetchInterval: with WithMinFetchInterval, an unknown kid fetches
+// nothing until that long after the last fetch of any kind, the first one
+// included; WithOnDemandRefreshInterval alone would fetch at once.
+func TestMinFetchInterval(t *testing.T) {
+	var hits atomic.Int64
+	body := keySetJSON(t, "k1")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write(body)
+	}))
+	defer srv.Close()
+	c, err := New(srv.URL, WithOnDemandRefreshInterval(0), WithMinFetchInterval(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := c.EnsureLoaded(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	start := hits.Load()
+	if found, err := c.RefreshIfMissingErr(context.Background(), "k2"); found || err != nil {
+		t.Fatalf("found=%v err=%v", found, err)
+	}
+	if got := hits.Load() - start; got != 0 {
+		t.Fatalf("an unknown kid right after the first fetch caused %d fetches, want 0", got)
+	}
+
+	c2, err := New(srv.URL, WithOnDemandRefreshInterval(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+	_ = c2.EnsureLoaded(context.Background())
+	start = hits.Load()
+	c2.RefreshIfMissing(context.Background(), "k2")
+	if got := hits.Load() - start; got != 1 {
+		t.Fatalf("without it, an unknown kid fetched %d times, want 1", got)
+	}
+}
+
 // TestKeySetValidator: a document the validator refuses is never parsed into
 // the cache, the refusal is distinguishable from an unreachable endpoint, and
 // keys cached from an earlier good fetch are dropped rather than kept serving.
