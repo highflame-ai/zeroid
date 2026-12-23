@@ -156,7 +156,7 @@ func pendingReqTo(t *testing.T, k agentKey, method, serverURL, authority, locati
 		`"signature-key": ` + sigKey, `"@signature-params": ` + params,
 	}, "\n")
 	req.Header.Set("Signature-Input", "sig="+params)
-	req.Header.Set("Signature", "sig=:"+base64.StdEncoding.EncodeToString(ed25519.Sign(k.priv, []byte(base)))+":")
+	req.Header.Set("Signature", "sig=:"+base64.StdEncoding.EncodeToString(k.sign(base))+":")
 	return req
 }
 

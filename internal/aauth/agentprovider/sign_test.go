@@ -7,14 +7,15 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json/v2"
-	"fmt"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/highflame-ai/zeroid/domain"
 	"github.com/highflame-ai/zeroid/internal/aauth"
 )
 
@@ -24,8 +25,10 @@ import (
 func TestSignAsServerVerifies(t *testing.T) {
 	_, edPriv, _ := ed25519.GenerateKey(rand.Reader)
 	ecPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	for _, priv := range []crypto.Signer{edPriv, ecPriv} {
-		t.Run(fmt.Sprintf("%T", priv), func(t *testing.T) { testSignAsServer(t, priv) })
+	p384, _ := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	rsaPriv, _ := rsa.GenerateKey(rand.Reader, domain.MinAgentRSAKeyBits)
+	for i, priv := range []crypto.Signer{edPriv, ecPriv, p384, rsaPriv} {
+		t.Run(aauth.SupportedAlgs[i], func(t *testing.T) { testSignAsServer(t, priv) })
 	}
 }
 

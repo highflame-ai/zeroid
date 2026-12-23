@@ -393,7 +393,7 @@ cimd:
 #   agent_provider:
 #     enabled: false                      # Env: ZEROID_AAUTH_AGENT_PROVIDER_ENABLED
 #     issuer: ""                          # Env: ZEROID_AAUTH_AGENT_PROVIDER_ISSUER — https, host only; empty = token.issuer (which must then be one). Route this host to ZeroID.
-#     signing_key_path: ""                # Env: ZEROID_AAUTH_AGENT_PROVIDER_SIGNING_KEY_PATH — a JWK or PKCS#8 PEM private key (Ed25519 or ES256); signs agent tokens and its own requests to person servers, nothing else
+#     signing_key_path: ""                # Env: ZEROID_AAUTH_AGENT_PROVIDER_SIGNING_KEY_PATH — a JWK or PKCS#8 PEM private key (Ed25519, ES256, ES384 or RS256); signs agent tokens and its own requests to person servers, nothing else
 #     signing_key_id: ""                  # Env: ZEROID_AAUTH_AGENT_PROVIDER_SIGNING_KEY_ID — empty = the key's thumbprint
 #     retired_signing_key_paths: []       # Env: ZEROID_AAUTH_AGENT_PROVIDER_RETIRED_SIGNING_KEY_PATHS (comma-separated) — still published and accepted, never signing; kid = the JWK's kid, else thumbprint; drop once their tokens expire
 #     agent_token_ttl_seconds: 900        # Env: ZEROID_AAUTH_AGENT_PROVIDER_AGENT_TOKEN_TTL_SECONDS — over 300, at most 3600
@@ -404,7 +404,7 @@ cimd:
 #   person_server:                        # docs/aauth/person-server.md. Off by default; issues person tokens, not yet auth tokens.
 #     enabled: false                      # Env: ZEROID_AAUTH_PERSON_SERVER_ENABLED
 #     issuer: ""                          # Env: ZEROID_AAUTH_PERSON_SERVER_ISSUER — https, host only; empty = the Agent Provider's issuer (one host, told apart by metadata document)
-#     signing_key_path: ""                # Env: ZEROID_AAUTH_PERSON_SERVER_SIGNING_KEY_PATH — a JWK or PKCS#8 PEM private key (Ed25519 or ES256): its own, or the Agent Provider's
+#     signing_key_path: ""                # Env: ZEROID_AAUTH_PERSON_SERVER_SIGNING_KEY_PATH — a JWK or PKCS#8 PEM private key (Ed25519, ES256, ES384 or RS256): its own, or the Agent Provider's
 #     signing_key_id: ""                  # Env: ZEROID_AAUTH_PERSON_SERVER_SIGNING_KEY_ID — empty = the key's thumbprint
 #     retired_signing_key_paths: []       # Env: ZEROID_AAUTH_PERSON_SERVER_RETIRED_SIGNING_KEY_PATHS (comma-separated) — published, never signing
 #     subject_secret: ""                  # Env: ZEROID_AAUTH_PERSON_SERVER_SUBJECT_SECRET — required, 32+ bytes; keys each person's per-resource sub. Set once and keep

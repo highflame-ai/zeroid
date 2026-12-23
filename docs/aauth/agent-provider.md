@@ -68,7 +68,7 @@ Under `aauth.agent_provider` in `zeroid.yaml`, or the matching environment varia
 | --- | --- | --- | --- |
 | `enabled` | `ZEROID_AAUTH_AGENT_PROVIDER_ENABLED` | `false` | Mounts the endpoints below |
 | `issuer` | `ZEROID_AAUTH_AGENT_PROVIDER_ISSUER` | `token.issuer` | An AAuth server identifier: `https`, host only, lower case. Set it when `token.issuer` has a port or path, and route that host to ZeroID |
-| `signing_key_path` | `ZEROID_AAUTH_AGENT_PROVIDER_SIGNING_KEY_PATH` | required | A private key, as a JWK or a PKCS#8 PEM, of an algorithm AAuth supports (Ed25519 or ES256): it signs under the key's own algorithm (a JWK's `alg`, else the one for its key type). Signs agent tokens and the Agent Provider's own requests to person servers (revocations), nothing else |
+| `signing_key_path` | `ZEROID_AAUTH_AGENT_PROVIDER_SIGNING_KEY_PATH` | required | A private key, as a JWK or a PKCS#8 PEM, of an algorithm AAuth supports (Ed25519, ES256, ES384 or RS256): it signs under the key's own algorithm (a JWK's `alg`, else the one for its key type). Signs agent tokens and the Agent Provider's own requests to person servers (revocations), nothing else |
 | `signing_key_id` | `ZEROID_AAUTH_AGENT_PROVIDER_SIGNING_KEY_ID` | thumbprint | The key's `kid` |
 | `retired_signing_key_paths` | `ZEROID_AAUTH_AGENT_PROVIDER_RETIRED_SIGNING_KEY_PATHS` | none | Comma-separated. Published and accepted, never used to sign. Each key's `kid` is its JWK's `kid`, else its thumbprint. See [Key rotation](#key-rotation) |
 | `agent_token_ttl_seconds` | `ZEROID_AAUTH_AGENT_PROVIDER_AGENT_TOKEN_TTL_SECONDS` | `900` | Over 300, at most 3600. A credential policy's `max_ttl_seconds` can only shorten it; a policy of 300 seconds or less makes enrollment, refresh and sub-agent issuance refuse, since an agent refreshes when fewer than five minutes remain |
@@ -105,7 +105,7 @@ The workload must also reach an identity: a workload issuer row for its platform
 | GET | `/.well-known/aauth-agent.json` | none | Agent Provider metadata |
 | POST | `/oauth2/token` | DPoP proof | The bridge grant |
 
-Every signed request follows the AAuth signature profile: it covers `@method`, `@authority`, `@path` and `signature-key` (plus `content-digest` and `content-type` with a body), and its `created` is within 60 seconds of the server's clock. Algorithms are `Ed25519` and `ES256`; the polymorphic `EdDSA`, `none` and HMAC are refused.
+Every signed request follows the AAuth signature profile: it covers `@method`, `@authority`, `@path` and `signature-key` (plus `content-digest` and `content-type` with a body), and its `created` is within 60 seconds of the server's clock. Algorithms are `Ed25519`, `ES256`, `ES384` and `RS256` (RSA keys of 3072 to 8192 bits). AAuth requires every party to support only `Ed25519`, so check that the other side accepts `ES384` or `RS256` before using one; the polymorphic `EdDSA`, `none` and HMAC are refused.
 
 ### `POST /ap/token` — enrollment
 
