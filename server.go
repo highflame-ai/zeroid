@@ -445,6 +445,12 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	// forces allow_unauthenticated_token_inspection=false in production, so
 	// production is strict by default.
 	oauthSvc.SetRequireTokenInspectionAuth(!cfg.Token.AllowUnauthenticatedTokenInspection)
+	oauthSvc.SetLegacyPublicClientInspection(cfg.Token.LegacyPublicClientInspection)
+	oauthSvc.SetInspectionTrustedServices(cfg.Token.InspectionTrustedServices)
+	if cfg.Token.LegacyPublicClientInspection {
+		log.Warn().Msg("token.legacy_public_client_inspection=true: public clients may introspect, and revoke any access token, " +
+			"with their client_id alone. Move the callers that rely on it to client authentication and turn it off.")
+	}
 	oauthSvc.SetAllowUnverifiedExternalPrincipalSubject(cfg.Token.AllowUnverifiedExternalPrincipalSubject)
 	if cfg.Token.AllowUnverifiedExternalPrincipalSubject {
 		log.Warn().Msg("token.allow_unverified_external_principal_subject=true: the external-principal exchange accepts " +
@@ -1945,6 +1951,19 @@ func (s *Server) SetRegistrationEndpoint(endpoint string) error {
 // server without restarting it.
 func (s *Server) SetRequireTokenInspectionAuth(require bool) {
 	s.oauthSvc.SetRequireTokenInspectionAuth(require)
+}
+
+// SetLegacyPublicClientInspection mirrors token.legacy_public_client_inspection;
+// exposed so an embedder can set it in code and a test can flip it.
+func (s *Server) SetLegacyPublicClientInspection(legacy bool) {
+	s.oauthSvc.SetLegacyPublicClientInspection(legacy)
+}
+
+// SetInspectionTrustedServices mirrors token.inspection_trusted_services: the
+// services, as the TrustedServiceValidator names them, that may introspect
+// without client credentials.
+func (s *Server) SetInspectionTrustedServices(names []string) {
+	s.oauthSvc.SetInspectionTrustedServices(names)
 }
 
 // SetAllowUnverifiedExternalPrincipalSubject mirrors the

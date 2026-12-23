@@ -1123,6 +1123,20 @@ type TokenConfig struct {
 	// (Server.Use) rather than serving them unauthenticated from ZeroID.
 	AllowUnauthenticatedTokenInspection bool `koanf:"allow_unauthenticated_token_inspection"`
 
+	// LegacyPublicClientInspection restores the earlier handling of a public
+	// client (one that presents its client_id alone) on introspection and
+	// revocation, for one release while a dependent moves off it. Default
+	// false: introspection refuses a public client with invalid_client, and a
+	// public client revokes only tokens issued to it (RFC 7009 §2.1), a
+	// DPoP-bound one only with a proof for its key (RFC 9449).
+	LegacyPublicClientInspection bool `koanf:"legacy_public_client_inspection"`
+
+	// InspectionTrustedServices names the internal services that may call
+	// introspection without client credentials once the deployer's
+	// TrustedServiceValidator vouches for them (Server.SetTrustedServiceValidator).
+	// Empty (the default) admits none. Revocation is not opened to them.
+	InspectionTrustedServices []string `koanf:"inspection_trusted_services"`
+
 	// ScopeRules is what the stricter scope issuance rules do (see
 	// docs/scope-ceilings.md, "Stricter scope rules"):
 	//
@@ -1861,6 +1875,8 @@ var envMapping = map[string]string{
 	// Strict client auth on introspection/revocation (RFC 7662/7009).
 	// Default true (accept-and-verify); Validate() forces false in production.
 	"ZEROID_ALLOW_UNAUTHENTICATED_TOKEN_INSPECTION": "token.allow_unauthenticated_token_inspection",
+	// Earlier public-client handling on introspection/revocation; default false.
+	"ZEROID_LEGACY_PUBLIC_CLIENT_INSPECTION": "token.legacy_public_client_inspection",
 	// Seconds after a rotation in which re-presenting the rotated-out refresh
 	// token is a benign retry, not reuse. 0 = strict RFC 9700; max 300.
 	"ZEROID_REFRESH_REUSE_GRACE_SECONDS": "token.refresh_reuse_grace_seconds",
@@ -1978,6 +1994,7 @@ func loadEnvVars(k *koanf.Koanf) error {
 			strings.HasSuffix(configPath, ".bcrypt_client_secrets") ||
 			strings.HasSuffix(configPath, ".allow_private_endpoints") ||
 			strings.HasSuffix(configPath, ".allow_unauthenticated_token_inspection") ||
+			strings.HasSuffix(configPath, ".legacy_public_client_inspection") ||
 			strings.HasSuffix(configPath, ".allow_unverified_external_principal_subject"):
 			boolVal, err := strconv.ParseBool(value)
 			if err != nil {
