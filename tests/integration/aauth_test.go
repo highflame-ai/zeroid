@@ -548,8 +548,8 @@ func decodeJWTHeader(t *testing.T, token string) map[string]any {
 
 // dpopProof is an RFC 9449 proof signed by k for POST htu. Ed25519 DPoP uses
 // the JOSE name EdDSA, which pkg/dpop requires; AAuth itself names the same
-// key Ed25519.
-func (k agentKey) dpopProof(t *testing.T, htu string) string {
+// key Ed25519. accessToken, when given, is the token the proof goes with (ath).
+func (k agentKey) dpopProof(t *testing.T, htu string, accessToken ...string) string {
 	t.Helper()
 	enc := func(v any) string {
 		b, err := json.Marshal(v)
@@ -561,7 +561,12 @@ func (k agentKey) dpopProof(t *testing.T, htu string) string {
 		alg = "EdDSA"
 	}
 	head := enc(map[string]any{"typ": "dpop+jwt", "alg": alg, "jwk": k.jwk})
-	body := enc(map[string]any{"jti": uid("dpop"), "htm": "POST", "htu": htu, "iat": time.Now().Unix()})
+	claims := map[string]any{"jti": uid("dpop"), "htm": "POST", "htu": htu, "iat": time.Now().Unix()}
+	for _, tok := range accessToken {
+		sum := sha256.Sum256([]byte(tok))
+		claims["ath"] = base64.RawURLEncoding.EncodeToString(sum[:])
+	}
+	body := enc(claims)
 	return head + "." + body + "." + base64.RawURLEncoding.EncodeToString(k.sign(head+"."+body))
 }
 
@@ -752,6 +757,10 @@ func TestAAuthTokenConfusion(t *testing.T) {
 			req.Host = aauthHost
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("Authorization", "Bearer "+tok)
+			if name == "bridged token" { // bound to the agent's key
+				req.Header.Set("Authorization", "DPoP "+tok)
+				req.Header.Set("DPoP", k.dpopProof(t, "http://"+aauthHost+"/agents/self/public-key", tok))
+			}
 			res := a.do(t, req)
 			if name == "bridged token" {
 				// It verifies as a ZeroID access token; enrollment's own

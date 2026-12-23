@@ -662,8 +662,9 @@ func (s *CredentialService) resolvePrincipal(req IssueRequest) resolvedPrincipal
 var ErrGrantTypeNotIssuable = errors.New("grant type is issued only by its own endpoint")
 
 // ErrCredentialNotRotatable is returned for a credential that rotation would
-// turn into a different kind of token: AAuth tokens are re-issued by their own
-// endpoints, never rotated.
+// turn into a different kind of token: AAuth tokens, which are re-issued by
+// their own endpoints, and DPoP-bound or delegated ones, which rotation could
+// only replace with an unbound or undelegated token.
 var ErrCredentialNotRotatable = errors.New("credential cannot be rotated")
 
 // checkAAuthIssuance keeps the AAuth grant types to their own endpoints, so
@@ -1944,6 +1945,16 @@ func (s *CredentialService) RotateCredential(ctx context.Context, credID, accoun
 	// anything is revoked, so a refused rotation leaves the token alive.
 	if old.GrantType.IsAAuth() {
 		return nil, nil, fmt.Errorf("%w: %s tokens are re-issued by their AAuth endpoint", ErrCredentialNotRotatable, old.GrantType)
+	}
+
+	// Rotation has no proof to bind the new token with, and no subject token
+	// to delegate from: the replacement would work for anyone holding it, or
+	// outlive the revocation of the token it was delegated from.
+	if old.DPoPKeyThumbprint != "" {
+		return nil, nil, fmt.Errorf("%w: it is bound to a DPoP key; request a new token with a proof", ErrCredentialNotRotatable)
+	}
+	if old.ParentJTI != "" {
+		return nil, nil, fmt.Errorf("%w: it was delegated from another token; repeat the token exchange", ErrCredentialNotRotatable)
 	}
 
 	// Revoke the old credential (cascades to descendants and fires the

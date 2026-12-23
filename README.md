@@ -913,7 +913,7 @@ graph TD
 | POST | `/oauth2/bc-authorize` | CIBA backchannel authorization request (OpenID CIBA Core §7) |
 | POST | `/oauth2/register` | Dynamic client registration (RFC 7591). Requires initial access token with `client:register` scope. |
 | GET / PUT / DELETE | `/oauth2/register/{client_id}` | Client management (RFC 7592). Authenticated by `registration_access_token`. |
-| GET | `/oauth2/token/verify` | Forward-auth endpoint for reverse proxies (nginx `auth_request`, Caddy `forward_auth`) |
+| GET | `/oauth2/token/verify` | Forward-auth endpoint for reverse proxies (nginx `auth_request`, Caddy `forward_auth`). A DPoP-bound token needs the `DPoP` scheme, its proof, and the original request in `X-Forwarded-Method` and `X-Forwarded-Uri` ([setup](docs/dpop-and-dcr.md#forward-auth)) |
 | POST | `/ap/token`, `/ap/subagent`, `/ap/refresh` | AAuth Agent Provider: enrollment, sub-agents, two-key refresh. Signed requests (RFC 9421); only when `aauth.agent_provider.enabled` ([reference](docs/aauth/agent-provider.md)) |
 | GET | `/ap/jwks.json`, `/.well-known/aauth-agent.json` | AAuth Agent Provider signing keys and metadata |
 | POST | `/ps/person` | AAuth Person Server person token endpoint: a person token once the agent's person approves, else `202` with a pending URL. Signed requests (RFC 9421); only when `aauth.person_server.enabled` ([reference](docs/aauth/person-server.md)) |
@@ -961,7 +961,7 @@ trusted caller class only. The check runs on the decoded request values, so it d
 depend on how the body was spelled. The same mark is required to issue any credential for an
 approval channel: API keys, key rotation, `public_key_pem` writes, and OAuth clients bound to
 the identity or whose `client_id` is its `external_id`, admin `/credentials/issue` and
-`/credentials/{id}/rotate` (refused before anything is revoked), plus rotating the secret of,
+`/credentials/{id}/rotate` (refused before anything is revoked, as it is with `409` for any DPoP-bound or delegated credential), plus rotating the secret of,
 deleting, or revoking a client or API key registered under the mark. Discovery ingest and
 the discovery source sweeps (prune, release, purge) leave approval channels unchanged.
 Clients declared in configuration are registered under the mark only when

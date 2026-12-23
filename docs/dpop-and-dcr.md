@@ -147,6 +147,37 @@ ZeroID does not gate introspection on a downstream DPoP proof: `/oauth2/token/in
 
 Revocation is the exception. A public client (one that sends its `client_id` alone) may revoke a DPoP-bound token, access or refresh, only when it sends a `DPoP` header with a valid proof for the key the token is bound to (`htm` POST, `htu` the revocation endpoint). Without one the response is the usual `200` and nothing is revoked (RFC 7009 §2.2). Confidential clients are not asked for a proof. `token.legacy_public_client_inspection` turns this off.
 
+### Where ZeroID is the resource server
+
+ZeroID checks the proof itself in two places: the agent endpoints that take an agent's own token (`/agents/self/public-key`, proof generation) and forward-auth. Both apply the same rules:
+
+- A DPoP-bound token is accepted only under the `DPoP` scheme, with one valid proof by its key for that token (`ath`), method and URL. Sent as `Bearer` it is refused.
+- A token that isn't bound is a Bearer token, and is refused under the `DPoP` scheme.
+- An assertion for a `service_tokens.exchange_only_resources` audience is refused. It was issued for a third party, which holds it.
+
+A refusal is `401` with a `WWW-Authenticate` challenge. `/credentials/{id}/rotate` refuses a DPoP-bound or delegated credential with `409` and leaves it active, because rotation could only replace it with a token that is neither.
+
+#### Forward-auth
+
+`GET /oauth2/token/verify` checks the proof against the client's original request, not the proxy's call to ZeroID, so the proxy has to say what that request was:
+
+| Part of the URL | Read from |
+|---|---|
+| Method | `X-Forwarded-Method` |
+| Path | `X-Forwarded-Uri` |
+| Scheme and host | as set by [`server.forwarded_headers`](#reverse-proxy-deployments); pass the original `Host` |
+
+Caddy and Traefik send the two headers themselves. nginx has to be told, in the location that calls ZeroID:
+
+```nginx
+proxy_set_header  Host                $http_host;
+proxy_set_header  X-Forwarded-Proto   $scheme;
+proxy_set_header  X-Forwarded-Method  $request_method;
+proxy_set_header  X-Forwarded-Uri     $request_uri;
+```
+
+The proxy must overwrite these headers, never pass on a client's own values: whoever sets them chooses the request a proof is checked against. Without them a DPoP-bound token is refused. Bearer tokens don't need them.
+
 ### Refresh-token binding (RFC 9449 §5)
 
 When a refresh token is issued in conjunction with a DPoP-bound access token (via the `authorization_code` grant whose `/oauth2/token` call carried a proof), the refresh token itself is bound to the same public key. Implementation:

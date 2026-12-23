@@ -812,6 +812,8 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 		// RFC 9728 §5.1 breadcrumb on 401s — points cold-start clients at the PRM
 		// document so they can chain resource → PRM → AS metadata.
 		ResourceMetadataURL: cfg.Token.Issuer + "/.well-known/oauth-protected-resource",
+		DPoPVerifier:        dpopVerifier,
+		IsExchangeOnly:      credentialSvc.IsExchangeOnly,
 	}
 
 	// Agent self-service group — authenticated by the agent's OWN access token
