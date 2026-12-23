@@ -121,6 +121,14 @@ type OAuthService struct {
 	// so a test can flip it on a shared server without racing concurrent
 	// introspect/revoke reads under -race.
 	requireTokenInspectionAuth atomic.Bool
+	// legacyPublicClientInspection restores the earlier handling of public
+	// callers on introspection and revocation. Off (the zero value) by
+	// default; see SetLegacyPublicClientInspection.
+	legacyPublicClientInspection atomic.Bool
+	// inspectionTrustedServices names the services, as the deployer's
+	// TrustedServiceValidator reports them, that may introspect without
+	// client credentials. Empty (the default) admits none.
+	inspectionTrustedServices atomic.Pointer[map[string]bool]
 	// allowUnverifiedExternalPrincipalSubject restores the external-principal
 	// exchange's old handling of a presented subject_token: accepted without
 	// verification. Off by default; see SetAllowUnverifiedExternalPrincipalSubject.
@@ -4164,9 +4172,15 @@ func (s *OAuthService) RevokeToken(ctx context.Context, tokenStr, tokenTypeHint,
 //     CIMD client, whose identity is self-published and so may only ever
 //     reach tokens that client already holds. With clientID empty, nothing
 //     matches and no access token is revoked (fail closed).
+//   - requireDPoP: a DPoP-bound token (access token cnf.jkt, refresh token
+//     row thumbprint) is revoked only if dpopThumbprint, the key of a proof
+//     the caller presented, is the key it is bound to. Set for a public
+//     client.
 type revocationScope struct {
 	clientID            string
 	ownAccessTokensOnly bool
+	requireDPoP         bool
+	dpopThumbprint      string
 }
 
 // revokeToken is RevokeToken with an explicit revocationScope. See RevokeToken
@@ -4229,6 +4243,10 @@ func (s *OAuthService) revokeAccessToken(ctx context.Context, tokenStr string, s
 			Msg("oauth2 revocation: access token not issued to the requesting client; nothing revoked")
 		return true, nil
 	}
+	if scope.requireDPoP && !dpopBindingSatisfied(tokenThumbprint(parsed), scope.dpopThumbprint) {
+		log.Debug().Msg("oauth2 revocation: access token is DPoP-bound and no proof for its key was presented; nothing revoked")
+		return true, nil
+	}
 	return true, s.revokeParsed(ctx, parsed)
 }
 
@@ -4287,6 +4305,11 @@ func (s *OAuthService) revokeRefreshToken(ctx context.Context, tokenStr string, 
 	if scope.clientID != "" && row.ClientID != scope.clientID {
 		log.Debug().Str("family_id", row.FamilyID).
 			Msg("oauth2 revocation: refresh token not issued to the requesting client; nothing revoked")
+		return true, nil
+	}
+	if scope.requireDPoP && !dpopBindingSatisfied(row.DPoPKeyThumbprint, scope.dpopThumbprint) {
+		log.Debug().Str("family_id", row.FamilyID).
+			Msg("oauth2 revocation: refresh token is DPoP-bound and no proof for its key was presented; nothing revoked")
 		return true, nil
 	}
 
@@ -4467,7 +4490,20 @@ func (s *OAuthService) verifyConfidentialClientAuth(ctx context.Context, client 
 // 401) when a presented secret does not verify, when only a client_secret is
 // supplied without a client_id, or when a client_id without a secret does not
 // resolve to a public client. Operational failures surface as 500.
-func (s *OAuthService) VerifyPresentedClientAuth(ctx context.Context, clientID, clientSecret, assertion, assertionType string) error {
+//
+// On success it also reports which kind of caller authenticated
+// (ClientAuthResult), so each endpoint can decide what that caller may do:
+// a public client's client_id is a name, not a proof, and the two endpoints
+// treat it differently (see IntrospectForCaller and RevokeForClient).
+func (s *OAuthService) VerifyPresentedClientAuth(ctx context.Context, clientID, clientSecret, assertion, assertionType string) (ClientAuthResult, error) {
+	if err := s.verifyPresentedClientAuth(ctx, clientID, clientSecret, assertion, assertionType); err != nil {
+		return ClientAuthResult{}, err
+	}
+	return classifyVerifiedClient(clientID, clientSecret, assertion, assertionType), nil
+}
+
+// verifyPresentedClientAuth is VerifyPresentedClientAuth's verification step.
+func (s *OAuthService) verifyPresentedClientAuth(ctx context.Context, clientID, clientSecret, assertion, assertionType string) error {
 	// An RFC 7523 §2.2 client assertion, when presented, IS the authentication —
 	// handled before the secret-shaped branches below so a key-based client is
 	// never asked for a secret it does not have.
