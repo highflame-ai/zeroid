@@ -887,8 +887,8 @@ func (a *API) introspectOp(ctx context.Context, input *IntrospectInput) (*Intros
 	return &IntrospectOutput{Status: http.StatusOK, Body: result}, nil
 }
 
-// revocationProofThumbprint validates a public client's DPoP proof and returns
-// its key's thumbprint; "" when there is none or DPoP is off. A bad proof is
+// revocationProofThumbprint validates a revocation's DPoP proof and returns its
+// key's thumbprint; "" when there is none or DPoP is off. A bad proof is
 // invalid_dpop_proof (400).
 func (a *API) revocationProofThumbprint(ctx context.Context, proof string) (string, error) {
 	if proof == "" || a.dpopVerifier == nil {

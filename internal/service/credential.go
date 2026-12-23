@@ -663,9 +663,9 @@ var ErrGrantTypeNotIssuable = errors.New("grant type is issued only by its own e
 
 // ErrCredentialNotRotatable is returned for a credential that rotation would
 // turn into a different kind of token: AAuth tokens, which are re-issued by
-// their own endpoints, and any token bound to a DPoP key, a parent token, a
-// refresh family, an audience or a person, which rotation could only replace with one that
-// is not.
+// their own endpoints, and any token bound to a DPoP key, a parent token, an
+// API key, a refresh family, an audience or a person, which rotation could only
+// replace with one that is not.
 var ErrCredentialNotRotatable = errors.New("credential cannot be rotated")
 
 // checkAAuthIssuance keeps the AAuth grant types to their own endpoints, so
@@ -1295,12 +1295,12 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 	// graph reads expired rows within the retention window (see the
 	// cleanup worker's two-clock prune).
 	auditRetentionUntil := expiresAt.Add(s.auditRetention)
-	if req.AAuthTokenSigner != nil {
-		aud = req.Audience // an AAuth token doesn't carry the default
-	}
-	clientAuth := ""
-	if req.FederatedClientAuth {
-		clientAuth = ClientAuthFederatedAssertion
+	// The binding as signed, however it got there. An AAuth token has its own
+	// claims, not these.
+	recordedAud, resourceBound := req.Audience, false
+	if req.AAuthTokenSigner == nil {
+		recordedAud, _ = token.Audience()
+		resourceBound = token.Has("resource")
 	}
 	cred := &domain.IssuedCredential{
 		ID:                  uuid.New().String(),
@@ -1320,10 +1320,10 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 		MissionID:           missionID,
 		RefreshFamilyID:     req.RefreshFamilyID,
 		DPoPKeyThumbprint:   req.DPoPKeyThumbprint,
-		Audience:            aud,
+		Audience:            recordedAud,
 		ClientID:            req.ClientID,
-		ClientAuth:          clientAuth,
-		ResourceBound:       len(boundResources(req.CustomClaims)) > 0,
+		FederatedClientAuth: req.FederatedClientAuth,
+		ResourceBound:       resourceBound,
 		AuditRetentionUntil: &auditRetentionUntil,
 		// Persisted for every tenant, whatever its token profile, so a chain
 		// minted today is reachable by per-user revocation (phase 2).
@@ -1957,15 +1957,17 @@ func (s *CredentialService) RotateCredential(ctx context.Context, credID, accoun
 	}
 
 	// Rotation issues a plain token for the identity. It has no proof, subject
-	// token, refresh family, audience or person to carry over, so the
-	// replacement would work without the key, outlive the token or sign-in the
-	// old one ends with, be accepted elsewhere, or stop naming the person it
-	// acted for.
+	// token, API key, refresh family, audience or person to carry over, so the
+	// replacement would work without the key, outlive the token, API key or
+	// sign-in the old one ends with, be accepted elsewhere, or stop naming the
+	// person it acted for.
 	switch {
 	case old.DPoPKeyThumbprint != "":
 		return nil, nil, fmt.Errorf("%w: it is bound to a DPoP key; request a new token with a proof", ErrCredentialNotRotatable)
 	case old.ParentJTI != "":
 		return nil, nil, fmt.Errorf("%w: it was delegated from another token; repeat the token exchange", ErrCredentialNotRotatable)
+	case old.GrantType == domain.GrantTypeAPIKey:
+		return nil, nil, fmt.Errorf("%w: it was issued from an API key; use the key to request a new token", ErrCredentialNotRotatable)
 	case old.RefreshFamilyID != "":
 		return nil, nil, fmt.Errorf("%w: it was issued with a refresh token; use that instead", ErrCredentialNotRotatable)
 	case len(old.Audience) == 0:
@@ -1991,7 +1993,7 @@ func (s *CredentialService) RotateCredential(ctx context.Context, credID, accoun
 		TTL:                   old.TTLSeconds,
 		GrantType:             old.GrantType,
 		ClientID:              old.ClientID,
-		FederatedClientAuth:   old.ClientAuth == ClientAuthFederatedAssertion,
+		FederatedClientAuth:   old.FederatedClientAuth,
 		ResolveIdentityPolicy: true,
 	})
 }

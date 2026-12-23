@@ -219,13 +219,13 @@ type IssuedCredential struct {
 	// Empty on AAuth tokens without one and on rows from before it was
 	// recorded.
 	Audience []string `bun:"audience,array" json:"audience,omitempty"`
-	// ClientID and ClientAuth are the token's client_id and client_auth claims,
-	// and ResourceBound says it carries a resource claim. Rotation carries the
-	// first two over and refuses the third. Unset on rows from before they
+	// ClientID is the token's client_id claim, FederatedClientAuth says it has a
+	// client_auth claim, and ResourceBound a resource claim. Rotation carries
+	// the first two over and refuses the third. Unset on rows from before they
 	// were recorded.
-	ClientID      string `bun:"client_id,nullzero" json:"client_id,omitempty"`
-	ClientAuth    string `bun:"client_auth,nullzero" json:"-"`
-	ResourceBound bool   `bun:"resource_bound" json:"-"`
+	ClientID            string `bun:"client_id,nullzero" json:"client_id,omitempty"`
+	FederatedClientAuth bool   `bun:"federated_client_auth" json:"-"`
+	ResourceBound       bool   `bun:"resource_bound" json:"-"`
 	// AuditRetentionUntil is the evidence clock, decoupled from ExpiresAt
 	// (the operational clock): how long the row remains queryable so the
 	// delegation graph (parent_jti walks, mission_id aggregates) survives

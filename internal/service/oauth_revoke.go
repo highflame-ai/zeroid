@@ -39,8 +39,9 @@ const revocationFailedDescription = "the token could not be revoked; retry the r
 //
 //   - the presented client authentication is refused: invalid_client / 401
 //     (or invalid_request / 400 for a malformed one);
-//   - a public client's own (or an anonymous caller's) live token is DPoP-bound and the request has no
-//     valid proof for its key: invalid_dpop_proof / 400;
+//   - a public client's own (or an anonymous caller's) live token is
+//     DPoP-bound and the request has no valid proof for its key:
+//     invalid_dpop_proof / 400;
 //   - the server failed to look up or revoke the token: server_error / 500.
 //     Answering 200 would tell the client its token is dead when it may not be
 //     (RFC 7009 §2.1: the client must not use the token after a 200).
@@ -98,11 +99,10 @@ func (s *OAuthService) RevokeForClient(ctx context.Context, req RevocationReques
 		return err
 	}
 	if cimdClient != nil {
-		scope := revocationScope{clientID: cimdClient.ClientID, ownAccessTokensOnly: true, proofThumbprint: req.ProofThumbprint}
-		if !legacy && !authenticatedByAssertion(cimdClient) {
-			scope.requireDPoP = true
-		}
-		return revocationFailure(s.revokeToken(ctx, req.Token, req.TokenTypeHint, scope))
+		return revocationFailure(s.revokeToken(ctx, req.Token, req.TokenTypeHint, revocationScope{
+			clientID: cimdClient.ClientID, ownAccessTokensOnly: true,
+			requireDPoP: !legacy && !authenticatedByAssertion(cimdClient), proofThumbprint: req.ProofThumbprint,
+		}))
 	}
 
 	caller, err := s.VerifyPresentedClientAuth(ctx, req.ClientID, req.ClientSecret, req.ClientAssertion, req.ClientAssertionType)
@@ -121,7 +121,7 @@ func (s *OAuthService) RevokeForClient(ctx context.Context, req RevocationReques
 	}
 	scope := revocationScope{clientID: clientID, proofThumbprint: req.ProofThumbprint}
 	if !legacy {
-		scope.requireDPoP = caller.Class == CallerPublic || caller.Class == CallerAnonymous
+		scope.requireDPoP = caller.Class != CallerConfidential
 		scope.ownAccessTokensOnly = caller.Class == CallerPublic
 		scope.allowNoClient = caller.Class == CallerPublic
 	}

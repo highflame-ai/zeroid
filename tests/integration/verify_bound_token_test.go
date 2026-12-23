@@ -114,22 +114,14 @@ func TestBoundToken_ForwardAuth(t *testing.T) {
 // or audience passes only where that is named.
 func TestForwardAuth_TokenForAnotherResource(t *testing.T) {
 	const mine, other = "https://orders.example.test/mcp", "https://billing.example.test/mcp"
-	issue := func(resource string) string {
-		body := dpopRegisterAndTokenRequest(t, "verify-resource")
-		if resource != "" {
-			body["resource"] = resource
-		}
-		resp := post(t, "/oauth2/token", body, nil)
-		require.Equal(t, http.StatusOK, resp.StatusCode)
-		return decode(t, resp)["access_token"].(string)
-	}
 	resp := post(t, adminPath("/credentials/issue"), map[string]any{
 		"identity_id": registerIdentity(t, uid("verify-audience"), nil).ID, "grant_type": "client_credentials", "audience": []string{mine},
 	}, adminHeaders())
 	require.Equal(t, http.StatusCreated, resp.StatusCode)
 	audienceOnly := decode(t, resp)["token"].(map[string]any)["access_token"].(string)
 
-	bound, unbound, toIssuer := issue(mine), issue(""), issue(testIssuer)
+	bound, toIssuer := boundParentToken(t, "verify-resource", mine), boundParentToken(t, "verify-resource", testIssuer)
+	unbound, _ := issueClientCredentialsToken(t, "verify-unbound")
 	for name, tc := range map[string]struct {
 		token string
 		named []string
@@ -186,15 +178,7 @@ func TestBoundToken_AgentAuth(t *testing.T) {
 // The initial access token is an access token like any other.
 func TestBoundToken_ClientRegistration(t *testing.T) {
 	key, other := generateKey(t), generateKey(t)
-	agentID := uid("bound-registrant")
-	registerIdentity(t, agentID, []string{"client:register"})
-	client := registerOAuthClient(t, agentID, []string{"client:register"})
-	resp := post(t, "/oauth2/token", map[string]any{
-		"grant_type": "client_credentials", "account_id": testAccountID, "project_id": testProjectID,
-		"client_id": client.ClientID, "client_secret": client.ClientSecret, "scope": "client:register",
-	}, map[string]string{"DPoP": buildCustomDPoPProof(t, key, nil, nil)})
-	require.Equal(t, http.StatusOK, resp.StatusCode)
-	token := decode(t, resp)["access_token"].(string)
+	token := issueClientRegisterToken(t, buildCustomDPoPProof(t, key, nil, nil))
 
 	const path = "/oauth2/register"
 	register := func(scheme, proof string) (int, string) {
@@ -279,15 +263,8 @@ func TestRotate_RefusesCredentialsItCannotReplace(t *testing.T) {
 	require.Equal(t, http.StatusOK, code, "%v", got)
 	delegated := got["access_token"].(string)
 
-	request := dpopRegisterAndTokenRequest(t, "rotate-resource")
-	request["resource"] = "https://gateway.example.test/mcp"
-	resp := post(t, "/oauth2/token", request, nil)
-	require.Equal(t, http.StatusOK, resp.StatusCode)
-	resourceBound := decode(t, resp)["access_token"].(string)
-	request["resource"] = testIssuer
-	resp = post(t, "/oauth2/token", request, nil)
-	require.Equal(t, http.StatusOK, resp.StatusCode)
-	issuerBound := decode(t, resp)["access_token"].(string)
+	resourceBound := boundParentToken(t, "rotate-resource", "https://gateway.example.test/mcp")
+	issuerBound := boundParentToken(t, "rotate-resource", testIssuer)
 
 	// Linked to an identity: rotation needs one, whatever the token.
 	policy := createRichCredentialPolicy(t, map[string]any{
@@ -308,13 +285,13 @@ func TestRotate_RefusesCredentialsItCannotReplace(t *testing.T) {
 	}
 
 	for name, token := range map[string]string{
-		"bound": bound, "delegated": delegated, "bound to an audience": resourceBound,
+		"bound": bound, "delegated": delegated, "issued from an API key": issueAPIKeyToken(t, uid("rotate-api-key")), "bound to an audience": resourceBound,
 		"bound to the issuer as a resource": issuerBound,
 		"issued with a refresh token":       signIn("authorization_code", "refresh_token"),
 		"acting for a person":               signIn("authorization_code"),
 	} {
 		t.Run(name, func(t *testing.T) {
-			resp := post(t, adminPath("/credentials/"+credentialIDOf(t, decodeJWTPayload(t, token)["jti"].(string))+"/rotate"), nil, adminHeaders())
+			resp := post(t, adminPath("/credentials/"+credentialIDOf(t, jtiOf(t, token))+"/rotate"), nil, adminHeaders())
 			_ = resp.Body.Close()
 			assert.Equal(t, http.StatusConflict, resp.StatusCode)
 			assert.Equal(t, true, introspect(t, token)["active"], "a refused rotation revokes nothing")
@@ -324,14 +301,12 @@ func TestRotate_RefusesCredentialsItCannotReplace(t *testing.T) {
 
 // A credential from before audiences were recorded may have been bound to one.
 func TestRotate_RefusesUnknownAudience(t *testing.T) {
-	resp := post(t, "/oauth2/token", dpopRegisterAndTokenRequest(t, "rotate-unknown"), nil)
-	require.Equal(t, http.StatusOK, resp.StatusCode)
-	token := decode(t, resp)["access_token"].(string)
-	id := credentialIDOf(t, decodeJWTPayload(t, token)["jti"].(string))
+	token, _ := issueClientCredentialsToken(t, "rotate-unknown")
+	id := credentialIDOf(t, jtiOf(t, token))
 	_, err := testDB.NewUpdate().Table("issued_credentials").Set("audience = NULL").Where("id = ?", id).Exec(context.Background())
 	require.NoError(t, err)
 
-	resp = post(t, adminPath("/credentials/"+id+"/rotate"), nil, adminHeaders())
+	resp := post(t, adminPath("/credentials/"+id+"/rotate"), nil, adminHeaders())
 	_ = resp.Body.Close()
 	assert.Equal(t, http.StatusConflict, resp.StatusCode)
 	assert.Equal(t, true, introspect(t, token)["active"], "a refused rotation revokes nothing")
@@ -340,17 +315,40 @@ func TestRotate_RefusesUnknownAudience(t *testing.T) {
 // The replacement names the same client, authenticated the same way: without
 // client_auth it could enroll a key the old token could not.
 func TestRotate_KeepsTheClient(t *testing.T) {
-	request := dpopRegisterAndTokenRequest(t, "rotate-client-id")
-	resp := post(t, "/oauth2/token", request, nil)
-	require.Equal(t, http.StatusOK, resp.StatusCode)
-	id := credentialIDOf(t, decodeJWTPayload(t, decode(t, resp)["access_token"].(string))["jti"].(string))
-	_, err := testDB.NewUpdate().Table("issued_credentials").Set("client_auth = ?", service.ClientAuthFederatedAssertion).
+	token, client := foreignToken(t)
+	id := credentialIDOf(t, jtiOf(t, token))
+	_, err := testDB.NewUpdate().Table("issued_credentials").Set("federated_client_auth = TRUE").
 		Where("id = ?", id).Exec(context.Background())
 	require.NoError(t, err)
 
-	resp = post(t, adminPath("/credentials/"+id+"/rotate"), nil, adminHeaders())
+	resp := post(t, adminPath("/credentials/"+id+"/rotate"), nil, adminHeaders())
 	require.Equal(t, http.StatusCreated, resp.StatusCode)
 	claims := decodeJWTPayload(t, decode(t, resp)["token"].(map[string]any)["access_token"].(string))
-	assert.Equal(t, request["client_id"], claims["client_id"])
+	assert.Equal(t, client.ClientID, claims["client_id"])
 	assert.Equal(t, service.ClientAuthFederatedAssertion, claims[service.ClientAuthClaim])
+}
+
+// A revoked token must not register a client or get proofs, both of which
+// outlive it.
+func TestRevokedToken_AtZeroIDsOwnEndpoints(t *testing.T) {
+	agent, identityID := issueClientCredentialsToken(t, "revoked-proof")
+	for path, tc := range map[string]struct {
+		token string
+		body  map[string]any
+		live  int
+	}{
+		"/oauth2/register":           {issueClientRegisterToken(t), map[string]any{"client_name": uid("revoked-dcr"), "scope": "data:read"}, http.StatusCreated},
+		adminPath("/proof/generate"): {agent, map[string]any{"identity_id": identityID, "audience": "https://a.example.test"}, http.StatusOK},
+	} {
+		t.Run(path, func(t *testing.T) {
+			call := func() int {
+				resp := post(t, path, tc.body, map[string]string{"Authorization": "Bearer " + tc.token})
+				_ = resp.Body.Close()
+				return resp.StatusCode
+			}
+			require.Equal(t, tc.live, call())
+			revokeAs(t, map[string]any{"token": tc.token}, nil)
+			assert.Equal(t, http.StatusUnauthorized, call())
+		})
+	}
 }

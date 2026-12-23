@@ -156,9 +156,12 @@ ZeroID checks the proof itself in three places: the agent endpoints that take an
 - A DPoP-bound token is accepted only under the `DPoP` scheme, with one valid proof by its key for that token (`ath`), method and URL. Sent as `Bearer` it is refused.
 - A token that isn't bound is a Bearer token, and is refused under the `DPoP` scheme.
 - A token bound to another resource or audience is refused. For forward-auth, the proxy says which resource its upstream is (see below).
+- A revoked token is refused.
 - An assertion for a `service_tokens.exchange_only_resources` audience is refused. It was issued for a third party, which holds it. Its signed `exchange_only` claim marks it, so it stays refused after the audience is removed from the configuration. `pkg/authjwt` refuses it too, unless the verifier is configured with its audience.
 
-A refusal is `401` with a `WWW-Authenticate` challenge. `/credentials/{id}/rotate` refuses a credential that is DPoP-bound, delegated, bound to an audience, issued with a refresh token, or acting for a person with `409`, and leaves it active: rotation could only replace it with a token without that tie. Any other credential keeps its `client_id`. A credential issued before ZeroID recorded audiences is refused too, because it may have been bound to one; request a new token.
+A refusal is `401` with a `WWW-Authenticate` challenge, except that the agent endpoints answer `403` for a token bound to another audience.
+
+`/credentials/{id}/rotate` refuses a credential that is DPoP-bound, delegated, bound to an audience, issued from an API key or with a refresh token, or acting for a person with `409`, and leaves it active: rotation could only replace it with a token without that tie. Any other credential keeps its `client_id`. A credential issued before ZeroID recorded audiences is refused too, because it may have been bound to one; request a new token.
 
 #### Forward-auth
 

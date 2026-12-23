@@ -4170,8 +4170,9 @@ func (s *OAuthService) RevokeToken(ctx context.Context, tokenStr, tokenTypeHint,
 //     An exchanged token that has the claim stays out of reach, although it
 //     names an actor and not a client (tokenIssuedToClient).
 //   - requireDPoP: a DPoP-bound token needs proofThumbprint to return its key
-//     (checkProof). Set for a public client. Kept apart from proofThumbprint
-//     so that a missing func refuses instead of skipping the check.
+//     (checkProof). Set for a public and an anonymous caller, unless the legacy
+//     setting is on. Kept apart from proofThumbprint so that a missing func
+//     refuses instead of skipping the check.
 type revocationScope struct {
 	clientID            string
 	ownAccessTokensOnly bool
@@ -4289,9 +4290,8 @@ func (s *OAuthService) revokeParsed(ctx context.Context, parsed jwt.Token, scope
 // token the caller owns.
 //
 // Once checkProof passes, the family is revoked whatever state the presented
-// row is in. A rotated-out
-// or already-revoked token still names the grant the client asked to end, and
-// revoking an already-revoked family is a no-op.
+// row is in. A rotated-out or already-revoked token still names the grant the
+// client asked to end, and revoking an already-revoked family is a no-op.
 func (s *OAuthService) revokeRefreshToken(ctx context.Context, tokenStr string, scope revocationScope) (bool, error) {
 	if s.refreshTokenSvc == nil {
 		return false, nil

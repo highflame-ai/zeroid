@@ -79,6 +79,8 @@ func (a *API) generateProofOp(ctx context.Context, input *GenerateProofInput) (*
 	// must not get proofs in the agent's name.
 	if c, ok := internalMiddleware.GetAgentClaims(ctx); !ok || !slices.Contains(c.Audience, c.Issuer) {
 		return nil, huma.Error403Forbidden("proof generation needs a token whose audience is this issuer, not one bound to another audience")
+	} else if _, active, err := a.credSvc.IntrospectToken(ctx, c.JTI); err != nil || !active {
+		return nil, huma.Error401Unauthorized("missing or invalid agent token")
 	}
 
 	identity, err := a.identitySvc.GetIdentity(ctx, input.Body.IdentityID, tenant.AccountID, tenant.ProjectID)

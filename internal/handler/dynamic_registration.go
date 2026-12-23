@@ -414,6 +414,7 @@ type initialAccessTokenClaims struct {
 //     different protected resource being replayed at /oauth2/register; per
 //     RFC 9068 §3, ZeroID-issued access tokens default to aud=[issuer]),
 //   - a valid proof by its key when the token is DPoP-bound (CheckTokenBinding),
+//   - the token to be live: not revoked, nor its identity stopped,
 //   - the `client:register` scope present in the scopes claim.
 //
 // Returns the extracted tenant claims on success or a *dcrError on failure.
@@ -456,6 +457,12 @@ func (a *API) validateInitialAccessToken(ctx context.Context, authHeader, proof 
 	if refused != nil {
 		log.Info().Str("reason", refused.Description).Msg("DCR: initial access token rejected")
 		return nil, &dcrError{status: http.StatusUnauthorized, code: refused.Code, desc: refused.Description, dpop: true}
+	}
+	// A revoked token must not leave behind a client that outlives it.
+	jti, _ := parsed.JwtID()
+	if _, active, err := a.credSvc.IntrospectToken(ctx, jti); err != nil || !active {
+		log.Info().Err(err).Msg("DCR: initial access token rejected — not active")
+		return nil, &dcrError{status: http.StatusUnauthorized, code: oautherror.InvalidToken, desc: "initial access token is invalid or expired"}
 	}
 
 	// The scopes claim may decode as []string (when jwx preserves the issuance

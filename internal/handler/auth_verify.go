@@ -135,18 +135,18 @@ func (a *API) authVerifyHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	refuse := func(challenge, code string) {
-		w.Header().Set("WWW-Authenticate", challenge)
+	refuse := func(challenge func(code, desc, metadataURL string) string, code, desc string) {
+		w.Header().Set("WWW-Authenticate", challenge(code, desc, prm))
 		http.Error(w, fmt.Sprintf(`{"error":%q}`, code), http.StatusUnauthorized)
 	}
 	active, _ := claims["active"].(bool)
 	if !active {
-		refuse(middleware.WWWAuthenticate(oautherror.InvalidToken, "", prm), oautherror.InvalidToken)
+		refuse(middleware.WWWAuthenticate, oautherror.InvalidToken, "")
 		return
 	}
 
 	if claims[domain.ClaimExchangeOnly] != nil {
-		refuse(middleware.WWWAuthenticate(oautherror.InvalidToken, "the token is not an access token", prm), oautherror.InvalidToken)
+		refuse(middleware.WWWAuthenticate, oautherror.InvalidToken, "the token is not an access token")
 		return
 	}
 
@@ -156,7 +156,7 @@ func (a *API) authVerifyHandler(w http.ResponseWriter, r *http.Request) {
 	aud, _ := claims["aud"].([]string)
 	accepted := append(r.URL.Query()["resource"], a.issuer)
 	if !slices.ContainsFunc(aud, func(id string) bool { return slices.Contains(accepted, id) }) {
-		refuse(middleware.WWWAuthenticate(oautherror.InvalidToken, "the token is bound to another resource", prm), oautherror.InvalidToken)
+		refuse(middleware.WWWAuthenticate, oautherror.InvalidToken, "the token is bound to another resource")
 		return
 	}
 
@@ -168,7 +168,7 @@ func (a *API) authVerifyHandler(w http.ResponseWriter, r *http.Request) {
 			// Logged because only the proxy's operator can fix it.
 			const desc = "the proxy must send X-Forwarded-Method and X-Forwarded-Uri to verify a DPoP-bound token"
 			log.Warn().Msg("auth/verify: " + desc)
-			refuse(middleware.DPoPChallenge(oautherror.InvalidDPoPProof, desc, prm), oautherror.InvalidDPoPProof)
+			refuse(middleware.DPoPChallenge, oautherror.InvalidDPoPProof, desc)
 			return
 		}
 	}
@@ -179,7 +179,7 @@ func (a *API) authVerifyHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if refused != nil {
-		refuse(middleware.DPoPChallenge(refused.Code, refused.Description, prm), refused.Code)
+		refuse(middleware.DPoPChallenge, refused.Code, refused.Description)
 		return
 	}
 
