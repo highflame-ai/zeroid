@@ -92,6 +92,8 @@ Implemented in [`internal/service/dpop.go`](../internal/service/dpop.go). Twelve
 - The HTTP response's `token_type` field is `"DPoP"` instead of `"Bearer"`.
 - Token introspection (`POST /oauth2/token/introspect`) surfaces the `cnf` claim alongside other claims.
 
+A token for a `service_tokens.exchange_only_resources` audience is the exception: the proof is validated, but the token is an assertion for a third party and is not bound to the key.
+
 When absent: standard Bearer behaviour. Existing callers see no change.
 
 #### Error mapping

@@ -83,6 +83,12 @@ func revokeAs(t *testing.T, body map[string]any, headers map[string]string) {
 	_ = resp.Body.Close()
 }
 
+// revokeProof is the DPoP header of a revocation at baseURL proving key.
+func revokeProof(t *testing.T, baseURL string, key *ecdsa.PrivateKey) map[string]string {
+	t.Helper()
+	return map[string]string{"DPoP": buildDPoPProof(t, key, http.MethodPost, baseURL+"/oauth2/token/revoke", uuid.NewString())}
+}
+
 // revokeRefusedForProof sends a revocation that must answer invalid_dpop_proof.
 func revokeRefusedForProof(t *testing.T, body map[string]any, headers map[string]string, msg string) {
 	t.Helper()
@@ -253,7 +259,7 @@ func TestTokenInspectionCaller_PublicClientRevokeDPoPBound(t *testing.T) {
 	_, client := foreignToken(t)
 	key, other := generateKey(t), generateKey(t)
 	proof := func(k *ecdsa.PrivateKey) map[string]string {
-		return map[string]string{"DPoP": buildDPoPProof(t, k, http.MethodPost, testServer.URL+"/oauth2/token/revoke", uuid.NewString())}
+		return revokeProof(t, testServer.URL, k)
 	}
 
 	for _, kind := range []string{"access_token", "refresh_token"} {
@@ -314,7 +320,7 @@ func TestTokenInspectionCaller_PublicClientProofReadOnlyWhenNeeded(t *testing.T)
 	key := generateKey(t)
 	bound, _ := publicClientTokens(t, key)
 	body := map[string]any{"token": bound, "client_id": testMCPClientID}
-	revokeAs(t, body, map[string]string{"DPoP": buildDPoPProof(t, key, http.MethodPost, testServer.URL+"/oauth2/token/revoke", uuid.NewString())})
+	revokeAs(t, body, revokeProof(t, testServer.URL, key))
 	require.False(t, activeByConfidential(t, bound, client))
 	revokeAs(t, body, nil) // already revoked: RFC 7009 §2.2
 }

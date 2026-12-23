@@ -6,9 +6,6 @@
 package integration_test
 
 import (
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"net/http"
 	"testing"
 
@@ -50,8 +47,7 @@ func TestExchangeOnlyResources(t *testing.T) {
 	})
 
 	t.Run("a DPoP proof does not bind it to a key", func(t *testing.T) {
-		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-		require.NoError(t, err)
+		key := generateKey(t)
 		exchange := func(resource string) map[string]any {
 			code, got := postStatus(t, "/oauth2/token", gw.auth(t, onBehalf(subject, resource)),
 				map[string]string{"DPoP": buildCustomDPoPProof(t, key, nil, nil)})

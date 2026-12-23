@@ -362,7 +362,9 @@ issued token to the proof key by setting:
 "cnf": { "jkt": "<RFC 7638 JWK SHA-256 thumbprint, base64url, no padding>" }
 ```
 
-and the token **response** `token_type` becomes `DPoP` instead of `Bearer`.
+and the token **response** `token_type` becomes `DPoP` instead of `Bearer`. A
+token for an exchange-only resource (Section 5.8) is the exception: it is never
+bound.
 `cnf` is set **only** from a server-validated proof; it can never be supplied by
 a caller (Section 8).
 
@@ -1638,9 +1640,9 @@ overrides the document.
 - Outer-shape validation only, by default. Per-type schema validation is opt-in
   through the `RegisterAuthorizationDetailValidator`-style hook pattern.
 
-A CIMD `client_id` is **not** accepted as an authenticated client at the
-introspection or revocation endpoints; the `none` advertised in those metadata
-arrays (Section 11.1) applies to *registered* public clients only.
+A CIMD client is **not** accepted at the introspection endpoint. The revocation
+endpoint accepts one, authenticated as its document declares, and revokes only
+tokens issued to that `client_id`.
 
 ### 12.5 Error reporting and redirects for CIMD clients
 

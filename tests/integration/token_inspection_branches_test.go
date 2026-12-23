@@ -93,7 +93,7 @@ func TestTokenInspectionBranches_CIMDPublicDPoPBound(t *testing.T) {
 		require.Equal(t, wantStatus, s, "%v", b)
 	}
 	proofBy := func(k *ecdsa.PrivateKey) map[string]string {
-		return map[string]string{"DPoP": buildDPoPProof(t, k, http.MethodPost, srvURL+"/oauth2/token/revoke", uuid.NewString())}
+		return revokeProof(t, srvURL, k)
 	}
 
 	revoke(nil, http.StatusBadRequest)

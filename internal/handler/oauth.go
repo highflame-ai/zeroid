@@ -352,8 +352,10 @@ type OAuthRevokeOutput struct {
 	Body            struct {
 		Revoked bool `json:"revoked"`
 		// Error / ErrorDescription are populated only when presented client
-		// credentials fail verification (invalid_client) or the server failed
-		// to carry out the revocation (server_error). Unknown, invalid or
+		// credentials fail verification (invalid_client), a public client's
+		// DPoP-bound token came without a valid proof for its key
+		// (invalid_dpop_proof), or the server failed to carry out the
+		// revocation (server_error). Unknown, invalid or
 		// already-revoked tokens — and tokens issued to another client — get
 		// the RFC 7009 §2.2 200, all with the same body.
 		Error            string `json:"error,omitempty"`
@@ -887,7 +889,7 @@ func (a *API) introspectOp(ctx context.Context, input *IntrospectInput) (*Intros
 
 // revocationProofThumbprint validates a public client's DPoP proof and returns
 // its key's thumbprint; "" when there is none or DPoP is off. A bad proof is
-// invalid_dpop_proof (400). RevokeForClient calls it when the token needs one.
+// invalid_dpop_proof (400).
 func (a *API) revocationProofThumbprint(ctx context.Context, proof string) (string, error) {
 	if proof == "" || a.dpopVerifier == nil {
 		return "", nil

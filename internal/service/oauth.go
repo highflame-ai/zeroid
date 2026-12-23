@@ -4160,15 +4160,16 @@ func (s *OAuthService) RevokeToken(ctx context.Context, tokenStr, tokenTypeHint,
 //   - ownAccessTokensOnly: an access token is revoked only if its verified
 //     `client_id` claim names clientID, too. Off, possession of an access
 //     token authorizes its revocation. RevokeForClient turns this on for a
-//     CIMD client, whose identity is self-published and so may only ever
-//     reach tokens that client already holds. With clientID empty, nothing
+//     public client, whose client_id anyone can send, and for every CIMD
+//     client, whose identity is self-published. With clientID empty, nothing
 //     matches and no access token is revoked (fail closed).
 //   - allowNoClient: with ownAccessTokensOnly, an access token that has no
 //     `client_id` claim may be revoked too. Set for a registered public client.
-//   - requireDPoP: a DPoP-bound token (access token cnf.jkt, refresh token
-//     row thumbprint) is revoked only if proofThumbprint, which validates the
-//     proof the caller presented, returns the key it is bound to (checkProof).
-//     Set for a public client.
+//     An exchanged token that has the claim stays out of reach, although it
+//     names an actor and not a client (tokenIssuedToClient).
+//   - requireDPoP: a DPoP-bound token needs proofThumbprint to return its key
+//     (checkProof). Set for a public client. Kept apart from proofThumbprint
+//     so that a missing func refuses instead of skipping the check.
 type revocationScope struct {
 	clientID            string
 	ownAccessTokensOnly bool
@@ -4178,7 +4179,8 @@ type revocationScope struct {
 }
 
 // revokeToken is RevokeToken with an explicit revocationScope. See RevokeToken
-// for the lookup order and the error contract.
+// for the lookup order and the error contract; checkProof's refusal is an error
+// here too.
 func (s *OAuthService) revokeToken(ctx context.Context, tokenStr, tokenTypeHint string, scope revocationScope) error {
 	if tokenStr == "" {
 		return nil
@@ -4223,8 +4225,8 @@ func revocationLookupOrder(tokenTypeHint string) []revocationKind {
 // Unless scope.ownAccessTokensOnly is set, the client is not checked here:
 // access-token revocation keeps the rule this endpoint has always had
 // (possession of the token authorizes its revocation). When it is set, a
-// token whose verified `client_id` claim does not name scope.clientID is left
-// alone and reported as found, so the response is the same 200 as for the
+// token whose verified `client_id` claim does not name scope.clientID (and is
+// not one allowNoClient admits) is left alone and reported as found, so the response is the same 200 as for the
 // caller's own token.
 func (s *OAuthService) revokeAccessToken(ctx context.Context, tokenStr string, scope revocationScope) (bool, error) {
 	// Parse without full validation — token may already be expired but still revocable.
@@ -4243,8 +4245,8 @@ func (s *OAuthService) revokeAccessToken(ctx context.Context, tokenStr string, s
 
 // revokeParsed revokes the credential behind an already signature-verified
 // access token. Unknown, already-revoked and expired tokens are success (RFC
-// 7009 §2.2), so no proof is asked for them; an error means scope refused the
-// proof, or the lookup or the revocation failed server-side.
+// 7009 §2.2); an error means checkProof refused, or the lookup or the
+// revocation failed server-side.
 func (s *OAuthService) revokeParsed(ctx context.Context, parsed jwt.Token, scope revocationScope) error {
 	jti, _ := parsed.JwtID()
 	if jti == "" {

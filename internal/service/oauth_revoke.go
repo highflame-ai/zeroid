@@ -22,9 +22,8 @@ type RevocationRequest struct {
 	ClientAssertion     string
 	ClientAssertionType string
 	// ProofThumbprint validates the request's DPoP proof and returns its key's
-	// JWK thumbprint, or "" when the request has none. Validating a proof
-	// spends its jti, so it is called only once the token to revoke is known
-	// to need one. Nil means no proof. See RevokeForClient.
+	// JWK thumbprint, or "" when the request has none. It spends the proof's
+	// jti, so it is called only when the token needs one. Nil means no proof.
 	ProofThumbprint func(context.Context) (string, error)
 }
 
@@ -83,7 +82,9 @@ const revocationFailedDescription = "the token could not be revoked; retry the r
 // told otherwise would discard it. The proof is not looked at for any other
 // token, so a bad one neither blocks a revocation that needs none nor says
 // whether another client's token is bound.
-// The legacy setting lifts both rules for registered public clients.
+//
+// The legacy setting lifts the DPoP rule for every public client, and the
+// own-token rule for registered ones.
 func (s *OAuthService) RevokeForClient(ctx context.Context, req RevocationRequest) error {
 	legacy := s.legacyPublicClientInspection.Load()
 	cimdClient, err := s.authorizeCIMDRevoker(ctx, req)
@@ -121,8 +122,7 @@ func (s *OAuthService) RevokeForClient(ctx context.Context, req RevocationReques
 }
 
 // checkProof refuses a token bound to jkt unless the caller proves that key.
-// An unbound token, or a caller not held to the rule, passes without the
-// proof being looked at.
+// See RevokeForClient.
 func (sc revocationScope) checkProof(ctx context.Context, jkt string) error {
 	if !sc.requireDPoP || jkt == "" {
 		return nil
