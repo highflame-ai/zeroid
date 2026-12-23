@@ -213,6 +213,10 @@ type IssuedCredential struct {
 	// Bearer tokens. When non-empty, the access token carries a cnf.jkt claim
 	// and must be presented with a valid DPoP proof at the protected resource.
 	DPoPKeyThumbprint string `bun:"dpop_key_thumbprint,type:text" json:"dpop_key_thumbprint,omitempty"`
+	// Audience is an AAuth token's aud, recorded as AAuth 1.0 requires of a
+	// Person Server for each person token it issues ("Person Token",
+	// Retention). Empty for OAuth tokens, whose aud is not stored.
+	Audience []string `bun:"audience,array" json:"audience,omitempty"`
 	// AuditRetentionUntil is the evidence clock, decoupled from ExpiresAt
 	// (the operational clock): how long the row remains queryable so the
 	// delegation graph (parent_jti walks, mission_id aggregates) survives

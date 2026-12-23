@@ -198,8 +198,8 @@ func TestAuthenticate(t *testing.T) {
 		{name: "signed for another server", sigKey: jwt("good"), authority: "other.example", status: 401, code: "invalid_signature"},
 		{name: "created too long ago", sigKey: jwt("good"), created: now.Add(-2 * time.Minute), status: 401, code: "invalid_signature"},
 		{name: "created in the future", sigKey: jwt("good"), created: now.Add(2 * time.Minute), status: 401, code: "clock_skew"},
-		{name: "sub-agent refused", sigKey: jwt("sub"), status: http.StatusBadRequest, code: "invalid_request"},
-		{name: "names another Person Server", sigKey: jwt("elsewhere"), status: http.StatusForbidden, code: "invalid_request"},
+		{name: "sub-agent refused", sigKey: jwt("sub"), status: http.StatusForbidden, code: "denied"},
+		{name: "names another Person Server", sigKey: jwt("elsewhere"), status: http.StatusForbidden, code: "denied"},
 		{name: "a key that can't be checked is ours: 500, never a refusal", sigKey: jwt("down"), status: http.StatusInternalServerError, code: "server_error"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

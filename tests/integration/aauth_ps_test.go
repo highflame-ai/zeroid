@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -166,6 +167,29 @@ func (a *aauthFed) decide(t *testing.T, id, userID string, approve bool, headers
 		map[string]any{"user_id": userID, "approve": approve}, headers)
 }
 
+// requirementCode is the interaction code in res's AAuth-Requirement.
+func requirementCode(t *testing.T, res apResponse) string {
+	t.Helper()
+	_, code, ok := strings.Cut(res.headers.Get("AAuth-Requirement"), `code="`)
+	require.True(t, ok, "no code in %q", res.headers.Get("AAuth-Requirement"))
+	return strings.TrimSuffix(code, `"`)
+}
+
+// lookup looks an interaction code up through the decision API.
+func (p *psFed) lookup(t *testing.T, code string) (int, map[string]any) {
+	t.Helper()
+	return p.f.call(t, http.MethodPost, "/aauth/person-server/pending/lookup", map[string]any{"code": code}, p.tn.headers)
+}
+
+// clearCodeFailures forgets every tenant's unrecognized codes, now and when t ends.
+func clearCodeFailures(t *testing.T) {
+	clear := func() {
+		_, _ = testDB.NewRaw(`DELETE FROM aauth_ps_rate_limits WHERE key LIKE 'code:%'`).Exec(context.Background())
+	}
+	clear()
+	t.Cleanup(clear)
+}
+
 func pendingID(t *testing.T, res apResponse) string {
 	t.Helper()
 	require.Equal(t, http.StatusAccepted, res.status, "body=%v", res.body)
@@ -218,8 +242,8 @@ func TestAAuthPersonServerCoHosted(t *testing.T) {
 		res := p.subagent(t, pk, parent, child, "ps1")
 		require.Equal(t, http.StatusOK, res.status, "body=%v", res.body)
 		got := p.psRequest(t, child, "/ps/person", res.body["agent_token"].(string), aauthHost)
-		assert.Equal(t, http.StatusBadRequest, got.status, "body=%v", got.body)
-		assert.Equal(t, "invalid_request", got.body["error"])
+		assert.Equal(t, http.StatusForbidden, got.status, "body=%v", got.body)
+		assert.Equal(t, "denied", got.body["error"], "AAuth 1.0: a sub-agent's token request is denied")
 	})
 
 	t.Run("a revoked agent token is refused", func(t *testing.T) {
@@ -388,21 +412,133 @@ func TestAAuthPersonServerCoHosted(t *testing.T) {
 		id := pendingID(t, res)
 		req := res.headers.Get("AAuth-Requirement")
 		require.True(t, strings.HasPrefix(req, `requirement=interaction;url="https://consent.zeroid.test/aauth";code="`), req)
-		code := strings.TrimSuffix(strings.SplitN(req, `code="`, 2)[1], `"`)
+		code := requirementCode(t, res)
 
 		// An agent retrying (a timeout, say) gets the same request and code.
 		again := p.personToken(t, k, token, resource, `,"capabilities":["interaction"]`)
 		assert.Equal(t, id, pendingID(t, again))
 		assert.Equal(t, req, again.headers.Get("AAuth-Requirement"))
 
-		status, view := p.f.call(t, http.MethodPost, "/aauth/person-server/pending/lookup", map[string]any{"code": strings.ToLower(code)}, p.tn.headers)
+		status, view := p.lookup(t, strings.ToLower(code))
 		require.Equal(t, http.StatusOK, status, "%v", view)
 		assert.Equal(t, id, view["id"])
 
+		// Consumed on arrival (AAuth 1.0 "Interaction Code Format").
+		status, _ = p.lookup(t, code)
+		assert.Equal(t, http.StatusGone, status, "a code works once")
+		for range 12 { // page reloads: past the tenant's budget for unrecognized codes
+			status, _ = p.lookup(t, code)
+			require.Equal(t, http.StatusGone, status, "a used code is not a guess")
+		}
+		poll := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+id, token)
+		require.Equal(t, http.StatusAccepted, poll.status, "body=%v", poll.body)
+		assert.Equal(t, "interacting", poll.body["status"], "the agent stops prompting its person")
+		again = p.personToken(t, k, token, resource, `,"capabilities":["interaction"]`)
+		assert.Equal(t, id, pendingID(t, again))
+		assert.Equal(t, "interacting", again.body["status"], "a repeat request says what a poll does")
+		assert.Empty(t, again.headers.Get("AAuth-Requirement"), "and does not hand out the used code")
+		status, _ = p.lookup(t, code)
+		assert.Equal(t, http.StatusGone, status, "a repeat request does not bring the code back")
+
 		status, body := p.decide(t, id, psOwner, true, p.tn.headers)
 		require.Equal(t, http.StatusOK, status, "%v", body)
-		status, _ = p.f.call(t, http.MethodPost, "/aauth/person-server/pending/lookup", map[string]any{"code": code}, p.tn.headers)
-		assert.Equal(t, http.StatusNotFound, status, "a used code")
+	})
+
+	t.Run("interaction: a long poll is answered as soon as the person arrives", func(t *testing.T) {
+		k, token := p.enroll(t)
+		res := p.personToken(t, k, token, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`)
+		code := requirementCode(t, res)
+		done := make(chan apResponse, 1)
+		go func() {
+			req := p.pendingReq(t, k, http.MethodGet, "/ps/pending/"+pendingID(t, res), token)
+			req.Header.Set("Prefer", "wait=8")
+			done <- p.do(t, req)
+		}()
+		time.Sleep(700 * time.Millisecond)
+		start := time.Now()
+		status, _ := p.lookup(t, code)
+		require.Equal(t, http.StatusOK, status)
+		got := <-done
+		assert.Equal(t, http.StatusAccepted, got.status, "body=%v", got.body)
+		assert.Equal(t, "interacting", got.body["status"], "the arrival seen during the wait")
+		assert.Less(t, time.Since(start), 3*time.Second, "answered on arrival, not at the end of the wait")
+	})
+
+	t.Run("interaction: an expired request's code is expired; one opened and left is abandoned", func(t *testing.T) {
+		k, token := p.enroll(t)
+		left := p.personToken(t, k, token, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`)
+		unseen := p.personToken(t, k, token, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`)
+		status, _ := p.lookup(t, requirementCode(t, left))
+		require.Equal(t, http.StatusOK, status)
+		for _, res := range []apResponse{left, unseen} {
+			_, err := testDB.NewRaw(`UPDATE aauth_ps_pending SET expires_at = now() - interval '1 second' WHERE id = ?`, pendingID(t, res)).Exec(context.Background())
+			require.NoError(t, err)
+		}
+		status, _ = p.lookup(t, requirementCode(t, unseen))
+		assert.Equal(t, http.StatusRequestTimeout, status, "expired")
+		got := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+pendingID(t, left), token)
+		assert.Equal(t, http.StatusForbidden, got.status, "body=%v", got.body)
+		assert.Equal(t, "abandoned", got.body["error"])
+		got = p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+pendingID(t, unseen), token)
+		assert.Equal(t, http.StatusRequestTimeout, got.status, "body=%v", got.body)
+		for _, res := range []apResponse{left, unseen} {
+			again := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+pendingID(t, res), token)
+			assert.Equal(t, http.StatusGone, again.status, "a terminal answer is given once, then 410: %v", again.body)
+		}
+	})
+
+	t.Run("interaction: unrecognized codes are limited per tenant", func(t *testing.T) {
+		clearCodeFailures(t) // the earlier subtests' used codes counted too
+		k, token := p.enroll(t)
+		res := p.personToken(t, k, token, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`)
+		good := requirementCode(t, res)
+		// Twenty guesses at once: a tenant's lookups are serialized, so
+		// exactly ten are tried.
+		var wg sync.WaitGroup
+		var gone, limited atomic.Int64
+		for i := range 20 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				status, _ := p.lookup(t, fmt.Sprintf("ZZZZ-%04d", i))
+				switch status {
+				case http.StatusGone:
+					gone.Add(1)
+				case http.StatusTooManyRequests:
+					limited.Add(1)
+				}
+			}()
+		}
+		wg.Wait()
+		require.Equal(t, int64(10), gone.Load(), "tried")
+		require.Equal(t, int64(10), limited.Load(), "refused before their code was checked")
+		status, _ := p.lookup(t, good)
+		assert.Equal(t, http.StatusTooManyRequests, status, "every lookup waits out the minute, the right code too")
+	})
+
+	t.Run("interaction: right codes never use the budget, however many at once", func(t *testing.T) {
+		clearCodeFailures(t)
+		k, token := p.enroll(t)
+		codes := make([]string, 20)
+		for i := range codes {
+			res := p.personToken(t, k, token, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`)
+			codes[i] = requirementCode(t, res)
+		}
+		var wg sync.WaitGroup
+		var ok atomic.Int64
+		for _, c := range codes {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if status, _ := p.lookup(t, c); status == http.StatusOK {
+					ok.Add(1)
+				}
+			}()
+		}
+		wg.Wait()
+		assert.Equal(t, int64(20), ok.Load())
+		status, _ := p.lookup(t, "ZZZZ-0000")
+		assert.Equal(t, http.StatusGone, status, "a wrong code is still tried: nothing was spent")
 	})
 
 	t.Run("refused: a decision from anyone but the agent's person", func(t *testing.T) {
@@ -551,7 +687,7 @@ func TestAAuthPersonServerCoHosted(t *testing.T) {
 		defer p.setOwner(t, psOwner)
 		res := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+id, token)
 		assert.Equal(t, http.StatusForbidden, res.status, "body=%v", res.body)
-		assert.Equal(t, "denied", res.body["error"])
+		assert.Equal(t, "revoked", res.body["error"], "the agent's binding to the person was revoked")
 	})
 
 	t.Run("a poll of an unknown id counts nothing", func(t *testing.T) {

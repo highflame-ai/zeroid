@@ -21,33 +21,103 @@ var (
 	ErrPendingNotFound = errors.New("no such pending request")
 	ErrNotThePerson    = errors.New("only the agent's person may decide this request")
 	ErrNotPending      = errors.New("the request is no longer pending")
+	// Interaction code lookups (AAuth 1.0 "Interaction Code Format"); each
+	// message starts with the spec's code for the product to relay.
+	ErrInvalidCode  = errors.New("invalid_code: the interaction code is not recognized or was already used")
+	ErrCodeExpired  = errors.New("expired: the request this interaction code was for has expired")
+	ErrCodeAttempts = errors.New("invalid_code: too many unrecognized interaction codes; try again in a minute")
 )
 
 // Pending looks up pending request id in a tenant.
 func (s *Server) Pending(ctx context.Context, accountID, projectID, id string) (*Pending, error) {
-	return s.tenantPending(ctx, accountID, projectID, "id = ?", id)
-}
-
-// PendingByCode looks up the pending request an interaction code names, in
-// a tenant. A code works until its request is decided.
-func (s *Server) PendingByCode(ctx context.Context, accountID, projectID, code string) (*Pending, error) {
-	return s.tenantPending(ctx, accountID, projectID, "code_hash = ? AND status = 'pending'", hashCode(code))
-}
-
-func (s *Server) tenantPending(ctx context.Context, accountID, projectID, where string, arg any) (*Pending, error) {
 	var p Pending
-	err := s.selectPending().Where(where, arg).
-		Where("account_id = ? AND project_id = ?", accountID, projectID).Scan(ctx, &p)
+	err := s.selectPending().
+		Where("id = ? AND account_id = ? AND project_id = ?", id, accountID, projectID).Scan(ctx, &p)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrPendingNotFound
 	}
 	return &p, err
 }
 
+// maxCodeFailures is how many unrecognized interaction codes a tenant may
+// present in a minute before every lookup is refused for the rest of it.
+const maxCodeFailures = 10
+
+// PendingByCode finds the pending request an interaction code names, in a
+// tenant, and consumes the code: it works once (AAuth 1.0 "Interaction
+// Code Format"). The product keeps the request's id from then on. A code
+// whose request has expired is ErrCodeExpired; one already used or for a
+// decided request is ErrInvalidCode; so is one not recognized, which alone
+// counts against the tenant's attempts (reloading a consent page doesn't).
+// An unrecognized code names no request, so attempts are counted per tenant:
+// with 40-bit codes this leaves guessing hopeless.
+//
+// A tenant's lookups are serialized (an advisory lock, held for the
+// lookup's transaction), so the failure count is read, the code checked and
+// a failure counted as one step: concurrent guesses cannot outrun the
+// budget, and recognized codes never touch it.
+// ponytail: one lock per tenant; per-tenant lookups are a person's page
+// loads, a handful a minute.
+func (s *Server) PendingByCode(ctx context.Context, accountID, projectID, code string) (*Pending, error) {
+	key := "code:" + accountID + "/" + projectID
+	// A count only grows within its minute, so a spent budget is final
+	// without the lock: a flood of guesses doesn't queue on it.
+	if fails, err := rateCount(ctx, s.db, key); err != nil {
+		return nil, err
+	} else if fails >= maxCodeFailures {
+		return nil, ErrCodeAttempts
+	}
+	now, h := s.now(), hashCode(code)
+	var found *Pending
+	var outcome error // committed, unlike an error returned from the transaction
+	err := s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.NewRaw("SELECT pg_advisory_xact_lock(hashtextextended(?, 4200098))", key).Exec(ctx); err != nil {
+			return err
+		}
+		fails, err := rateCount(ctx, tx, key)
+		if err != nil {
+			return err
+		}
+		if fails >= maxCodeFailures {
+			outcome = ErrCodeAttempts
+			return nil
+		}
+		var p Pending
+		err = tx.NewUpdate().Table("aauth_ps_pending").Set("interacting_at = ?", now).
+			Where("code_hash = ? AND account_id = ? AND project_id = ? AND status = ? AND expires_at > ? AND interacting_at IS NULL",
+				h, accountID, projectID, statusPending, now).
+			Returning(pendingReturning).Scan(ctx, &p)
+		switch {
+		case err == nil:
+			found = &p
+			return nil
+		case !errors.Is(err, sql.ErrNoRows):
+			return err
+		}
+		var used bool
+		err = tx.NewSelect().Table("aauth_ps_pending").ColumnExpr("interacting_at IS NOT NULL OR decided_at IS NOT NULL").
+			Where("code_hash = ? AND account_id = ? AND project_id = ?", h, accountID, projectID).Scan(ctx, &used)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			outcome = ErrInvalidCode
+			_, _, err = rateIncrement(ctx, tx, key)
+		case used:
+			outcome = ErrInvalidCode
+		case err == nil:
+			outcome = ErrCodeExpired
+		}
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return found, outcome
+}
+
 // Decide records userID's decision on pending request id: only the agent's
 // person may decide, and only while it is pending. An approval is
-// remembered for the agent at that resource, for that kind of token and
-// scope (consentTTL); a denial refuses its repeat requests for
+// remembered for the agent at that resource, for that kind of token, scope
+// and account (consentTTL); a denial refuses its repeat requests for
 // denialCooldown.
 func (s *Server) Decide(ctx context.Context, accountID, projectID, id, userID string, approve bool) (*Pending, error) {
 	p, err := s.Pending(ctx, accountID, projectID, id)
@@ -64,7 +134,7 @@ func (s *Server) Decide(ctx context.Context, accountID, projectID, id, userID st
 	}
 	err = s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		res, err := tx.NewUpdate().Table("aauth_ps_pending").
-			Set("status = ?", status).Set("decided_by = ?", userID).Set("decided_at = ?", now).Set("code_hash = NULL").
+			Set("status = ?", status).Set("decided_by = ?", userID).Set("decided_at = ?", now).
 			Where("id = ? AND status = ? AND expires_at > ?", p.ID, statusPending, now).Exec(ctx)
 		if err != nil {
 			return err
@@ -81,11 +151,11 @@ func (s *Server) Decide(ctx context.Context, accountID, projectID, id, userID st
 			until = now.Add(ttl)
 		}
 		_, err = tx.NewRaw(`INSERT INTO aauth_ps_consents
-			(identity_id, person_user_id, resource, kind, scope, account_id, project_id, approved, decided_at, expires_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT (identity_id, person_user_id, resource, kind, scope)
+			(identity_id, person_user_id, resource, kind, scope, account, account_id, project_id, approved, decided_at, expires_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT (identity_id, person_user_id, resource, kind, scope, account)
 			DO UPDATE SET approved = EXCLUDED.approved, decided_at = EXCLUDED.decided_at, expires_at = EXCLUDED.expires_at`,
-			p.IdentityID, p.PersonUserID, p.Resource, p.Kind, p.Scope, p.AccountID, p.ProjectID, approve, now, until).Exec(ctx)
+			p.IdentityID, p.PersonUserID, p.Resource, p.Kind, p.Scope, p.Account, p.AccountID, p.ProjectID, approve, now, until).Exec(ctx)
 		return err
 	})
 	if err != nil {

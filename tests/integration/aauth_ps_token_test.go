@@ -10,7 +10,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -22,7 +21,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/highflame-ai/zeroid"
 	"github.com/highflame-ai/zeroid/internal/aauth"
 )
 
@@ -35,6 +33,7 @@ type testResource struct {
 	mu     sync.Mutex
 	extra  *aauth.SigningKey // served beside the first key once set
 	onJWKS func()            // run before the keys are served
+	others []map[string]any  // further keys served as they are
 }
 
 // rotate signs this resource's next tokens with a new key, published only
@@ -71,16 +70,22 @@ func newTestResource(t *testing.T) *testResource {
 			_ = json.NewEncoder(w).Encode(map[string]string{"issuer": r.url, "jwks_uri": r.url + "/jwks"})
 		case "/jwks":
 			r.mu.Lock()
-			extra, hook := r.extra, r.onJWKS
+			extra, hook, others := r.extra, r.onJWKS, r.others
 			r.mu.Unlock()
 			if hook != nil {
 				hook()
 			}
-			set := key.JWKS()
-			if extra != nil {
-				set["keys"] = append(set["keys"].([]aauth.JWK), extra.JWK)
+			var keys []any
+			for _, k := range key.JWKS()["keys"].([]aauth.JWK) {
+				keys = append(keys, k)
 			}
-			_ = json.NewEncoder(w).Encode(set)
+			if extra != nil {
+				keys = append(keys, extra.JWK)
+			}
+			for _, o := range others {
+				keys = append(keys, o)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"keys": keys})
 		default:
 			http.NotFound(w, req)
 		}
@@ -112,6 +117,11 @@ func (r *testResource) token(t *testing.T, k agentKey, presented, scope string, 
 	tok, err := r.key.SignJWT("aa-resource+jwt", c)
 	require.NoError(t, err)
 	return tok
+}
+
+// forAccount sets a resource token's account claim.
+func forAccount(account string) func(map[string]any) {
+	return func(c map[string]any) { c["account"] = account }
 }
 
 // approvedPersonToken gets the agent a person token for resource, its
@@ -186,6 +196,10 @@ func TestAAuthPersonServerAuthTokens(t *testing.T) {
 
 		row := p.credential(t, c["jti"].(string))
 		assert.Equal(t, "aauth_auth", row["grant_type"])
+		// Each token's jti, aud and exp are recorded (AAuth 1.0, "Person
+		// Token": Retention).
+		assert.Equal(t, []any{res.url}, row["audience"])
+		assert.Equal(t, []any{res.url}, p.credential(t, ptc["jti"].(string))["audience"], "the person token's aud")
 		assert.Equal(t, ptc["jti"], row["parent_jti"], "it hangs from the person token it was asked with")
 	})
 
@@ -269,8 +283,8 @@ func TestAAuthPersonServerAuthTokens(t *testing.T) {
 		require.Equal(t, http.StatusAccepted, first.status, "body=%v", first.body)
 		p.revokeAgentToken(t, pt4) // by jti: the person token's row
 		got := p.decideAndPoll(t, k, token, first, true)
-		assert.Equal(t, http.StatusBadRequest, got.status, "body=%v", got.body)
-		assert.Equal(t, "revoked_presented_token", got.body["error"])
+		assert.Equal(t, http.StatusForbidden, got.status, "body=%v", got.body)
+		assert.Equal(t, "revoked", got.body["error"], "a poll takes the polling codes")
 		again := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+pendingID(t, first), token)
 		assert.Equal(t, http.StatusGone, again.status, "final: not reopened, %v", again.body)
 	})
@@ -283,8 +297,8 @@ func TestAAuthPersonServerAuthTokens(t *testing.T) {
 		require.Equal(t, http.StatusAccepted, first.status, "body=%v", first.body)
 		p.revokeAgentToken(t, stepFrom) // by jti: that auth token's row alone
 		polled := p.decideAndPoll(t, k, token, first, true)
-		assert.Equal(t, http.StatusBadRequest, polled.status, "body=%v", polled.body)
-		assert.Equal(t, "revoked_presented_token", polled.body["error"])
+		assert.Equal(t, http.StatusForbidden, polled.status, "body=%v", polled.body)
+		assert.Equal(t, "revoked", polled.body["error"])
 		again := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+pendingID(t, first), token)
 		assert.Equal(t, http.StatusGone, again.status, "final: not reopened, %v", again.body)
 	})
@@ -388,6 +402,44 @@ func TestAAuthPersonServerAuthTokens(t *testing.T) {
 		assert.Equal(t, "invalid_resource_token", got.body["error"])
 	})
 
+	t.Run("an approval is for one account; another at the resource asks again", func(t *testing.T) {
+		res10 := newTestResource(t)
+		pt10 := p.approvedPersonToken(t, k, token, res10.url)
+		first := p.authToken(t, k, token, res10.token(t, k, pt10, "notes", forAccount("work@example")), pt10)
+		require.Equal(t, http.StatusAccepted, first.status, "body=%v", first.body)
+		pr, ok := p.prompted(t, pendingID(t, first))
+		require.True(t, ok)
+		assert.Equal(t, "work@example", pr.Account, "the person is shown the account")
+		got := p.decideAndPoll(t, k, token, first, true)
+		require.Equal(t, http.StatusOK, got.status, "body=%v", got.body)
+		assert.Equal(t, "work@example", decodeJWTPayload(t, got.body["auth_token"].(string))["account"])
+
+		other := p.authToken(t, k, token, res10.token(t, k, pt10, "notes", forAccount("home@example")), pt10)
+		require.Equal(t, http.StatusAccepted, other.status, "another account is another grant: body=%v", other.body)
+		denied := p.decideAndPoll(t, k, token, other, false)
+		require.Equal(t, http.StatusForbidden, denied.status, "body=%v", denied.body)
+
+		again := p.authToken(t, k, token, res10.token(t, k, pt10, "notes", forAccount("work@example")), pt10)
+		assert.Equal(t, http.StatusOK, again.status, "the denial for home@ leaves work@'s approval: body=%v", again.body)
+	})
+
+	t.Run("refused: an account over 256 bytes", func(t *testing.T) {
+		got := p.authToken(t, k, token, res.token(t, k, pt, "read", func(c map[string]any) { c["account"] = strings.Repeat("a", 257) }), pt)
+		assert.Equal(t, http.StatusBadRequest, got.status, "body=%v", got.body)
+		assert.Equal(t, "invalid_resource_token", got.body["error"])
+	})
+
+	t.Run("a resource whose key set also holds keys ZeroID does not implement", func(t *testing.T) {
+		res11 := newTestResource(t)
+		res11.others = []map[string]any{
+			{"kty": "AKP", "alg": "ML-DSA-44", "pub": "AAAA", "kid": "pq-1"},
+			{"kty": "OKP", "crv": "Ed448", "x": "AAAA", "alg": "Ed448", "kid": "ed448-1"},
+		}
+		pt11 := p.approvedPersonToken(t, k, token, res11.url)
+		got := p.authToken(t, k, token, res11.token(t, k, pt11, "export"), pt11) // pre-approved
+		assert.Equal(t, http.StatusOK, got.status, "the key the kid selects is all that counts: body=%v", got.body)
+	})
+
 	t.Run("a resource signing with Ed25519, its key set beside an ES256 key", func(t *testing.T) {
 		res6 := newTestResource(t)
 		pt6 := p.approvedPersonToken(t, k, token, res6.url)
@@ -416,7 +468,7 @@ func TestAAuthPersonServerAuthTokens(t *testing.T) {
 		assert.Equal(t, "denied", got.body["error"])
 	})
 
-	t.Run("an approved request issues only to the key the resource named", func(t *testing.T) {
+	t.Run("an approved request polled with another key than the resource named is denied, and kept for that key", func(t *testing.T) {
 		first := p.authToken(t, k, token, res.token(t, k, pt, "share"), pt)
 		require.Equal(t, http.StatusAccepted, first.status, "body=%v", first.body)
 		id := pendingID(t, first)
@@ -424,10 +476,10 @@ func TestAAuthPersonServerAuthTokens(t *testing.T) {
 		require.Equal(t, http.StatusOK, status, "%v", body)
 		k2, token2 := p.enroll(t) // the same agent, another key
 		got := p.pendingCall(t, k2, http.MethodGet, "/ps/pending/"+id, token2)
-		assert.Equal(t, http.StatusBadRequest, got.status, "body=%v", got.body)
-		assert.Equal(t, "invalid_resource_token", got.body["error"])
+		assert.Equal(t, http.StatusForbidden, got.status, "body=%v", got.body)
+		assert.Equal(t, "denied", got.body["error"])
 		again := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+id, token)
-		assert.Equal(t, http.StatusOK, again.status, "the right key still gets it: %v", again.body)
+		assert.Equal(t, http.StatusOK, again.status, "another replica's poll does not use up the approval: %v", again.body)
 	})
 
 	refusals := map[string]struct {
@@ -513,8 +565,8 @@ func TestAAuthPersonServerAuthTokenPresentedExpires(t *testing.T) {
 	require.Equal(t, http.StatusAccepted, first.status, "body=%v", first.body)
 	time.Sleep(time.Until(time.Unix(int64(decodeJWTPayload(t, pt)["exp"].(float64)), 0).Add(100 * time.Millisecond)))
 	got := p.decideAndPoll(t, k, token, first, true)
-	assert.Equal(t, http.StatusBadRequest, got.status, "body=%v", got.body)
-	assert.Equal(t, "expired_presented_token", got.body["error"])
+	assert.Equal(t, http.StatusRequestTimeout, got.status, "body=%v", got.body)
+	assert.Equal(t, "expired", got.body["error"], "a poll takes the polling codes")
 	again := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+pendingID(t, first), token)
 	assert.Equal(t, http.StatusGone, again.status, "final: not reopened, %v", again.body)
 }
@@ -530,10 +582,8 @@ func TestAAuthAuthTokensMigration(t *testing.T) {
 
 	ctx := context.Background()
 	const name = "097_aauth_auth_tokens"
-	up, err := fs.ReadFile(zeroid.MigrationFiles(), name+".up.sql")
-	require.NoError(t, err)
-	down, err := fs.ReadFile(zeroid.MigrationFiles(), name+".down.sql")
-	require.NoError(t, err)
+	up := readMigration(t, name+".up.sql")
+	down := readMigration(t, name+".down.sql")
 	tx, err := testDB.BeginTx(ctx, &sql.TxOptions{})
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
@@ -543,11 +593,75 @@ func TestAAuthAuthTokensMigration(t *testing.T) {
 		require.NoError(t, tx.QueryRowContext(ctx, q).Scan(&n))
 		return n
 	}
-	_, err = tx.ExecContext(ctx, string(down))
+	_, err = tx.ExecContext(ctx, down)
 	require.NoError(t, err)
 	assert.Zero(t, count(scopeColumn))
-	_, err = tx.ExecContext(ctx, string(up))
+	_, err = tx.ExecContext(ctx, up)
 	require.NoError(t, err)
 	assert.Equal(t, 1, count(scopeColumn))
 	assert.Equal(t, 0, count(`SELECT count(*) FROM aauth_ps_pending WHERE kind = 'auth'`), "down removed the auth requests")
+}
+
+// TestAAuthConformanceMigration applies migration 098's down and up scripts
+// inside a transaction that is rolled back, with a decision for a named
+// account and a pending one present: down must not collide on the keys it
+// restores, and up must restore the columns.
+func TestAAuthConformanceMigration(t *testing.T) {
+	p, _ := newPSFed(t)
+	res := newTestResource(t)
+	k, token := p.enroll(t)
+	pt := p.approvedPersonToken(t, k, token, res.url)
+	decided := p.authToken(t, k, token, res.token(t, k, pt, "notes", forAccount("work@example")), pt)
+	require.Equal(t, http.StatusOK, p.decideAndPoll(t, k, token, decided, true).status)
+	pendingID(t, p.authToken(t, k, token, res.token(t, k, pt, "notes", forAccount("home@example")), pt))
+
+	ctx := context.Background()
+	const name = "098_aauth_ps_conformance"
+	up := readMigration(t, name+".up.sql")
+	down := readMigration(t, name+".down.sql")
+	tx, err := testDB.BeginTx(ctx, &sql.TxOptions{})
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	columns := `SELECT count(*) FROM information_schema.columns WHERE
+		(table_name IN ('aauth_ps_pending', 'aauth_ps_consents') AND column_name = 'account')
+		OR (table_name = 'aauth_ps_pending' AND column_name = 'interacting_at')
+		OR (table_name = 'issued_credentials' AND column_name = 'audience')`
+	count := func(q string) int {
+		var n int
+		require.NoError(t, tx.QueryRowContext(ctx, q).Scan(&n))
+		return n
+	}
+	require.Equal(t, 4, count(columns))
+	_, err = tx.ExecContext(ctx, down)
+	require.NoError(t, err)
+	assert.Zero(t, count(columns))
+
+	// As 097 left them: a waiting auth request whose verified request names
+	// an account, and an auth approval that recorded none.
+	// This test's agent only: other tests leave rows of their own.
+	_, err = tx.ExecContext(ctx, `UPDATE aauth_ps_pending SET status = 'pending', expires_at = now() + interval '5 minutes'
+		WHERE identity_id = ? AND kind = 'auth' AND auth_request->>'account' = 'home@example'`, p.agent)
+	require.NoError(t, err)
+	_, err = tx.ExecContext(ctx, `INSERT INTO aauth_ps_consents
+		(identity_id, person_user_id, resource, kind, scope, account_id, project_id, approved, decided_at, expires_at)
+		SELECT identity_id, person_user_id, resource, 'auth', 'notes', account_id, project_id, true, now(), now() + interval '1 day'
+		FROM aauth_ps_pending WHERE identity_id = ? AND kind = 'auth' AND auth_request->>'account' = 'home@example'`, p.agent)
+	require.NoError(t, err)
+
+	// And one whose account, unbounded before, is too long to index: about
+	// 3 KB that does not compress.
+	_, err = tx.ExecContext(ctx, `UPDATE aauth_ps_pending SET status = 'pending', expires_at = now() + interval '5 minutes', scope = 'long',
+		auth_request = jsonb_set(auth_request, '{account}', to_jsonb((SELECT string_agg(md5(i::text), '') FROM generate_series(1, 100) i)))
+		WHERE identity_id = ? AND kind = 'auth' AND auth_request->>'account' = 'work@example'`, p.agent)
+	require.NoError(t, err)
+
+	_, err = tx.ExecContext(ctx, up)
+	require.NoError(t, err, "a long legacy account does not stop the upgrade")
+	assert.Equal(t, 4, count(columns))
+	assert.Equal(t, 1, count(`SELECT count(*) FROM aauth_ps_pending WHERE status = 'expired' AND octet_length(auth_request->>'account') > 256 AND identity_id = '`+p.agent+`'`),
+		"it is expired, its account never truncated")
+	assert.Equal(t, 1, count(`SELECT count(*) FROM aauth_ps_pending WHERE status = 'pending' AND account = 'home@example' AND identity_id = '`+p.agent+`'`),
+		"a waiting request takes its account from its verified request")
+	assert.Zero(t, count(`SELECT count(*) FROM aauth_ps_consents WHERE kind = 'auth' AND approved`),
+		"an approval that recorded no account is dropped: the agent asks again")
 }

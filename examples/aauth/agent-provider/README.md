@@ -336,7 +336,7 @@ list, where it stays published and accepted until the tokens it signed have
 expired.
 
 It implements the Agent Provider requirements of the AAuth protocol
-(`draft-hardt-oauth-aauth-protocol-11`) and works with aauth-go, the
+(AAuth Protocol 1.0, draft 00) and works with aauth-go, the
 reference implementation. AAuth events and deferred (`202`) responses from
 the Agent Provider are not supported.
 

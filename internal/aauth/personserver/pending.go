@@ -31,9 +31,12 @@ type Pending struct {
 	Kind          string     `bun:"kind" json:"kind"`
 	Resource      string     `bun:"resource" json:"resource"`
 	Scope         string     `bun:"scope" json:"scope,omitempty"`
+	Account       string     `bun:"account" json:"account,omitempty"`
 	AuthRequest   *authGrant `bun:"auth_request,type:jsonb" json:"-"`
 	Justification string     `bun:"justification" json:"justification"`
 	Status        string     `bun:"status" json:"status"`
+	// InteractingAt is when the person arrived with the interaction code.
+	InteractingAt *time.Time `bun:"interacting_at" json:"interacting_at,omitempty"`
 	CreatedAt     time.Time  `bun:"created_at" json:"created_at"`
 	ExpiresAt     time.Time  `bun:"expires_at" json:"expires_at"`
 }
@@ -41,7 +44,10 @@ type Pending struct {
 // pendingColumns are Pending's columns, named rather than SELECT *: a column
 // added to the table later is never scanned by accident.
 var pendingColumns = []string{"id", "account_id", "project_id", "identity_id", "person_user_id",
-	"kind", "resource", "scope", "auth_request", "justification", "status", "created_at", "expires_at"}
+	"kind", "resource", "scope", "account", "auth_request", "justification", "status", "interacting_at", "created_at", "expires_at"}
+
+// pendingReturning is pendingColumns as a RETURNING list.
+var pendingReturning = strings.Join(pendingColumns, ", ")
 
 // selectPending starts a query for pending requests, reading Pending's columns.
 func (s *Server) selectPending() *bun.SelectQuery {
@@ -84,8 +90,8 @@ func (s *Server) ownPending(ctx context.Context, w http.ResponseWriter, r *http.
 }
 
 // handlePoll is GET /ps/pending/{id} (protocol draft, "Deferred
-// Responses"): still waiting (202), the person token once approved, denied
-// (403) or expired (408), and 410 Gone once the answer was delivered or the
+// Responses"): still waiting (202), the token once approved, denied or
+// abandoned (403) or expired (408), and 410 Gone once the answer was delivered or the
 // agent cancelled.
 func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 	// One policy read for the whole request: the resource check and issuance.
@@ -106,12 +112,27 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 	switch p.Status {
 	case statusPending, statusExpired:
 		if p.Status == statusExpired || !s.now().Before(p.ExpiresAt) {
-			aauth.WriteError(w, r, http.StatusRequestTimeout, "expired", "the person did not answer in time")
+			// Answered once, then 410 (AAuth 1.0 "Pending URL Security").
+			s.claim(ctx, w, r, p.ID, p.Status, statusDelivered, func() {
+				if p.InteractingAt != nil {
+					aauth.WriteError(w, r, http.StatusForbidden, "abandoned", "the person opened the request but did not answer")
+					return
+				}
+				aauth.WriteError(w, r, http.StatusRequestTimeout, "expired", "the person did not answer in time")
+			})
 			return
 		}
 		// The requirement and its code were given once, in the first 202.
-		writePending(w, p.ID)
+		writePending(w, p.ID, p.InteractingAt != nil)
 	case statusApproved:
+		// Checked before the claim: replicas of one workload share an agent
+		// identity, and a poll by one must not use up another's approval.
+		if p.AuthRequest != nil {
+			if jkt, err := a.claims.Cnf.Thumbprint(); err != nil || jkt != p.AuthRequest.AgentJKT {
+				aauth.WriteError(w, r, http.StatusForbidden, "denied", "the agent signs with another key than the resource token names")
+				return
+			}
+		}
 		s.claim(ctx, w, r, p.ID, statusApproved, statusDelivered, func() {
 			// The binding is checked again, read fresh since the poll may
 			// have waited: an agent whose owner changed since the request
@@ -124,7 +145,7 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 			}
 			a.identity = current
 			if a.identity.OwnerUserID != p.PersonUserID {
-				aauth.WriteError(w, r, http.StatusForbidden, "denied", "the agent's person changed since the approval")
+				aauth.WriteError(w, r, http.StatusForbidden, "revoked", "the agent's binding to the person was revoked: its person changed since the approval")
 				return
 			}
 			// And the policy: one narrowed since no longer lets it ask.
@@ -134,7 +155,7 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 				}
 				return
 			}
-			req, ok, final := s.approvedRequest(ctx, w, r, a, p)
+			req, ok, final := s.approvedRequest(ctx, w, r, p)
 			if ok {
 				// A denial recorded since the approval wins, as it would for
 				// a new request: the person's at the resource or, for an
@@ -173,22 +194,17 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 }
 
 // approvedRequest is the token approved pending request p issues, or why
-// not, written, and whether that is final. An auth token is issued from
-// the tokens its request verified, so the agent must still sign with the
-// key the resource named (it may poll again with it), and the token it
-// presented must still stand: one since expired or revoked, an auth token
-// as well as a person token, means it never can be.
-func (s *Server) approvedRequest(ctx context.Context, w http.ResponseWriter, r *http.Request, a *agent, p *Pending) (req tokenRequest, ok, final bool) {
-	req = tokenRequest{resource: p.Resource, scope: p.Scope, auth: p.AuthRequest}
+// not, written with the polling error codes, and whether that is final. An
+// auth token is issued from the tokens its request verified, so the token
+// the agent presented must still stand: otherwise it never can be. The
+// caller has checked that the agent signs with the key the resource named.
+func (s *Server) approvedRequest(ctx context.Context, w http.ResponseWriter, r *http.Request, p *Pending) (req tokenRequest, ok, final bool) {
+	req = tokenRequest{resource: p.Resource, scope: p.Scope, auth: p.AuthRequest, polled: true}
 	if req.auth == nil {
 		return req, true, false
 	}
-	if jkt, err := a.claims.Cnf.Thumbprint(); err != nil || jkt != req.auth.AgentJKT {
-		aauth.WriteError(w, r, http.StatusBadRequest, "invalid_resource_token", "the agent signs with another key than the resource token names")
-		return req, false, false
-	}
 	if !s.now().Before(req.auth.PresentedExp) {
-		aauth.WriteError(w, r, http.StatusBadRequest, "expired_presented_token", "the presented token has expired")
+		presentedExpired(w, r, true)
 		return req, false, true
 	}
 	row, err := s.creds.CredentialByJTI(ctx, req.auth.PresentedJTI)
@@ -197,7 +213,7 @@ func (s *Server) approvedRequest(ctx context.Context, w http.ResponseWriter, r *
 		serverError(w, r, "reading the presented token", err)
 		return req, false, false
 	case err != nil || row.IsRevoked:
-		aauth.WriteError(w, r, http.StatusBadRequest, "revoked_presented_token", "the presented token was revoked")
+		presentedRevoked(w, r, true)
 		return req, false, true
 	}
 	return req, true, false
@@ -226,7 +242,8 @@ func preferWait(r *http.Request) time.Duration {
 
 // awaitDecision holds a poll on a pending request for up to wait (and no
 // later than its expiry), reading it again every half second, and returns
-// it as soon as it is no longer pending, or as it is at the end.
+// it as soon as it is no longer pending or its person has arrived, or as
+// it was last read at the end.
 //
 // ponytail: polls the row; a LISTEN/NOTIFY wake-up if many agents wait.
 func (s *Server) awaitDecision(ctx context.Context, p *Pending, wait time.Duration) *Pending {
@@ -247,8 +264,13 @@ func (s *Server) awaitDecision(ctx context.Context, p *Pending, wait time.Durati
 		if err != nil {
 			return p
 		}
-		if again.Status != statusPending {
-			return &again
+		// Answered as soon as it is decided, or the person arrives with
+		// the code (the agent then stops prompting them); the latest row
+		// is kept either way.
+		arrived := p.InteractingAt == nil && again.InteractingAt != nil
+		p = &again
+		if again.Status != statusPending || arrived {
+			return p
 		}
 	}
 	return p

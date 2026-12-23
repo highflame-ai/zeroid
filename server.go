@@ -208,6 +208,7 @@ type serverOptions struct {
 	externalIssuerJWKSOpts   []jwks.Option
 	externalIssuerHTTPClient *http.Client
 	aauthRevocationClient    *http.Client
+	aauthKeySetRefetch       time.Duration
 	cimdHTTPClient           *http.Client
 }
 
@@ -241,6 +242,16 @@ func WithExternalIssuerHTTPClient(c *http.Client) ServerOption {
 func WithAAuthRevocationHTTPClient(c *http.Client) ServerOption {
 	return func(o *serverOptions) {
 		o.aauthRevocationClient = c
+	}
+}
+
+// WithAAuthKeySetRefetchInterval lowers the least time between two fetches
+// of one resource's key set at the AAuth Person Server (a minute, as AAuth
+// 1.0 requires). For tests that rotate a resource's keys within seconds;
+// production deployers should not need this.
+func WithAAuthKeySetRefetchInterval(d time.Duration) ServerOption {
+	return func(o *serverOptions) {
+		o.aauthKeySetRefetch = d
 	}
 }
 
@@ -792,7 +803,8 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 			// Resources are reached from tokens agents present: SSRF-guarded
 			// unless the embedder supplies its own client for them.
 			HTTPClient:         revocationClient(options.aauthRevocationClient, cfg.Federation.AllowPrivateEndpoints),
-			AllowHTTPResources: cfg.Federation.AllowPrivateEndpoints})
+			AllowHTTPResources: cfg.Federation.AllowPrivateEndpoints,
+			ResourceKeyRefetch: options.aauthKeySetRefetch})
 		if err != nil {
 			return nil, err
 		}
