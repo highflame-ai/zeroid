@@ -551,7 +551,7 @@ private key matching its registered public key) are **REQUIRED**. The
   these claims when present but does not require them.
 
 ZeroID validates the assertion signature against the actor identity's registered
-ES256 public key before issuing. The issued token's `act.sub` is set to the
+public key before issuing. The issued token's `act.sub` is set to the
 orchestrator's WIMSE URI (Section 4.4 case 1).
 
 The `actor_token` is **NOT** replay-tracked. A `jti` is honoured if present but
@@ -577,8 +577,8 @@ this section is built on. Tracked in zeroid#282.
 The registered key itself is enrolled and rotated self-service via
 `POST /agents/self/public-key` (caller authenticated by its access token; an
 identity can only manage its own key). First enrollment is trust-on-first-use:
-the request carries the new SPKI EC P-256 key (PEM) plus a `new_key_proof` —
-a short-lived, replay-guarded ES256 JWS signed by the *new* key proving
+the request carries the new SPKI public key (PEM) plus a `new_key_proof` —
+a short-lived, replay-guarded JWS signed by the *new* key proving
 control. Rotation of an already-enrolled key additionally **REQUIRES** a
 `current_key_proof` signed by the *incumbent* key, carrying an `nkt` claim
 (base64url SHA-256 thumbprint of the new key's SPKI DER) binding old key to
@@ -592,10 +592,13 @@ stays.
 An administrator can also supply the key as `public_key_pem` on
 `POST /agents/register`, `POST /identities`, `PATCH /agents/registry/{id}`
 (admin recovery, no proof-of-possession) and `PATCH /identities/{id}`. On every
-path the value **MUST** be a PEM `PUBLIC KEY` block holding an SPKI EC P-256
-key; anything else (an RSA or P-384 key, a private-key block, non-PEM text) is
-rejected with `400` and a detail of the form `invalid public_key_pem: must be a
-PEM-encoded P-256 (ES256) public key: <reason>`. On the two `PATCH` paths an
+path the value **MUST** be a PEM `PUBLIC KEY` block holding an SPKI key of one
+of three kinds, and the key fixes the algorithm of every assertion, actor token
+and key proof it verifies: EC P-256 (`ES256`), EC P-384 (`ES384`), or RSA of
+3072 to 8192 bits (`RS256`). Anything else (another curve, a smaller RSA key, a
+private-key block, non-PEM text) is rejected with `400` and a detail of the form
+`invalid public_key_pem: must be a PEM-encoded P-256, P-384 or RSA (3072 bits or
+more) public key: <reason>`. On the two `PATCH` paths an
 empty or omitted value leaves the enrolled key unchanged; no admin path clears
 one.
 

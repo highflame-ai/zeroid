@@ -2,8 +2,10 @@ package service
 
 import (
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rsa"
 	"crypto/x509"
 	"database/sql"
@@ -16,6 +18,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lestrrat-go/jwx/v4/jwa"
 	"github.com/rs/zerolog/log"
 
 	"github.com/highflame-ai/zeroid/domain"
@@ -131,47 +134,70 @@ func NewIdentityService(
 
 // invalidPublicKeyPEM is the caller-facing prefix for every public_key_pem
 // rejection; the specific reason follows it.
-const invalidPublicKeyPEM = "invalid public_key_pem: must be a PEM-encoded P-256 (ES256) public key"
+const invalidPublicKeyPEM = "invalid public_key_pem: must be a PEM-encoded P-256, P-384 or RSA (3072 bits or more) public key"
 
-// validateECPublicKeyPEM ensures the provided PEM string is a valid EC P-256 public key.
-// Returns nil if keyPEM is empty (the field is optional). Every rejection wraps
-// ErrInvalidIdentityField so handlers answer 400, not 500.
-func validateECPublicKeyPEM(keyPEM string) error {
+// RSA agent keys: 3072 bits match P-256's nominal strength. The upper bound
+// keeps a registered key from making every verification slow.
+const (
+	minAgentRSABits = 3072
+	maxAgentRSABits = 8192
+)
+
+// parseAgentPublicKeyPEM parses the public key an identity signs its
+// assertions and key proofs with, and returns the one algorithm that key
+// verifies. The algorithm follows from the key, never from a token's header.
+func parseAgentPublicKeyPEM(keyPEM string) (crypto.PublicKey, jwa.SignatureAlgorithm, error) {
+	var none jwa.SignatureAlgorithm
+	block, _ := pem.Decode([]byte(keyPEM))
+	if block == nil {
+		return nil, none, errors.New("no PEM block found")
+	}
+	parsed, err := x509.ParsePKIXPublicKey(block.Bytes)
+	if err != nil {
+		// The asn1 detail is noise to a caller; the shape that failed is not.
+		return nil, none, errors.New("PEM body is not a DER-encoded SPKI public key")
+	}
+	switch pub := parsed.(type) {
+	case *ecdsa.PublicKey:
+		switch pub.Curve {
+		case elliptic.P256():
+			return pub, jwa.ES256(), nil
+		case elliptic.P384():
+			return pub, jwa.ES384(), nil
+		}
+		return nil, none, fmt.Errorf("curve is %s, want P-256 or P-384", pub.Curve.Params().Name)
+	case *rsa.PublicKey:
+		if bits := pub.N.BitLen(); bits < minAgentRSABits || bits > maxAgentRSABits {
+			return nil, none, fmt.Errorf("RSA key is %d bits, want %d to %d", bits, minAgentRSABits, maxAgentRSABits)
+		}
+		return pub, jwa.RS256(), nil
+	}
+	return nil, none, fmt.Errorf("key type is %s, want ECDSA or RSA", publicKeyKind(parsed))
+}
+
+// validateAgentPublicKeyPEM checks a public_key_pem a caller submits. Empty is
+// valid (the field is optional). Every rejection wraps ErrInvalidIdentityField
+// so handlers answer 400, not 500.
+func validateAgentPublicKeyPEM(keyPEM string) error {
 	if keyPEM == "" {
 		return nil
 	}
-	block, _ := pem.Decode([]byte(keyPEM))
-	if block == nil {
-		return fmt.Errorf("%w: %s: no PEM block found", ErrInvalidIdentityField, invalidPublicKeyPEM)
-	}
-	if block.Type != "PUBLIC KEY" {
+	if block, _ := pem.Decode([]byte(keyPEM)); block != nil && block.Type != "PUBLIC KEY" {
 		return fmt.Errorf("%w: %s: PEM block type is %q, want \"PUBLIC KEY\"", ErrInvalidIdentityField, invalidPublicKeyPEM, block.Type)
 	}
-	pub, err := x509.ParsePKIXPublicKey(block.Bytes)
-	if err != nil {
-		// The asn1 detail is noise to a caller; the shape that failed is not.
-		return fmt.Errorf("%w: %s: PEM body is not a DER-encoded SPKI public key", ErrInvalidIdentityField, invalidPublicKeyPEM)
-	}
-	ecKey, ok := pub.(*ecdsa.PublicKey)
-	if !ok {
-		return fmt.Errorf("%w: %s: key type is %s, want ECDSA", ErrInvalidIdentityField, invalidPublicKeyPEM, publicKeyKind(pub))
-	}
-	if ecKey.Curve.Params().Name != "P-256" {
-		return fmt.Errorf("%w: %s: curve is %s, want P-256", ErrInvalidIdentityField, invalidPublicKeyPEM, ecKey.Curve.Params().Name)
+	if _, _, err := parseAgentPublicKeyPEM(keyPEM); err != nil {
+		return fmt.Errorf("%w: %s: %v", ErrInvalidIdentityField, invalidPublicKeyPEM, err)
 	}
 	return nil
 }
 
-// publicKeyKind names a parsed non-ECDSA public key for an error message.
+// publicKeyKind names a parsed public key of an unsupported type for an error
+// message.
 func publicKeyKind(pub any) string {
-	switch pub.(type) {
-	case *rsa.PublicKey:
-		return "RSA"
-	case ed25519.PublicKey:
+	if _, ok := pub.(ed25519.PublicKey); ok {
 		return "Ed25519"
-	default:
-		return fmt.Sprintf("%T", pub)
 	}
+	return fmt.Sprintf("%T", pub)
 }
 
 // RegisterIdentityRequest holds parameters for identity registration.
@@ -392,7 +418,7 @@ func (s *IdentityService) RegisterIdentity(ctx context.Context, req RegisterIden
 	if req.Metadata == nil {
 		req.Metadata = json.RawMessage("{}")
 	}
-	if err := validateECPublicKeyPEM(req.PublicKeyPEM); err != nil {
+	if err := validateAgentPublicKeyPEM(req.PublicKeyPEM); err != nil {
 		return nil, err
 	}
 	if !domain.ValidCapabilityTier(req.CapabilityTier) {
@@ -1092,14 +1118,14 @@ func (s *IdentityService) GetIdentitiesByIDs(ctx context.Context, ids []string, 
 // SetPublicKey replaces the EC actor-assertion public key (the key that
 // verifies the identity's self-signed assertion on the jwt_bearer and
 // token_exchange grants) of identity, as the caller read it, with
-// publicKeyPEM, validated as an SPKI EC P-256 key. The write is the store's
+// publicKeyPEM, validated by validateAgentPublicKeyPEM. The write is the store's
 // ReplacePublicKey against the key identity holds, so a key written since the
 // caller's read makes it ErrIdentityChanged. The AFTER UPDATE audit trigger
 // records the caller as modified_by. Authorization, such as proof of
 // possession of the current key, is the caller's; this method validates and
 // persists. Returns the updated identity; identity itself is not changed.
 func (s *IdentityService) SetPublicKey(ctx context.Context, identity *domain.Identity, publicKeyPEM string) (*domain.Identity, error) {
-	if err := validateECPublicKeyPEM(publicKeyPEM); err != nil {
+	if err := validateAgentPublicKeyPEM(publicKeyPEM); err != nil {
 		return nil, err
 	}
 	if err := s.RequireTrustedCredentialWrite(ctx, identity); err != nil {
@@ -1228,7 +1254,7 @@ func (s *IdentityService) UpdateIdentity(ctx context.Context, id, accountID, pro
 	}
 	// Input-only check, so it runs before the row is read. Empty means "leave
 	// the key unchanged" — this path cannot clear an enrolled key.
-	if err := validateECPublicKeyPEM(req.PublicKeyPEM); err != nil {
+	if err := validateAgentPublicKeyPEM(req.PublicKeyPEM); err != nil {
 		return nil, err
 	}
 	identity, err := s.repo.GetByID(ctx, id, accountID, projectID)

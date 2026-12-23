@@ -502,7 +502,7 @@ Every refusal is an RFC 9457 problem with a stable `code`:
 | 422 | `claim_mapping_immutable` | A PATCH changing `claim_mapping.user_id`, `email` or `email_verified` |
 | 422 | `issuer_is_self` | The issuer is ZeroID's own (`token.issuer`, compared without trailing slashes); static `external_issuers` listing it are refused at boot |
 | 422 | `identity_not_found` | `identity_id` names no identity in this account |
-| 422 | `identity_has_no_public_key` | `oauth_client` was requested but the identity has no EC P-256 key |
+| 422 | `identity_has_no_public_key` | `oauth_client` was requested but the identity has no usable public key |
 | 500 | `internal_error` | Anything else |
 
 Sizes: `issuer` and each audience at most 2000 bytes, at most 50 audiences, `accepted_audience` at most 512 bytes, `subject_key` at most 2000 bytes, claim names at most 128 bytes, at most 20 constrained claims with at most 50 values of at most 256 bytes each.
@@ -774,7 +774,7 @@ One issuer's bindings; takes the same `?identity_id=` filter.
 ```
 
 `oauth_client` also creates the OAuth client the agent presents on P1b/P1c, unless it exists already linked to this identity with `private_key_jwt`:
-`client_id` as given, `token_endpoint_auth_method: private_key_jwt`, `jwks` built from the identity's registered EC P-256 public key (kid = the identity id), grant types `token-exchange` and `jwt-bearer`, and `identity_id` = the agent.
+`client_id` as given, `token_endpoint_auth_method: private_key_jwt`, `jwks` built from the identity's registered public key (kid = the identity id), grant types `token-exchange` and `jwt-bearer`, and `identity_id` = the agent.
 It is created in the same transaction as the binding.
 The client has no key of its own: it authenticates with the identity's public key as that key is when the client authenticates, and it reads `uses_identity_key: true`.
 A new key for the identity (`POST /agents/self/public-key`, or `public_key_pem` on `PATCH /agents/registry/{id}` or `PATCH /identities/{id}`) takes effect at once on both grants: the new key authenticates the client, and the replaced key is `invalid_client`.

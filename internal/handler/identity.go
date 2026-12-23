@@ -27,7 +27,7 @@ type CreateIdentityInput struct {
 		OwnerUserID        string          `json:"owner_user_id" required:"true" minLength:"1" doc:"User ID of the identity owner. Ignored when the request is authenticated as an identity: the new identity is its child and takes the parent's owner."`
 		AllowedScopes      []string        `json:"allowed_scopes,omitempty" doc:"The identity's absolute scope ceiling: no token for this identity carries a scope outside it. Credential policies narrow within it. Empty places no ceiling. When the request is authenticated as an identity, the new identity is its child: empty takes the scopes both the parent's ceiling and the calling token hold, which may be none, every scope must be within them, and a child's empty allowed_scopes means it holds no scope."`
 		CredentialPolicyID string          `json:"credential_policy_id,omitempty" doc:"Identity policy — authority ceiling for this identity. Defaults to tenant default policy, or, when the request is authenticated as an identity, to that parent identity's policy."`
-		PublicKeyPEM       string          `json:"public_key_pem,omitempty" doc:"ECDSA P-256 public key in PEM format for jwt_bearer grant"`
+		PublicKeyPEM       string          `json:"public_key_pem,omitempty" doc:"Public key in PEM format (SPKI) for jwt_bearer grant: EC P-256 (ES256), EC P-384 (ES384) or RSA of 3072 bits or more (RS256)"`
 		Framework          string          `json:"framework,omitempty" doc:"Agent framework (e.g. langchain, autogen, crewai)"`
 		Version            string          `json:"version,omitempty" doc:"Agent version string"`
 		Publisher          string          `json:"publisher,omitempty" doc:"Agent publisher or organization"`
@@ -151,7 +151,7 @@ type UpdateIdentityInput struct {
 		OwnerUserID        string          `json:"owner_user_id,omitempty" doc:"Owner user ID"`
 		AllowedScopes      []string        `json:"allowed_scopes,omitempty" doc:"The identity's absolute scope ceiling: no token for this identity carries a scope outside it. Credential policies narrow within it. Empty places no ceiling, except on an identity registered by another identity, where empty means it holds no scope. For an identity registered by another identity, it must stay within the parent's ceiling."`
 		CredentialPolicyID *string         `json:"credential_policy_id,omitempty" doc:"Identity policy — authority ceiling. Empty string resets to tenant default (for an identity registered by another identity, to its parent's policy); omit to leave unchanged."`
-		PublicKeyPEM       string          `json:"public_key_pem,omitempty" doc:"PEM-encoded EC P-256 (ES256) SPKI public key. Empty or omitted leaves the key unchanged; this field cannot clear an enrolled key."`
+		PublicKeyPEM       string          `json:"public_key_pem,omitempty" doc:"PEM-encoded SPKI public key: EC P-256 (ES256), EC P-384 (ES384) or RSA of 3072 bits or more (RS256). Empty or omitted leaves the key unchanged; this field cannot clear an enrolled key."`
 		Framework          *string         `json:"framework,omitempty" doc:"Agent framework"`
 		Version            *string         `json:"version,omitempty" doc:"Agent version"`
 		Publisher          *string         `json:"publisher,omitempty" doc:"Agent publisher"`

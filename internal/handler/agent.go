@@ -97,7 +97,7 @@ func mapErr(err error) error {
 	if errors.Is(err, service.ErrInvalidOwnerArgument) {
 		return huma.Error400BadRequest(err.Error())
 	}
-	// Caller-fixable field validation (e.g. a non-P-256 public_key_pem on
+	// Caller-fixable field validation (e.g. an unsupported public_key_pem on
 	// PATCH /agents/registry/{id}). Checked before the substring fallbacks so a
 	// reason that happens to contain "not found" cannot turn it into a 404.
 	if errors.Is(err, service.ErrInvalidIdentityField) {
@@ -135,7 +135,7 @@ type RegisterAgentInput struct {
 		Metadata                 json.RawMessage `json:"metadata,omitempty" doc:"JSON object of opaque product-specific metadata"`
 		AllowedScopes            []string        `json:"allowed_scopes,omitempty" doc:"The identity's absolute scope ceiling: no token for this identity carries a scope outside it. Credential policies narrow within it. Empty places no ceiling. When the request is authenticated as an identity, the agent is its child: empty takes the scopes both the parent's ceiling and the calling token hold, which may be none, every scope must be within them, and a child's empty allowed_scopes means it holds no scope."`
 		CreatedBy                string          `json:"created_by,omitempty" doc:"User ID of the creator, who becomes the owner. Ignored when the request is authenticated as an identity: the agent is its child and takes the parent's owner."`
-		PublicKeyPEM             string          `json:"public_key_pem,omitempty" doc:"PEM-encoded EC P-256 public key for JWT bearer and token_exchange grants"`
+		PublicKeyPEM             string          `json:"public_key_pem,omitempty" doc:"PEM-encoded SPKI public key for JWT bearer and token_exchange grants: EC P-256 (ES256), EC P-384 (ES384) or RSA of 3072 bits or more (RS256)"`
 		CredentialPolicyID       string          `json:"credential_policy_id,omitempty" doc:"Identity policy — authority ceiling. Also applied to the auto-created API key unless api_key_credential_policy_id is set. Defaults to the tenant default policy, or, when the request is authenticated as an identity, to that parent identity's policy."`
 		APIKeyCredentialPolicyID string          `json:"api_key_credential_policy_id,omitempty" doc:"Optional narrower policy for the auto-created API key. Must be a subset of the identity policy (scopes, TTL, grant types, delegation depth, trust level, attestation). When empty, the API key inherits the identity policy."`
 		// ExpiresAt time-bounds the grant of authority and propagates to the
@@ -322,7 +322,7 @@ type UpdateAgentInput struct {
 		// possession — the admin recovery path. This route is secret-gated
 		// (management API), so admin authority is the authorization. Agents
 		// rotate their own key via POST /agents/self/public-key with proofs.
-		PublicKeyPEM *string `json:"public_key_pem,omitempty" doc:"Force-set the agent's actor-assertion public key, a PEM-encoded EC P-256 (ES256) SPKI key (admin recovery; no proof-of-possession). Empty leaves the key unchanged."`
+		PublicKeyPEM *string `json:"public_key_pem,omitempty" doc:"Force-set the agent's actor-assertion public key, a PEM-encoded SPKI key, EC P-256 (ES256), EC P-384 (ES384) or RSA of 3072 bits or more (RS256), (admin recovery; no proof-of-possession). Empty leaves the key unchanged."`
 	}
 }
 
@@ -438,7 +438,7 @@ func (a *API) registerAgentSelfServiceRoute(api huma.API) {
 // id in the path or body.
 type SetOwnPublicKeyInput struct {
 	Body struct {
-		NewPublicKeyPEM string `json:"new_public_key_pem" required:"true" minLength:"1" doc:"SPKI EC P-256 public key (PEM) to enroll or rotate to."`
+		NewPublicKeyPEM string `json:"new_public_key_pem" required:"true" minLength:"1" doc:"SPKI public key (PEM) to enroll or rotate to: EC P-256 (ES256), EC P-384 (ES384) or RSA of 3072 bits or more (RS256)."`
 		NewKeyProof     string `json:"new_key_proof" required:"true" minLength:"1" doc:"Compact ES256 JWS signed by the NEW key, proving control of it. Claims: aud=<issuer>/agents/self/public-key, sub=<caller WIMSE URI>, plus jti, iat, exp (lifetime <= 2m)."`
 		CurrentKeyProof string `json:"current_key_proof,omitempty" doc:"Required only when rotating an already-enrolled key: compact ES256 JWS signed by the CURRENT key, same claims plus nkt=base64url(SHA-256(new SPKI DER)) binding it to the new key."`
 	}

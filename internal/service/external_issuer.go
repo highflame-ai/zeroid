@@ -1196,7 +1196,7 @@ func (s *ExternalIssuerService) ensurePresentingClient(ctx context.Context, iden
 	jwks, err := identityJWKS(identity)
 	if err != nil {
 		return nil, issuerErr(http.StatusUnprocessableEntity, "identity_has_no_public_key",
-			"the identity has no registered EC P-256 public key to authenticate its client with")
+			"the identity has no usable registered public key to authenticate its client with")
 	}
 	_, _, err = s.oauthClientSvc.RegisterClient(ctx, RegisterClientRequest{
 		ClientID:                clientID,
@@ -1229,7 +1229,7 @@ func (s *ExternalIssuerService) syncIdentityKeyCopies(ctx context.Context, ident
 	if err != nil {
 		if !errors.Is(err, errIdentityHasNoKey) {
 			log.Warn().Err(err).Str("identity_id", identity.ID).
-				Msg("the identity's public key is not a valid EC P-256 key; its clients authenticate with nothing")
+				Msg("the identity's public key is not usable; its clients authenticate with nothing")
 		}
 		return nil
 	}

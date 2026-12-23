@@ -7,6 +7,7 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
 	"database/sql"
 	"encoding/json"
@@ -16,7 +17,9 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/lestrrat-go/jwx/v4/jwa"
 	"github.com/lestrrat-go/jwx/v4/jwk"
+	"github.com/lestrrat-go/jwx/v4/jwt"
 	"github.com/stretchr/testify/require"
 
 	"github.com/highflame-ai/zeroid/domain"
@@ -99,12 +102,37 @@ func TestIdentityKeyClient_FollowsAKeyChangeBetweenRequests(t *testing.T) {
 		mintAssertion(t, second, "bound-client", assertionOpts{jti: "three"}), clientAssertionTypeJWTBearer))
 }
 
+// A client signs with whatever kind of key its identity has.
+func TestIdentityKeyClient_StrongerKeys(t *testing.T) {
+	t.Parallel()
+	p384, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	require.NoError(t, err)
+	rsaKey, err := rsa.GenerateKey(rand.Reader, minAgentRSABits)
+	require.NoError(t, err)
+
+	for alg, key := range map[jwa.SignatureAlgorithm]crypto.Signer{jwa.ES384(): p384, jwa.RS256(): rsaKey} {
+		svc := clientAssertionSvc(newFakeReplay())
+		svc.identityKeyLookup = identityWithKey(pemOf(t, key.Public()))
+		tok, err := jwt.ParseInsecure([]byte(mintAssertion(t, newECKey(t), "bound-client", assertionOpts{})))
+		require.NoError(t, err)
+		signed, err := jwt.Sign(tok, jwt.WithKey(alg, key))
+		require.NoError(t, err)
+		require.NoError(t, svc.verifyClientAssertion(context.Background(), identityKeyClient(t, "bound-client", newECKey(t)),
+			"bound-client", string(signed), clientAssertionTypeJWTBearer), alg)
+
+		// The copy stored on the client must pass the registration checks too.
+		jwks, err := identityJWKS(&domain.Identity{ID: identityKeyTestID, PublicKeyPEM: pemOf(t, key.Public())})
+		require.NoError(t, err)
+		require.NoError(t, validatePublicSigningJWKS(jwks))
+	}
+}
+
 // Every way the identity's key can be unusable refuses the client: the copy
 // it holds is never a fallback.
 func TestIdentityKeyClient_FailsClosed(t *testing.T) {
 	t.Parallel()
 	copyKey := newECKey(t)
-	p384, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	p521, err := ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
 	require.NoError(t, err)
 	edPub, _, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
@@ -130,8 +158,8 @@ func TestIdentityKeyClient_FailsClosed(t *testing.T) {
 		},
 		{name: "the identity has no key", lookup: identityWithKey(""), code: oautherror.InvalidClient, status: http.StatusUnauthorized},
 		{name: "the identity's key is not PEM", lookup: identityWithKey("not a key"), code: oautherror.InvalidClient, status: http.StatusUnauthorized},
-		{name: "the identity's key is P-384", lookup: identityWithKey(pemOf(t, &p384.PublicKey)), code: oautherror.InvalidClient, status: http.StatusUnauthorized},
-		{name: "the identity's key is not EC", lookup: identityWithKey(pemOf(t, edPub)), code: oautherror.InvalidClient, status: http.StatusUnauthorized},
+		{name: "the identity's key is P-521", lookup: identityWithKey(pemOf(t, &p521.PublicKey)), code: oautherror.InvalidClient, status: http.StatusUnauthorized},
+		{name: "the identity's key is Ed25519", lookup: identityWithKey(pemOf(t, edPub)), code: oautherror.InvalidClient, status: http.StatusUnauthorized},
 		{
 			name:   "the client is linked to no identity",
 			lookup: identityWithKey(spkiPEM(t, copyKey)),
