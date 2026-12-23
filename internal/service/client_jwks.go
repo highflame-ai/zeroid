@@ -36,6 +36,7 @@ type ClientJWKSCache struct {
 	entries map[string]*list.Element // key -> element in lru
 	lru     *list.List               // front = most recently used; values are *clientJWKSEntry
 	opts    []jwks.Option
+	ed25519 bool // Ed25519 keys accepted too (NewAAuthJWKSCache)
 }
 
 type clientJWKSEntry struct {
@@ -59,7 +60,16 @@ func NewClientJWKSCache(maxSize int, opts ...jwks.Option) *ClientJWKSCache {
 	}
 }
 
-// get returns a JWKS client for the given client_id + jwks_uri, creating one on
+// NewAAuthJWKSCache is NewClientJWKSCache for AAuth parties' key sets, which
+// may also hold Ed25519 keys, AAuth's mandatory algorithm. Private material is
+// refused all the same.
+func NewAAuthJWKSCache(maxSize int, opts ...jwks.Option) *ClientJWKSCache {
+	c := NewClientJWKSCache(maxSize, opts...)
+	c.ed25519 = true
+	return c
+}
+
+// Get returns a JWKS client for the given client_id + jwks_uri, creating one on
 // a miss and evicting the least-recently-used entry when the cache is full.
 // The construction is deliberately performed OUTSIDE the lock.
 // jwks.New does a synchronous warm-up fetch of a client-supplied
@@ -75,7 +85,7 @@ func NewClientJWKSCache(maxSize int, opts ...jwks.Option) *ClientJWKSCache {
 // same key may both construct; the loser is closed immediately and the winner
 // is returned to both callers, so no goroutine leaks and callers still share one
 // client.
-func (c *ClientJWKSCache) get(clientID, jwksURI string) (*jwks.Client, error) {
+func (c *ClientJWKSCache) Get(clientID, jwksURI string) (*jwks.Client, error) {
 	key := clientID + "\x00" + jwksURI
 
 	c.mu.Lock()
@@ -93,7 +103,7 @@ func (c *ClientJWKSCache) get(clientID, jwksURI string) (*jwks.Client, error) {
 	// refused as a whole. Appended last so no caller-supplied option can
 	// replace it.
 	opts := append(slices.Clone(c.opts), jwks.WithKeySetValidator(func(raw []byte) error {
-		err := refusePrivateJWKSMaterial(raw)
+		err := refuseKeyMaterial(raw, c.ed25519)
 		if errors.Is(err, errNotJWKSet) {
 			// A body that is not a key set at all (an HTML error page served
 			// as 200, a truncated read) exposes no key material. Left to the
@@ -234,7 +244,7 @@ func (s *OAuthService) clientVerificationKeys(ctx context.Context, client *domai
 		if s.clientJWKS == nil {
 			return nil, oauthServerError("client JWKS cache is not configured", nil)
 		}
-		jwksClient, err := s.clientJWKS.get(client.ClientID, client.JWKSURI)
+		jwksClient, err := s.clientJWKS.Get(client.ClientID, client.JWKSURI)
 		if err != nil {
 			return nil, oauthServerError("failed to construct a JWKS client for jwks_uri", err)
 		}

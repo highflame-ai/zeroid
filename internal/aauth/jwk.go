@@ -182,6 +182,22 @@ func (k JWK) PublicKey() (crypto.PublicKey, error) {
 	return pub, nil
 }
 
+// JWKSPublicKey is the public key of a JWK a party publishes in its key set
+// (a resource's, a remote Agent Provider's), read as PublicKey reads any
+// AAuth key: its alg must be present, supported, and agree with its kty and
+// crv (signature profile, "Signature Algorithms").
+func JWKSPublicKey(key jwk.Key) (crypto.PublicKey, error) {
+	raw, err := json.Marshal(key)
+	if err != nil {
+		return nil, err
+	}
+	var k JWK
+	if err := json.Unmarshal(raw, &k); err != nil {
+		return nil, err
+	}
+	return k.PublicKey()
+}
+
 // Thumbprint is the RFC 7638 SHA-256 thumbprint, base64url without padding.
 // Only the key members take part, so alg, kid and use never change it: the
 // same key has the same thumbprint in cnf.jwk, in a DPoP proof and in an hwk

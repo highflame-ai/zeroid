@@ -113,3 +113,41 @@ func TestBoundResources(t *testing.T) {
 	assert.Nil(t, boundResources(map[string]any{"other": "x"}))
 	assert.Equal(t, []string{ticketsMCP}, boundResources(map[string]any{"resource": []string{ticketsMCP}}))
 }
+
+// EnforceSubset on the AAuth axes: the Person Server reads the agent's own
+// policy alone, so a child's may grant nothing its bound's does not.
+func TestEnforceSubset_AAuth(t *testing.T) {
+	svc := &CredentialPolicyService{}
+	const ps, other, res, res2 = "https://ps.example", "https://evil.example", "https://api.example", "https://hr.example"
+	wider := &domain.CredentialPolicy{MaxTTLSeconds: 3600, AAuthPersonServer: ps, AAuthConsentTTLSeconds: 600,
+		AAuthPreapprovedScopes: []string{"read"}, AAuthAllowedResources: []string{res, res2}}
+	ok := func() *domain.CredentialPolicy {
+		return &domain.CredentialPolicy{MaxTTLSeconds: 3600, AAuthPersonServer: ps, AAuthConsentTTLSeconds: 300,
+			AAuthPreapprovedScopes: []string{"read"}, AAuthAllowedResources: []string{res}}
+	}
+	require.NoError(t, svc.EnforceSubset(ok(), wider))
+	n := ok()
+	n.AAuthPersonServer, n.AAuthPreapprovedScopes = "", nil
+	assert.NoError(t, svc.EnforceSubset(n, wider), "no person server and nothing pre-approved is narrower")
+
+	for name, edit := range map[string]func(*domain.CredentialPolicy){
+		"another person server":      func(p *domain.CredentialPolicy) { p.AAuthPersonServer = other },
+		"a longer consent":           func(p *domain.CredentialPolicy) { p.AAuthConsentTTLSeconds = 601 },
+		"the default consent":        func(p *domain.CredentialPolicy) { p.AAuthConsentTTLSeconds = 0 },
+		"a scope pre-approved":       func(p *domain.CredentialPolicy) { p.AAuthPreapprovedScopes = []string{"read", "write"} },
+		"any resource":               func(p *domain.CredentialPolicy) { p.AAuthAllowedResources = nil },
+		"a resource the wider lacks": func(p *domain.CredentialPolicy) { p.AAuthAllowedResources = []string{other} },
+	} {
+		n := ok()
+		edit(n)
+		err := svc.EnforceSubset(n, wider)
+		assert.True(t, errors.Is(err, ErrPolicySubsetViolation), "%s: %v", name, err)
+	}
+	none := &domain.CredentialPolicy{MaxTTLSeconds: 3600}
+	n = ok()
+	n.AAuthPersonServer = ""
+	n.AAuthPreapprovedScopes = nil
+	assert.NoError(t, svc.EnforceSubset(n, none), "an unrestricted wider admits a resource list and a consent time")
+	n.AAuthPreapprovedScopes = []string{"read"}
+	assert.True(t, errors.Is(svc.EnforceSubset(n, none), ErrPolicySubsetViolation), "nothing pre-approved above means nothing below")
+}

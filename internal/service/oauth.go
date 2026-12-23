@@ -1823,9 +1823,9 @@ func (s *OAuthService) parentPrincipal(subjectParsed jwt.Token, subjectCred *dom
 // ZeroID trusts the caller (verified by TrustedServiceValidator), refuses a
 // workload URI as user_id, verifies a presented subject_token
 // (verifyExternalPrincipalSubject) unless the deployment opted out, and issues
-// a ZeroID-signed RS256 token with the external principal's claims embedded. A
+// a ZeroID-signed token with the external principal's claims embedded. A
 // deployer's own grant calling this in-process presents no subject_token.
-// ExternalPrincipalExchange issues an RS256 token for an externally-authenticated principal.
+// ExternalPrincipalExchange issues a token for an externally-authenticated principal.
 // Exported so deployers can call it from custom grant handlers.
 func (s *OAuthService) ExternalPrincipalExchange(ctx context.Context, req TokenRequest) (*domain.AccessToken, error) {
 	trace := scopeTraceFrom(ctx)
@@ -2005,8 +2005,7 @@ func (s *OAuthService) ExternalPrincipalExchange(ctx context.Context, req TokenR
 		customClaims["privilege_scope"] = req.PrivilegeScope
 	}
 
-	// Step 5: Issue an RS256 token. RS256 is used for human/SDK tokens to distinguish
-	// them from ES256 NHI tokens in downstream verification.
+	// Step 5: Issue the token.
 	scopes := parseScopeString(req.Scope)
 
 	// Audience profile (e.g. "codeoid"): the audience NAME maps to a fixed,
@@ -2049,7 +2048,6 @@ func (s *OAuthService) ExternalPrincipalExchange(ctx context.Context, req TokenR
 		GrantType:          domain.GrantTypeTokenExchange,
 		Scopes:             scopes,
 		Audience:           audience,
-		UseRS256:           true,
 		SubjectOverride:    req.UserID,
 		UserEmail:          req.UserEmail,
 		UserName:           req.UserName,
@@ -2397,7 +2395,7 @@ func (s *OAuthService) resolveAPIKeyContext(ctx context.Context, apiKey string) 
 	}, nil
 }
 
-// apiKeyGrant validates a zid_sk_* API key and issues an RS256 JWT.
+// apiKeyGrant validates a zid_sk_* API key and issues a JWT.
 // Tenant is derived from the API key record — no caller-supplied headers needed.
 func (s *OAuthService) apiKeyGrant(ctx context.Context, req TokenRequest) (*domain.AccessToken, error) {
 	if req.APIKey == "" {
@@ -2478,7 +2476,6 @@ func (s *OAuthService) apiKeyGrant(ctx context.Context, req TokenRequest) (*doma
 		CredentialPolicyID: sk.CredentialPolicyID,
 		Scopes:             scopes,
 		GrantType:          domain.GrantTypeAPIKey,
-		UseRS256:           true,
 		// sub = WIMSE URI (the identity), not the creator.
 		// The creator is the acting user (the developer using the SDK right now).
 		ActingUserID:        sk.CreatedBy,
@@ -3382,7 +3379,6 @@ func (s *OAuthService) authorizationCode(ctx context.Context, req TokenRequest) 
 		// linked identity's user-grant ceiling applies, not its own (D10).
 		UserGrantBounded: true,
 		GrantType:        domain.GrantTypeAuthorizationCode,
-		UseRS256:         true,
 		SubjectOverride:  authCode.UserID,
 		// Display attributes the resolver vouched for at authorize time,
 		// carried in the signed code. Empty on codes minted without them.
@@ -3931,7 +3927,6 @@ func (s *OAuthService) refreshToken(ctx context.Context, req TokenRequest) (*dom
 		// audience-profile family is bounded only by the broker's request, so
 		// it keeps allowed_scopes, as its root did.
 		UserGrantBounded: oldToken.Audience == "",
-		UseRS256:         true,
 		SubjectOverride:  oldToken.UserID,
 		ApplicationID:    applicationID,
 		// oldToken.ClientID, not req.ClientID — the same source `applicationID`

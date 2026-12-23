@@ -303,19 +303,9 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 		log.Info().Msg("Auto-migrate disabled — deployer manages schema migrations")
 	}
 
-	// Initialize JWKS service (loads ECDSA P-256 key pair).
-	jwksSvc, err := signing.NewJWKSService(cfg.Keys.PrivateKeyPath, cfg.Keys.PublicKeyPath, cfg.Keys.KeyID)
+	jwksSvc, err := newJWKSService(cfg.Keys)
 	if err != nil {
-		return nil, fmt.Errorf("failed to initialize JWKS service — run 'make setup-keys': %w", err)
-	}
-
-	// Load RSA keys for RS256 signing (optional — required for api_key grant).
-	if cfg.Keys.RSAPrivateKeyPath != "" && cfg.Keys.RSAPublicKeyPath != "" {
-		if err := jwksSvc.LoadRSAKeys(cfg.Keys.RSAPrivateKeyPath, cfg.Keys.RSAPublicKeyPath, cfg.Keys.RSAKeyID); err != nil {
-			return nil, fmt.Errorf("failed to load RSA keys for RS256 signing: %w", err)
-		}
-	} else {
-		log.Info().Msg("RSA keys not configured — api_key grant type will be unavailable")
+		return nil, err
 	}
 
 	// Initialize repositories.
@@ -792,7 +782,11 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 			RequestsPerMinute:      cfg.AAuth.PersonServer.RequestsPerMinute,
 			Display:                cfg.AAuth.PersonServer.display(),
 		}, ap, personserver.Deps{Credentials: credentialSvc, Identities: identitySvc, DB: db,
-			Issuers: externalIssuerRegistry, OAuth: oauthSvc})
+			Issuers: externalIssuerRegistry, OAuth: oauthSvc,
+			// Resources are reached from tokens agents present: SSRF-guarded
+			// unless the embedder supplies its own client for them.
+			HTTPClient:         revocationClient(options.aauthRevocationClient, cfg.Federation.AllowPrivateEndpoints),
+			AllowHTTPResources: cfg.Federation.AllowPrivateEndpoints})
 		if err != nil {
 			return nil, err
 		}
@@ -802,14 +796,11 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 		log.Info().Str("issuer", cfg.AAuthPersonServerIssuer()).Msg("AAuth Person Server enabled")
 	}
 
-	// AgentAuthMiddleware config — verifies an agent's own ZeroID-issued ES256
+	// AgentAuthMiddleware config — verifies an agent's own ZeroID-issued
 	// access token and sets tenant/identity from the validated claims. Shared by
 	// the self-service group below (public) and the proof-generation group on the
 	// admin router further down.
 	agentAuthCfg := internalMiddleware.AgentAuthConfig{
-		// The whole JWKS, not jwksSvc.PublicKey(): the grants sign RS256
-		// whenever RSA keys are loaded, so a single EC key verified none of
-		// the tokens this server issues (#357).
 		KeySet: jwksSvc.KeySet(),
 		Issuer: cfg.Token.Issuer,
 		// RFC 9728 §5.1 breadcrumb on 401s — points cold-start clients at the PRM
@@ -1046,6 +1037,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if s.clientJWKSCache != nil {
 		s.clientJWKSCache.Close()
 	}
+	if s.personServer != nil {
+		s.personServer.Close()
+	}
 	// Once no request can start a revocation: the delayed revocation sweeps
 	// must not run against a closed database.
 	if s.credentialSvc != nil {
@@ -1151,7 +1145,7 @@ func (s *Server) ResolveAPIKey(ctx context.Context, apiKey string) (*APIKeyResol
 	return s.oauthSvc.ResolveAPIKey(ctx, apiKey)
 }
 
-// ExternalPrincipalExchange issues an RS256 token for an externally-authenticated user.
+// ExternalPrincipalExchange issues a token for an externally-authenticated user.
 // The caller (a trusted internal service) has already verified the user's identity and
 // resolved tenant context. ZeroID trusts the caller and issues a token with the provided claims.
 // This is the building block for custom grant types like "user_session".
@@ -2864,4 +2858,24 @@ func structuredLoggingMiddleware(next http.Handler) http.Handler {
 			Dur("duration", duration).
 			Msg("request.complete")
 	})
+}
+
+// newJWKSService loads the issuer's signing keys as cfg asks.
+func newJWKSService(cfg KeysConfig) (*signing.JWKSService, error) {
+	svc := signing.NewJWKSService()
+	if !cfg.RetireECKey {
+		if err := svc.LoadECKeys(cfg.PrivateKeyPath, cfg.PublicKeyPath, cfg.KeyID); err != nil {
+			return nil, fmt.Errorf("failed to initialize JWKS service — run 'make setup-keys': %w", err)
+		}
+	}
+	// RSA keys are optional — required for the api_key grant, and once loaded
+	// they sign every new token.
+	if cfg.hasRSA() {
+		if err := svc.LoadRSAKeys(cfg.RSAPrivateKeyPath, cfg.RSAPublicKeyPath, cfg.RSAKeyID); err != nil {
+			return nil, fmt.Errorf("failed to load RSA keys for RS256 signing: %w", err)
+		}
+	} else {
+		log.Info().Msg("RSA keys not configured — api_key grant type will be unavailable")
+	}
+	return svc, nil
 }

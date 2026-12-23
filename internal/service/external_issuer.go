@@ -836,58 +836,64 @@ func (s *ExternalIssuerService) Refresh(ctx context.Context, accountID, id, acto
 // maxDiscoveryBytes bounds a discovery document.
 const maxDiscoveryBytes = 256 << 10
 
-// openIDConfiguration is the part of an issuer's discovery document ZeroID
+// DiscoveryDocument is the part of an issuer's discovery document ZeroID
 // reads.
-type openIDConfiguration struct {
+type DiscoveryDocument struct {
 	Issuer                string `json:"issuer"`
 	JWKSURI               string `json:"jwks_uri"`
 	AuthorizationEndpoint string `json:"authorization_endpoint"`
 	TokenEndpoint         string `json:"token_endpoint"`
 }
 
-// discover fetches iss's discovery document through the SSRF-guarded client,
-// refusing redirects and bodies over maxDiscoveryBytes. For an AAuth Agent
-// Provider that is its /.well-known/aauth-agent.json (protocol draft, "Agent
-// Provider Metadata"). For any other issuer it is the OpenID discovery
-// document or, when that cannot be fetched, RFC 8414 authorization server
-// metadata, as a Workload Identity Provider that is an OAuth server but not an
-// OpenID Provider publishes (draft-carleton-workload-authz-grant §6). Either
-// way the document's issuer must equal iss exactly (OpenID Connect Discovery
-// §4.3, RFC 8414 §3.3; the AAuth draft says the same), so a document served
-// elsewhere cannot vouch for it, and its jwks_uri must be usable. The other
-// endpoints are returned unchecked; a caller that uses one validates it.
-func (s *ExternalIssuerService) discover(ctx context.Context, iss string, kind domain.IssuerKind) (*openIDConfiguration, error) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	unreachable := issuerErr(http.StatusUnprocessableEntity, "discovery_unreachable",
-		"the issuer's OpenID discovery document could not be fetched")
-	base := strings.TrimRight(iss, "/") + "/.well-known/"
-	var body []byte
-	var ok bool
+// discover fetches iss's discovery document: for an AAuth Agent Provider
+// its /.well-known/aauth-agent.json (protocol draft, "Agent Provider
+// Metadata"); for any other issuer its OpenID configuration or, when that
+// cannot be fetched, RFC 8414 authorization server metadata, as a Workload
+// Identity Provider that is an OAuth server but not an OpenID Provider
+// publishes (draft-carleton-workload-authz-grant §6). A failure is answered
+// as a 422 naming what was wrong.
+func (s *ExternalIssuerService) discover(ctx context.Context, iss string, kind domain.IssuerKind) (*DiscoveryDocument, error) {
+	allow := s.cfg.AllowPrivateEndpoints
+	var doc *DiscoveryDocument
+	var err error
 	if kind == domain.IssuerKindAAuthAgentProvider {
-		body, ok = s.fetchDiscovery(ctx, iss, base+"aauth-agent.json")
-	} else if body, ok = s.fetchDiscovery(ctx, iss, base+"openid-configuration"); !ok {
-		if metadataURL, err := oauthServerMetadataURL(iss); err == nil {
-			body, ok = s.fetchDiscovery(ctx, iss, metadataURL)
+		doc, err = FetchDiscovery(ctx, s.httpClient, iss, "aauth-agent.json", allow)
+	} else if doc, err = FetchDiscovery(ctx, s.httpClient, iss, "openid-configuration", allow); errors.Is(err, errDiscoveryUnreachable) {
+		if metadataURL, uerr := oauthServerMetadataURL(iss); uerr == nil {
+			doc, err = fetchDiscoveryAt(ctx, s.httpClient, iss, metadataURL, allow)
 		}
 	}
-	if !ok {
-		return nil, unreachable
-	}
-	var doc openIDConfiguration
-	if err := json.Unmarshal(body, &doc); err != nil || doc.JWKSURI == "" {
-		return nil, issuerErr(http.StatusUnprocessableEntity, "discovery_invalid",
-			"the issuer's discovery document names no jwks_uri")
-	}
-	if doc.Issuer != iss {
+	switch {
+	case errors.Is(err, errDiscoveryUnreachable):
+		return nil, issuerErr(http.StatusUnprocessableEntity, "discovery_unreachable",
+			"the issuer's OpenID discovery document could not be fetched")
+	case errors.Is(err, errDiscoveryIssuerMismatch):
 		return nil, issuerErr(http.StatusUnprocessableEntity, "discovery_issuer_mismatch",
 			"the discovery document at the issuer names a different issuer")
-	}
-	if err := domain.ValidateIssuerURL(doc.JWKSURI, s.cfg.AllowPrivateEndpoints); err != nil {
+	case errors.Is(err, errDiscoveryNoJWKS):
+		return nil, issuerErr(http.StatusUnprocessableEntity, "discovery_invalid",
+			"the issuer's discovery document names no jwks_uri")
+	case err != nil:
 		return nil, issuerErr(http.StatusUnprocessableEntity, "discovery_invalid",
 			"the issuer's discovery document names an unusable jwks_uri")
 	}
-	return &doc, nil
+	return doc, nil
+}
+
+// Errors of FetchDiscovery. ErrDiscoveryInvalid wraps those where the
+// issuer answered with a document that can't be used: its own fault, unlike
+// failing to reach it, which may be ours.
+var (
+	ErrDiscoveryInvalid        = errors.New("the discovery document is unusable")
+	errDiscoveryUnreachable    = errors.New("the discovery document could not be fetched")
+	errDiscoveryNoJWKS         = fmt.Errorf("%w: it names no jwks_uri", ErrDiscoveryInvalid)
+	errDiscoveryIssuerMismatch = fmt.Errorf("%w: it names a different issuer", ErrDiscoveryInvalid)
+)
+
+// FetchDiscovery fetches iss's discovery document {iss}/.well-known/{document}
+// (openid-configuration, or an AAuth role's metadata); see fetchDiscoveryAt.
+func FetchDiscovery(ctx context.Context, client *http.Client, iss, document string, allowHTTP bool) (*DiscoveryDocument, error) {
+	return fetchDiscoveryAt(ctx, client, iss, strings.TrimRight(iss, "/")+"/.well-known/"+document, allowHTTP)
 }
 
 // oauthServerMetadataURL is where RFC 8414 §3.1 publishes iss's authorization
@@ -904,19 +910,23 @@ func oauthServerMetadataURL(iss string) (string, error) {
 	return u.String(), nil
 }
 
-// fetchDiscovery GETs one discovery document for iss, without following
-// redirects, and returns its body when it answered 200 within
-// maxDiscoveryBytes. Every failure is logged and reported only as !ok: a
-// distinct answer would let an admin probe internal DNS.
-func (s *ExternalIssuerService) fetchDiscovery(ctx context.Context, iss, documentURL string) ([]byte, bool) {
+// fetchDiscoveryAt fetches iss's discovery document at documentURL through
+// client, refusing redirects and bodies over maxDiscoveryBytes. The
+// document's issuer must equal iss exactly (OpenID Connect Discovery §4.3,
+// RFC 8414 §3.3; the AAuth draft says the same), so a document served
+// elsewhere cannot vouch for it, and its jwks_uri must be usable. The other
+// endpoints are returned unchecked; a caller that uses one validates it.
+func fetchDiscoveryAt(ctx context.Context, client *http.Client, iss, documentURL string, allowHTTP bool) (*DiscoveryDocument, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, documentURL, nil)
 	if err != nil {
-		return nil, false
+		return nil, errDiscoveryUnreachable
 	}
 	req.Header.Set("Accept", "application/json")
 	// Discovery is served at the issuer itself (Entra and Okta do not
 	// redirect), so a redirect is refused rather than followed.
-	noRedirect := *s.httpClient
+	noRedirect := *client
 	noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := noRedirect.Do(req)
 	if err != nil {
@@ -927,18 +937,28 @@ func (s *ExternalIssuerService) fetchDiscovery(ctx context.Context, iss, documen
 			reason = "private_address"
 		}
 		log.Info().Err(err).Str("issuer", iss).Str("document", documentURL).Str("reason", reason).Msg("issuer discovery failed")
-		return nil, false
+		return nil, errDiscoveryUnreachable
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		log.Info().Str("issuer", iss).Str("document", documentURL).Int("status", resp.StatusCode).Msg("issuer discovery failed")
-		return nil, false
+		return nil, errDiscoveryUnreachable
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDiscoveryBytes+1))
 	if err != nil || len(body) > maxDiscoveryBytes {
-		return nil, false
+		return nil, errDiscoveryUnreachable
 	}
-	return body, true
+	var doc DiscoveryDocument
+	if err := json.Unmarshal(body, &doc); err != nil || doc.JWKSURI == "" {
+		return nil, errDiscoveryNoJWKS
+	}
+	if doc.Issuer != iss {
+		return nil, errDiscoveryIssuerMismatch
+	}
+	if err := domain.ValidateIssuerURL(doc.JWKSURI, allowHTTP); err != nil {
+		return nil, fmt.Errorf("%w: it names an unusable jwks_uri: %w", ErrDiscoveryInvalid, err)
+	}
+	return &doc, nil
 }
 
 // requireJWKS probes and turns an unusable key set into a 422.

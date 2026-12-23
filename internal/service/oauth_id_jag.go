@@ -545,7 +545,6 @@ func (s *OAuthService) idJAGBearer(ctx context.Context, req TokenRequest) (*doma
 		// Audience-restrict to the ID-JAG resource(s) (D4). IssueCredential stamps
 		// these verbatim as the aud claim instead of defaulting to the issuer URL.
 		Audience:        resources,
-		UseRS256:        true,
 		SubjectOverride: userID,
 		UserEmail:       userEmail,
 		UserName:        userName,

@@ -1,4 +1,4 @@
-FROM golang:1.27.4-alpine3.24 AS build-stage
+FROM golang:1.27.5-alpine3.24 AS build-stage
 LABEL maintainer="Highflame Team"
 
 ENV CGO_ENABLED=0
