@@ -18,6 +18,7 @@ import (
 
 	"github.com/lestrrat-go/jwx/v4/jwa"
 	"github.com/lestrrat-go/jwx/v4/jwk"
+	"github.com/lestrrat-go/jwx/v4/jws"
 	"github.com/lestrrat-go/jwx/v4/jwt"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -208,11 +209,13 @@ func TestRefusePrivateJWKSMaterial(t *testing.T) {
 	// private/symmetric material is refused; key type, size, curve, alg and use
 	// are left alone.
 	for name, raw := range map[string]json.RawMessage{
-		"EC public":            setJSON(t, f.ecPub),
-		"RSA public":           setJSON(t, f.rsaPub),
-		"use=enc is tolerated": setJSON(t, with(f.ecPub, "use", "enc")),
-		"OKP is ignored":       setJSON(t, f.okpPub),
-		"ML-DSA is ignored":    setJSON(t, f.ecPub, mldsaPub),
+		"EC public":             setJSON(t, f.ecPub),
+		"RSA public":            setJSON(t, f.rsaPub),
+		"use=enc is tolerated":  setJSON(t, with(f.ecPub, "use", "enc")),
+		"OKP is ignored":        setJSON(t, f.okpPub),
+		"X25519 is ignored":     setJSON(t, with(f.okpPub, "crv", "X25519")),
+		"ML-DSA is ignored":     setJSON(t, f.ecPub, mldsaPub),
+		"a new type is ignored": setJSON(t, f.ecPub, map[string]any{"kty": "NEW", "pub": "AAAA"}),
 	} {
 		assert.NoError(t, refusePrivateJWKSMaterial(raw), name)
 	}
@@ -221,29 +224,13 @@ func TestRefusePrivateJWKSMaterial(t *testing.T) {
 		"RSA private":            setJSON(t, f.rsaPriv),
 		"oct":                    setJSON(t, f.oct),
 		"oct without k":          setJSON(t, map[string]any{"kty": "oct"}),
+		"Ed25519 private":        setJSON(t, with(f.okpPub, "d", "AAAA")),
 		"ML-DSA private":         setJSON(t, with(mldsaPub, "priv", "AAAA")),
+		"no kty":                 setJSON(t, map[string]any{"x": "AAAA"}),
 		"good key + private key": setJSON(t, f.rsaPub, f.ecPriv),
 		"not JSON":               json.RawMessage(`garbage`),
 	} {
 		assert.Error(t, refusePrivateJWKSMaterial(raw), name)
-	}
-
-	// An AAuth party's set may hold Ed25519 keys too, never private ones.
-	for name, raw := range map[string]json.RawMessage{
-		"Ed25519 public":   setJSON(t, f.okpPub),
-		"ES256 + Ed25519":  setJSON(t, f.ecPub, f.okpPub),
-		"EC public, still": setJSON(t, f.ecPub),
-		"X25519, ignored":  setJSON(t, with(f.okpPub, "crv", "X25519")),
-	} {
-		assert.NoError(t, refuseKeyMaterial(raw, true), name)
-	}
-	for name, raw := range map[string]json.RawMessage{
-		"Ed25519 private": setJSON(t, with(f.okpPub, "d", "AAAA")),
-		"X25519 private":  setJSON(t, with(with(f.okpPub, "crv", "X25519"), "d", "AAAA")),
-		"oct":             setJSON(t, f.oct),
-		"EC private":      setJSON(t, f.ecPriv),
-	} {
-		assert.Error(t, refuseKeyMaterial(raw, true), name)
 	}
 }
 
@@ -422,16 +409,16 @@ func TestClientJWKSUnsupportedKeysAreIgnored(t *testing.T) {
 				return svc.verifyConfidentialClientAuth(ctx, client, client.ClientID, "", assertion, clientAssertionTypeJWTBearer)
 			}
 
-			require.NoError(t, signIn(mintAssertion(t, f.ecPrivKey, client.ClientID, assertionOpts{})))
+			// Without a kid, so every key in the set is tried.
+			require.NoError(t, signIn(mintAssertion(t, f.ecPrivKey, client.ClientID, assertionOpts{jti: "no-kid"})))
 
-			// The same claims under a new jti and without a kid, so every key in
-			// the set is tried.
-			tok, err := jwt.ParseInsecure([]byte(mintAssertion(t, f.ecPrivKey, client.ClientID, assertionOpts{})))
+			tok, err := jwt.ParseInsecure([]byte(mintAssertion(t, f.ecPrivKey, client.ClientID, assertionOpts{jti: "kid"})))
 			require.NoError(t, err)
-			require.NoError(t, tok.Set(jwt.JwtIDKey, "no-kid"))
-			noKid, err := jwt.Sign(tok, jwt.WithKey(jwa.ES256(), f.ecPrivKey))
+			hdrs := jws.NewHeaders()
+			require.NoError(t, hdrs.Set(jws.KeyIDKey, "test-key"))
+			withKid, err := jwt.Sign(tok, jwt.WithKey(jwa.ES256(), f.ecPrivKey, jws.WithProtectedHeaders(hdrs)))
 			require.NoError(t, err)
-			require.NoError(t, signIn(string(noKid)))
+			require.NoError(t, signIn(string(withKid)))
 
 			ed, err := jwt.Sign(tok, jwt.WithKey(jwa.EdDSA(), edPriv))
 			require.NoError(t, err)
