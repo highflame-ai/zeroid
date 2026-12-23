@@ -33,6 +33,10 @@ import (
 // a multi-valued aud, because a third party may accept a token when any one
 // value matches.
 
+// tokenTypeNotApplicable is the RFC 8693 §2.2.1 token_type of an issued token
+// that is not an access token: an exchange-only token is an assertion.
+const tokenTypeNotApplicable = "N_A"
+
 // ErrExchangeOnlyResource is the cause of a refusal to put an exchange-only
 // resource in a token's audience.
 var ErrExchangeOnlyResource = errors.New("resource is issued only through the on-behalf exchange")

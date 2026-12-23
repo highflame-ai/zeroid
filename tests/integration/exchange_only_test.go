@@ -39,8 +39,11 @@ func TestExchangeOnlyResources(t *testing.T) {
 		claims := decodeJWTPayload(t, got["access_token"].(string))
 		assert.Equal(t, []any{exchangeOnlyResource}, claims["aud"])
 		assert.Equal(t, testProjectID, claims["project_id"])
-		// An assertion for a third party's federation, not an access token.
+		// An assertion for a third party's federation, not an access token:
+		// the header and the RFC 8693 response fields say the same.
 		assert.Equal(t, "JWT", decodeJWTHeader(t, got["access_token"].(string))["typ"])
+		assert.Equal(t, "urn:ietf:params:oauth:token-type:jwt", got["issued_token_type"])
+		assert.Equal(t, "N_A", got["token_type"])
 	})
 
 	t.Run("another service's on-behalf exchange is refused", func(t *testing.T) {
@@ -137,6 +140,8 @@ func TestExchangeOnlyResources(t *testing.T) {
 		require.Equal(t, http.StatusOK, code, "%v", got)
 		assert.Equal(t, "at+jwt", decodeJWTHeader(t, got["access_token"].(string))["typ"],
 			"a token with no exchange-only audience keeps the access-token type")
+		assert.Equal(t, "urn:ietf:params:oauth:token-type:access_token", got["issued_token_type"])
+		assert.Equal(t, "Bearer", got["token_type"])
 		nearMiss := "https://gateway.example.test/federated-x"
 		code, got = postStatus(t, "/oauth2/token", jb.auth(t, onBehalf(subject, nearMiss)), nil)
 		require.Equal(t, http.StatusOK, code, "a value that only shares the namespace's text is not under it: %v", got)
