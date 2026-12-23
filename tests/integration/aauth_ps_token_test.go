@@ -388,6 +388,35 @@ func TestAAuthPersonServerAuthTokens(t *testing.T) {
 		assert.Equal(t, "invalid_resource_token", got.body["error"])
 	})
 
+	t.Run("an approval is for one account; another at the resource asks again", func(t *testing.T) {
+		res10 := newTestResource(t)
+		pt10 := p.approvedPersonToken(t, k, token, res10.url)
+		for_ := func(acct string) func(map[string]any) { return func(c map[string]any) { c["account"] = acct } }
+
+		first := p.authToken(t, k, token, res10.token(t, k, pt10, "notes", for_("work@example")), pt10)
+		require.Equal(t, http.StatusAccepted, first.status, "body=%v", first.body)
+		pr, ok := p.prompted(t, pendingID(t, first))
+		require.True(t, ok)
+		assert.Equal(t, "work@example", pr.Account, "the person is shown the account")
+		got := p.decideAndPoll(t, k, token, first, true)
+		require.Equal(t, http.StatusOK, got.status, "body=%v", got.body)
+		assert.Equal(t, "work@example", decodeJWTPayload(t, got.body["auth_token"].(string))["account"])
+
+		other := p.authToken(t, k, token, res10.token(t, k, pt10, "notes", for_("home@example")), pt10)
+		require.Equal(t, http.StatusAccepted, other.status, "another account is another grant: body=%v", other.body)
+		denied := p.decideAndPoll(t, k, token, other, false)
+		require.Equal(t, http.StatusForbidden, denied.status, "body=%v", denied.body)
+
+		again := p.authToken(t, k, token, res10.token(t, k, pt10, "notes", for_("work@example")), pt10)
+		assert.Equal(t, http.StatusOK, again.status, "the denial for home@ leaves work@'s approval: body=%v", again.body)
+	})
+
+	t.Run("refused: an account over 256 bytes", func(t *testing.T) {
+		got := p.authToken(t, k, token, res.token(t, k, pt, "read", func(c map[string]any) { c["account"] = strings.Repeat("a", 257) }), pt)
+		assert.Equal(t, http.StatusBadRequest, got.status, "body=%v", got.body)
+		assert.Equal(t, "invalid_resource_token", got.body["error"])
+	})
+
 	t.Run("a resource signing with Ed25519, its key set beside an ES256 key", func(t *testing.T) {
 		res6 := newTestResource(t)
 		pt6 := p.approvedPersonToken(t, k, token, res6.url)

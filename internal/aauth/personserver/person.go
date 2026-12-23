@@ -194,6 +194,16 @@ type tokenRequest struct {
 	auth                           *authGrant
 }
 
+// account is the resource's account the request is for: its resource
+// token's account claim, or "" (account binding, AAuth 1.0 "Account
+// Binding"). Different accounts are different grants.
+func (r tokenRequest) account() string {
+	if r.auth != nil {
+		return r.auth.Account
+	}
+	return ""
+}
+
 func (r tokenRequest) kind() string {
 	if r.auth != nil {
 		return kindAuth
@@ -205,11 +215,11 @@ func (r tokenRequest) kind() string {
 // resource and scope, or opens one and prompts the person.
 func (s *Server) openPending(ctx context.Context, a *agent, person string, req tokenRequest, interaction bool, notify Notifier) (id, code string, err error) {
 	now := s.now()
-	// One open request per agent, kind, resource and scope (a unique index);
+	// One open request per agent, kind, resource, scope and account (a unique index);
 	// one past its expiry is closed first, so it no longer holds the place.
 	if _, err = s.db.NewUpdate().Table("aauth_ps_pending").Set("status = ?", statusExpired).
-		Where("identity_id = ? AND kind = ? AND resource = ? AND scope = ? AND status = ? AND expires_at <= ?",
-			a.identity.ID, req.kind(), req.resource, req.scope, statusPending, now).
+		Where("identity_id = ? AND kind = ? AND resource = ? AND scope = ? AND account = ? AND status = ? AND expires_at <= ?",
+			a.identity.ID, req.kind(), req.resource, req.scope, req.account(), statusPending, now).
 		Exec(ctx); err != nil {
 		return "", "", err
 	}
@@ -220,7 +230,7 @@ func (s *Server) openPending(ctx context.Context, a *agent, person string, req t
 	p := Prompt{
 		PendingID: base64.RawURLEncoding.EncodeToString(b), AccountID: a.identity.AccountID, ProjectID: a.identity.ProjectID,
 		PersonUserID: person, Agent: a.claims.Subject, AgentIdentityID: a.identity.ID, Kind: req.kind(), Resource: req.resource,
-		Scope: req.scope, Justification: req.justification, ExpiresAt: now.Add(pendingTTL),
+		Scope: req.scope, Account: req.account(), Justification: req.justification, ExpiresAt: now.Add(pendingTTL),
 	}
 	var codeHash any // NULL without interaction
 	if interaction {
@@ -232,12 +242,12 @@ func (s *Server) openPending(ctx context.Context, a *agent, person string, req t
 	// auth request keeps the newest verified tokens it was asked with.
 	var inserted bool
 	if err := s.db.NewRaw(`INSERT INTO aauth_ps_pending
-		(id, account_id, project_id, identity_id, person_user_id, kind, resource, scope, auth_request, justification, code_hash, created_at, expires_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT (identity_id, kind, resource, scope) WHERE status = 'pending'
+		(id, account_id, project_id, identity_id, person_user_id, kind, resource, scope, account, auth_request, justification, code_hash, created_at, expires_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (identity_id, kind, resource, scope, account) WHERE status = 'pending'
 		DO UPDATE SET auth_request = COALESCE(EXCLUDED.auth_request, aauth_ps_pending.auth_request)
 		RETURNING id, (xmax = 0)`,
-		p.PendingID, p.AccountID, p.ProjectID, p.AgentIdentityID, person, p.Kind, p.Resource, p.Scope, req.auth,
+		p.PendingID, p.AccountID, p.ProjectID, p.AgentIdentityID, person, p.Kind, p.Resource, p.Scope, p.Account, req.auth,
 		p.Justification, codeHash, now, p.ExpiresAt).
 		Scan(ctx, &id, &inserted); err != nil {
 		return "", "", err

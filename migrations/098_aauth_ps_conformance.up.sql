@@ -1,0 +1,17 @@
+-- 098_aauth_ps_conformance.up.sql
+-- AAuth Protocol 1.0 conformance for the Person Server.
+--
+-- Account binding: a resource token's `account` names which of the
+-- person's accounts at the resource a grant is for, and different accounts
+-- yield different auth tokens. A pending request and a remembered decision
+-- are therefore for one account ('' for none, and for person tokens).
+SET LOCAL lock_timeout = '3s';
+
+ALTER TABLE aauth_ps_pending ADD COLUMN IF NOT EXISTS account TEXT NOT NULL DEFAULT '';
+DROP INDEX IF EXISTS idx_aauth_ps_pending_open;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_aauth_ps_pending_open
+    ON aauth_ps_pending (identity_id, kind, resource, scope, account) WHERE status = 'pending';
+
+ALTER TABLE aauth_ps_consents ADD COLUMN IF NOT EXISTS account TEXT NOT NULL DEFAULT '';
+ALTER TABLE aauth_ps_consents DROP CONSTRAINT IF EXISTS aauth_ps_consents_pkey;
+ALTER TABLE aauth_ps_consents ADD PRIMARY KEY (identity_id, person_user_id, resource, kind, scope, account);

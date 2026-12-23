@@ -81,11 +81,11 @@ func (s *Server) Decide(ctx context.Context, accountID, projectID, id, userID st
 			until = now.Add(ttl)
 		}
 		_, err = tx.NewRaw(`INSERT INTO aauth_ps_consents
-			(identity_id, person_user_id, resource, kind, scope, account_id, project_id, approved, decided_at, expires_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT (identity_id, person_user_id, resource, kind, scope)
+			(identity_id, person_user_id, resource, kind, scope, account, account_id, project_id, approved, decided_at, expires_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT (identity_id, person_user_id, resource, kind, scope, account)
 			DO UPDATE SET approved = EXCLUDED.approved, decided_at = EXCLUDED.decided_at, expires_at = EXCLUDED.expires_at`,
-			p.IdentityID, p.PersonUserID, p.Resource, p.Kind, p.Scope, p.AccountID, p.ProjectID, approve, now, until).Exec(ctx)
+			p.IdentityID, p.PersonUserID, p.Resource, p.Kind, p.Scope, p.Account, p.AccountID, p.ProjectID, approve, now, until).Exec(ctx)
 		return err
 	})
 	if err != nil {

@@ -116,8 +116,12 @@ type Prompt struct {
 	// Resource and Scope are the resource's own: verified as a server
 	// identifier for a person token, from its signed resource token for an
 	// auth token.
-	Resource      string
-	Scope         string
+	Resource string
+	Scope    string
+	// Account is the resource's account the grant is for (its resource
+	// token's account claim), or "": show it, since an approval covers
+	// that account alone.
+	Account       string
 	Justification string // the agent's own words, unverified
 	ExpiresAt     time.Time
 }

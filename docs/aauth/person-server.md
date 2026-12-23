@@ -219,7 +219,7 @@ Scopes are compared as sets: `write read write` is `read write`, the form shown 
 | `aud` | The resource |
 | `sub` | The resource token's `sub`: the person's directed identifier at that resource |
 | `scope` | The scope approved, as a set; never broader than the resource token's |
-| `account` | The resource token's, if it names one |
+| `account` | The resource token's, if it names one (at most 256 bytes); a grant for one account never issues for another |
 | `jti`, `iat`, `exp` | At most an hour, never past the agent token, the presented token, or the policy's `max_ttl_seconds` |
 | `cnf.jwk` | The agent's key, with `alg` |
 
@@ -244,13 +244,13 @@ These admin routes are tenant-scoped (`X-Account-ID`, `X-Project-ID`) and refuse
 
 | Method | Path | |
 |---|---|---|
-| GET | `/aauth/person-server/pending/{id}` | The request: `id`, `status`, `agent_identity_id`, `person_user_id`, `kind` (`person` or `auth`), `resource`, `scope` (an auth token's), `justification`, `created_at`, `expires_at`. `404` outside the tenant. |
+| GET | `/aauth/person-server/pending/{id}` | The request: `id`, `status`, `agent_identity_id`, `person_user_id`, `kind` (`person` or `auth`), `resource`, `scope` and `account` (an auth token's), `justification`, `created_at`, `expires_at`. `404` outside the tenant. |
 | POST | `/aauth/person-server/pending/lookup` | The same, found by `{"code": "..."}`. Codes are matched case-insensitively, ignoring the dash; a code works until its request is decided, cancelled or expired; the agent asking again gets the same code. |
 | POST | `/aauth/person-server/pending/{id}/decision` | `{"user_id": "...", "approve": true}`. `403` unless `user_id` is the agent's person (the request stays pending); `409` once it isn't pending, including once it is past `expires_at` (a request past it still shows `status: "pending"` until a new one replaces it, so check `expires_at` before showing it). |
 
 Show the person the agent, the resource and the scope from ZeroID's record (the scope is the resource's, from its signed resource token), apart from the agent's `justification`, which is the agent's own claim.
 
-An approval is remembered for that agent and person at that resource, for that kind of token and scope, for `consent_ttl_seconds` (or the policy's `aauth_consent_ttl_seconds`), so the agent's next request gets a token at once. A denial refuses the agent's requests for that resource for 10 minutes. Both are keyed by the person too: an agent with a new owner starts afresh.
+An approval is remembered for that agent and person at that resource, for that kind of token, scope and `account` (a resource holds several accounts for one person, and an approval for one never issues for another; show the account), for `consent_ttl_seconds` (or the policy's `aauth_consent_ttl_seconds`), so the agent's next request gets a token at once. A denial refuses the agent's requests for that resource for 10 minutes. Both are keyed by the person too: an agent with a new owner starts afresh.
 
 ---
 

@@ -31,6 +31,7 @@ type Pending struct {
 	Kind          string     `bun:"kind" json:"kind"`
 	Resource      string     `bun:"resource" json:"resource"`
 	Scope         string     `bun:"scope" json:"scope,omitempty"`
+	Account       string     `bun:"account" json:"account,omitempty"`
 	AuthRequest   *authGrant `bun:"auth_request,type:jsonb" json:"-"`
 	Justification string     `bun:"justification" json:"justification"`
 	Status        string     `bun:"status" json:"status"`
@@ -41,7 +42,7 @@ type Pending struct {
 // pendingColumns are Pending's columns, named rather than SELECT *: a column
 // added to the table later is never scanned by accident.
 var pendingColumns = []string{"id", "account_id", "project_id", "identity_id", "person_user_id",
-	"kind", "resource", "scope", "auth_request", "justification", "status", "created_at", "expires_at"}
+	"kind", "resource", "scope", "account", "auth_request", "justification", "status", "created_at", "expires_at"}
 
 // selectPending starts a query for pending requests, reading Pending's columns.
 func (s *Server) selectPending() *bun.SelectQuery {
