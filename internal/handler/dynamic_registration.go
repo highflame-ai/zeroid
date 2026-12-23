@@ -410,7 +410,7 @@ type initialAccessTokenClaims struct {
 // validateInitialAccessToken parses the Authorization header as `Bearer <jwt>`
 // or `DPoP <jwt>`, verifies against the server's JWKS, and requires:
 //   - iss equal to the configured issuer (defense against tokens from another AS),
-//   - aud containing the configured issuer (defense against tokens minted for a
+//   - aud naming the configured issuer alone (defense against tokens minted for a
 //     different protected resource being replayed at /oauth2/register; per
 //     RFC 9068 §3, ZeroID-issued access tokens default to aud=[issuer]),
 //   - a valid proof by its key when the token is DPoP-bound (CheckTokenBinding),
@@ -440,6 +440,9 @@ func (a *API) validateInitialAccessToken(ctx context.Context, authHeader, proof 
 	if err != nil {
 		log.Info().Err(err).Msg("DCR: initial access token rejected")
 		return nil, &dcrError{status: http.StatusUnauthorized, code: oautherror.InvalidToken, desc: "initial access token is invalid or expired"}
+	}
+	if aud, _ := parsed.Audience(); !middleware.OnlyForIssuer(aud, a.issuer) {
+		return nil, &dcrError{status: http.StatusUnauthorized, code: oautherror.InvalidToken, desc: "initial access token is bound to another audience"}
 	}
 
 	cnf, _ := jwt.Get[any](parsed, "cnf")

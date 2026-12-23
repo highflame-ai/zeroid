@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"slices"
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/rs/zerolog/log"
@@ -20,7 +19,7 @@ type GenerateProofInput struct {
 	Body struct {
 		IdentityID string `json:"identity_id" required:"true" minLength:"1" doc:"UUID of the agent identity"`
 		Audience   string `json:"audience" required:"true" minLength:"1" doc:"Intended audience for the proof token"`
-		Nonce      string `json:"nonce,omitempty" doc:"Optional nonce for replay prevention"`
+		Nonce      string `json:"nonce,omitempty" maxLength:"255" doc:"Optional nonce for replay prevention"`
 	}
 }
 
@@ -78,7 +77,7 @@ func (a *API) generateProofOp(ctx context.Context, input *GenerateProofInput) (*
 	// A token bound to another audience is held by that audience too, which
 	// must not get proofs in the agent's name.
 	c, ok := internalMiddleware.GetAgentClaims(ctx)
-	if !ok || !slices.Contains(c.Audience, c.Issuer) {
+	if !ok || !internalMiddleware.OnlyForIssuer(c.Audience, c.Issuer) {
 		return nil, huma.Error403Forbidden("proof generation needs a token whose audience is this issuer, not one bound to another audience")
 	}
 	if _, active, err := a.credSvc.IntrospectToken(ctx, c.JTI); err != nil || !active {

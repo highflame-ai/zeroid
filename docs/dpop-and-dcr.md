@@ -155,7 +155,7 @@ ZeroID checks the proof itself in three places: the agent endpoints that take an
 
 - A DPoP-bound token is accepted only under the `DPoP` scheme, with one valid proof by its key for that token (`ath`), method and URL. Sent as `Bearer` it is refused.
 - A token that isn't bound is a Bearer token, and is refused under the `DPoP` scheme.
-- A token bound to another resource or audience is refused. For forward-auth, the proxy says which resource its upstream is (see below).
+- A token bound to another resource or audience is refused, even when it names ZeroID too. For forward-auth, the proxy says which resource its upstream is (see below).
 - A revoked token is refused.
 - An assertion for a `service_tokens.exchange_only_resources` audience is refused. It was issued for a third party, which holds it. Its signed `exchange_only` claim marks it, so it stays refused after the audience is removed from the configuration. `pkg/authjwt` refuses it too, unless the verifier is configured with its audience.
 
@@ -182,7 +182,9 @@ proxy_set_header  X-Forwarded-Method  $request_method;
 proxy_set_header  X-Forwarded-Uri     $request_uri;
 ```
 
-The proxy must overwrite these headers, never pass on a client's own values: whoever sets them chooses the request a proof is checked against. Without them a DPoP-bound token is refused. Bearer tokens don't need them.
+The proxy must overwrite these headers, never pass on a client's own values: whoever sets them chooses the request a proof is checked against. When neither is sent, a DPoP-bound token is refused. Bearer tokens don't need them.
+
+In nginx, put `auth_request` in the location that proxies to the upstream, not at server level. After an internal redirect (`try_files … /index.php`, `rewrite … last`, `error_page`) nginx makes the call again, and a proof works only once, so the client gets `401`.
 
 A token bound to a resource (RFC 8707 `resource`) or another audience is refused unless the proxy names that resource in the URL it calls. Use the identifier clients request, exactly, and repeat the parameter for an upstream with more than one:
 

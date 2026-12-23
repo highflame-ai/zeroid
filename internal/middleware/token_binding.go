@@ -3,10 +3,19 @@ package middleware
 import (
 	"context"
 	"errors"
+	"slices"
+
+	"github.com/rs/zerolog/log"
 
 	"github.com/highflame-ai/zeroid/internal/oautherror"
 	"github.com/highflame-ai/zeroid/pkg/dpop"
 )
+
+// OnlyForIssuer reports whether a token's audience is ZeroID alone. Any other
+// audience holds the token too, and must not be able to use it here.
+func OnlyForIssuer(aud []string, issuer string) bool {
+	return len(aud) > 0 && !slices.ContainsFunc(aud, func(id string) bool { return id != issuer })
+}
 
 // TokenPresentation is an access token as a request presented it.
 type TokenPresentation struct {
@@ -54,8 +63,10 @@ func CheckTokenBinding(ctx context.Context, v *dpop.Verifier, p TokenPresentatio
 	_, err = v.ValidateBoundToToken(ctx, dpop.ValidateRequest{
 		ProofJWT: p.Proofs[0], Method: p.Method, URL: p.URL, AccessToken: p.Token,
 	}, jkt)
-	if err != nil && dpop.IsClientFault(err) {
-		return &BindingError{oautherror.InvalidDPoPProof, err.Error()}, nil
+	if de := (*dpop.Error)(nil); errors.As(err, &de) && dpop.IsClientFault(err) {
+		// The message can name the URL or key expected, so only the code goes out.
+		log.Info().Err(err).Msg("DPoP proof refused")
+		return &BindingError{oautherror.InvalidDPoPProof, de.Code}, nil
 	}
 	return nil, err
 }

@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -80,6 +81,16 @@ func TestBoundToken_ForwardAuth(t *testing.T) {
 		})
 	}
 
+	t.Run("the refusal does not say what was expected", func(t *testing.T) {
+		resp := get(t, verifyPath, map[string]string{
+			"Authorization": "DPoP " + token, "DPoP": resourceProof(t, key, http.MethodPut, "https://elsewhere.example.test/", token),
+			"X-Forwarded-Method": http.MethodPut, "X-Forwarded-Uri": forwardedPath,
+		})
+		_ = resp.Body.Close()
+		assert.Contains(t, resp.Header.Get("WWW-Authenticate"), "htu_mismatch")
+		assert.NotContains(t, resp.Header.Get("WWW-Authenticate"), forwardedPath)
+	})
+
 	proof := resourceProof(t, key, http.MethodPut, htu, token)
 	status, user := verifyForwarded(t, "DPoP "+token, proof)
 	assert.Equal(t, http.StatusOK, status)
@@ -111,6 +122,38 @@ func TestBoundToken_ForwardAuth(t *testing.T) {
 	})
 }
 
+// tokenForIssuerAnd is an agent's own token, bound to resource and to ZeroID, so
+// resource holds it too.
+func tokenForIssuerAnd(t *testing.T, resource string) string {
+	t.Helper()
+	agentID, scopes := uid("mixed-audience"), []string{"client:register"}
+	registerIdentity(t, agentID, scopes)
+	client := registerOAuthClient(t, agentID, scopes)
+	resp := post(t, "/oauth2/token", map[string]any{
+		"grant_type": "client_credentials", "client_id": client.ClientID, "client_secret": client.ClientSecret,
+		"account_id": testAccountID, "project_id": testProjectID, "scope": "client:register",
+		"resource": []string{resource, testIssuer},
+	}, nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	return decode(t, resp)["access_token"].(string)
+}
+
+func TestTokenForIssuerAndAnother_AtZeroIDsOwnEndpoints(t *testing.T) {
+	token := tokenForIssuerAnd(t, "https://orders.example.test/mcp")
+	for path, tc := range map[string]struct {
+		body map[string]any
+		want int
+	}{
+		"/oauth2/register":           {map[string]any{"client_name": uid("mixed-dcr"), "scope": "data:read"}, http.StatusUnauthorized},
+		selfKeyPath:                  {map[string]any{"new_public_key_pem": "x", "new_key_proof": "x"}, http.StatusForbidden},
+		adminPath("/proof/generate"): {map[string]any{"identity_id": identityIDFromToken(t, token), "audience": "https://a.example.test"}, http.StatusForbidden},
+	} {
+		resp := post(t, path, tc.body, map[string]string{"Authorization": "Bearer " + token})
+		_ = resp.Body.Close()
+		assert.Equal(t, tc.want, resp.StatusCode, path)
+	}
+}
+
 // The proxy names its upstream in the verify URL. A token bound to a resource
 // or audience passes only where that is named.
 func TestForwardAuth_TokenForAnotherResource(t *testing.T) {
@@ -122,6 +165,7 @@ func TestForwardAuth_TokenForAnotherResource(t *testing.T) {
 	audienceOnly := decode(t, resp)["token"].(map[string]any)["access_token"].(string)
 
 	bound, toIssuer := boundParentToken(t, "verify-resource", mine), boundParentToken(t, "verify-resource", testIssuer)
+	toBoth := tokenForIssuerAnd(t, mine)
 	unbound, _ := issueClientCredentialsToken(t, "verify-unbound")
 	for name, tc := range map[string]struct {
 		token string
@@ -136,6 +180,8 @@ func TestForwardAuth_TokenForAnotherResource(t *testing.T) {
 		"audience only, its upstream":         {audienceOnly, []string{mine}, http.StatusOK},
 		"unbound, any upstream":               {unbound, []string{mine}, http.StatusOK},
 		"bound to the issuer, as PRM directs": {toIssuer, []string{mine}, http.StatusOK},
+		"bound to it and the issuer":          {toBoth, []string{mine}, http.StatusOK},
+		"bound to the issuer and another":     {toBoth, []string{other}, http.StatusUnauthorized},
 	} {
 		t.Run(name, func(t *testing.T) {
 			resp := get(t, verifyPath+"?"+url.Values{"resource": tc.named}.Encode(), map[string]string{"Authorization": "Bearer " + tc.token})
@@ -392,6 +438,7 @@ func TestGenerateProof_OwnIdentityOnly(t *testing.T) {
 		{"another agent's", other, "", http.StatusForbidden},
 		{"with a nonce", own, nonce, http.StatusOK},
 		{"with a used nonce", own, nonce, http.StatusBadRequest},
+		{"with a nonce the table can't hold", own, strings.Repeat("n", 256), http.StatusUnprocessableEntity},
 	} {
 		resp := post(t, adminPath("/proof/generate"), map[string]any{"identity_id": tc.id, "audience": "https://a.example.test", "nonce": tc.nonce},
 			map[string]string{"Authorization": "Bearer " + token})

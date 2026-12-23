@@ -163,9 +163,12 @@ func (a *API) authVerifyHandler(w http.ResponseWriter, r *http.Request) {
 	// `aud` names every binding, RFC 8707 or other, and is the issuer when there
 	// is none. This only narrows: a match is no proof the token was minted for
 	// the upstream (see bindResourceOnIssue), as an unbound token passes too.
+	// The issuer beside another audience counts for nothing: that audience
+	// holds the token as well.
 	aud, _ := claims["aud"].([]string)
-	accepted := append(namedResources(r), a.issuer)
-	if !slices.ContainsFunc(aud, func(id string) bool { return slices.Contains(accepted, id) }) {
+	named := namedResources(r)
+	if !middleware.OnlyForIssuer(aud, a.issuer) &&
+		!slices.ContainsFunc(aud, func(id string) bool { return id != a.issuer && slices.Contains(named, id) }) {
 		refuse(middleware.WWWAuthenticate, oautherror.InvalidToken, "the token is bound to another resource")
 		return
 	}
