@@ -32,10 +32,7 @@ func (k *signingKey) signAsServer(req *http.Request, body []byte, issuer string,
 	}
 	req.Header.Set(aauth.HeaderSignatureKey, skv)
 
-	covered := aauth.BaseComponents()
-	if req.URL.RawQuery != "" {
-		covered = append(covered, "@query")
-	}
+	covered := aauth.RequestComponents(req)
 	if len(body) > 0 {
 		if req.Header.Get("Content-Type") == "" {
 			return fmt.Errorf("a signed request with a body needs a Content-Type")

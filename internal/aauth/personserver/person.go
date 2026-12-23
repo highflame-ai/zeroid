@@ -301,19 +301,17 @@ func writeAccepted(w http.ResponseWriter, id, interactionURL, code string) {
 	if v, err := httpsfv.Marshal(req); err == nil {
 		w.Header().Set("AAuth-Requirement", v)
 	}
-	writePending(w, id)
+	writePending(w, id, false)
 }
 
 // pollSeconds is the Retry-After of a pending request: a person answers in
 // seconds or minutes, so a tighter poll only costs reads.
 const pollSeconds = "5"
 
-// writePending answers 202: still waiting, poll the pending URL.
-func writePending(w http.ResponseWriter, id string) { writePendingStatus(w, id, false) }
-
-// writePendingStatus is writePending, saying "interacting" once the person
-// has arrived with the code, so the agent stops prompting them.
-func writePendingStatus(w http.ResponseWriter, id string, interacting bool) {
+// writePending answers 202: still waiting, poll the pending URL. It says
+// "interacting" once the person has arrived with the code, so the agent
+// stops prompting them.
+func writePending(w http.ResponseWriter, id string, interacting bool) {
 	h := w.Header()
 	h.Set("Location", pathPending+id)
 	h.Set("Retry-After", pollSeconds)

@@ -60,12 +60,13 @@ func NewClientJWKSCache(maxSize int, opts ...jwks.Option) *ClientJWKSCache {
 	}
 }
 
-// NewAAuthJWKSCache is NewClientJWKSCache for AAuth parties' key sets. Keys
-// of any type are held, a key's type and alg being checked when a kid
-// selects it (AAuth 1.0 "JWKS Discovery and Caching"); private or
-// symmetric material is refused all the same.
+// NewAAuthJWKSCache is NewClientJWKSCache for AAuth parties' key sets
+// (AAuth 1.0 "JWKS Discovery and Caching"). Keys of any type are held, a
+// key's type and alg being checked when a kid selects it; private or
+// symmetric material is refused all the same. A set is fetched at most
+// once per AAuthKeySetRefetchInterval, unless opts set another floor.
 func NewAAuthJWKSCache(maxSize int, opts ...jwks.Option) *ClientJWKSCache {
-	c := NewClientJWKSCache(maxSize, opts...)
+	c := NewClientJWKSCache(maxSize, append([]jwks.Option{jwks.WithMinFetchInterval(AAuthKeySetRefetchInterval)}, opts...)...)
 	c.aauth = true
 	return c
 }

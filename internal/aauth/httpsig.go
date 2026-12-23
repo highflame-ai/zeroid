@@ -43,9 +43,16 @@ const DefaultSignatureWindow = 60 * time.Second
 // baseComponents are covered by every AAuth signature.
 var baseComponents = []string{"@method", "@authority", "@path", "signature-key"}
 
-// BaseComponents returns a copy of the components every AAuth signature
-// covers, so no caller can loosen what VerifyRequest requires.
-func BaseComponents() []string { return slices.Clone(baseComponents) }
+// RequestComponents returns the components every AAuth signature of r
+// covers: the base set, and @query when r has a query (AAuth 1.0 requires
+// @query whenever there is one).
+func RequestComponents(r *http.Request) []string {
+	c := slices.Clone(baseComponents)
+	if r.URL.RawQuery != "" {
+		c = append(c, "@query")
+	}
+	return c
+}
 
 // Signature-Error codes (draft-hardt-httpbis-signature-key §5.4).
 const (
@@ -136,7 +143,7 @@ func VerifyRequest(r *http.Request, body []byte, opt VerifyOptions) (*Verified, 
 	}
 	// Signature-Key carries exactly one member, and its label names the
 	// signature to verify (AAuth 1.0 "Verification (Server)").
-	label, ok := SelectLabel(keys)
+	label, km, ok := SelectLabel(keys)
 	if !ok {
 		return nil, SigErr(ErrCodeInvalidSignature, "Signature-Key must carry exactly one member")
 	}
@@ -167,10 +174,7 @@ func VerifyRequest(r *http.Request, body []byte, opt VerifyOptions) (*Verified, 
 		}
 		covered = append(covered, name)
 	}
-	required := BaseComponents()
-	if r.URL.RawQuery != "" {
-		required = append(required, "@query") // a query is covered whenever there is one
-	}
+	required := RequestComponents(r)
 	required = append(required, opt.RequiredComponents...)
 	if opt.RequireBodyCoverage && len(body) > 0 {
 		required = append(required, "content-digest", "content-type")
@@ -217,7 +221,6 @@ func VerifyRequest(r *http.Request, body []byte, opt VerifyOptions) (*Verified, 
 	}
 
 	// 4. The Signature-Key member, and its scheme.
-	km, _ := keys.Get(label)
 	kItem, ok := km.(httpsfv.Item)
 	if !ok {
 		return nil, SigErr(ErrCodeInvalidSignature, "Signature-Key %q is not an item", label)
@@ -293,14 +296,15 @@ func VerifyRequest(r *http.Request, body []byte, opt VerifyOptions) (*Verified, 
 	return &Verified{Key: jwk, Scheme: string(schemeTok), Params: params, Created: createdAt}, nil
 }
 
-// SelectLabel is the label of the signature to verify: that of the one
-// member of the request's Signature-Key, false when it has none or more.
-func SelectLabel(keys *httpsfv.Dictionary) (string, bool) {
+// SelectLabel is the label of the signature to verify, and its key: the
+// one member of the request's Signature-Key, false when it has none or more.
+func SelectLabel(keys *httpsfv.Dictionary) (string, httpsfv.Member, bool) {
 	names := keys.Names()
 	if len(names) != 1 {
-		return "", false
+		return "", nil, false
 	}
-	return names[0], true
+	m, _ := keys.Get(names[0])
+	return names[0], m, true
 }
 
 func paramValue(p *httpsfv.Params, name string) (any, bool) {

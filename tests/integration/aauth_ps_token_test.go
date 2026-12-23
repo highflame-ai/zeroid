@@ -123,6 +123,11 @@ func (r *testResource) token(t *testing.T, k agentKey, presented, scope string, 
 
 // approvedPersonToken gets the agent a person token for resource, its
 // person approving unless the approval is remembered.
+// forAccount sets a resource token's account claim.
+func forAccount(account string) func(map[string]any) {
+	return func(c map[string]any) { c["account"] = account }
+}
+
 func (p *psFed) approvedPersonToken(t *testing.T, k agentKey, token, resource string) string {
 	t.Helper()
 	res := p.personToken(t, k, token, resource)
@@ -402,9 +407,7 @@ func TestAAuthPersonServerAuthTokens(t *testing.T) {
 	t.Run("an approval is for one account; another at the resource asks again", func(t *testing.T) {
 		res10 := newTestResource(t)
 		pt10 := p.approvedPersonToken(t, k, token, res10.url)
-		for_ := func(acct string) func(map[string]any) { return func(c map[string]any) { c["account"] = acct } }
-
-		first := p.authToken(t, k, token, res10.token(t, k, pt10, "notes", for_("work@example")), pt10)
+		first := p.authToken(t, k, token, res10.token(t, k, pt10, "notes", forAccount("work@example")), pt10)
 		require.Equal(t, http.StatusAccepted, first.status, "body=%v", first.body)
 		pr, ok := p.prompted(t, pendingID(t, first))
 		require.True(t, ok)
@@ -413,12 +416,12 @@ func TestAAuthPersonServerAuthTokens(t *testing.T) {
 		require.Equal(t, http.StatusOK, got.status, "body=%v", got.body)
 		assert.Equal(t, "work@example", decodeJWTPayload(t, got.body["auth_token"].(string))["account"])
 
-		other := p.authToken(t, k, token, res10.token(t, k, pt10, "notes", for_("home@example")), pt10)
+		other := p.authToken(t, k, token, res10.token(t, k, pt10, "notes", forAccount("home@example")), pt10)
 		require.Equal(t, http.StatusAccepted, other.status, "another account is another grant: body=%v", other.body)
 		denied := p.decideAndPoll(t, k, token, other, false)
 		require.Equal(t, http.StatusForbidden, denied.status, "body=%v", denied.body)
 
-		again := p.authToken(t, k, token, res10.token(t, k, pt10, "notes", for_("work@example")), pt10)
+		again := p.authToken(t, k, token, res10.token(t, k, pt10, "notes", forAccount("work@example")), pt10)
 		assert.Equal(t, http.StatusOK, again.status, "the denial for home@ leaves work@'s approval: body=%v", again.body)
 	})
 
@@ -612,10 +615,9 @@ func TestAAuthConformanceMigration(t *testing.T) {
 	res := newTestResource(t)
 	k, token := p.enroll(t)
 	pt := p.approvedPersonToken(t, k, token, res.url)
-	acct := func(a string) func(map[string]any) { return func(c map[string]any) { c["account"] = a } }
-	decided := p.authToken(t, k, token, res.token(t, k, pt, "notes", acct("work@example")), pt)
+	decided := p.authToken(t, k, token, res.token(t, k, pt, "notes", forAccount("work@example")), pt)
 	require.Equal(t, http.StatusOK, p.decideAndPoll(t, k, token, decided, true).status)
-	pendingID(t, p.authToken(t, k, token, res.token(t, k, pt, "notes", acct("home@example")), pt))
+	pendingID(t, p.authToken(t, k, token, res.token(t, k, pt, "notes", forAccount("home@example")), pt))
 
 	ctx := context.Background()
 	const name = "098_aauth_ps_conformance"

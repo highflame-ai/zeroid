@@ -110,13 +110,9 @@ func signerID(r *http.Request) string {
 	if err != nil {
 		return ""
 	}
-	label, ok := aauth.SelectLabel(dict)
-	if !ok {
-		return ""
-	}
-	m, ok := dict.Get(label)
-	item, isItem := m.(httpsfv.Item)
-	if !ok || !isItem || item.Params == nil {
+	_, m, _ := aauth.SelectLabel(dict)
+	item, ok := m.(httpsfv.Item)
+	if !ok || item.Params == nil {
 		return ""
 	}
 	id, _ := item.Params.Get("id")

@@ -2,6 +2,7 @@ package domain
 
 import (
 	"errors"
+	"fmt"
 	"net/url"
 	"strings"
 	"time"
@@ -158,6 +159,17 @@ func (p *CredentialPolicy) IsExpired() bool {
 		return false
 	}
 	return !time.Now().Before(*p.ExpiresAt)
+}
+
+// ValidateEndpointURL checks raw against AAuth 1.0's rules for an endpoint
+// URL ("Endpoint and Other URLs"): https, with a host, and no userinfo,
+// query or fragment.
+func ValidateEndpointURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return fmt.Errorf("must be an https URL without userinfo, query or fragment, got %q", raw)
+	}
+	return nil
 }
 
 // ValidateServerIdentifier checks s against the AAuth server identifier rules

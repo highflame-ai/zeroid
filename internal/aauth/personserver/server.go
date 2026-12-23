@@ -11,7 +11,6 @@
 package personserver
 
 import (
-	"cmp"
 	"context"
 	"crypto"
 	"errors"
@@ -185,9 +184,12 @@ func New(cfg Config, ap AgentProvider, deps Deps) (*Server, error) {
 	if client == nil {
 		client = attestation.NewSSRFGuardedHTTPClient(false)
 	}
+	setOpts := []jwks.Option{jwks.WithHTTPClient(client), jwks.WithRequestTimeout(5 * time.Second)}
+	if deps.ResourceKeyRefetch > 0 {
+		setOpts = append(setOpts, jwks.WithMinFetchInterval(deps.ResourceKeyRefetch))
+	}
 	s.resources = &resourceKeys{client: client, allowHTTP: deps.AllowHTTPResources, jwksURIs: map[string]string{},
-		sets: service.NewAAuthJWKSCache(maxResources, jwks.WithHTTPClient(client), jwks.WithRequestTimeout(5*time.Second),
-			jwks.WithMinFetchInterval(cmp.Or(deps.ResourceKeyRefetch, service.AAuthKeySetRefetchInterval)))}
+		sets: service.NewAAuthJWKSCache(maxResources, setOpts...)}
 	return s, nil
 }
 

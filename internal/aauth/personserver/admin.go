@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"strings"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -31,13 +30,17 @@ var (
 
 // Pending looks up pending request id in a tenant.
 func (s *Server) Pending(ctx context.Context, accountID, projectID, id string) (*Pending, error) {
-	return s.tenantPending(ctx, accountID, projectID, "id = ?", id)
+	var p Pending
+	err := s.selectPending().
+		Where("id = ? AND account_id = ? AND project_id = ?", id, accountID, projectID).Scan(ctx, &p)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrPendingNotFound
+	}
+	return &p, err
 }
 
 // maxCodeFailures is how many unrecognized interaction codes a tenant may
 // present in a minute before every lookup is refused for the rest of it.
-// An unrecognized code names no request, so attempts are counted per
-// tenant: with 40-bit codes this leaves guessing hopeless.
 const maxCodeFailures = 10
 
 // PendingByCode finds the pending request an interaction code names, in a
@@ -45,7 +48,8 @@ const maxCodeFailures = 10
 // Code Format"). The product keeps the request's id from then on. A code
 // whose request has expired is ErrCodeExpired; one not recognized, already
 // used or for a decided request is ErrInvalidCode, and counts against the
-// tenant's attempts.
+// tenant's attempts. An unrecognized code names no request, so attempts
+// are counted per tenant: with 40-bit codes this leaves guessing hopeless.
 //
 // A tenant's lookups are serialized (an advisory lock, held for the
 // lookup's transaction), so the failure count is read, the code checked and
@@ -55,17 +59,22 @@ const maxCodeFailures = 10
 // loads, a handful a minute.
 func (s *Server) PendingByCode(ctx context.Context, accountID, projectID, code string) (*Pending, error) {
 	key := "code:" + accountID + "/" + projectID
+	// A count only grows within its minute, so a spent budget is final
+	// without the lock: a flood of guesses doesn't queue on it.
+	if fails, err := rateCount(ctx, s.db, key); err != nil {
+		return nil, err
+	} else if fails >= maxCodeFailures {
+		return nil, ErrCodeAttempts
+	}
 	now, h := s.now(), hashCode(code)
 	var found *Pending
-	var outcome error
+	var outcome error // committed, unlike an error returned from the transaction
 	err := s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		if _, err := tx.NewRaw("SELECT pg_advisory_xact_lock(hashtext(?))", key).Exec(ctx); err != nil {
 			return err
 		}
-		var fails int
-		err := tx.NewRaw(`SELECT count FROM aauth_ps_rate_limits
-			WHERE key = ? AND window_start = date_trunc('minute', now())`, key).Scan(ctx, &fails)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		fails, err := rateCount(ctx, tx, key)
+		if err != nil {
 			return err
 		}
 		if fails >= maxCodeFailures {
@@ -76,7 +85,7 @@ func (s *Server) PendingByCode(ctx context.Context, accountID, projectID, code s
 		err = tx.NewUpdate().Table("aauth_ps_pending").Set("code_hash = NULL").Set("interacting_at = ?", now).
 			Where("code_hash = ? AND account_id = ? AND project_id = ? AND status = ? AND expires_at > ?",
 				h, accountID, projectID, statusPending, now).
-			Returning(strings.Join(pendingColumns, ", ")).Scan(ctx, &p)
+			Returning(pendingReturning).Scan(ctx, &p)
 		switch {
 		case err == nil:
 			found = &p
@@ -85,38 +94,23 @@ func (s *Server) PendingByCode(ctx context.Context, accountID, projectID, code s
 			return err
 		}
 		// Still stored only on a request that expired before anyone arrived.
-		n, err := tx.NewSelect().Table("aauth_ps_pending").
-			Where("code_hash = ? AND account_id = ? AND project_id = ?", h, accountID, projectID).Count(ctx)
+		expired, err := tx.NewSelect().Table("aauth_ps_pending").
+			Where("code_hash = ? AND account_id = ? AND project_id = ?", h, accountID, projectID).Exists(ctx)
 		if err != nil {
 			return err
 		}
-		if n > 0 {
+		if expired {
 			outcome = ErrCodeExpired
 			return nil
 		}
 		outcome = ErrInvalidCode
-		_, err = tx.NewRaw(`INSERT INTO aauth_ps_rate_limits (key, window_start, count)
-			VALUES (?, date_trunc('minute', now()), 1)
-			ON CONFLICT (key, window_start) DO UPDATE SET count = aauth_ps_rate_limits.count + 1`, key).Exec(ctx)
+		_, _, err = rateIncrement(ctx, tx, key)
 		return err
 	})
-	switch {
-	case err != nil:
+	if err != nil {
 		return nil, err
-	case outcome != nil:
-		return nil, outcome
 	}
-	return found, nil
-}
-
-func (s *Server) tenantPending(ctx context.Context, accountID, projectID, where string, arg any) (*Pending, error) {
-	var p Pending
-	err := s.selectPending().Where(where, arg).
-		Where("account_id = ? AND project_id = ?", accountID, projectID).Scan(ctx, &p)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrPendingNotFound
-	}
-	return &p, err
+	return found, outcome
 }
 
 // Decide records userID's decision on pending request id: only the agent's

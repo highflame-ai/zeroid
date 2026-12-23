@@ -85,7 +85,8 @@ func VerifyAgentToken(raw, issuer string, keyFor func(kid string) (crypto.Public
 	}
 	// Compared exactly: agent and server identifiers are case-sensitive.
 	u, _ := url.Parse(issuer)
-	if !ValidAgentIdentifier(sub) || u == nil || agentDomain(sub) != u.Hostname() {
+	_, domain, _ := strings.Cut(sub, "@")
+	if !ValidAgentIdentifier(sub) || u == nil || domain != u.Hostname() {
 		return nil, fmt.Errorf("sub %q is not an agent identifier of %s", sub, issuer)
 	}
 	key, err := CnfJWK(tok)
@@ -131,12 +132,6 @@ func ValidAgentIdentifier(s string) bool {
 	}
 	_, err := zdomain.ValidateServerIdentifier("https://" + domain)
 	return err == nil
-}
-
-// agentDomain is the domain of agent identifier id.
-func agentDomain(id string) string {
-	_, domain, _ := strings.Cut(id, "@")
-	return domain
 }
 
 // UnverifiedIssuerSubject is the iss and sub of a compact JWT, read without

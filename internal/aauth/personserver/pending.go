@@ -46,6 +46,9 @@ type Pending struct {
 var pendingColumns = []string{"id", "account_id", "project_id", "identity_id", "person_user_id",
 	"kind", "resource", "scope", "account", "auth_request", "justification", "status", "interacting_at", "created_at", "expires_at"}
 
+// pendingReturning is pendingColumns as a RETURNING list.
+var pendingReturning = strings.Join(pendingColumns, ", ")
+
 // selectPending starts a query for pending requests, reading Pending's columns.
 func (s *Server) selectPending() *bun.SelectQuery {
 	return s.db.NewSelect().Table("aauth_ps_pending").Column(pendingColumns...)
@@ -120,7 +123,7 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// The requirement and its code were given once, in the first 202.
-		writePendingStatus(w, p.ID, p.InteractingAt != nil)
+		writePending(w, p.ID, p.InteractingAt != nil)
 	case statusApproved:
 		s.claim(ctx, w, r, p.ID, statusApproved, statusDelivered, func() {
 			// The binding is checked again, read fresh since the poll may

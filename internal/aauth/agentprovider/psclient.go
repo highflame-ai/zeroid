@@ -6,7 +6,6 @@ package agentprovider
 import (
 	"bytes"
 	"context"
-	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -16,6 +15,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/highflame-ai/zeroid/domain"
 	"github.com/highflame-ai/zeroid/internal/aauth"
 	"github.com/highflame-ai/zeroid/internal/attestation"
 )
@@ -105,14 +105,13 @@ func (p *Server) revokeAtPersonServer(ctx context.Context, endpoint string, r pe
 		Error  string `json:"error"`
 		Detail string `json:"detail"`
 	}
-	_ = json.Unmarshal(raw, &problem)
+	perr := json.Unmarshal(raw, &problem) // fails for anything but an object or null
 	switch {
 	case res.StatusCode == http.StatusOK:
 		// A non-empty body it cannot parse as a JSON object is read as
 		// revocation_unavailable (AAuth 1.0 "Revocation Response"); a
 		// repeat is idempotent, so it is retried.
-		var obj map[string]jsontext.Value
-		if len(bytes.TrimSpace(raw)) > 0 && (json.Unmarshal(raw, &obj) != nil || obj == nil) {
+		if body := bytes.TrimSpace(raw); len(body) > 0 && (perr != nil || string(body) == "null") {
 			return "", &errPSRetry{err: errors.New("a 200 whose body is not a JSON object: revocation_unavailable")}
 		}
 		return psOutcomeRevoked, nil
@@ -161,10 +160,8 @@ func (p *Server) psRevocationEndpoint(ctx context.Context, ps string) (string, e
 	case md.RevocationEndpoint == "":
 		return "", nil
 	}
-	u, err := url.Parse(md.RevocationEndpoint)
-	// AAuth 1.0 "Endpoint and Other URLs": https, no query or fragment.
-	if err != nil || u.Scheme != "https" || u.Host == "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
-		return "", &errPSRetry{err: fmt.Errorf("person server revocation_endpoint %q is not an https URL without query or fragment", md.RevocationEndpoint)}
+	if err := domain.ValidateEndpointURL(md.RevocationEndpoint); err != nil {
+		return "", &errPSRetry{err: fmt.Errorf("person server revocation_endpoint: %w", err)}
 	}
 	return md.RevocationEndpoint, nil
 }

@@ -372,9 +372,10 @@ func newIssuerJWKSCache(opts []jwks.Option) *issuerJWKSCache {
 
 // issuerJWKSKey is what a client is shared on. jwks_uri changes only by
 // re-discovery, which makes a new key, so a row never verifies with keys
-// fetched from a URI it no longer names.
+// fetched from a URI it no longer names. The kind is in it because the
+// client's options depend on it (the AAuth fetch floor).
 func issuerJWKSKey(row *domain.ExternalIssuer) string {
-	return fmt.Sprintf("%s\x00%d", row.JWKSURI, row.JWKSCacheTTLSeconds)
+	return fmt.Sprintf("%s\x00%d\x00%s", row.JWKSURI, row.JWKSCacheTTLSeconds, row.Kind)
 }
 
 func (c *issuerJWKSCache) get(row *domain.ExternalIssuer) (*jwks.Client, error) {
