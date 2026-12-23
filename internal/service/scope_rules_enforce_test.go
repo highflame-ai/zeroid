@@ -377,3 +377,37 @@ func TestOrList(t *testing.T) {
 	assert.Equal(t, "a or b", orList([]string{"a", "b"}))
 	assert.Equal(t, "a, b or c", orList([]string{"a", "b", "c"}))
 }
+
+// A retired scope that rule B or C would refuse a request over is dropped, and
+// the rules still judge every other scope.
+func TestScopeRulesEnforce_Retired(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		requested []string
+		issued    []string
+		listed    []string
+		want      []string
+		refusal   string
+	}{
+		{name: "unlisted is dropped", requested: []string{"a", "nhi:manage"}, issued: []string{"a", "nhi:manage"}, listed: []string{"a"}, want: []string{"a"}},
+		{name: "narrowed is not a refusal", requested: []string{"a", "credentials:manage"}, issued: []string{"a"}, listed: []string{"a"}, want: []string{"a"}},
+		{name: "openid is kept", requested: []string{"openid", "nhi:manage"}, issued: []string{"openid", "nhi:manage"}, want: []string{"openid"}},
+		{name: "listed is kept", requested: []string{"nhi:manage"}, issued: []string{"nhi:manage"}, listed: []string{"nhi:manage"}, want: []string{"nhi:manage"}},
+		{name: "another unlisted scope refuses", requested: []string{"nhi:manage", "b"}, issued: []string{"nhi:manage", "b"}, refusal: "scope b is not granted"},
+		{name: "another narrowed scope refuses", requested: []string{"nhi:manage", "a", "b"}, issued: []string{"a"}, listed: []string{"a"}, refusal: "scope b is not granted"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, tr := enforceTrace(t, "api_key")
+			tr.ask(tc.requested, false)
+			tr.chokepoint([][]string{tc.listed})
+			got, err := tr.enforceScopes(tc.issued)
+			if tc.refusal != "" {
+				require.Error(t, err)
+				assert.Contains(t, errorDescription(err), tc.refusal)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}

@@ -1390,3 +1390,65 @@ func TestScopeRulesEnforce_InternalServiceGrants(t *testing.T) {
 		})
 	}
 }
+
+// nhi:manage and credentials:manage are retired: released SDKs still ask for
+// them, so enforce issues the rest of the request rather than refusing it
+// under rule B or C, unless a ceiling lists them.
+func TestScopeRulesEnforce_RetiredScopes(t *testing.T) {
+	t.Run("a request naming only unlisted retired scopes is issued none", func(t *testing.T) {
+		tn := newTenant(t, "")
+		identityID := registerIdentityWithPolicy(t, uid("sre-ret-only"), "", "", nil, tn.headers)
+		run := offShadowEnforce(t, apiKeyRequest(apiKeyFor(t, tn, identityID, nil), "nhi:manage credentials:manage"))
+		require.Equal(t, http.StatusOK, run.today["status"])
+		assert.Equal(t, "nhi:manage credentials:manage", run.today["scope"], "precondition: today they are issued")
+
+		requireNoScopes(t, run.enforced)
+		line := enforceLine(t, run.records)
+		assert.Equal(t, "retired_scope", line["rule"])
+		assert.Equal(t, identityID, line["identity_id"])
+		assert.Equal(t, []any{"nhi:manage", "credentials:manage"}, line["retired_scopes"])
+		assert.Equal(t, "issued", line["would"])
+		assert.Equal(t, []any{}, line["would_scopes"])
+		assert.Equal(t, map[string]int64{"retired_scope/api_key": 1}, run.records.counts(t))
+	})
+
+	t.Run("a retired scope a ceiling leaves out does not refuse the rest", func(t *testing.T) {
+		tn := newTenant(t, "")
+		identityID := registerIdentityWithPolicy(t, uid("sre-ret-narrow"), "", "", []string{"sr:read"}, tn.headers)
+		run := offShadowEnforce(t, apiKeyRequest(apiKeyFor(t, tn, identityID, nil), "sr:read nhi:manage"))
+		require.Equal(t, http.StatusOK, run.today["status"])
+		assert.Equal(t, "sr:read", run.today["scope"], "precondition: today the request is narrowed")
+
+		require.Equal(t, http.StatusOK, run.enforced["status"], "outcome=%v", run.enforced)
+		assert.Equal(t, "sr:read", run.enforced["scope"])
+		line := enforceLine(t, run.records)
+		assert.Equal(t, "retired_scope", line["rule"])
+		assert.Equal(t, []any{"nhi:manage"}, line["retired_scopes"])
+	})
+
+	t.Run("a retired scope a ceiling lists is issued", func(t *testing.T) {
+		tn := newTenant(t, "")
+		identityID := registerIdentityWithPolicy(t, uid("sre-ret-listed"), "", "", []string{"nhi:manage"}, tn.headers)
+		run := offShadowEnforce(t, apiKeyRequest(apiKeyFor(t, tn, identityID, nil), "nhi:manage"))
+		require.Equal(t, http.StatusOK, run.enforced["status"], "outcome=%v", run.enforced)
+		assert.Equal(t, "nhi:manage", run.enforced["scope"])
+		assert.Empty(t, run.records.lines(t))
+	})
+
+	t.Run("another unlisted scope is still refused", func(t *testing.T) {
+		tn := newTenant(t, "")
+		identityID := registerIdentityWithPolicy(t, uid("sre-ret-other"), "", "", nil, tn.headers)
+		run := offShadowEnforce(t, apiKeyRequest(apiKeyFor(t, tn, identityID, nil), "nhi:manage sr:read"))
+		require.Equal(t, http.StatusBadRequest, run.enforced["status"], "outcome=%v", run.enforced)
+		assert.Equal(t, "invalid_scope", run.enforced["error"])
+		assert.Contains(t, run.enforced["error_description"], "scope sr:read is not granted")
+		assert.Equal(t, map[string]int64{"listing/api_key": 1, "retired_scope/api_key": 1}, run.records.counts(t))
+	})
+
+	t.Run("a refresh of a family that holds one drops it", func(t *testing.T) {
+		clientID := authCodeClient(t, []string{"sr:read"}, "refresh_token")
+		run := refreshModes(t, clientID, refreshFamilies(t, clientID, uid("sre-ret-rt"), []string{"sr:read", "nhi:manage"}))
+		require.Equal(t, http.StatusOK, run.enforced["status"], "outcome=%v", run.enforced)
+		assert.Equal(t, "sr:read", run.enforced["scope"])
+	})
+}

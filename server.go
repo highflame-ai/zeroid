@@ -1803,7 +1803,8 @@ func (s *Server) SetPersonGrantResolver(fn PersonGrantResolver, mode PersonGrant
 // ScopeRulesModeEnforce the same evaluation decides the outcome: a request
 // that names no scope is issued only an API key's own scopes or an audience
 // profile's, and otherwise none; a scope no deployer-controlled ceiling lists,
-// or a request that would be narrowed, is refused whole; a delegation that
+// or a request that would be narrowed, is refused whole (the retired
+// nhi:manage and credentials:manage are dropped instead); a delegation that
 // names no scope is issued none; and every scope refusal at the token endpoint
 // is answered invalid_scope. Any other request refused with the mode off
 // stays refused. Each request changed is recorded the same way, with

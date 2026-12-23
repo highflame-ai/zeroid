@@ -228,7 +228,8 @@ func (t *scopeTrace) applied(changes []scopeRuleChange) []scopeRuleChange {
 // issue loses the default it was given when it named no scope (rule A,
 // keeping openid and reserved scopes), and is then refused whole when a scope
 // it is still to be issued is one no ceiling lists (rule B) or when it would
-// be narrowed (rule C). No rule adds a scope, and none narrows silently.
+// be narrowed (rule C). Retired scopes are the exception to both: they are
+// dropped. No rule adds a scope, and none other narrows silently.
 func (t *scopeTrace) enforcedOutcome(today scopeOutcome, changes []scopeRuleChange) scopeOutcome {
 	if len(changes) == 0 {
 		return today
@@ -257,6 +258,8 @@ func (t *scopeTrace) enforcedOutcome(today scopeOutcome, changes []scopeRuleChan
 	}
 	for _, c := range changes {
 		switch c.rule {
+		case scopeRuleRetired:
+			out = without(out, c.retired)
 		case scopeRuleListing:
 			for _, sc := range c.unlisted {
 				if slices.Contains(out, sc) {
@@ -392,7 +395,10 @@ func (t *scopeTrace) offense(scopes []string) string {
 	if t.listed {
 		_, unlisted = t.splitListed(scopes)
 	}
-	for _, sc := range authorityScopes(t.requested) {
+	// A dropped retired scope is never what refuses the request.
+	retired := t.retiredDrops(scopes)
+	unlisted = without(unlisted, retired)
+	for _, sc := range without(authorityScopes(t.requested), retired) {
 		switch {
 		case t.isReserved(sc):
 		case !slices.Contains(scopes, sc):

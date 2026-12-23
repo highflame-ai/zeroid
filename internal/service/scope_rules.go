@@ -95,7 +95,15 @@ const (
 	scopeRuleAllOrNothing = "all_or_nothing"
 	// scopeRuleOneCode (rule D): every scope refusal answers invalid_scope.
 	scopeRuleOneCode = "one_code"
+	// scopeRuleRetired: a retired scope the request names, that rule B or C
+	// would refuse it over, is dropped and the rest is issued.
+	scopeRuleRetired = "retired_scope"
 )
+
+// retiredScopes are scopes released SDKs still ask for and no longer need.
+// Refusing them would break those callers, so the rules read a request for
+// one that no ceiling grants as a no-op.
+var retiredScopes = []string{"nhi:manage", "credentials:manage"}
 
 // scopeRuleMsg is the stable log message for a request the stricter scope
 // rules would change.
@@ -458,6 +466,8 @@ type scopeRuleChange struct {
 	would scopeOutcome
 	// unlisted names the scopes no ceiling lists (rule B).
 	unlisted []string
+	// retired names the retired scopes dropped from the request.
+	retired []string
 }
 
 // changes returns each stricter rule whose outcome for the request differs
@@ -488,9 +498,21 @@ func (t *scopeTrace) changes(today scopeOutcome) []scopeRuleChange {
 		out = append(out, scopeRuleChange{rule: scopeRuleOmittedRequest, would: scopeOutcome{}})
 	}
 
+	// Retired scopes are dropped before rules B and C judge the request.
+	// Recorded even where today's rules narrowed them away already, so the
+	// callers still asking for them are counted.
+	var retired []string
+	if !today.refused {
+		retired = t.retiredDrops(today.scopes)
+	}
+	if len(retired) > 0 {
+		out = append(out, scopeRuleChange{rule: scopeRuleRetired, would: scopeOutcome{scopes: without(today.scopes, retired)}, retired: retired})
+	}
+
 	// B: a scope is issued only when a deployer-controlled ceiling lists it.
 	if !today.refused && t.listed {
-		if listed, unlisted := t.splitListed(today.scopes); len(unlisted) > 0 {
+		listed, unlisted := t.splitListed(today.scopes)
+		if unlisted = without(unlisted, retired); len(unlisted) > 0 {
 			would := scopeOutcome{scopes: listed}
 			if len(authorityScopes(listed)) == 0 {
 				would = refusedInvalidScope
@@ -500,7 +522,7 @@ func (t *scopeTrace) changes(today scopeOutcome) []scopeRuleChange {
 	}
 
 	// C: a request is issued what it named, or refused.
-	if named && !today.refused && len(t.droppedScopes(today.scopes)) > 0 {
+	if named && !today.refused && len(without(t.droppedScopes(today.scopes), retired)) > 0 {
 		out = append(out, scopeRuleChange{rule: scopeRuleAllOrNothing, would: refusedInvalidScope})
 	}
 	if t.delegation && !named && today.refused {
@@ -530,6 +552,36 @@ func (t *scopeTrace) splitListed(scopes []string) (listed, unlisted []string) {
 		}
 	}
 	return listed, unlisted
+}
+
+// retiredDrops returns the retired scopes the request named that rule B or C
+// would refuse it over: those issued lacks, and those no deployer-controlled
+// ceiling lists. One a ceiling lists is issued as any other scope is, and a
+// reserved one is left to the reserved-scope rules.
+func (t *scopeTrace) retiredDrops(issued []string) []string {
+	var unlisted []string
+	if t.listed {
+		_, unlisted = t.splitListed(issued)
+	}
+	var out []string
+	for _, sc := range t.requested {
+		if slices.Contains(retiredScopes, sc) && !t.isReserved(sc) && !slices.Contains(out, sc) &&
+			(!slices.Contains(issued, sc) || slices.Contains(unlisted, sc)) {
+			out = append(out, sc)
+		}
+	}
+	return out
+}
+
+// without returns the scopes that are not in drop.
+func without(scopes, drop []string) []string {
+	var out []string
+	for _, sc := range scopes {
+		if !slices.Contains(drop, sc) {
+			out = append(out, sc)
+		}
+	}
+	return out
 }
 
 // authorityScopes returns scopes without openid.
@@ -592,6 +644,9 @@ func (t *scopeTrace) record(ctx context.Context, today scopeOutcome, c scopeRule
 	ev = c.would.log(ev, "would")
 	if len(c.unlisted) > 0 {
 		ev = ev.Strs("unlisted_scopes", c.unlisted)
+	}
+	if len(c.retired) > 0 {
+		ev = ev.Strs("retired_scopes", c.retired)
 	}
 	ev.Msg(scopeRuleMsg)
 }

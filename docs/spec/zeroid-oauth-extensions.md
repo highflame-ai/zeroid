@@ -500,7 +500,9 @@ narrowed, the subject token being one more ceiling in a delegation, and a
 delegation that names no scope is issued none; and every scope refusal at the
 token endpoint answers `invalid_scope` (RFC 6749 §5.2), with an
 `error_description` naming the first offending scope and the ceiling that must
-list it. Each request whose outcome differs is logged as
+list it. The retired `nhi:manage` and `credentials:manage` are the exception
+to the second and third: one that would refuse the request is dropped, and
+the rest is issued. Each request whose outcome differs is logged as
 `scope_rule_would_change` and counted in
 `zeroid_scope_rule_would_change_total`, by mode.
 

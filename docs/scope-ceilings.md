@@ -259,6 +259,16 @@ with the request.
 `openid` asks for authentication, not authority. It is never counted as a
 scope that was dropped, unlisted or issued by default.
 
+**Retired scopes.** `nhi:manage` and `credentials:manage` are retired, and
+released SDKs still ask for them. One that a request names, and that rule B or
+C would refuse the request over, is dropped before those rules judge it:
+`enforce` issues the rest and reports it in the response's `scope` (with
+nothing left, the token has no `scopes` claim and the response no `scope`).
+Each such request is recorded as `retired_scope`, with `retired_scopes` in the
+log line, even when today's rules had already narrowed the scope away. One a
+ceiling lists is issued as any other scope. A request today's rules refuse
+stays refused.
+
 **What each grant asks for.**
 
 | Grant | The request | Notes |
@@ -312,7 +322,8 @@ follows:
 - Otherwise the request is refused whole when a scope it would be issued is
   one no deployer-controlled ceiling lists (rule B), or when a scope it named
   would be dropped (rule C). In a delegation the subject token's scopes are one
-  more ceiling. Nothing is narrowed silently, and no rule adds a scope.
+  more ceiling. Nothing but a retired scope (above) is narrowed away, and no
+  rule adds a scope.
 - Every scope refusal at the token endpoint answers `invalid_scope` (RFC 6749
   §5.2), as does a refusal at `/oauth2/authorize` (RFC 6749 §4.1.2.1). The
   `error_description` names the first offending scope, in the order the
@@ -367,13 +378,14 @@ not evaluated, so their answers are unchanged.
 | Field | Value |
 |---|---|
 | `mode` | `shadow`, or `enforce` for a change enforcement made |
-| `rule` | `omitted_request`, `listing`, `all_or_nothing` or `one_code` |
+| `rule` | `omitted_request`, `listing`, `all_or_nothing`, `one_code` or `retired_scope` |
 | `grant_type` | `authorization_code`, `refresh_token`, `api_key`, `client_credentials`, `jwt_bearer`, `id_jag`, `token_exchange`, `external_principal`, `external_id_token` or `urn:openid:params:grant-type:ciba` |
 | `client_id`, `identity_id`, `account_id`, `project_id` | The client and identity the token is for and their tenant, empty when the grant has none or failed before resolving it |
 | `requested_scopes` | What the request named |
 | `today` | `issued`, with `today_scopes`; or `refused`, with `today_code` |
 | `would` | `issued`, with `would_scopes`; or `refused`, with `would_code` (always `invalid_scope`). In `enforce`, the outcome the request was given |
 | `unlisted_scopes` | Rule B only: the issued scopes no ceiling lists |
+| `retired_scopes` | `retired_scope` only: the retired scopes dropped from the request |
 
 One request can record several rules. A request that fails for a reason other
 than its scopes (client authentication, an unusable identity, a policy's TTL
