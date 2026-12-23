@@ -1165,7 +1165,6 @@ func (s *BackchannelService) issueTokenForApprovedRow(ctx context.Context, row *
 		Scopes:             parseScopeString(row.Scope),
 		GrantType:          domain.GrantTypeCIBA,
 		TTL:                ttl,
-		UseRS256:           true,
 		SubjectOverride:    row.ApprovedSubjectID,
 		UserEmail:          row.ApprovedSubjectEmail,
 		UserName:           row.ApprovedSubjectName,

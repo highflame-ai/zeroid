@@ -1570,3 +1570,34 @@ func TestValidateAAuthEnrollmentOutlivesCredentials(t *testing.T) {
 		t.Fatalf("30 days of retention covers a 7-day enrollment: %v", err)
 	}
 }
+
+// Each signing option needs what it relies on; the default needs neither.
+func TestValidateSigningKeyOptions(t *testing.T) {
+	for name, tc := range map[string]struct {
+		set     func(*KeysConfig)
+		wantErr string
+	}{
+		"default":            {func(*KeysConfig) {}, ""},
+		"rsa":                {func(k *KeysConfig) { k.RSAPrivateKeyPath, k.RSAPublicKeyPath = "a", "b" }, ""},
+		"retire without rsa": {func(k *KeysConfig) { k.RetireECKey = true }, "keys.retire_ec_key requires"},
+		"missing EC key":     {func(k *KeysConfig) { k.PrivateKeyPath = "" }, "keys.private_key_path is required"},
+		"retired needs no EC key": {func(k *KeysConfig) {
+			*k = KeysConfig{RetireECKey: true, RSAPrivateKeyPath: "a", RSAPublicKeyPath: "b"}
+		}, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := baseValidConfig(t)
+			tc.set(&cfg.Keys)
+			err := cfg.Validate()
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("got %v, want an error containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}

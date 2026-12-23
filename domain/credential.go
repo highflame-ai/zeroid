@@ -36,7 +36,7 @@ const (
 	// GrantTypeTokenExchange is used for workload token delegation (RFC 8693).
 	GrantTypeTokenExchange GrantType = "token_exchange"
 	// GrantTypeAPIKey is used for SDK/CLI authentication via zid_sk_* API keys.
-	// Issues RS256 tokens when RSA keys are configured.
+	// Requires RSA keys to be configured.
 	GrantTypeAPIKey GrantType = "api_key"
 	// GrantTypeAuthorizationCode is the standard PKCE authorization code grant (RFC 6749 §4.1).
 	// Used by CLI and MCP clients. MCP clients also receive a refresh token.

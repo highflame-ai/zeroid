@@ -477,8 +477,7 @@ func (a *API) openidConfigurationOp(_ context.Context, _ *struct{}) (*OpenIDConf
 }
 
 // signingAlgValues returns the distinct `alg` values of the published signing
-// keys, in keyset order (ES256 first — it is always loaded; RS256 only when the
-// deployer configured an RSA key). Keys with no `alg` are skipped rather than
+// keys, in keyset order. Keys with no `alg` are skipped rather than
 // emitted as "": an empty string is not a JWA algorithm name and would make the
 // discovery document invalid for every consumer, not just the one key.
 func (a *API) signingAlgValues() []string {

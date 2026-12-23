@@ -419,7 +419,6 @@ func (s *OAuthService) externalIDTokenExchange(ctx context.Context, req TokenReq
 		ResolveIdentityPolicy: true,
 		GrantType:             domain.GrantTypeTokenExchange,
 		Scopes:                scopes,
-		UseRS256:              true,
 		UserEmail:             userEmail,
 		UserName:              userName,
 		Groups:                idTok.groups,
