@@ -16,6 +16,10 @@ import (
 
 type fakeBindings map[string]*domain.IssuerBinding
 
+func (f fakeBindings) EnabledBindingIssuers(context.Context, []string, string) ([]string, error) {
+	return nil, nil
+}
+
 func (f fakeBindings) BindingsFor(_ context.Context, issuerID, subjectKey string) ([]*domain.IssuerBinding, error) {
 	if b, ok := f[issuerID+"|"+subjectKey]; ok {
 		return []*domain.IssuerBinding{b}, nil

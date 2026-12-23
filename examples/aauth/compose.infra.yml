@@ -1,0 +1,115 @@
+# What both AAuth examples run on, on one machine and with nothing leaving
+# it: ZeroID (Agent Provider and Person Server), Postgres, Caddy for TLS at
+# the demo hosts, a mock Kubernetes cluster issuer, the one-time admin
+# setup, and the demo API. Each example's docker-compose.yml includes this
+# file (agent-provider/, person-server/).
+#
+# Build context is the repository root (two levels up).
+
+x-demo-image: &demo-image
+  image: zeroid-aauth-demo:local
+  build:
+    context: ../..
+    dockerfile: examples/aauth/Dockerfile
+
+x-trust-caddy: &trust-caddy
+  CA_FILE: /caddy/caddy/pki/authorities/local/root.crt
+
+services:
+  postgres:
+    image: postgres:17-alpine3.22
+    environment:
+      POSTGRES_USER: zeroid
+      POSTGRES_PASSWORD: zeroid
+      POSTGRES_DB: zeroid
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U zeroid -d zeroid"]
+      interval: 2s
+      retries: 30
+
+  keygen:
+    image: alpine:3.22
+    entrypoint: ["/bin/sh", "-c", "apk add --no-cache openssl >/dev/null && sh /keygen.sh"]
+    volumes:
+      - ./keygen.sh:/keygen.sh:ro
+      - keys:/keys
+
+  zeroid:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    image: zeroid:aauth-demo
+    depends_on:
+      postgres: { condition: service_healthy }
+      keygen: { condition: service_completed_successfully }
+    environment:
+      ZEROID_DATABASE_URL: postgres://zeroid:zeroid@postgres:5432/zeroid?sslmode=disable
+      ZEROID_ENV: development
+      ZEROID_ISSUER: https://auth.zeroid.test
+      ZEROID_WIMSE_DOMAIN: zeroid.test
+      ZEROID_HMAC_SECRET: demo-only-hmac-secret-0123456789abcdef
+      ZEROID_PRIVATE_KEY_PATH: /keys/private.pem
+      ZEROID_PUBLIC_KEY_PATH: /keys/public.pem
+      ZEROID_RSA_PRIVATE_KEY_PATH: /keys/rsa_private.pem
+      ZEROID_RSA_PUBLIC_KEY_PATH: /keys/rsa_public.pem
+      # Behind Caddy: trust its X-Forwarded-Proto, so DPoP htu is https.
+      ZEROID_FORWARDED_HEADERS: proto
+      # Workload issuer rows, and a plain-http mock cluster issuer (dev only).
+      ZEROID_FEDERATION_ISSUER_STORE: db
+      ZEROID_FEDERATION_ALLOW_PRIVATE_ENDPOINTS: "true"
+      # The demo resource introspects without client credentials (dev only).
+      ZEROID_ALLOW_UNAUTHENTICATED_TOKEN_INSPECTION: "true"
+      ZEROID_AAUTH_AGENT_PROVIDER_ENABLED: "true"
+      ZEROID_AAUTH_AGENT_PROVIDER_SIGNING_KEY_PATH: /keys/aauth_ed25519.pem
+      ZEROID_AAUTH_AGENT_PROVIDER_NAME: ZeroID demo Agent Provider
+      # The Person Server, on the same host with its own key. Your product's
+      # consent page would live at the interaction URL.
+      ZEROID_AAUTH_PERSON_SERVER_ENABLED: "true"
+      ZEROID_AAUTH_PERSON_SERVER_SIGNING_KEY_PATH: /keys/aauth_person_ed25519.pem
+      ZEROID_AAUTH_PERSON_SERVER_SUBJECT_SECRET: demo-only-subject-secret-0123456789abcdef
+      ZEROID_AAUTH_PERSON_SERVER_INTERACTION_URL: https://app.zeroid.test/consent
+      # The Person Server reads a resource's keys over TLS (auth tokens):
+      # trust the demo's local CA, as the other services do.
+      SSL_CERT_FILE: /caddy/caddy/pki/authorities/local/root.crt
+    volumes:
+      - keys:/keys:ro
+      - caddy-data:/caddy:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:8899/health"]
+      interval: 2s
+      retries: 60
+
+  caddy:
+    image: caddy:2.10-alpine
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+    networks:
+      default:
+        aliases: [auth.zeroid.test, resource.zeroid.test, partner.zeroid.test]
+
+  mockidp:
+    <<: *demo-image
+    command: ["zeroid-mockidp", "-addr", ":8080", "-base-url", "http://mockidp:8080"]
+
+  demo-setup:
+    <<: *demo-image
+    command: ["demo-setup"]
+    depends_on:
+      zeroid: { condition: service_healthy }
+      mockidp: { condition: service_started }
+    environment:
+      ZEROID_ADMIN_URL: http://zeroid:8899
+
+  demo-resource:
+    <<: *demo-image
+    command: ["demo-resource"]
+    depends_on: [caddy]
+    environment:
+      <<: *trust-caddy
+    volumes:
+      - caddy-data:/caddy:ro
+
+volumes:
+  keys:
+  caddy-data:

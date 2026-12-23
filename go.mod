@@ -2,7 +2,11 @@ module github.com/highflame-ai/zeroid
 
 go 1.27.0
 
-toolchain go1.27.4
+toolchain go1.27.5
+
+// Released without their nested modules: they need a pkg/jwks function that the
+// version they require (v1.49.0) does not have, so importers cannot build them.
+retract [v1.50.0, v1.50.1]
 
 require (
 	github.com/danielgtaylor/huma/v2 v2.41.0
@@ -11,9 +15,9 @@ require (
 	github.com/goccy/go-json v0.12.0
 	github.com/golang-migrate/migrate/v4 v4.20.1
 	github.com/google/uuid v1.6.0
-	github.com/highflame-ai/zeroid/pkg/authjwt v1.49.0
-	github.com/highflame-ai/zeroid/pkg/dpop v1.49.0
-	github.com/highflame-ai/zeroid/pkg/jwks v1.49.0
+	github.com/highflame-ai/zeroid/pkg/authjwt v1.50.2
+	github.com/highflame-ai/zeroid/pkg/dpop v1.50.2
+	github.com/highflame-ai/zeroid/pkg/jwks v1.50.2
 	github.com/knadh/koanf/parsers/yaml v1.1.1
 	github.com/knadh/koanf/providers/file v1.2.1
 	github.com/knadh/koanf/v2 v2.4.1

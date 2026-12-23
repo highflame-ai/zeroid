@@ -105,6 +105,7 @@ OAuth/OIDC authenticates a human to a service. **ZeroID implements true delegate
 - **Trusted issuers** — agents registered in a customer IdP reach ZeroID with the IdP's own tokens: an ID-JAG redeemed with `jwt-bearer`, or the person's OpenID Connect ID token exchanged by the agent it was issued to (RFC 8693, `private_key_jwt` only, positively an ID token). Issuers are per-account rows (`federation.issuer_store: db`) of kind `person` or `workload`, read live on every grant, with credential bindings that map the agent to its own identity, the tenant derived rather than requested, adopted agents only, and a hook (`Server.SetFederatedPersonResolver`) that maps the IdP person to the deployer's user. Standalone deployments keep the static `external_issuers` list. Full reference: [`docs/external-issuers.md`](docs/external-issuers.md); a mock IdP for local runs is [`cmd/zeroid-mockidp`](cmd/zeroid-mockidp/README.md).
 - **Workload Authorization Grant** — [`draft-carleton-workload-authz-grant`](https://datatracker.ietf.org/doc/draft-carleton-workload-authz-grant/). An agent platform's Workload Identity Provider signs a JWT (`typ` `oauth-wag+jwt`) for one agent, and the agent redeems it on the `jwt-bearer` grant with no client registration and no secret. The WIP is trusted once as a workload issuer row; agents are bound, or adopted on their first grant through first contact. Single use, no refresh token, and the token never outlives the grant. The same grant also enrolls a key at the AAuth Agent Provider. Advertised as `urn:ietf:params:oauth:grant-profile:wag`. Full reference: [`docs/workload-authorization-grant.md`](docs/workload-authorization-grant.md).
 - **AAuth Agent Provider** — [AAuth](https://aauth.dev) (`draft-hardt-oauth-aauth-protocol-11`), off by default. A workload trades its platform identity token (Kubernetes service account, AWS STS, Google Cloud, SPIFFE) at `POST /ap/token` for an AAuth agent token bound to a key it holds, with no API key or client secret anywhere. Requests are signed with RFC 9421 HTTP Message Signatures; sub-agents (`/ap/subagent`) and two-key refresh (`/ap/refresh`) are supported, and the bridge grant exchanges an agent token for a DPoP-bound OAuth token for one resource, for MCP servers and other OAuth-only resources. Agent tokens carry the agent's person server (`ps`) and are revoked there when ZeroID revokes them. Interop-tested against aauth-go. Full reference: [`docs/aauth/agent-provider.md`](docs/aauth/agent-provider.md); walkthrough: [`examples/aauth`](examples/aauth/README.md).
+- **AAuth Person Server** — the AAuth role that acts for people, off by default and enabled per tenant through a credential policy. It binds each agent to one person and asks that person before the agent acts for them, through the deployer's consent page and decision API, answering the agent `202` with a pending URL it polls (`Prefer: wait` supported). It remembers each answer for a set time, and then issues person tokens (`POST /ps/person`) and auth tokens for the scope a resource names in its signed resource token (`POST /ps/token`, step-ups included). A credential policy can limit the resources it vouches for (`aauth_allowed_resources`) and pre-approve scopes (`aauth_preapproved_scopes`). A person's denial always wins. It serves agents of ZeroID's own Agent Provider and of remote Agent Providers a tenant trusts. Revoking an agent revokes every token issued on it, and a remote provider can revoke at `/ps/revoke`. Interop-tested against aauth-go. Full reference: [`docs/aauth/person-server.md`](docs/aauth/person-server.md); walkthrough with a browser console: [`examples/aauth/person-server`](examples/aauth/person-server/README.md).
 - **WIMSE Proof Tokens** — Single-use, nonce-bound tokens for service-to-service verification and replay protection.
 
 ---
@@ -125,6 +126,7 @@ ZeroID covers every agentic deployment pattern — from a single autonomous agen
 | **Out-of-band user approval** | `urn:openid:params:grant-type:ciba` (OpenID CIBA Core 1.0) | Yes, asynchronous | Agent calls `/oauth2/bc-authorize` with `login_hint` + `binding_message`. The deployer's `BackchannelNotifier` prompts the user out-of-band (email, Slack, mobile push). User approves or denies. Agent retrieves the token via poll, ping callback, or push delivery. Token `sub` = approving user; `backchannel_client_id` identifies the initiating agent. |
 | **Agent vouched for by its platform** | `jwt_bearer` with a Workload Authorization Grant (`typ` `oauth-wag+jwt`) | No | The platform that runs the agent signs a grant for it; ZeroID trusts the platform once and maps the agent's `sub` to its identity, or adopts it on first contact. Token carries `sub` = the agent's WIMSE URI and `grant_profile` = the WAG profile. See [`docs/workload-authorization-grant.md`](docs/workload-authorization-grant.md). |
 | **Workload with no stored secret (AAuth)** | `POST /ap/token`, then the `urn:highflame:params:oauth:grant-type:aauth-agent-token` bridge for OAuth resources | No | The workload presents its platform identity token in a request signed with its own key and gets an AAuth agent token bound to that key. AAuth resources verify it against ZeroID's published keys; OAuth-only resources get a DPoP-bound token through the bridge. See [`docs/aauth/agent-provider.md`](docs/aauth/agent-provider.md). |
+| **Agent acting for a person (AAuth)** | `POST /ps/person` or `POST /ps/token` at the Person Server | Yes, once per resource or scope | The agent asks ZeroID's Person Server for a person token, or for an auth token for the scope a resource asked for. The first time, the agent's person approves on the deployer's consent page while the agent polls. After that the remembered answer, or a scope the policy pre-approves, issues the token at once. See [`docs/aauth/person-server.md`](docs/aauth/person-server.md). |
 
 **Revocation works across all flows.** A single `revoke` call on any token in a chain invalidates it and everything downstream, in real time. (An AAuth agent token is revoked by its credential through the admin API, not at the RFC 7009 endpoint; see [`docs/aauth/agent-provider.md`](docs/aauth/agent-provider.md).)
 
@@ -167,7 +169,7 @@ Mapping ZeroID to the [ODIS draft](https://github.com/cosai-oasis/ws4-odis/blob/
 **Run ZeroID locally** (Docker — 30 seconds):
 
 ```bash
-make setup-keys              # generate ECDSA P-256 + RSA 2048 signing keys
+make setup-keys              # generate ECDSA P-256 + RSA 3072 signing keys
 docker compose up -d         # starts Postgres + ZeroID
 curl http://localhost:8899/health
 # {"status":"healthy","service":"zeroid","timestamp":"..."}
@@ -178,7 +180,7 @@ Or use `https://auth.highflame.ai` (hosted — [sign up free →](https://studio
 **From source:**
 
 ```bash
-make setup-keys           # generate ECDSA P-256 + RSA 2048 signing keys
+make setup-keys           # generate ECDSA P-256 + RSA 3072 signing keys
 docker compose up -d postgres
 make run
 ```
@@ -877,14 +879,16 @@ graph TD
 
 | Flow | Algorithm | Default TTL | Subject | User Claims |
 |------|-----------|-------------|---------|-------------|
-| NHI (`client_credentials` / `jwt_bearer`) | ES256 | 1 hour | WIMSE URI | `owner_user_id` = registrant |
+| NHI (`client_credentials` / `jwt_bearer`) | RS256 | 1 hour | WIMSE URI | `owner_user_id` = registrant |
 | SDK (`api_key`) | RS256 | 1 hour | WIMSE URI | `owner_user_id`; no `act` |
-| Delegated (`token_exchange`) | ES256 | 1 hour | Chain principal | `act.sub` = sub-agent, prior actors nested |
+| Delegated (`token_exchange`) | RS256 | 1 hour | Chain principal | `act.sub` = sub-agent, prior actors nested |
 | CLI (`authorization_code`) | RS256 | 90 days | User ID | — |
 | MCP (`authorization_code` + refresh) | RS256 | 1 hour | User ID | — |
 | CIBA (`urn:openid:params:grant-type:ciba`) | RS256 | 15 min | Approving user ID | `email`, `name`, `backchannel_client_id`, `token_exchange="ciba"` |
 | **DPoP-bound** (any grant + `DPoP` header) | — (modifier) | — (inherits grant) | — (inherits grant) | adds `cnf.jkt` claim; response `token_type: "DPoP"` |
-| **DCR client_credentials** | ES256 | 1 hour | DCR client's WIMSE URI (when bound) | identical claims to internal `client_credentials`; client's `registration_source` distinguishes provenance for audit |
+| **DCR client_credentials** | RS256 | 1 hour | DCR client's WIMSE URI (when bound) | identical claims to internal `client_credentials`; client's `registration_source` distinguishes provenance for audit |
+
+**Signing algorithm:** ZeroID signs every token in this table with RS256 when an RSA key is configured (`make setup-keys` creates a 3072-bit one), and with ES256 when none is. ES256 tokens issued by an earlier version keep verifying, because the P-256 key stays published. Once they have expired, set `keys.retire_ec_key: true` to stop publishing and trusting it; a new deployment can set it from the start. AAuth tokens have their own keys and are not affected. Your verifiers should accept both RS256 and ES256 (`pkg/authjwt` does) and must not use `alg` to tell agents from people.
 
 **Refresh token rotation:** every `refresh_token` grant rotates — the presented refresh token is consumed and a new one is returned, in the same token family. A refresh token can be used once. Presenting one that has already been rotated is treated as a sign that the family has leaked ([RFC 9700 §4.14.2](https://www.rfc-editor.org/rfc/rfc9700#section-4.14.2)): ZeroID revokes every refresh token in the family, including the newest, along with the access tokens issued from the family (and their delegated descendants), and answers `invalid_grant`, the same response as any other unusable refresh token. The exception is a short grace window after each rotation, `token.refresh_reuse_grace_seconds` (env `ZEROID_REFRESH_REUSE_GRACE_SECONDS`, default 10, range 0–300): within it, a second presentation of the rotated-out token is refused with `invalid_grant` as a concurrent retry and nothing is revoked, so tabs or processes that share one refresh token and refresh at the same moment keep their session. The grace covers only rotation — a token whose family was revoked (reuse detection, RFC 7009 revocation, authorization-code replay) is refused outright — and its cost is that a stolen rotated-out token used within the window does not revoke the family. Set it to 0 for strict RFC 9700 behaviour, in which two concurrent refreshes with one token leave the family revoked. Clients should still serialise refreshes and keep only the newest refresh token. If the server fails after consuming the token but before answering, it puts the presented token back, so retrying with it rotates normally. To end a session, revoke the refresh token at `/oauth2/token/revoke` (RFC 7009): that revokes the family and its access tokens.
 
@@ -912,6 +916,11 @@ graph TD
 | GET | `/oauth2/token/verify` | Forward-auth endpoint for reverse proxies (nginx `auth_request`, Caddy `forward_auth`) |
 | POST | `/ap/token`, `/ap/subagent`, `/ap/refresh` | AAuth Agent Provider: enrollment, sub-agents, two-key refresh. Signed requests (RFC 9421); only when `aauth.agent_provider.enabled` ([reference](docs/aauth/agent-provider.md)) |
 | GET | `/ap/jwks.json`, `/.well-known/aauth-agent.json` | AAuth Agent Provider signing keys and metadata |
+| POST | `/ps/person` | AAuth Person Server person token endpoint: a person token once the agent's person approves, else `202` with a pending URL. Signed requests (RFC 9421); only when `aauth.person_server.enabled` ([reference](docs/aauth/person-server.md)) |
+| GET, DELETE | `/ps/pending/{id}` | Poll or cancel a request waiting on a person; only the agent that made it |
+| POST | `/ps/token` | AAuth Person Server auth token endpoint: an auth token for the scope a resource's signed resource token names, once approved, remembered or pre-approved by policy, else `202` with a pending URL |
+| POST | `/ps/revoke` | AAuth Person Server revocation endpoint: a trusted remote Agent Provider revokes an agent token it issued (signed, `jwks_uri` scheme) |
+| GET | `/ps/jwks.json`, `/.well-known/aauth-person.json` | AAuth Person Server signing keys and metadata |
 
 ### Admin (protect at network layer)
 
@@ -986,6 +995,9 @@ check and the write run in one transaction, under a lock on the policy row.
 | PATCH | `/credential-policies/{id}` | Update credential policy |
 | DELETE | `/credential-policies/{id}` | Delete credential policy. 409 while an active service key holds it (`credential_policy_id`; a key past its `expires_at` holds it until it is revoked), while an identity of any status has it as its own policy (`credential_policy_id`; a delete would otherwise move the identity onto the tenant default policy), or while a trusted issuer's first-contact mapping names it (`first_contact_credential_policy_id`, see [docs/external-issuers.md](docs/external-issuers.md#first-contact)). A revoked key does not hold it: the delete clears the `credential_policy_id` of each revoked key that names it and keeps the key, with an `UPDATE_KEY_POLICY` audit row that records the policy it had and who deleted it |
 | POST | `/credentials/{id}/revoke` | Revoke credential |
+| GET | `/aauth/person-server/pending/{id}` | A request waiting on an agent's person, for the product's consent page ([reference](docs/aauth/person-server.md#the-decision-api)). These three routes are refused to a calling identity |
+| POST | `/aauth/person-server/pending/lookup` | Find that request by the interaction code the person brought |
+| POST | `/aauth/person-server/pending/{id}/decision` | Approve or deny it, as the agent's person only |
 | POST | `/attestation/submit` | Submit attestation proof |
 | POST | `/attestation/verify` | Verify proof + promote trust + issue credential |
 | GET | `/attestation/{id}` | Get attestation record |
@@ -1016,7 +1028,7 @@ check and the write run in one transaction, under a lock on the policy row.
 
 An identity registered by a request your `AdminAuth` layer marked with `zeroid.WithCallerIdentity` is the caller's child; the identity routes return its `parent_identity_id`, both list routes filter by it (`?parent_identity_id=`), and deactivating an identity deactivates every identity below it. See [`docs/identity-tree.md`](docs/identity-tree.md).
 
-`public_key_pem` on the agent and identity write paths must be an SPKI EC P-256 (ES256) key; anything else is a `400` naming the reason.
+`public_key_pem` on the agent and identity write paths must be an SPKI public key. The key decides the algorithm the agent signs its assertions with: EC P-256 (ES256), EC P-384 (ES384), or RSA of 3072 to 8192 bits (RS256). Anything else is a `400` naming the reason.
 The agent registry never returns the PEM: each agent carries `has_public_key` and, when a key is enrolled, `public_key_thumbprint` (its RFC 7638 JWK SHA-256 thumbprint, base64url).
 See [§5.3 of the extensions spec](docs/spec/zeroid-oauth-extensions.md#53-nhi-delegation-requires-an-actor-proof-of-possession) for the details.
 
@@ -1038,7 +1050,7 @@ How the whole stack maps onto the CoSAI/OASIS **ODIS** draft (Layers 1–2, nati
 | OAuth 2.1 | RFC 6749 + BCP | Foundational auth framework |
 | JWT Profile for OAuth 2.0 | RFC 7523 | Agent JWT assertions (`jwt_bearer`) |
 | OAuth 2.0 Token Exchange | RFC 8693 | Agent-to-agent delegation, `act` claim |
-| AAuth | draft-hardt-oauth-aauth-protocol-11 | Agent Provider: agent tokens from platform identity, sub-agents, two-key refresh |
+| AAuth | draft-hardt-oauth-aauth-protocol-11 | Agent Provider: agent tokens from platform identity, sub-agents, two-key refresh. Person Server: person and auth tokens on a person's approval, deferred responses, remote Agent Providers |
 | HTTP Message Signatures | RFC 9421 | AAuth request signing |
 | Token Introspection | RFC 7662 | Credential status verification |
 | Token Revocation | RFC 7009 | Credential revocation |

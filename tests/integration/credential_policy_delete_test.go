@@ -369,7 +369,7 @@ func TestDeleteCredentialPolicy_IdentityAndRevokedKey(t *testing.T) {
 	identityID := registerIdentityWithPolicy(t, uid("del-ident-key"), policyID, "", nil, headers)
 	keyID := createPolicyKey(t, policyID, identityID, headers)
 	// A key naming its identity's policy stores none. Give it P as keys
-	// written before migration 096 stored it, so the key holds P itself.
+	// written before migration 098 stored it, so the key holds P itself.
 	_, err := testDB.NewUpdate().Table("service_keys").
 		Set("credential_policy_id = ?", policyID).
 		Where("id = ?", keyID).

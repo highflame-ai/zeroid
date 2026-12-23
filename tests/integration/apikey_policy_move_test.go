@@ -293,12 +293,12 @@ func TestAPIKeyGrant_UnloadableIdentityRefused(t *testing.T) {
 	assert.NotContains(t, body, "access_token")
 }
 
-// Migration 096 drops the stored policy from every key whose policy is its
+// Migration 098 drops the stored policy from every key whose policy is its
 // identity's own (or, for an identity with none, its tenant default), and
 // keeps a key's policy that differs from its identity's, with an audit row
 // for each key it changes. The down script stores each linked key's identity
 // policy again.
-func TestMigration096_KeysInheritIdentityPolicy(t *testing.T) {
+func TestMigration098_KeysInheritIdentityPolicy(t *testing.T) {
 	ctx := context.Background()
 	read := func(name string) string {
 		b, err := fs.ReadFile(zeroid.MigrationFiles(), name)
@@ -335,7 +335,7 @@ func TestMigration096_KeysInheritIdentityPolicy(t *testing.T) {
 	exec(`UPDATE service_keys SET credential_policy_id = ? WHERE identity_id = ?`, wide, inherited.AgentID)
 	exec(`UPDATE identities SET credential_policy_id = NULL WHERE id = ?`, legacy.AgentID)
 	exec(`UPDATE service_keys SET credential_policy_id = ? WHERE identity_id = ?`, defaultPolicy, legacy.AgentID)
-	exec(read("096_service_keys_inherit_identity_policy.up.sql"))
+	exec(read("098_service_keys_inherit_identity_policy.up.sql"))
 
 	assert.Nil(t, keyPolicy(inherited.AgentID), "a key holding its identity's policy follows the identity")
 	assert.Nil(t, keyPolicy(legacy.AgentID), "a key holding the default of an identity with no policy follows the identity")
@@ -350,7 +350,7 @@ func TestMigration096_KeysInheritIdentityPolicy(t *testing.T) {
 		Scan(ctx, &audited))
 	assert.ElementsMatch(t, []string{wide, defaultPolicy}, audited, "one audit row per cleared key, naming the policy it stored")
 
-	exec(read("096_service_keys_inherit_identity_policy.down.sql"))
+	exec(read("098_service_keys_inherit_identity_policy.down.sql"))
 	if p := keyPolicy(inherited.AgentID); assert.NotNil(t, p) {
 		assert.Equal(t, wide, *p)
 	}

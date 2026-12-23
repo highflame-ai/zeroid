@@ -49,9 +49,11 @@ type Client struct {
 	loadInFlight *fetchResult
 
 	// onDemandMu makes RefreshIfMissing single-flight; lastOnDemand and
-	// onDemandInterval rate-limit it.
+	// onDemandInterval rate-limit it. lastOnDemandErr is the latest
+	// on-demand fetch's error, nil once one succeeds.
 	onDemandMu       sync.Mutex
 	lastOnDemand     time.Time
+	lastOnDemandErr  error
 	onDemandInterval time.Duration
 
 	// validate, when set, inspects the raw fetched document before it is
@@ -282,26 +284,38 @@ func (c *Client) populated() bool {
 // interval apart: the kid comes from an unverified token, so without the
 // limit anyone could make ZeroID fetch the issuer's keys once per request.
 func (c *Client) RefreshIfMissing(ctx context.Context, kid string) bool {
+	changed, _ := c.RefreshIfMissingErr(ctx, kid)
+	return changed
+}
+
+// RefreshIfMissingErr is RefreshIfMissing that also says why kid may still
+// be missing: the error of the latest on-demand fetch when it failed, by this
+// call or, inside the interval, by an earlier one. So a caller can tell a key
+// set that lacks kid (nil) from one it could not fetch, and answer an outage
+// as one rather than as an unknown key.
+func (c *Client) RefreshIfMissingErr(ctx context.Context, kid string) (bool, error) {
 	if c.HasKID(kid) {
-		return false
+		return false, nil
 	}
 	c.onDemandMu.Lock()
 	defer c.onDemandMu.Unlock()
 	// Another caller may have fetched it while this one waited.
 	if c.HasKID(kid) {
-		return true
+		return true, nil
 	}
 	if c.onDemandInterval > 0 && time.Since(c.lastOnDemand) < c.onDemandInterval {
-		return false
+		return false, c.lastOnDemandErr
 	}
 	c.lastOnDemand = time.Now()
 
 	c.logger.Info().Str("kid", kid).Msg("unknown kid, refreshing JWKS")
 	if err := c.refresh(ctx); err != nil {
 		c.logger.Error().Err(err).Msg("on-demand JWKS refresh failed")
-		return false
+		c.lastOnDemandErr = err
+		return false, err
 	}
-	return c.HasKID(kid)
+	c.lastOnDemandErr = nil
+	return c.HasKID(kid), nil
 }
 
 // Close stops the background refresh goroutine and releases resources.

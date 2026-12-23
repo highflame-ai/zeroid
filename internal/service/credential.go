@@ -12,8 +12,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/lestrrat-go/jwx/v4/jwa"
-	"github.com/lestrrat-go/jwx/v4/jws"
 	"github.com/lestrrat-go/jwx/v4/jwt"
 	"github.com/rs/zerolog/log"
 
@@ -258,9 +256,6 @@ type IssueRequest struct {
 	// DelegationDepth tracks how deep this credential is in the delegation chain.
 	// 0 = direct credential, 1 = first delegation, etc.
 	DelegationDepth int
-	// UseRS256 requests RS256 signing instead of the default ES256.
-	// Set for api_key grant to produce compatible tokens.
-	UseRS256 bool
 	// ApplicationID is the optional application scope (set when API key is linked to an application).
 	ApplicationID string
 	// ClientID is the OAuth client that requested this token, emitted as the
@@ -331,13 +326,15 @@ type IssueRequest struct {
 	// FederatedClientAuth marks a token whose client authenticated with a
 	// federated client assertion; see ClientAuthClaim.
 	FederatedClientAuth bool
-	// AgentTokenSigner, set only by the AAuth Agent Provider (internal/aauth),
+	// AAuthTokenSigner, set only by the AAuth roles (internal/aauth/...),
 	// signs the issued token instead of the OAuth access token below: an
-	// aa-agent+jwt carrying jti, iat and exp as issued here. Everything else
-	// is the same as for any grant: identity checks, policy enforcement, the
-	// issued_credentials row and revocation. Required with, and only with,
-	// GrantTypeAAuthAgent and GrantTypeAAuthSubagent.
-	AgentTokenSigner func(jti string, issuedAt, expiresAt time.Time) (string, error)
+	// aa-agent+jwt from the Agent Provider, or an aa-person+jwt from the
+	// Person Server, carrying jti, iat and exp as issued here. Everything
+	// else is the same as for any grant: identity checks, policy
+	// enforcement, the issued_credentials row and revocation. Required with,
+	// and only with, GrantTypeAAuthAgent, GrantTypeAAuthSubagent and
+	// GrantTypeAAuthPerson.
+	AAuthTokenSigner func(jti string, issuedAt, expiresAt time.Time) (string, error)
 	// CustomClaims allows callers to add arbitrary key-value pairs to the JWT.
 	// This is the extensibility hook for deployment-specific claims.
 	CustomClaims map[string]any
@@ -671,7 +668,7 @@ var ErrCredentialNotRotatable = errors.New("credential cannot be rotated")
 
 // checkAAuthIssuance keeps the AAuth grant types to their own endpoints, so
 // no other path (an admin issue, a rotation) mints an OAuth token labelled as
-// an agent token, or an agent token under another grant type.
+// an agent or person token, or such a token under another grant type.
 //
 // The grant type is compared in its short form: a caller may send the URN.
 // The bridge rule only requires a parent; the bridge grant itself checks that
@@ -679,15 +676,15 @@ var ErrCredentialNotRotatable = errors.New("credential cannot be rotated")
 func checkAAuthIssuance(req IssueRequest) error {
 	g := domain.NormalizeGrantType(string(req.GrantType))
 	switch {
-	case req.AgentTokenSigner != nil && !g.IsAAuthAgentToken():
-		return fmt.Errorf("%w: an agent token signer is only for %s and %s", ErrGrantTypeNotIssuable,
-			domain.GrantTypeAAuthAgent, domain.GrantTypeAAuthSubagent)
-	case g.IsAAuthAgentToken() && req.AgentTokenSigner == nil:
-		return fmt.Errorf("%w: %s is minted only at the AAuth Agent Provider", ErrGrantTypeNotIssuable, req.GrantType)
+	case req.AAuthTokenSigner != nil && !g.IsAAuthSigned():
+		return fmt.Errorf("%w: an AAuth token signer is only for %s, %s, %s and %s", ErrGrantTypeNotIssuable,
+			domain.GrantTypeAAuthAgent, domain.GrantTypeAAuthSubagent, domain.GrantTypeAAuthPerson, domain.GrantTypeAAuthAuth)
+	case g.IsAAuthSigned() && req.AAuthTokenSigner == nil:
+		return fmt.Errorf("%w: %s is minted only at its AAuth endpoint", ErrGrantTypeNotIssuable, req.GrantType)
 	case g == domain.GrantTypeAAuthRefresh:
 		return fmt.Errorf("%w: %s is a credential policy opt-in, never issued", ErrGrantTypeNotIssuable, req.GrantType)
-	case (g == domain.GrantTypeAAuthBridge || g == domain.GrantTypeAAuthSubagent) && req.ParentJTI == "":
-		return fmt.Errorf("%w: %s needs its parent agent token", ErrGrantTypeNotIssuable, req.GrantType)
+	case g.RequiresParent() && req.ParentJTI == "":
+		return fmt.Errorf("%w: %s needs its parent token", ErrGrantTypeNotIssuable, req.GrantType)
 	}
 	return nil
 }
@@ -1121,7 +1118,6 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 	if len(req.Scopes) > 0 {
 		_ = token.Set("scopes", req.Scopes)
 	}
-	// Generic claims for RS256 tokens (api_key grant).
 	if req.ApplicationID != "" {
 		_ = token.Set("application_id", req.ApplicationID)
 	}
@@ -1253,39 +1249,41 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 		_ = token.Set("cnf", map[string]string{"jkt": req.DPoPKeyThumbprint})
 	}
 
-	// Sign: RS256 for api_key grant (compatible), ES256 for all agent/NHI flows.
-	// kid lets verifiers pick the right key from the JWKS. jwx doesn't default
-	// typ, so it is always set explicitly (see accessTokenTyp).
+	// Sign with the issuer's current key, the same one for every grant. See
+	// accessTokenTyp for typ.
 	typ := accessTokenTyp(identityPolicy)
 	// Checked on the assembled token, after CustomClaims, so the aud a third
 	// party will match is the one checked, however it got there.
-	if req.AgentTokenSigner == nil {
+	exchangeOnly := false
+	if req.AAuthTokenSigner == nil {
 		signedAud, _ := token.Audience()
-		if err := s.checkExchangeOnly(req.onBehalfClientID, signedAud); err != nil {
+		var err error
+		exchangeOnly, err = s.exchangeOnlyAudience(req.onBehalfClientID, signedAud)
+		if err != nil {
 			return nil, nil, err
+		}
+		// A token that passed with an exchange-only audience is an
+		// assertion for a third party's federation (RFC 7523), not an access
+		// token for a resource server, so it is typed as a plain JWT. A
+		// federation endpoint may refuse an at+jwt assertion, as an access
+		// token presented as an identity assertion.
+		if exchangeOnly {
+			typ = domain.JWTTypJWT
 		}
 	}
 	var signed []byte
 	var signErr error
-	if req.AgentTokenSigner != nil {
-		// An AAuth agent token: its own format and key. The OAuth claims
-		// built above are not signed.
-		var agentToken string
-		agentToken, signErr = req.AgentTokenSigner(jti, now, expiresAt)
-		if signErr == nil && agentToken == "" {
-			signErr = errors.New("agent token signer returned no token")
+	if req.AAuthTokenSigner != nil {
+		// An AAuth agent or person token: its own format and key. The
+		// OAuth claims built above are not signed.
+		var aauthToken string
+		aauthToken, signErr = req.AAuthTokenSigner(jti, now, expiresAt)
+		if signErr == nil && aauthToken == "" {
+			signErr = errors.New("AAuth token signer returned no token")
 		}
-		signed = []byte(agentToken)
-	} else if req.UseRS256 && s.jwksSvc.HasRSAKeys() {
-		hdrs := jws.NewHeaders()
-		_ = hdrs.Set(jws.KeyIDKey, s.jwksSvc.RSAKeyID())
-		_ = hdrs.Set(jws.TypeKey, typ)
-		signed, signErr = jwt.Sign(token, jwt.WithKey(jwa.RS256(), s.jwksSvc.RSAPrivateKey(), jws.WithProtectedHeaders(hdrs)))
+		signed = []byte(aauthToken)
 	} else {
-		hdrs := jws.NewHeaders()
-		_ = hdrs.Set(jws.KeyIDKey, s.jwksSvc.KeyID())
-		_ = hdrs.Set(jws.TypeKey, typ)
-		signed, signErr = jwt.Sign(token, jwt.WithKey(jwa.ES256(), s.jwksSvc.PrivateKey(), jws.WithProtectedHeaders(hdrs)))
+		signed, signErr = jwt.Sign(token, s.jwksSvc.SigningKey().Option(typ))
 	}
 	if signErr != nil {
 		return nil, nil, fmt.Errorf("failed to sign JWT: %w", signErr)
@@ -1342,13 +1340,22 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 	if req.DPoPKeyThumbprint != "" {
 		tokenType = "DPoP"
 	}
+	issuedTokenType := ""
+	if exchangeOnly {
+		// RFC 8693 §2.2.1: a token that is not an access token is reported
+		// as token_type N_A, and §3 names it by issued_token_type jwt, so the
+		// response says what the typ header says.
+		tokenType = tokenTypeNotApplicable
+		issuedTokenType = SubjectTokenTypeJWT
+	}
 	accessToken := &domain.AccessToken{
-		AccessToken: string(signed),
-		TokenType:   tokenType,
-		ExpiresIn:   ttl,
-		Scope:       strings.Join(req.Scopes, " "),
-		JTI:         jti,
-		IssuedAt:    now.Unix(),
+		AccessToken:     string(signed),
+		IssuedTokenType: issuedTokenType,
+		TokenType:       tokenType,
+		ExpiresIn:       ttl,
+		Scope:           strings.Join(req.Scopes, " "),
+		JTI:             jti,
+		IssuedAt:        now.Unix(),
 		// The tenant the JWT's account_id/project_id claims carry, named on
 		// the response for every grant. Several grants derive the tenant
 		// rather than read it from the request (jwt-bearer from the

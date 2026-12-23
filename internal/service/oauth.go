@@ -2,14 +2,10 @@ package service
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/sha256"
-	"crypto/x509"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"net/url"
@@ -19,7 +15,6 @@ import (
 	"time"
 
 	chimiddleware "github.com/go-chi/chi/v5/middleware"
-	"github.com/lestrrat-go/jwx/v4/jwa"
 	"github.com/lestrrat-go/jwx/v4/jwt"
 	"github.com/rs/zerolog/log"
 
@@ -859,7 +854,7 @@ type TokenRequest struct {
 
 // Token handles the /oauth2/token endpoint dispatch.
 func (s *OAuthService) Token(ctx context.Context, req TokenRequest) (tok *domain.AccessToken, err error) {
-	ctx = withPolicyMemo(ctx)
+	ctx = WithPolicyMemo(ctx)
 	// With token.scope_rules=shadow, record what the stricter scope rules
 	// would change about this request once its outcome is known. The trace
 	// only observes: the token and the error returned are untouched. With
@@ -910,9 +905,11 @@ func (s *OAuthService) Token(ctx context.Context, req TokenRequest) (tok *domain
 		// token-exchange response. Stamped here, at the one dispatch point,
 		// so all three exchange modes (NHI delegation, the trusted-broker
 		// principal exchange, OIDC ID-token federation) carry it and a new
-		// mode cannot forget to. Every mode issues a ZeroID access token.
+		// mode cannot forget to. Every mode issues a ZeroID access token,
+		// except a token with an exchange-only audience, which
+		// IssueCredential already labels as a JWT assertion.
 		tok, err = s.tokenExchange(ctx, req)
-		if tok != nil {
+		if tok != nil && tok.IssuedTokenType == "" {
 			tok.IssuedTokenType = TokenTypeAccessToken
 		}
 		return tok, err
@@ -1270,14 +1267,14 @@ func (s *OAuthService) jwtBearer(ctx context.Context, req TokenRequest) (*domain
 		return nil, oauthBadRequest(oautherror.InvalidGrant, fmt.Sprintf("no public key registered for identity %s — register a key before using jwt_bearer", identity.ID))
 	}
 
-	agentPubKey, err := parseECPublicKeyPEM(identity.PublicKeyPEM)
+	agentPubKey, keyAlg, err := parseAgentPublicKeyPEM(identity.PublicKeyPEM)
 	if err != nil {
 		return nil, oauthBadRequestCause(oautherror.InvalidGrant, "registered public key is invalid", err)
 	}
 
 	// Fully validate the assertion JWT against the agent's registered public key.
 	assertionToken, err := jwt.Parse([]byte(req.Assertion),
-		jwt.WithKey(jwa.ES256(), agentPubKey),
+		jwt.WithKey(keyAlg, agentPubKey),
 		jwt.WithValidate(true),
 		jwt.WithAudience(s.issuer),
 	)
@@ -1465,13 +1462,13 @@ func (s *OAuthService) tokenExchange(ctx context.Context, req TokenRequest) (*do
 	}
 
 	// Fully validate the actor_token against the sub-agent's registered public key.
-	actorPubKey, err := parseECPublicKeyPEM(actorIdentity.PublicKeyPEM)
+	actorPubKey, keyAlg, err := parseAgentPublicKeyPEM(actorIdentity.PublicKeyPEM)
 	if err != nil {
 		return nil, oauthBadRequestCause(oautherror.InvalidGrant, "actor's registered public key is invalid", err)
 	}
 
 	validatedActorToken, err := jwt.Parse([]byte(req.ActorToken),
-		jwt.WithKey(jwa.ES256(), actorPubKey),
+		jwt.WithKey(keyAlg, actorPubKey),
 		jwt.WithValidate(true),
 		jwt.WithAudience(s.issuer),
 	)
@@ -1821,9 +1818,9 @@ func (s *OAuthService) parentPrincipal(subjectParsed jwt.Token, subjectCred *dom
 // ZeroID trusts the caller (verified by TrustedServiceValidator), refuses a
 // workload URI as user_id, verifies a presented subject_token
 // (verifyExternalPrincipalSubject) unless the deployment opted out, and issues
-// a ZeroID-signed RS256 token with the external principal's claims embedded. A
+// a ZeroID-signed token with the external principal's claims embedded. A
 // deployer's own grant calling this in-process presents no subject_token.
-// ExternalPrincipalExchange issues an RS256 token for an externally-authenticated principal.
+// ExternalPrincipalExchange issues a token for an externally-authenticated principal.
 // Exported so deployers can call it from custom grant handlers.
 func (s *OAuthService) ExternalPrincipalExchange(ctx context.Context, req TokenRequest) (*domain.AccessToken, error) {
 	trace := scopeTraceFrom(ctx)
@@ -2003,8 +2000,7 @@ func (s *OAuthService) ExternalPrincipalExchange(ctx context.Context, req TokenR
 		customClaims["privilege_scope"] = req.PrivilegeScope
 	}
 
-	// Step 5: Issue an RS256 token. RS256 is used for human/SDK tokens to distinguish
-	// them from ES256 NHI tokens in downstream verification.
+	// Step 5: Issue the token.
 	scopes := parseScopeString(req.Scope)
 
 	// Audience profile (e.g. "codeoid"): the audience NAME maps to a fixed,
@@ -2047,7 +2043,6 @@ func (s *OAuthService) ExternalPrincipalExchange(ctx context.Context, req TokenR
 		GrantType:          domain.GrantTypeTokenExchange,
 		Scopes:             scopes,
 		Audience:           audience,
-		UseRS256:           true,
 		SubjectOverride:    req.UserID,
 		UserEmail:          req.UserEmail,
 		UserName:           req.UserName,
@@ -2404,7 +2399,7 @@ func (s *OAuthService) resolveAPIKeyContext(ctx context.Context, apiKey string) 
 	}, nil
 }
 
-// apiKeyGrant validates a zid_sk_* API key and issues an RS256 JWT.
+// apiKeyGrant validates a zid_sk_* API key and issues a JWT.
 // Tenant is derived from the API key record — no caller-supplied headers needed.
 func (s *OAuthService) apiKeyGrant(ctx context.Context, req TokenRequest) (*domain.AccessToken, error) {
 	if req.APIKey == "" {
@@ -2485,7 +2480,6 @@ func (s *OAuthService) apiKeyGrant(ctx context.Context, req TokenRequest) (*doma
 		CredentialPolicyID: sk.CredentialPolicyID,
 		Scopes:             scopes,
 		GrantType:          domain.GrantTypeAPIKey,
-		UseRS256:           true,
 		// sub = WIMSE URI (the identity), not the creator.
 		// The creator is the acting user (the developer using the SDK right now).
 		ActingUserID:        sk.CreatedBy,
@@ -3389,7 +3383,6 @@ func (s *OAuthService) authorizationCode(ctx context.Context, req TokenRequest) 
 		// linked identity's user-grant ceiling applies, not its own (D10).
 		UserGrantBounded: true,
 		GrantType:        domain.GrantTypeAuthorizationCode,
-		UseRS256:         true,
 		SubjectOverride:  authCode.UserID,
 		// Display attributes the resolver vouched for at authorize time,
 		// carried in the signed code. Empty on codes minted without them.
@@ -3938,7 +3931,6 @@ func (s *OAuthService) refreshToken(ctx context.Context, req TokenRequest) (*dom
 		// audience-profile family is bounded only by the broker's request, so
 		// it keeps allowed_scopes, as its root did.
 		UserGrantBounded: oldToken.Audience == "",
-		UseRS256:         true,
 		SubjectOverride:  oldToken.UserID,
 		ApplicationID:    applicationID,
 		// oldToken.ClientID, not req.ClientID — the same source `applicationID`
@@ -4030,27 +4022,6 @@ func (s *OAuthService) refreshToken(ctx context.Context, req TokenRequest) (*dom
 	accessToken.RefreshToken = newRT.RawToken
 
 	return accessToken, nil
-}
-
-// parseECPublicKeyPEM parses a PEM-encoded EC public key and validates it is P-256.
-// Only P-256 keys are accepted because ZeroID exclusively uses ES256 (RFC 7518 section 3.4).
-func parseECPublicKeyPEM(pemStr string) (*ecdsa.PublicKey, error) {
-	block, _ := pem.Decode([]byte(pemStr))
-	if block == nil {
-		return nil, fmt.Errorf("failed to decode PEM block")
-	}
-	pub, err := x509.ParsePKIXPublicKey(block.Bytes)
-	if err != nil {
-		return nil, err
-	}
-	ecKey, ok := pub.(*ecdsa.PublicKey)
-	if !ok {
-		return nil, fmt.Errorf("key is not an ECDSA public key")
-	}
-	if ecKey.Curve != elliptic.P256() {
-		return nil, fmt.Errorf("key must use P-256 curve (got %s)", ecKey.Curve.Params().Name)
-	}
-	return ecKey, nil
 }
 
 // Introspect implements RFC 7662 token introspection.

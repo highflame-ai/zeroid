@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -90,7 +91,7 @@ func NewCredentialPolicyService(repo *postgres.CredentialPolicyRepository) *Cred
 // EnsureDefaultPolicy returns the tenant's default credential policy, creating it if it doesn't exist.
 // This is called during agent registration to guarantee every agent has a policy from day one.
 func (s *CredentialPolicyService) EnsureDefaultPolicy(ctx context.Context, accountID, projectID string) (*domain.CredentialPolicy, error) {
-	// Within a token request (see withPolicyMemo) the default is read once,
+	// Within a token request (see WithPolicyMemo) the default is read once,
 	// and is then also a hit for GetPolicy by its ID.
 	existing, err := memoPolicy(ctx, defaultPolicyKey(accountID, projectID), func() (*domain.CredentialPolicy, error) {
 		p, err := s.repo.GetDefaultByTenant(ctx, accountID, projectID)
@@ -171,12 +172,21 @@ type CreatePolicyRequest struct {
 	RequiredPrincipalType string
 	// UserGrantScopes caps what the identity may hold for a person.
 	UserGrantScopes []string
+	// AAuthPreapprovedScopes are the resource scopes the Person Server
+	// issues an auth token for with no prompt.
+	AAuthPreapprovedScopes []string
 	// AllowedResources lists the resources a token may be bound to; empty
 	// means no restriction.
 	AllowedResources []string
 	// AAuthPersonServer is the AAuth person server of the agents the policy
 	// governs: an AAuth server identifier, or empty for none.
 	AAuthPersonServer string
+	// AAuthAllowedResources are the resources the Person Server may ask a
+	// person about for the policy's agents; empty means any.
+	AAuthAllowedResources []string
+	// AAuthConsentTTL is how long the Person Server remembers a person's
+	// approval for these agents, in seconds; zero for its default.
+	AAuthConsentTTL int
 }
 
 // CreatePolicy creates a new credential policy.
@@ -212,34 +222,46 @@ func (s *CredentialPolicyService) CreatePolicy(ctx context.Context, req CreatePo
 	if err := validateAAuthPersonServer(req.AAuthPersonServer); err != nil {
 		return nil, err
 	}
+	if err := validateAAuthConsentTTL(req.AAuthConsentTTL); err != nil {
+		return nil, err
+	}
+	if err := validateAAuthAllowedResources(req.AAuthAllowedResources); err != nil {
+		return nil, err
+	}
+	if err := validateAAuthPreapprovedScopes(req.AAuthPreapprovedScopes); err != nil {
+		return nil, err
+	}
 	allowedResources, err := validateAllowedResources(req.AllowedResources)
 	if err != nil {
 		return nil, err
 	}
 
 	policy := &domain.CredentialPolicy{
-		ID:                    uuid.New().String(),
-		AccountID:             req.AccountID,
-		ProjectID:             req.ProjectID,
-		Name:                  req.Name,
-		Description:           req.Description,
-		MaxTTLSeconds:         req.MaxTTLSeconds,
-		AllowedGrantTypes:     req.AllowedGrantTypes,
-		AllowedScopes:         req.AllowedScopes,
-		RequiredTrustLevel:    req.RequiredTrustLevel,
-		RequiredAttestation:   req.RequiredAttestation,
-		MaxDelegationDepth:    req.MaxDelegationDepth,
-		Source:                req.Source,
-		SourceKey:             req.SourceKey,
-		IsActive:              true,
-		ExpiresAt:             req.ExpiresAt,
-		JWTTyp:                req.JWTTyp,
-		RequiredPrincipalType: req.RequiredPrincipalType,
-		UserGrantScopes:       req.UserGrantScopes,
-		AllowedResources:      allowedResources,
-		AAuthPersonServer:     req.AAuthPersonServer,
-		CreatedAt:             time.Now(),
-		UpdatedAt:             time.Now(),
+		ID:                     uuid.New().String(),
+		AccountID:              req.AccountID,
+		ProjectID:              req.ProjectID,
+		Name:                   req.Name,
+		Description:            req.Description,
+		MaxTTLSeconds:          req.MaxTTLSeconds,
+		AllowedGrantTypes:      req.AllowedGrantTypes,
+		AllowedScopes:          req.AllowedScopes,
+		RequiredTrustLevel:     req.RequiredTrustLevel,
+		RequiredAttestation:    req.RequiredAttestation,
+		MaxDelegationDepth:     req.MaxDelegationDepth,
+		Source:                 req.Source,
+		SourceKey:              req.SourceKey,
+		IsActive:               true,
+		ExpiresAt:              req.ExpiresAt,
+		JWTTyp:                 req.JWTTyp,
+		RequiredPrincipalType:  req.RequiredPrincipalType,
+		UserGrantScopes:        req.UserGrantScopes,
+		AllowedResources:       allowedResources,
+		AAuthPreapprovedScopes: req.AAuthPreapprovedScopes,
+		AAuthPersonServer:      req.AAuthPersonServer,
+		AAuthConsentTTLSeconds: req.AAuthConsentTTL,
+		AAuthAllowedResources:  req.AAuthAllowedResources,
+		CreatedAt:              time.Now(),
+		UpdatedAt:              time.Now(),
 	}
 
 	if req.SourceKey != "" {
@@ -285,7 +307,7 @@ func (s *CredentialPolicyService) CreatePolicy(ctx context.Context, req CreatePo
 }
 
 // GetPolicy retrieves a credential policy by ID.
-// Within a token request (see withPolicyMemo) each policy is read once.
+// Within a token request (see WithPolicyMemo) each policy is read once.
 func (s *CredentialPolicyService) GetPolicy(ctx context.Context, id, accountID, projectID string) (*domain.CredentialPolicy, error) {
 	return memoPolicy(ctx, policyByIDKey(accountID, projectID, id), func() (*domain.CredentialPolicy, error) {
 		policy, err := s.repo.GetByID(ctx, id, accountID, projectID)
@@ -329,10 +351,16 @@ type UpdatePolicyRequest struct {
 	RequiredPrincipalType *string
 	// UserGrantScopes: nil leaves it unchanged; an empty list clears it.
 	UserGrantScopes []string
+	// AAuthPreapprovedScopes: nil leaves it unchanged; an empty list clears it.
+	AAuthPreapprovedScopes []string
 	// AllowedResources: nil leaves it unchanged; an empty list clears it.
 	AllowedResources []string
 	// AAuthPersonServer: nil leaves it unchanged; "" clears it.
 	AAuthPersonServer *string
+	// AAuthConsentTTL: nil leaves it unchanged; 0 resets it to the default.
+	AAuthConsentTTL *int
+	// AAuthAllowedResources: nil leaves it unchanged; an empty list clears it.
+	AAuthAllowedResources []string
 }
 
 // UpdatePolicy updates mutable fields of an existing credential policy. It
@@ -425,8 +453,26 @@ func applyPolicyUpdate(policy *domain.CredentialPolicy, req UpdatePolicyRequest)
 		}
 		policy.AAuthPersonServer = *req.AAuthPersonServer
 	}
+	if req.AAuthConsentTTL != nil {
+		if err := validateAAuthConsentTTL(*req.AAuthConsentTTL); err != nil {
+			return err
+		}
+		policy.AAuthConsentTTLSeconds = *req.AAuthConsentTTL
+	}
+	if req.AAuthAllowedResources != nil {
+		if err := validateAAuthAllowedResources(req.AAuthAllowedResources); err != nil {
+			return err
+		}
+		policy.AAuthAllowedResources = req.AAuthAllowedResources
+	}
 	if req.UserGrantScopes != nil {
 		policy.UserGrantScopes = req.UserGrantScopes
+	}
+	if req.AAuthPreapprovedScopes != nil {
+		if err := validateAAuthPreapprovedScopes(req.AAuthPreapprovedScopes); err != nil {
+			return err
+		}
+		policy.AAuthPreapprovedScopes = req.AAuthPreapprovedScopes
 	}
 	if req.AllowedResources != nil {
 		allowed, err := validateAllowedResources(req.AllowedResources)
@@ -644,6 +690,10 @@ func (s *CredentialPolicyService) EnforceSubset(narrower, wider *domain.Credenti
 		}
 	}
 
+	if err := aauthSubset(narrower, wider); err != nil {
+		return err
+	}
+
 	// Grant-type ceiling. Note the inverted empty-list semantic vs. scopes:
 	// at runtime EnforcePolicy rejects any grant type not in the policy's
 	// allowed_grant_types list, so an empty list there means "no grants
@@ -697,6 +747,39 @@ func (s *CredentialPolicyService) EnforceSubset(narrower, wider *domain.Credenti
 	return nil
 }
 
+// aauthSubset is EnforceSubset's AAuth axes. The ZeroID Person Server reads
+// the agent's own policy alone, with no wider one intersected at runtime,
+// so a narrower policy may not name another person server, remember an
+// approval longer, pre-approve a scope the wider does not, or (when the
+// wider lists resources) list none or another resource.
+func aauthSubset(narrower, wider *domain.CredentialPolicy) error {
+	violation := func(format string, args ...any) error {
+		return fmt.Errorf("%w: "+format, append([]any{ErrPolicySubsetViolation}, args...)...)
+	}
+	if narrower.AAuthPersonServer != "" && narrower.AAuthPersonServer != wider.AAuthPersonServer {
+		return violation("aauth_person_server %q is not identity policy's %q", narrower.AAuthPersonServer, wider.AAuthPersonServer)
+	}
+	if w := wider.AAuthConsentTTLSeconds; w > 0 && (narrower.AAuthConsentTTLSeconds == 0 || narrower.AAuthConsentTTLSeconds > w) {
+		return violation("aauth_consent_ttl_seconds must be set, at most identity policy's %d", w)
+	}
+	for _, scope := range narrower.AAuthPreapprovedScopes {
+		if !slices.Contains(wider.AAuthPreapprovedScopes, scope) {
+			return violation("aauth_preapproved_scopes %q is not pre-approved by identity policy", scope)
+		}
+	}
+	if len(wider.AAuthAllowedResources) > 0 {
+		if len(narrower.AAuthAllowedResources) == 0 {
+			return violation("aauth_allowed_resources must be set: identity policy lists %d", len(wider.AAuthAllowedResources))
+		}
+		for _, r := range narrower.AAuthAllowedResources {
+			if !slices.Contains(wider.AAuthAllowedResources, r) {
+				return violation("aauth_allowed_resources %q is not allowed by identity policy", r)
+			}
+		}
+	}
+	return nil
+}
+
 // EnforcePolicyRequest holds the parameters checked against a credential policy.
 type EnforcePolicyRequest struct {
 	TTL              int
@@ -725,6 +808,61 @@ func scopeCeiling(policy *domain.CredentialPolicy, req EnforcePolicyRequest) []s
 		return policy.UserGrantScopes
 	}
 	return policy.AllowedScopes
+}
+
+// validateAAuthConsentTTL accepts zero (the Person Server's default) or 60
+// seconds to 90 days.
+func validateAAuthConsentTTL(v int) error {
+	if v != 0 && (v < 60 || v > 90*24*3600) {
+		return fmt.Errorf("%w: aauth_consent_ttl_seconds must be 60 to 7776000 (90 days), or 0 for the default, got %d", ErrInvalidPolicyField, v)
+	}
+	return nil
+}
+
+// maxAAuthAllowedResources bounds a policy's aauth_allowed_resources.
+const maxAAuthAllowedResources = 100
+
+// validateAAuthAllowedResources accepts up to maxAAuthAllowedResources AAuth
+// server identifiers, each once.
+func validateAAuthAllowedResources(v []string) error {
+	if len(v) > maxAAuthAllowedResources {
+		return fmt.Errorf("%w: aauth_allowed_resources lists at most %d resources, got %d", ErrInvalidPolicyField, maxAAuthAllowedResources, len(v))
+	}
+	seen := make(map[string]bool, len(v))
+	for _, r := range v {
+		if _, err := domain.ValidateServerIdentifier(r); err != nil {
+			return fmt.Errorf("%w: aauth_allowed_resources: %q is not an AAuth server identifier (https, host only, lower case): %v", ErrInvalidPolicyField, r, err)
+		}
+		if seen[r] {
+			return fmt.Errorf("%w: aauth_allowed_resources lists %q twice", ErrInvalidPolicyField, r)
+		}
+		seen[r] = true
+	}
+	return nil
+}
+
+// maxAAuthPreapprovedScopes bounds a policy's aauth_preapproved_scopes.
+const maxAAuthPreapprovedScopes = 100
+
+// validateAAuthPreapprovedScopes accepts up to maxAAuthPreapprovedScopes
+// scope values (RFC 6749 §3.3 scope-token: printable ASCII with no space,
+// quote or backslash), each once. A value with a space would never match: a
+// requested scope is compared one value at a time.
+func validateAAuthPreapprovedScopes(v []string) error {
+	if len(v) > maxAAuthPreapprovedScopes {
+		return fmt.Errorf("%w: aauth_preapproved_scopes lists at most %d scopes, got %d", ErrInvalidPolicyField, maxAAuthPreapprovedScopes, len(v))
+	}
+	seen := make(map[string]bool, len(v))
+	for _, sc := range v {
+		if sc == "" || strings.ContainsFunc(sc, func(c rune) bool { return c < 0x21 || c > 0x7e || c == '"' || c == '\\' }) {
+			return fmt.Errorf("%w: aauth_preapproved_scopes: %q is not one scope value (printable ASCII with no space, quote or backslash)", ErrInvalidPolicyField, sc)
+		}
+		if seen[sc] {
+			return fmt.Errorf("%w: aauth_preapproved_scopes lists %q twice", ErrInvalidPolicyField, sc)
+		}
+		seen[sc] = true
+	}
+	return nil
 }
 
 // policyResourceRefusal is a policy refusal on its resource axis: RFC 8707
