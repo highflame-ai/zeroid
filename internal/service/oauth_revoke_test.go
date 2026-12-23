@@ -186,6 +186,10 @@ func TestTokenIssuedToClient(t *testing.T) {
 		{"application_id only", map[string]any{"application_id": owner}, owner, false},
 		{"non-string client_id claim", map[string]any{"client_id": 42}, owner, false},
 		{"empty presenting client never matches an empty claim", map[string]any{"client_id": ""}, "", false},
+		// A token exchange writes the actor's external_id as client_id, so an
+		// agent named after a client is not that client's token.
+		{"exchanged token named after the client", map[string]any{"client_id": owner, "grant_type": "token_exchange"}, owner, false},
+		{"authorization_code token", map[string]any{"client_id": owner, "grant_type": "authorization_code"}, owner, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -103,6 +103,14 @@ token:
   # ZEROID_ALLOW_UNAUTHENTICATED_TOKEN_INSPECTION.
   allow_unauthenticated_token_inspection: true
 
+  # legacy_public_client_inspection restores, for one release while callers
+  # move, the earlier handling of a public client (client_id, no secret) on
+  # introspection and revocation. false (default): introspection refuses a
+  # public client, and a public client revokes only tokens issued to it, a
+  # DPoP-bound one only with a proof for its key.
+  # Env override: ZEROID_LEGACY_PUBLIC_CLIENT_INSPECTION.
+  legacy_public_client_inspection: false
+
   # refresh_reuse_grace_seconds: every refresh rotates the refresh token, and
   # presenting a rotated-out token again is treated as a sign it leaked — the
   # whole token family and the access tokens issued from it are revoked
