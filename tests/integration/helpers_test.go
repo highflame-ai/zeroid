@@ -82,6 +82,12 @@ var testServiceTokens zeroid.ServiceTokensConfig
 // build valid assertions without going through disk files.
 var testServerPrivKey *ecdsa.PrivateKey
 
+// testVerifyOnlyRSAKey is an RSA key the server publishes and trusts but does
+// not sign with (keys.rsa_verify_only_keys), under testVerifyOnlyRSAKeyID.
+var testVerifyOnlyRSAKey *rsa.PrivateKey
+
+const testVerifyOnlyRSAKeyID = "test-rsa-0"
+
 // testDB is a bun.DB handle connected to the same postgres container the server
 // uses. Exposed so tests can exercise repository-level transactional semantics
 // directly, bypassing the HTTP surface.
@@ -283,6 +289,18 @@ func runTests(m *testing.M) int {
 	}
 	defer cleanRSA()
 
+	testVerifyOnlyRSAKey, err = rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "generate verify-only RSA key pair: %v\n", err)
+		return 1
+	}
+	_, verifyOnlyPubPath, cleanVerifyOnly, err := writeRSAKeyFiles(testVerifyOnlyRSAKey)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "write verify-only RSA key files: %v\n", err)
+		return 1
+	}
+	defer cleanVerifyOnly()
+
 	// Build zeroid.Config for the test server.
 	cfg := zeroid.Config{
 		Server: zeroid.ServerConfig{
@@ -302,6 +320,7 @@ func runTests(m *testing.M) int {
 			RSAPrivateKeyPath: rsaPrivPath,
 			RSAPublicKeyPath:  rsaPubPath,
 			RSAKeyID:          "test-rsa-1",
+			RSAVerifyOnlyKeys: []string{testVerifyOnlyRSAKeyID + "=" + verifyOnlyPubPath},
 		},
 		Token: zeroid.TokenConfig{
 			Issuer:         testIssuer,

@@ -48,6 +48,9 @@ keys:
   # Stop publishing and trusting the EC key. A new deployment can set this from
   # the start; an existing one only after its last ES256 token has expired.
   # retire_ec_key: true
+  # RSA keys to publish and trust but never sign with, for replacing the RSA key
+  # without refusing live tokens. See docs/key-rotation.md.
+  # rsa_verify_only_keys: ["v1=./keys/rsa_public_old.pem"]
 
 token:
   # Issuer is the canonical URL of this AS — the JWT iss claim, the

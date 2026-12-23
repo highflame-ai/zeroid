@@ -19,6 +19,7 @@
 package integration_test
 
 import (
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -70,11 +71,24 @@ func issueJWTBearerToken(t *testing.T, externalID string) string {
 // the same claims, signed with the server's EC key.
 func resignES256(t *testing.T, token string) string {
 	t.Helper()
+	return resignWith(t, token, "JWT", jwa.ES256(), testServerPrivKey, testKeyID)
+}
+
+// resignVerifyOnly returns token as signed by the RSA key the server only
+// verifies with: the previous signing key, or the next one.
+func resignVerifyOnly(t *testing.T, token, typ string) string {
+	t.Helper()
+	return resignWith(t, token, typ, jwa.RS256(), testVerifyOnlyRSAKey, testVerifyOnlyRSAKeyID)
+}
+
+func resignWith(t *testing.T, token, typ string, alg jwa.SignatureAlgorithm, key crypto.Signer, kid string) string {
+	t.Helper()
 	tok, err := jwt.ParseInsecure([]byte(token))
 	require.NoError(t, err)
 	hdrs := jws.NewHeaders()
-	require.NoError(t, hdrs.Set(jws.KeyIDKey, testKeyID))
-	raw, err := jwt.Sign(tok, jwt.WithKey(jwa.ES256(), testServerPrivKey, jws.WithProtectedHeaders(hdrs)))
+	require.NoError(t, hdrs.Set(jws.KeyIDKey, kid))
+	require.NoError(t, hdrs.Set(jws.TypeKey, typ))
+	raw, err := jwt.Sign(tok, jwt.WithKey(alg, key, jws.WithProtectedHeaders(hdrs)))
 	require.NoError(t, err)
 	return string(raw)
 }
@@ -82,6 +96,18 @@ func resignES256(t *testing.T, token string) string {
 // headerAlgOf decodes the JOSE header and returns its alg, so a test can pin
 // which signing path it actually exercised rather than assuming.
 func headerAlgOf(t *testing.T, token string) string {
+	t.Helper()
+	alg, _ := joseHeaderOf(t, token)
+	return alg
+}
+
+func headerKidOf(t *testing.T, token string) string {
+	t.Helper()
+	_, kid := joseHeaderOf(t, token)
+	return kid
+}
+
+func joseHeaderOf(t *testing.T, token string) (alg, kid string) {
 	t.Helper()
 	raw, err := base64.RawURLEncoding.DecodeString(strings.Split(token, ".")[0])
 	require.NoError(t, err)
@@ -91,7 +117,7 @@ func headerAlgOf(t *testing.T, token string) string {
 	}
 	require.NoError(t, json.Unmarshal(raw, &hdr))
 	require.NotEmpty(t, hdr.Kid, "every ZeroID-issued token must carry kid (RFC 7515 §4.1.4)")
-	return hdr.Alg
+	return hdr.Alg, hdr.Kid
 }
 
 // ── RFC 7515 §4.1.4 — the "kid" (Key ID) Header Parameter ───────────────────

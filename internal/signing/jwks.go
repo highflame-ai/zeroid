@@ -1,6 +1,7 @@
 package signing
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/rsa"
@@ -17,8 +18,8 @@ import (
 )
 
 // JWKSService holds the key new tokens are signed with and the JWKS that verifies
-// them. Load the EC key first when both are used: the last key loaded signs, and
-// every loaded key is published.
+// them. Load the EC key first when both are used: the last key pair loaded signs.
+// Every loaded key is published, and so are the verify-only ones.
 type JWKSService struct {
 	signingKey SigningKey
 	keySet     jwk.Set
@@ -138,6 +139,12 @@ func (s *JWKSService) LoadRSAKeys(privateKeyPath, publicKeyPath, keyID string) e
 		return fmt.Errorf("public key is not RSA")
 	}
 
+	// A rotation that swaps only one of the two files would issue tokens that
+	// nothing can verify.
+	if !rsaPrivKey.PublicKey.Equal(rsaPubKey) {
+		return fmt.Errorf("RSA public key %s does not belong to private key %s", publicKeyPath, privateKeyPath)
+	}
+
 	// A warning, not an error: refusing would force a key rotation, which
 	// invalidates live RS256 tokens, on anyone upgrading.
 	if bits := rsaPubKey.N.BitLen(); bits < recommendedRSABits {
@@ -155,12 +162,52 @@ func (s *JWKSService) LoadRSAKeys(privateKeyPath, publicKeyPath, keyID string) e
 	return nil
 }
 
-// HasRSAKeys returns true if RSA keys have been loaded.
+// AddRSAVerifyKey publishes and trusts an RSA key that signs nothing: the next
+// signing key before it takes over, or an earlier one until its tokens expire.
+// path is a PEM or JWK file; only the public half is kept. keyID must be the kid
+// the key signs or signed with.
+func (s *JWKSService) AddRSAVerifyKey(keyID, path string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("failed to read RSA verify-only key %q: %w", keyID, err)
+	}
+	key, err := jwk.ParseKey(raw, jwk.WithX509(!bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{"))))
+	if err != nil {
+		return fmt.Errorf("failed to parse RSA verify-only key %q: %w", keyID, err)
+	}
+	pub, err := jwk.PublicKeyOf(key)
+	if err != nil {
+		return fmt.Errorf("RSA verify-only key %q: %w", keyID, err)
+	}
+	rsaPub, err := jwk.Export[*rsa.PublicKey](pub)
+	if err != nil {
+		return fmt.Errorf("verify-only key %q is not RSA: %w", keyID, err)
+	}
+
+	for i := range s.keySet.Len() {
+		have, _ := s.keySet.Key(i)
+		if kid, _ := have.KeyID(); kid == keyID {
+			return fmt.Errorf("RSA verify-only key %q repeats a published key ID", keyID)
+		}
+		if havePub, err := jwk.Export[*rsa.PublicKey](have); err == nil && havePub.Equal(rsaPub) {
+			return fmt.Errorf("RSA verify-only key %q is already published under another key ID", keyID)
+		}
+	}
+
+	if err := addToKeySet(s.keySet, rsaPub, keyID, jwa.RS256(), "sig"); err != nil {
+		return fmt.Errorf("failed to add RSA verify-only key %q to JWKS: %w", keyID, err)
+	}
+
+	log.Info().Str("key_id", keyID).Msg("JWKS service loaded verify-only RSA key")
+	return nil
+}
+
+// HasRSAKeys returns true if an RSA key signs.
 func (s *JWKSService) HasRSAKeys() bool {
 	return s.signingKey.Alg == jwa.RS256()
 }
 
-// KeySet returns the JWKS containing all public keys (EC + RSA if loaded).
+// KeySet returns the JWKS containing every published public key.
 func (s *JWKSService) KeySet() jwk.Set {
 	return s.keySet
 }

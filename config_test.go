@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1584,6 +1585,10 @@ func TestValidateSigningKeyOptions(t *testing.T) {
 		"retired needs no EC key": {func(k *KeysConfig) {
 			*k = KeysConfig{RetireECKey: true, RSAPrivateKeyPath: "a", RSAPublicKeyPath: "b"}
 		}, ""},
+		"verify-only key": {func(k *KeysConfig) { k.RSAVerifyOnlyKeys = []string{"v1=old.pem"} }, ""},
+		"verify-only key without a kid": {func(k *KeysConfig) {
+			k.RSAVerifyOnlyKeys = []string{"old.pem"}
+		}, "must be kid=path"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg := baseValidConfig(t)
@@ -1599,5 +1604,16 @@ func TestValidateSigningKeyOptions(t *testing.T) {
 				t.Fatalf("got %v, want an error containing %q", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestLoadRSAVerifyOnlyKeysFromEnv(t *testing.T) {
+	t.Setenv("ZEROID_RSA_VERIFY_ONLY_KEYS", "v1=/keys/a.pem, v2=/keys/b.pem")
+	cfg, err := LoadConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Keys.RSAVerifyOnlyKeys; !slices.Equal(got, []string{"v1=/keys/a.pem", "v2=/keys/b.pem"}) {
+		t.Fatalf("verify-only keys: %q", got)
 	}
 }

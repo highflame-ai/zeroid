@@ -2877,5 +2877,11 @@ func newJWKSService(cfg KeysConfig) (*signing.JWKSService, error) {
 	} else {
 		log.Info().Msg("RSA keys not configured — api_key grant type will be unavailable")
 	}
+	for _, entry := range cfg.RSAVerifyOnlyKeys {
+		kid, path, _ := strings.Cut(entry, "=")
+		if err := svc.AddRSAVerifyKey(kid, path); err != nil {
+			return nil, fmt.Errorf("keys.rsa_verify_only_keys: %w", err)
+		}
+	}
 	return svc, nil
 }

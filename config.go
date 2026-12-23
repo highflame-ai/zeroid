@@ -956,6 +956,11 @@ type KeysConfig struct {
 	// ES256 token this issuer signed is refused from then on. Set it only
 	// once those tokens have expired. Requires the RSA key. Default false.
 	RetireECKey bool `koanf:"retire_ec_key"`
+	// RSAVerifyOnlyKeys are RSA keys to publish and trust but never sign with,
+	// each "kid=path" (PEM or JWK), so the RSA key can be replaced without
+	// refusing live tokens: the next key goes here before it signs, and the old
+	// one afterwards, until its tokens expire. See docs/key-rotation.md.
+	RSAVerifyOnlyKeys []string `koanf:"rsa_verify_only_keys"`
 }
 
 // hasRSA reports whether an RSA key pair is configured.
@@ -966,6 +971,11 @@ func (k KeysConfig) hasRSA() bool {
 // validate checks that the configured signing keys exist and agree with the
 // signing options.
 func (k KeysConfig) validate() error {
+	for _, entry := range k.RSAVerifyOnlyKeys {
+		if kid, path, _ := strings.Cut(entry, "="); kid == "" || path == "" {
+			return fmt.Errorf("keys.rsa_verify_only_keys: %q must be kid=path", entry)
+		}
+	}
 	if k.RetireECKey {
 		if !k.hasRSA() {
 			return fmt.Errorf("keys.retire_ec_key requires keys.rsa_private_key_path and keys.rsa_public_key_path")
@@ -1842,6 +1852,7 @@ var envMapping = map[string]string{
 	"ZEROID_RSA_PUBLIC_KEY_PATH":  "keys.rsa_public_key_path",
 	"ZEROID_RSA_KEY_ID":           "keys.rsa_key_id",
 	"ZEROID_RETIRE_EC_KEY":        "keys.retire_ec_key",
+	"ZEROID_RSA_VERIFY_ONLY_KEYS": "keys.rsa_verify_only_keys",
 
 	"ZEROID_SIGNING_CREDS_MAX_TTL_SECONDS":      "signing_credentials.max_ttl_seconds",
 	"ZEROID_SIGNING_CREDS_AUDIT_RETENTION_DAYS": "signing_credentials.audit_retention_days",
@@ -2001,7 +2012,8 @@ func loadEnvVars(k *koanf.Koanf) error {
 			if err := k.Set(configPath, intVal); err != nil {
 				return fmt.Errorf("setting %s from %s: %w", configPath, envVar, err)
 			}
-		case strings.HasSuffix(configPath, ".retired_signing_key_paths") ||
+		case strings.HasSuffix(configPath, ".rsa_verify_only_keys") ||
+			strings.HasSuffix(configPath, ".retired_signing_key_paths") ||
 			strings.HasSuffix(configPath, ".retired_signing_key_ids"):
 			// Comma-separated. Empty entries are kept so Validate refuses a
 			// stray comma in the paths. An empty value is no list. (The
