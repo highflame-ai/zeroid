@@ -1,5 +1,5 @@
 // Package authjwt provides JWKS-based JWT verification for services consuming
-// ZeroID-issued tokens. It supports both ES256 (NHI/agent) and RS256 (human/SDK)
+// ZeroID-issued tokens. It supports both RS256 and ES256
 // tokens with automatic algorithm selection via kid matching.
 //
 // This package is designed for customer-facing API services that verify Bearer

@@ -169,7 +169,7 @@ Mapping ZeroID to the [ODIS draft](https://github.com/cosai-oasis/ws4-odis/blob/
 **Run ZeroID locally** (Docker — 30 seconds):
 
 ```bash
-make setup-keys              # generate ECDSA P-256 + RSA 2048 signing keys
+make setup-keys              # generate ECDSA P-256 + RSA 3072 signing keys
 docker compose up -d         # starts Postgres + ZeroID
 curl http://localhost:8899/health
 # {"status":"healthy","service":"zeroid","timestamp":"..."}
@@ -180,7 +180,7 @@ Or use `https://auth.highflame.ai` (hosted — [sign up free →](https://studio
 **From source:**
 
 ```bash
-make setup-keys           # generate ECDSA P-256 + RSA 2048 signing keys
+make setup-keys           # generate ECDSA P-256 + RSA 3072 signing keys
 docker compose up -d postgres
 make run
 ```
@@ -879,14 +879,16 @@ graph TD
 
 | Flow | Algorithm | Default TTL | Subject | User Claims |
 |------|-----------|-------------|---------|-------------|
-| NHI (`client_credentials` / `jwt_bearer`) | ES256 | 1 hour | WIMSE URI | `owner_user_id` = registrant |
+| NHI (`client_credentials` / `jwt_bearer`) | RS256 | 1 hour | WIMSE URI | `owner_user_id` = registrant |
 | SDK (`api_key`) | RS256 | 1 hour | WIMSE URI | `owner_user_id`; no `act` |
-| Delegated (`token_exchange`) | ES256 | 1 hour | Chain principal | `act.sub` = sub-agent, prior actors nested |
+| Delegated (`token_exchange`) | RS256 | 1 hour | Chain principal | `act.sub` = sub-agent, prior actors nested |
 | CLI (`authorization_code`) | RS256 | 90 days | User ID | — |
 | MCP (`authorization_code` + refresh) | RS256 | 1 hour | User ID | — |
 | CIBA (`urn:openid:params:grant-type:ciba`) | RS256 | 15 min | Approving user ID | `email`, `name`, `backchannel_client_id`, `token_exchange="ciba"` |
 | **DPoP-bound** (any grant + `DPoP` header) | — (modifier) | — (inherits grant) | — (inherits grant) | adds `cnf.jkt` claim; response `token_type: "DPoP"` |
-| **DCR client_credentials** | ES256 | 1 hour | DCR client's WIMSE URI (when bound) | identical claims to internal `client_credentials`; client's `registration_source` distinguishes provenance for audit |
+| **DCR client_credentials** | RS256 | 1 hour | DCR client's WIMSE URI (when bound) | identical claims to internal `client_credentials`; client's `registration_source` distinguishes provenance for audit |
+
+**Signing algorithm:** ZeroID signs every token in this table with RS256 when an RSA key is configured (`make setup-keys` creates a 3072-bit one), and with ES256 when none is. ES256 tokens issued by an earlier version keep verifying, because the P-256 key stays published. Once they have expired, set `keys.retire_ec_key: true` to stop publishing and trusting it; a new deployment can set it from the start. AAuth tokens have their own keys and are not affected. Your verifiers should accept both RS256 and ES256 (`pkg/authjwt` does) and must not use `alg` to tell agents from people.
 
 **Refresh token rotation:** every `refresh_token` grant rotates — the presented refresh token is consumed and a new one is returned, in the same token family. A refresh token can be used once. Presenting one that has already been rotated is treated as a sign that the family has leaked ([RFC 9700 §4.14.2](https://www.rfc-editor.org/rfc/rfc9700#section-4.14.2)): ZeroID revokes every refresh token in the family, including the newest, along with the access tokens issued from the family (and their delegated descendants), and answers `invalid_grant`, the same response as any other unusable refresh token. The exception is a short grace window after each rotation, `token.refresh_reuse_grace_seconds` (env `ZEROID_REFRESH_REUSE_GRACE_SECONDS`, default 10, range 0–300): within it, a second presentation of the rotated-out token is refused with `invalid_grant` as a concurrent retry and nothing is revoked, so tabs or processes that share one refresh token and refresh at the same moment keep their session. The grace covers only rotation — a token whose family was revoked (reuse detection, RFC 7009 revocation, authorization-code replay) is refused outright — and its cost is that a stolen rotated-out token used within the window does not revoke the family. Set it to 0 for strict RFC 9700 behaviour, in which two concurrent refreshes with one token leave the family revoked. Clients should still serialise refreshes and keep only the newest refresh token. If the server fails after consuming the token but before answering, it puts the presented token back, so retrying with it rotates normally. To end a session, revoke the refresh token at `/oauth2/token/revoke` (RFC 7009): that revokes the family and its access tokens.
 
