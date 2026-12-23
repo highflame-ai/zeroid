@@ -11,9 +11,10 @@ import (
 )
 
 // privateJWKMembers are the JWK members that carry private or symmetric key
-// material (RFC 7518 §6.2.2, §6.3.2, §6.4.1). A client key set exists to let
+// material (RFC 7518 §6.2.2, §6.3.2, §6.4.1; "priv" is the private key of an
+// AKP key, which ML-DSA uses). A client key set exists to let
 // this server VERIFY the client's signatures; none of these belong in it.
-var privateJWKMembers = []string{"d", "p", "q", "dp", "dq", "qi", "oth", "k"}
+var privateJWKMembers = []string{"d", "p", "q", "dp", "dq", "qi", "oth", "k", "priv"}
 
 // minClientRSAModulusBits is the smallest RSA modulus accepted in a client key
 // set (NIST SP 800-131A; RFC 7518 §3.3 requires at least 2048 for RS*/PS*).
@@ -38,6 +39,10 @@ var clientRSAAlgs = map[string]bool{
 // errNotJWKSet: the document does not decode as a JWK Set (or a bare JWK) at
 // all, so there are no key members to judge.
 var errNotJWKSet = errors.New("jwks is not a JWK Set")
+
+// errJWKTypeNotAccepted: a public key of a type this server does not verify
+// with.
+var errJWKTypeNotAccepted = errors.New("only EC and RSA signing keys are accepted")
 
 // rawJWKSKeys decodes raw as a JWK Set and returns each key's members still as
 // raw JSON. Reading the members ourselves, rather than through jwk.Parse, is
@@ -113,10 +118,12 @@ func checkPublicJWKMaterial(key map[string]json.RawMessage, ed25519 bool) (strin
 	case kty == "EC" || kty == "RSA":
 	case ed25519 && kty == "OKP":
 		if crv, _, err := rawJWKString(key, "crv"); err != nil || crv != "Ed25519" {
-			return "", errors.New("jwks OKP key is not accepted; only Ed25519 is")
+			return "", fmt.Errorf("jwks OKP key is not Ed25519: %w", errJWKTypeNotAccepted)
 		}
+	case kty == "oct":
+		return "", errors.New("jwks key is symmetric (\"oct\"); publish only public keys")
 	default:
-		return "", fmt.Errorf("jwks key type %.16q is not accepted; only EC and RSA signing keys are", kty)
+		return "", fmt.Errorf("jwks key type %.16q: %w", kty, errJWKTypeNotAccepted)
 	}
 
 	return kty, nil
@@ -126,7 +133,10 @@ func checkPublicJWKMaterial(key map[string]json.RawMessage, ed25519 bool) (strin
 // checkPublicJWKMaterial. It is deliberately narrower than
 // validatePublicSigningJWKS: it is applied to sets this server did not vet at
 // registration (a fetched jwks_uri, a stored row that predates the check), where
-// it refuses what is unsafe to hold rather than everything that is unusual.
+// it refuses what is unsafe to hold rather than everything that is unusual. A
+// public key of a type this server does not accept is ignored (RFC 7517 §5), so
+// a client can publish a newer key beside the one it signs with. Such a key
+// verifies nothing: callers check the algorithm before they look at the keys.
 func refusePrivateJWKSMaterial(raw []byte) error {
 	return refuseKeyMaterial(raw, false)
 }
@@ -139,7 +149,7 @@ func refuseKeyMaterial(raw []byte, ed25519 bool) error {
 		return err
 	}
 	for _, k := range keys {
-		if _, err := checkPublicJWKMaterial(k, ed25519); err != nil {
+		if _, err := checkPublicJWKMaterial(k, ed25519); err != nil && !errors.Is(err, errJWKTypeNotAccepted) {
 			return err
 		}
 	}

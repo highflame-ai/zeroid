@@ -99,9 +99,8 @@ func (c *ClientJWKSCache) Get(clientID, jwksURI string) (*jwks.Client, error) {
 
 	// Every set fetched for a client is checked on its raw bytes before it is
 	// parsed, so a jwks_uri (or a CIMD document's) that publishes private or
-	// symmetric key material, or a key type the verifier does not support, is
-	// refused as a whole. Appended last so no caller-supplied option can
-	// replace it.
+	// symmetric key material is refused as a whole. Appended last so no
+	// caller-supplied option can replace it.
 	opts := append(slices.Clone(c.opts), jwks.WithKeySetValidator(func(raw []byte) error {
 		err := refuseKeyMaterial(raw, c.ed25519)
 		if errors.Is(err, errNotJWKSet) {
@@ -115,7 +114,7 @@ func (c *ClientJWKSCache) Get(clientID, jwksURI string) (*jwks.Client, error) {
 			// Key material never reaches the log: the error names a member or
 			// a type, not a value.
 			log.Warn().Str("client_id", clientID).Str("jwks_uri", jwksURI).Str("reason", err.Error()).
-				Msg("refusing a fetched client JWKS that carries private, symmetric or unsupported key material")
+				Msg("refusing a fetched client JWKS that carries private or symmetric key material")
 			return err
 		}
 		return nil
@@ -228,7 +227,7 @@ func (s *OAuthService) clientVerificationKeys(ctx context.Context, client *domai
 		// authenticating with keys that may be known to someone else.
 		if err := refusePrivateJWKSMaterial(client.JWKS); err != nil {
 			log.Warn().Str("client_id", client.ClientID).Str("reason", err.Error()).
-				Msg("refusing a stored client jwks that carries private, symmetric or unsupported key material")
+				Msg("refusing a stored client jwks that carries private or symmetric key material")
 			return nil, oauthUnauthorized("client jwks carries key material this server does not accept", nil)
 		}
 		set, err := jwk.Parse(client.JWKS)
