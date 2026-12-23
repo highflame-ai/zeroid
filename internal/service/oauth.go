@@ -2003,8 +2003,7 @@ func (s *OAuthService) ExternalPrincipalExchange(ctx context.Context, req TokenR
 		customClaims["privilege_scope"] = req.PrivilegeScope
 	}
 
-	// Step 5: Issue an RS256 token. RS256 is used for human/SDK tokens to distinguish
-	// them from ES256 NHI tokens in downstream verification.
+	// Step 5: Issue the token.
 	scopes := parseScopeString(req.Scope)
 
 	// Audience profile (e.g. "codeoid"): the audience NAME maps to a fixed,
@@ -2047,7 +2046,6 @@ func (s *OAuthService) ExternalPrincipalExchange(ctx context.Context, req TokenR
 		GrantType:          domain.GrantTypeTokenExchange,
 		Scopes:             scopes,
 		Audience:           audience,
-		UseRS256:           true,
 		SubjectOverride:    req.UserID,
 		UserEmail:          req.UserEmail,
 		UserName:           req.UserName,
@@ -2476,7 +2474,6 @@ func (s *OAuthService) apiKeyGrant(ctx context.Context, req TokenRequest) (*doma
 		CredentialPolicyID: sk.CredentialPolicyID,
 		Scopes:             scopes,
 		GrantType:          domain.GrantTypeAPIKey,
-		UseRS256:           true,
 		// sub = WIMSE URI (the identity), not the creator.
 		// The creator is the acting user (the developer using the SDK right now).
 		ActingUserID:        sk.CreatedBy,
@@ -3380,7 +3377,6 @@ func (s *OAuthService) authorizationCode(ctx context.Context, req TokenRequest) 
 		// linked identity's user-grant ceiling applies, not its own (D10).
 		UserGrantBounded: true,
 		GrantType:        domain.GrantTypeAuthorizationCode,
-		UseRS256:         true,
 		SubjectOverride:  authCode.UserID,
 		// Display attributes the resolver vouched for at authorize time,
 		// carried in the signed code. Empty on codes minted without them.
@@ -3929,7 +3925,6 @@ func (s *OAuthService) refreshToken(ctx context.Context, req TokenRequest) (*dom
 		// audience-profile family is bounded only by the broker's request, so
 		// it keeps allowed_scopes, as its root did.
 		UserGrantBounded: oldToken.Audience == "",
-		UseRS256:         true,
 		SubjectOverride:  oldToken.UserID,
 		ApplicationID:    applicationID,
 		// oldToken.ClientID, not req.ClientID — the same source `applicationID`

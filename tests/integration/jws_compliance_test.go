@@ -90,18 +90,28 @@ func TestRFC7515_S4_1_4_KidSelectsTheVerificationKey(t *testing.T) {
 	// originators to explicitly signal a change of key to recipients."
 	//
 	// A recipient MUST therefore resolve the key from kid, not assume one key.
-	// ZeroID publishes an EC key and an RSA key and signs with both, so a
-	// verifier that honours kid accepts either, and one that does not accepts
-	// only whichever it happened to pin (#357).
+	// ZeroID signs with its RSA key and still publishes the EC key, so that
+	// ES256 tokens issued before the RSA key took over stay valid. A verifier
+	// that honours kid accepts either (#357).
 	rs256 := issueAPIKeyToken(t, uid("rfc7515-kid-rs256"))
-	es256 := issueJWTBearerToken(t, uid("rfc7515-kid-es256"))
+	agent := issueJWTBearerToken(t, uid("rfc7515-kid-agent"))
+	require.Equal(t, "RS256", headerAlgOf(t, rs256), "api_key grant")
+	require.Equal(t, "RS256", headerAlgOf(t, agent), "agent grants use the same key")
 
-	require.Equal(t, "RS256", headerAlgOf(t, rs256), "api_key grant is the RS256 path")
-	require.Equal(t, "ES256", headerAlgOf(t, es256), "jwt-bearer grant is the ES256 path")
+	// The agent token as an earlier version signed it.
+	tok, err := jwt.ParseInsecure([]byte(agent))
+	require.NoError(t, err)
+	hdrs := jws.NewHeaders()
+	require.NoError(t, hdrs.Set(jws.KeyIDKey, testKeyID))
+	raw, err := jwt.Sign(tok, jwt.WithKey(jwa.ES256(), testServerPrivKey, jws.WithProtectedHeaders(hdrs)))
+	require.NoError(t, err)
+	es256 := string(raw)
+	require.Equal(t, "ES256", headerAlgOf(t, es256))
 
 	for name, token := range map[string]string{
-		"RS256 — apiKeyGrant, authorizationCode, refreshToken, CIBA, ID-JAG": rs256,
-		"ES256 — clientCredentials, jwtBearer, tokenExchange":                es256,
+		"RS256 api_key":                  rs256,
+		"RS256 jwt_bearer":               agent,
+		"ES256 issued before the switch": es256,
 	} {
 		t.Run(name, func(t *testing.T) {
 			assert.NotEqual(t, http.StatusUnauthorized, postToAgentAuth(t, token),

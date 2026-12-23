@@ -10,7 +10,7 @@ chmod 644 aauth_person_ed25519.pem
 [ -f aauth_ed25519.pem ] && exit 0
 openssl ecparam -genkey -name prime256v1 -noout -out private.pem
 openssl ec -in private.pem -pubout -out public.pem
-openssl genrsa -out rsa_private.pem 2048
+openssl genrsa -out rsa_private.pem 3072
 openssl rsa -in rsa_private.pem -pubout -out rsa_public.pem
 openssl genpkey -algorithm ed25519 -out aauth_ed25519.pem
 chmod 644 *.pem

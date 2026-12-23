@@ -1578,12 +1578,11 @@ func TestValidateSigningKeyOptions(t *testing.T) {
 		wantErr string
 	}{
 		"default":            {func(*KeysConfig) {}, ""},
-		"rsa without keys":   {func(k *KeysConfig) { k.SignWithRSA = true }, "keys.sign_with_rsa requires"},
-		"rsa":                {func(k *KeysConfig) { k.SignWithRSA, k.RSAPrivateKeyPath, k.RSAPublicKeyPath = true, "a", "b" }, ""},
+		"rsa":                {func(k *KeysConfig) { k.RSAPrivateKeyPath, k.RSAPublicKeyPath = "a", "b" }, ""},
 		"retire without rsa": {func(k *KeysConfig) { k.RetireECKey = true }, "keys.retire_ec_key requires"},
 		"missing EC key":     {func(k *KeysConfig) { k.PrivateKeyPath = "" }, "keys.private_key_path is required"},
 		"retired needs no EC key": {func(k *KeysConfig) {
-			*k = KeysConfig{SignWithRSA: true, RetireECKey: true, RSAPrivateKeyPath: "a", RSAPublicKeyPath: "b"}
+			*k = KeysConfig{RetireECKey: true, RSAPrivateKeyPath: "a", RSAPublicKeyPath: "b"}
 		}, ""},
 	} {
 		t.Run(name, func(t *testing.T) {

@@ -216,12 +216,11 @@ reversible.
 
 ## 4. JWT Claim Extensions
 
-ZeroID-issued access tokens are JWS-signed JWTs. NHI flows
-(`client_credentials`, `jwt_bearer`, `token_exchange`) sign with **ES256**;
-human / SDK flows (`api_key`, `authorization_code`, external-principal exchange,
-CIBA) sign with **RS256**. A deployment **MAY** sign every flow with RS256
-(`keys.sign_with_rsa`), so a verifier **MUST NOT** infer the kind of principal
-from `alg`; use `identity_type` and `grant_type`. The claims below are emitted for the relevant NHI;
+ZeroID-issued access tokens are JWS-signed JWTs. Every flow signs with
+**RS256** when the deployment has an RSA key, and with **ES256** when it has
+none. Tokens of both kinds can be live at once after an upgrade, so a verifier
+**SHOULD** accept both and **MUST NOT** infer the kind of principal from `alg`;
+use `identity_type` and `grant_type`. The claims below are emitted for the relevant NHI;
 the ones flagged *agent-shaped* characterise an Agent Identity
 (`identity_type = agent`, Section 3.2) and are normally absent on a plain
 service, application, or MCP-server NHI. The `kid` header selects the verifying key
@@ -1326,7 +1325,7 @@ either side — only ZeroID's standard issuer surface:
 
 - **Verifiable tokens.** Every issued token carries `iss` (the ZeroID issuer
   URL), `sub` (the workload's WIMSE URI, Section 3.1), `aud`, `exp`, and a `kid`
-  header, signed ES256 (NHI flows) or RS256.
+  header, signed RS256 or ES256 (Section 4).
 - **JWKS at `/.well-known/jwks.json`.** Keys are published with `use="sig"`
   (RFC 7517 §4.2) **specifically so external WIF validators accept them** — the
   Anthropic, Azure, GCP, and AWS WIF validators reject keys whose `use` is

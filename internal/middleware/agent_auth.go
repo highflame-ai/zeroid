@@ -12,7 +12,7 @@ import (
 	"github.com/highflame-ai/zeroid/internal/jwtalg"
 )
 
-// AgentClaims holds the agent identity claims extracted from a validated ES256 JWT.
+// AgentClaims holds the agent identity claims extracted from a validated JWT.
 // It is populated by AgentAuthMiddleware and available via GetAgentClaims.
 type AgentClaims struct {
 	Subject    string // WIMSE URI of the presenting agent: the current actor of an rfc8693 exchanged token, else `sub`
@@ -48,13 +48,12 @@ type AgentAuthConfig struct {
 	// KeySet is the server's JWKS — every public key the issuer signs with,
 	// each carrying its own kid and alg.
 	//
-	// This must be the key SET, not a single key. Every OAuth grant path
-	// asks IssueCredential for RS256 (UseRS256: true), and credential.go
-	// honours that whenever RSA keys are loaded, which `make setup-keys`
-	// always produces. Pinning one algorithm and one key here therefore
-	// rejected every token the grants issued — see #357. Selecting by kid
-	// also keeps verification correct across a key rotation, where two keys
-	// of the same algorithm are live at once.
+	// This must be the key SET, not a single key. New tokens are RS256
+	// whenever RSA keys are loaded, while ES256 tokens issued before that
+	// stay valid until they expire, so pinning one algorithm and one key
+	// here rejects live tokens — see #357. Selecting by kid also keeps
+	// verification correct across a key rotation, where two keys of the
+	// same algorithm are live at once.
 	//
 	// Widening the algorithm set does NOT widen key trust: jwx resolves the
 	// header's kid against this set only, so a token signed by any other key
@@ -72,7 +71,7 @@ type AgentAuthConfig struct {
 	ResourceMetadataURL string
 }
 
-// AgentAuthMiddleware validates ES256 Bearer tokens issued by ZeroID and injects agent claims into context.
+// AgentAuthMiddleware validates Bearer tokens issued by ZeroID and injects agent claims into context.
 // It also sets the TenantContext so downstream handlers can call GetTenant() as usual.
 func AgentAuthMiddleware(cfg AgentAuthConfig) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {

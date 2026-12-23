@@ -256,9 +256,6 @@ type IssueRequest struct {
 	// DelegationDepth tracks how deep this credential is in the delegation chain.
 	// 0 = direct credential, 1 = first delegation, etc.
 	DelegationDepth int
-	// UseRS256 requests RS256 signing instead of the default ES256.
-	// Set for api_key grant to produce compatible tokens.
-	UseRS256 bool
 	// ApplicationID is the optional application scope (set when API key is linked to an application).
 	ApplicationID string
 	// ClientID is the OAuth client that requested this token, emitted as the
@@ -1252,8 +1249,8 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 		_ = token.Set("cnf", map[string]string{"jkt": req.DPoPKeyThumbprint})
 	}
 
-	// Sign: RS256 for human/SDK flows, ES256 for agent/NHI flows unless
-	// keys.sign_with_rsa makes every token RS256. See accessTokenTyp for typ.
+	// Sign with the issuer's current key, the same one for every grant. See
+	// accessTokenTyp for typ.
 	typ := accessTokenTyp(identityPolicy)
 	// Checked on the assembled token, after CustomClaims, so the aud a third
 	// party will match is the one checked, however it got there.
@@ -1275,7 +1272,7 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 		}
 		signed = []byte(aauthToken)
 	} else {
-		signed, signErr = jwt.Sign(token, s.jwksSvc.SigningKey(req.UseRS256).Option(typ))
+		signed, signErr = jwt.Sign(token, s.jwksSvc.SigningKey().Option(typ))
 	}
 	if signErr != nil {
 		return nil, nil, fmt.Errorf("failed to sign JWT: %w", signErr)

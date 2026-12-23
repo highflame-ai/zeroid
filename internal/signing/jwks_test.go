@@ -43,42 +43,37 @@ func rsaFiles(t *testing.T) (priv, pub string) {
 	return priv, writePEM(t, "rsa.pub", "PUBLIC KEY", der, err)
 }
 
-func sign(t *testing.T, s *JWKSService, preferRSA bool) (raw []byte, alg, kid string) {
+func sign(t *testing.T, s *JWKSService) (raw []byte, alg, kid string) {
 	t.Helper()
 	tok, err := jwt.NewBuilder().Subject("s").Build()
 	require.NoError(t, err)
-	k := s.SigningKey(preferRSA)
+	k := s.SigningKey()
 	raw, err = jwt.Sign(tok, k.Option("JWT"))
 	require.NoError(t, err)
 	return raw, k.Alg.String(), k.KeyID
 }
 
-// The three deployment states, in the order an operator moves through them.
+// The three deployment states, in the order an upgrade moves through them.
 // Tokens signed before a step must verify after it, until the EC key is retired.
 func TestSigningKeyMigration(t *testing.T) {
 	ecPriv, ecPub := ecFiles(t)
 	rsaPriv, rsaPub := rsaFiles(t)
 
-	// Default: unchanged from before the option existed.
-	def, err := NewJWKSService(ecPriv, ecPub, "ec")
+	// No RSA key: ES256.
+	s, err := NewJWKSService(ecPriv, ecPub, "ec")
 	require.NoError(t, err)
-	_, alg, kid := sign(t, def, true)
-	require.Equal(t, "ES256", alg, "without RSA keys everything falls back to ES256")
-	require.Equal(t, "ec", kid)
-	require.NoError(t, def.LoadRSAKeys(rsaPriv, rsaPub, "rsa"))
-	oldToken, alg, _ := sign(t, def, false)
+	oldToken, alg, kid := sign(t, s)
 	require.Equal(t, "ES256", alg)
-	_, alg, _ = sign(t, def, true)
-	require.Equal(t, "RS256", alg)
+	require.Equal(t, "ec", kid)
 
-	// sign_with_rsa: everything signs RS256, ES256 tokens still verify.
-	require.NoError(t, def.SignWithRSA())
-	newToken, alg, kid := sign(t, def, false)
+	// RSA key loaded: it signs, and ES256 tokens still verify.
+	require.NoError(t, s.LoadRSAKeys(rsaPriv, rsaPub, "rsa"))
+	newToken, alg, kid := sign(t, s)
 	require.Equal(t, "RS256", alg)
 	require.Equal(t, "rsa", kid)
-	require.Equal(t, 2, def.KeySet().Len())
+	require.Equal(t, 2, s.KeySet().Len())
 	for _, tok := range [][]byte{oldToken, newToken} {
-		_, err = jwt.Parse(tok, jwt.WithKeySet(def.KeySet()))
+		_, err = jwt.Parse(tok, jwt.WithKeySet(s.KeySet()))
 		require.NoError(t, err)
 	}
 
@@ -86,17 +81,10 @@ func TestSigningKeyMigration(t *testing.T) {
 	retired, err := NewRSAOnlyJWKSService(rsaPriv, rsaPub, "rsa")
 	require.NoError(t, err)
 	require.Equal(t, 1, retired.KeySet().Len())
-	_, alg, _ = sign(t, retired, false)
+	_, alg, _ = sign(t, retired)
 	require.Equal(t, "RS256", alg)
 	_, err = jwt.Parse(newToken, jwt.WithKeySet(retired.KeySet()))
 	require.NoError(t, err)
 	_, err = jwt.Parse(oldToken, jwt.WithKeySet(retired.KeySet()))
 	require.Error(t, err, "a retired EC key must not verify anything")
-}
-
-func TestSignWithRSANeedsRSAKeys(t *testing.T) {
-	priv, pub := ecFiles(t)
-	s, err := NewJWKSService(priv, pub, "ec")
-	require.NoError(t, err)
-	require.Error(t, s.SignWithRSA())
 }

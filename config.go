@@ -940,38 +940,30 @@ type DatabaseConfig struct {
 	AutoMigrate *bool `koanf:"auto_migrate"`
 }
 
-// KeysConfig holds key paths for JWT signing.
-// ECDSA P-256 keys are used for NHI/agent flows (ES256).
-// RSA keys are used for human/SDK flows (RS256), and for every flow when
-// SignWithRSA is set.
+// KeysConfig holds key paths for JWT signing. When the RSA key is set it signs
+// every new token (RS256) and the ECDSA P-256 key only verifies ES256 tokens
+// issued earlier. Without it the EC key signs (ES256). AAuth tokens have their
+// own keys and are not affected.
 type KeysConfig struct {
 	PrivateKeyPath string `koanf:"private_key_path"`
 	PublicKeyPath  string `koanf:"public_key_path"`
 	KeyID          string `koanf:"key_id"`
-	// RSA key paths for RS256 signing (human/SDK tokens).
+	// RSA key paths for RS256 signing. Use a key of 3072 bits or more.
 	RSAPrivateKeyPath string `koanf:"rsa_private_key_path"`
 	RSAPublicKeyPath  string `koanf:"rsa_public_key_path"`
 	RSAKeyID          string `koanf:"rsa_key_id"`
-	// SignWithRSA signs every new token RS256, agent flows included. The EC
-	// key stays published, so ES256 tokens already issued keep verifying.
-	// Requires the RSA key paths. Default false. AAuth tokens have
-	// their own keys and are not affected.
-	SignWithRSA bool `koanf:"sign_with_rsa"`
 	// RetireECKey stops loading, publishing and trusting the EC key: every
 	// ES256 token this issuer signed is refused from then on. Set it only
-	// once those tokens have expired. Requires SignWithRSA. Default false.
+	// once those tokens have expired. Requires the RSA key. Default false.
 	RetireECKey bool `koanf:"retire_ec_key"`
 }
 
 // validate checks that the configured signing keys exist and agree with the
 // signing options.
 func (k KeysConfig) validate() error {
-	if k.SignWithRSA && (k.RSAPrivateKeyPath == "" || k.RSAPublicKeyPath == "") {
-		return fmt.Errorf("keys.sign_with_rsa requires keys.rsa_private_key_path and keys.rsa_public_key_path")
-	}
 	if k.RetireECKey {
-		if !k.SignWithRSA {
-			return fmt.Errorf("keys.retire_ec_key requires keys.sign_with_rsa")
+		if k.RSAPrivateKeyPath == "" || k.RSAPublicKeyPath == "" {
+			return fmt.Errorf("keys.retire_ec_key requires keys.rsa_private_key_path and keys.rsa_public_key_path")
 		}
 		return nil // the EC key files are not read
 	}
@@ -1722,7 +1714,6 @@ func loadDefaults(k *koanf.Koanf) error {
 		"keys.rsa_private_key_path": "",
 		"keys.rsa_public_key_path":  "",
 		"keys.rsa_key_id":           "v1",
-		"keys.sign_with_rsa":        false,
 		"keys.retire_ec_key":        false,
 
 		// Token — no default for token.issuer or wimse_domain; every
@@ -1845,7 +1836,6 @@ var envMapping = map[string]string{
 	"ZEROID_RSA_PRIVATE_KEY_PATH": "keys.rsa_private_key_path",
 	"ZEROID_RSA_PUBLIC_KEY_PATH":  "keys.rsa_public_key_path",
 	"ZEROID_RSA_KEY_ID":           "keys.rsa_key_id",
-	"ZEROID_SIGN_WITH_RSA":        "keys.sign_with_rsa",
 	"ZEROID_RETIRE_EC_KEY":        "keys.retire_ec_key",
 
 	"ZEROID_SIGNING_CREDS_MAX_TTL_SECONDS":      "signing_credentials.max_ttl_seconds",

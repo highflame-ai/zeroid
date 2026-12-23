@@ -16,22 +16,20 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
-// JWKSService manages signing key pairs (ECDSA P-256 for NHI, optional RSA for SDK/human)
-// and exposes a combined JWKS endpoint so verifiers can validate both token types.
+// JWKSService manages the issuer's signing key pairs (ECDSA P-256 and optional RSA)
+// and exposes a combined JWKS endpoint so verifiers can validate tokens from either.
 type JWKSService struct {
-	// ECDSA P-256 — used for agent/NHI flows (ES256). Nil only when the
-	// deployer retired it (NewRSAOnlyJWKSService).
+	// ECDSA P-256 — signs (ES256) only when no RSA key is loaded; otherwise
+	// it stays published so tokens it already signed keep verifying. Nil when
+	// the deployer retired it (NewRSAOnlyJWKSService).
 	ecPrivateKey *ecdsa.PrivateKey
 	ecPublicKey  *ecdsa.PublicKey
 	ecKeyID      string
 
-	// RSA — optional, used for SDK/human flows (RS256).
+	// RSA — optional. Signs every token (RS256) when loaded.
 	rsaPrivateKey *rsa.PrivateKey
 	rsaPublicKey  *rsa.PublicKey
 	rsaKeyID      string
-
-	// signWithRSA makes SigningKey return the RSA key for every token.
-	signWithRSA bool
 
 	keySet jwk.Set
 }
@@ -52,10 +50,10 @@ func (k SigningKey) Option(typ string) jwt.SignOption {
 	return jwt.WithKey(k.Alg, k.Key, jws.WithProtectedHeaders(hdrs))
 }
 
-// SigningKey picks the key for a new token: the RSA key when the caller prefers
-// it and one is loaded, or for every token after SignWithRSA; else the EC key.
-func (s *JWKSService) SigningKey(preferRSA bool) SigningKey {
-	if s.signWithRSA || (preferRSA && s.HasRSAKeys()) {
+// SigningKey is the key every new token is signed with: the RSA key when one is
+// loaded, else the EC key.
+func (s *JWKSService) SigningKey() SigningKey {
+	if s.HasRSAKeys() {
 		return SigningKey{Alg: jwa.RS256(), Key: s.rsaPrivateKey, KeyID: s.rsaKeyID}
 	}
 	return SigningKey{Alg: jwa.ES256(), Key: s.ecPrivateKey, KeyID: s.ecKeyID}
@@ -64,30 +62,11 @@ func (s *JWKSService) SigningKey(preferRSA bool) SigningKey {
 // recommendedRSABits is the RSA modulus size CNSA 1.0 asks for.
 const recommendedRSABits = 3072
 
-// SignWithRSA makes every new token RS256. The EC key stays in the JWKS, so
-// tokens it already signed keep verifying.
-func (s *JWKSService) SignWithRSA() error {
-	if !s.HasRSAKeys() {
-		return fmt.Errorf("signing every token with RS256 requires RSA keys")
-	}
-	// A warning, not an error: refusing would force a key rotation, which
-	// invalidates live RS256 tokens, on anyone turning this on.
-	if bits := s.rsaPublicKey.N.BitLen(); bits < recommendedRSABits {
-		log.Warn().Int("bits", bits).Int("recommended_bits", recommendedRSABits).
-			Msg("RSA signing key is smaller than recommended")
-	}
-	s.signWithRSA = true
-	return nil
-}
-
 // NewRSAOnlyJWKSService builds a service with no EC key: nothing is signed with
 // ES256, and the JWKS neither publishes nor trusts an EC key.
 func NewRSAOnlyJWKSService(privateKeyPath, publicKeyPath, keyID string) (*JWKSService, error) {
 	s := &JWKSService{keySet: jwk.NewSet()}
 	if err := s.LoadRSAKeys(privateKeyPath, publicKeyPath, keyID); err != nil {
-		return nil, err
-	}
-	if err := s.SignWithRSA(); err != nil {
 		return nil, err
 	}
 	return s, nil
@@ -142,7 +121,8 @@ func NewJWKSService(privateKeyPath, publicKeyPath, keyID string) (*JWKSService, 
 }
 
 // LoadRSAKeys loads an RSA key pair and adds the public key to the JWKS.
-// This is optional — if not called, the service only supports ES256.
+// This is optional — if not called, the service only supports ES256. Once
+// loaded, the RSA key signs every new token.
 func (s *JWKSService) LoadRSAKeys(privateKeyPath, publicKeyPath, keyID string) error {
 	privPEM, err := os.ReadFile(privateKeyPath)
 	if err != nil {
@@ -181,6 +161,13 @@ func (s *JWKSService) LoadRSAKeys(privateKeyPath, publicKeyPath, keyID string) e
 	rsaPubKey, ok := pubInterface.(*rsa.PublicKey)
 	if !ok {
 		return fmt.Errorf("public key is not RSA")
+	}
+
+	// A warning, not an error: refusing would force a key rotation, which
+	// invalidates live RS256 tokens, on anyone upgrading.
+	if bits := rsaPubKey.N.BitLen(); bits < recommendedRSABits {
+		log.Warn().Int("bits", bits).Int("recommended_bits", recommendedRSABits).
+			Msg("RSA signing key is smaller than recommended")
 	}
 
 	if err := addToKeySet(s.keySet, rsaPubKey, keyID, jwa.RS256(), "sig"); err != nil {

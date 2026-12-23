@@ -39,18 +39,14 @@ keys:
   private_key_path: "./keys/private.pem"
   public_key_path: "./keys/public.pem"
   key_id: "zeroid-key-1"
-  # RSA keys (needed for api_key grant and RS256 token flows)
+  # RSA keys. When set, they sign every new token (RS256) and the EC key above
+  # only verifies ES256 tokens issued earlier. Use 3072 bits or more. Needed for
+  # the api_key grant.
   rsa_private_key_path: "./keys/rsa_private.pem"
   rsa_public_key_path: "./keys/rsa_public.pem"
   rsa_key_id: "v1"
-  # Move issued tokens off ECDSA P-256, in two deploys. Both default to false.
-  # 1. Sign every new token RS256, agent flows included. The EC key stays
-  #    published, so ES256 tokens already issued keep verifying. Use an RSA key
-  #    of 3072 bits or more. If the RSA key is new, deploy it first and let
-  #    verifiers refresh their JWKS cache before turning this on.
-  # sign_with_rsa: true
-  # 2. Once the last ES256 token has expired, stop publishing and trusting the
-  #    EC key. Until then a verifier still accepts tokens signed with it.
+  # Stop publishing and trusting the EC key. A new deployment can set this from
+  # the start; an existing one only after its last ES256 token has expired.
   # retire_ec_key: true
 
 token:

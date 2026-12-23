@@ -2871,18 +2871,14 @@ func newJWKSService(cfg KeysConfig) (*signing.JWKSService, error) {
 		return nil, fmt.Errorf("failed to initialize JWKS service — run 'make setup-keys': %w", err)
 	}
 
-	// RSA keys are optional — required for the api_key grant and SignWithRSA.
+	// RSA keys are optional — required for the api_key grant, and once loaded
+	// they sign every new token.
 	if cfg.RSAPrivateKeyPath != "" && cfg.RSAPublicKeyPath != "" {
 		if err := svc.LoadRSAKeys(cfg.RSAPrivateKeyPath, cfg.RSAPublicKeyPath, cfg.RSAKeyID); err != nil {
 			return nil, fmt.Errorf("failed to load RSA keys for RS256 signing: %w", err)
 		}
 	} else {
 		log.Info().Msg("RSA keys not configured — api_key grant type will be unavailable")
-	}
-	if cfg.SignWithRSA {
-		if err := svc.SignWithRSA(); err != nil {
-			return nil, fmt.Errorf("keys.sign_with_rsa: %w", err)
-		}
 	}
 	return svc, nil
 }

@@ -77,7 +77,7 @@ func (s *ProofService) GenerateProofToken(ctx context.Context, identity *domain.
 	_ = token.Set("project_id", identity.ProjectID)
 
 	// typ=JWT per JWT-SVID §3.
-	signed, err := jwt.Sign(token, s.jwksSvc.SigningKey(false).Option("JWT"))
+	signed, err := jwt.Sign(token, s.jwksSvc.SigningKey().Option("JWT"))
 	if err != nil {
 		return "", fmt.Errorf("failed to sign proof token: %w", err)
 	}
