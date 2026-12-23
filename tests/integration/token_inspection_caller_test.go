@@ -9,10 +9,13 @@ import (
 	"net/http"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/highflame-ai/zeroid/domain"
 )
 
 // Introspection (RFC 7662) and revocation (RFC 7009) by caller class: a public
@@ -370,6 +373,48 @@ func TestTokenInspectionCaller_PublicClientRevokesDeadBoundRefreshToken(t *testi
 	revokeRefusedForProof(t, refreshBody(expired), nil, "an expired refresh token with a live access token")
 	revokeAs(t, map[string]any{"token": access, "client_id": testMCPClientID}, revokeProof(t, testServer.URL, key))
 	revokeAs(t, refreshBody(expired), nil)
+}
+
+// A sign-out with the right proof ends the session even when a refresh is in
+// flight and the presented token expires before it commits: nothing committed
+// is live then, but the refresh is about to add a new token to the family.
+func TestTokenInspectionCaller_PublicClientRevocationWaitsForRefresh(t *testing.T) {
+	ctx := context.Background()
+	key := generateKey(t)
+	access, refresh := publicClientTokens(t, key)
+	revokeAs(t, map[string]any{"token": access, "client_id": testMCPClientID}, revokeProof(t, testServer.URL, key))
+	sum := sha256.Sum256([]byte(refresh))
+	var row domain.RefreshToken
+	require.NoError(t, testDB.NewSelect().Model(&row).Where("token_hash = ?", hex.EncodeToString(sum[:])).Scan(ctx))
+	_, err := testDB.NewUpdate().Model(&row).Set("expires_at = NOW() - interval '1 second'").WherePK().Exec(ctx)
+	require.NoError(t, err)
+
+	// The refresh: claimed before the expiry, not committed yet.
+	tx, err := testDB.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	_, err = tx.NewUpdate().Model(&row).Set("state = ?", domain.RefreshTokenStateRevoked).Set("revoked_at = NOW()").WherePK().Exec(ctx)
+	require.NoError(t, err)
+	successor := row
+	successor.ID, successor.TokenHash, successor.ExpiresAt = uuid.NewString(), uid("successor"), time.Now().Add(time.Hour)
+	_, err = tx.NewInsert().Model(&successor).Exec(ctx)
+	require.NoError(t, err)
+
+	proof := revokeProof(t, testServer.URL, key)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		revokeAs(t, map[string]any{"token": refresh, "token_type_hint": "refresh_token", "client_id": testMCPClientID}, proof)
+	}()
+	select { // it must wait for the refresh; without that it has answered by now
+	case <-done:
+	case <-time.After(300 * time.Millisecond):
+	}
+	require.NoError(t, tx.Commit())
+	<-done
+	var state string
+	require.NoError(t, testDB.NewSelect().Model((*domain.RefreshToken)(nil)).Column("state").Where("id = ?", successor.ID).Scan(ctx, &state))
+	assert.EqualValues(t, domain.RefreshTokenStateRevoked, state, "the session survived a successful sign-out")
 }
 
 // A token that records no client (the api_key grant's) belongs to no other

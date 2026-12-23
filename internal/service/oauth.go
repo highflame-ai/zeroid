@@ -4306,15 +4306,18 @@ func (s *OAuthService) revokeRefreshToken(ctx context.Context, tokenStr string, 
 		return true, nil
 	}
 	if scope.requireDPoP && row.DPoPKeyThumbprint != "" {
-		live, err := s.refreshFamilyLive(ctx, row.FamilyID)
-		if err != nil {
-			return true, fmt.Errorf("revocation: check refresh token family: %w", err)
-		}
-		if !live {
+		// Liveness only softens a refusal. With the proof, always go on to
+		// revoke: RevokeFamily waits for a refresh in flight, whose new token
+		// refreshFamilyLive cannot see yet.
+		if proofErr := scope.checkProof(ctx, row.DPoPKeyThumbprint); proofErr != nil {
+			live, err := s.refreshFamilyLive(ctx, row.FamilyID)
+			if err != nil {
+				return true, fmt.Errorf("revocation: check refresh token family: %w", err)
+			}
+			if live {
+				return true, proofErr
+			}
 			return true, nil // nothing left to revoke — success per RFC 7009 §2.2
-		}
-		if err := scope.checkProof(ctx, row.DPoPKeyThumbprint); err != nil {
-			return true, err
 		}
 	}
 
