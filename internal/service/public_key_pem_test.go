@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/lestrrat-go/jwx/v4/jwa"
 	"github.com/stretchr/testify/require"
 
 	"github.com/highflame-ai/zeroid/domain"
@@ -31,7 +32,7 @@ func badPublicKeyPEMs(t *testing.T) map[string]struct{ pem, reason string } {
 	t.Helper()
 	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
-	p384, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	p521, err := ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
 	require.NoError(t, err)
 	edPub, _, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
@@ -40,19 +41,19 @@ func badPublicKeyPEMs(t *testing.T) map[string]struct{ pem, reason string } {
 	require.NoError(t, err)
 
 	return map[string]struct{ pem, reason string }{
-		"rsa":       {pkixPEM(t, &rsaKey.PublicKey), "key type is RSA, want ECDSA"},
-		"p384":      {pkixPEM(t, &p384.PublicKey), "curve is P-384, want P-256"},
-		"ed25519":   {pkixPEM(t, edPub), "key type is Ed25519, want ECDSA"},
+		"rsa2048":   {pkixPEM(t, &rsaKey.PublicKey), "RSA key is 2048 bits, want 3072 to 8192"},
+		"p521":      {pkixPEM(t, &p521.PublicKey), "curve is P-521, want P-256 or P-384"},
+		"ed25519":   {pkixPEM(t, edPub), "key type is Ed25519, want ECDSA or RSA"},
 		"garbage":   {"not a pem at all", "no PEM block found"},
 		"private":   {string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: privDER})), `PEM block type is "EC PRIVATE KEY"`},
 		"bad-bytes": {string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: []byte("junk")})), "not a DER-encoded SPKI public key"},
 	}
 }
 
-func TestValidateECPublicKeyPEM_RejectsAsCallerError(t *testing.T) {
+func TestValidateAgentPublicKeyPEM_RejectsAsCallerError(t *testing.T) {
 	for name, tc := range badPublicKeyPEMs(t) {
 		t.Run(name, func(t *testing.T) {
-			err := validateECPublicKeyPEM(tc.pem)
+			err := validateAgentPublicKeyPEM(tc.pem)
 			require.Error(t, err)
 			require.True(t, errors.Is(err, ErrInvalidIdentityField), "must wrap ErrInvalidIdentityField so handlers answer 400, got %v", err)
 			require.Contains(t, err.Error(), invalidPublicKeyPEM)
@@ -61,9 +62,24 @@ func TestValidateECPublicKeyPEM_RejectsAsCallerError(t *testing.T) {
 	}
 }
 
-func TestValidateECPublicKeyPEM_AcceptsP256AndEmpty(t *testing.T) {
-	require.NoError(t, validateECPublicKeyPEM(spkiPEM(t, newECKey(t))))
-	require.NoError(t, validateECPublicKeyPEM(""), "empty means no key and stays optional")
+// The key fixes the one algorithm it verifies.
+func TestParseAgentPublicKeyPEM_AlgorithmFollowsTheKey(t *testing.T) {
+	p384, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	require.NoError(t, err)
+	rsaKey, err := rsa.GenerateKey(rand.Reader, domain.MinAgentRSAKeyBits)
+	require.NoError(t, err)
+
+	for keyPEM, want := range map[string]jwa.SignatureAlgorithm{
+		spkiPEM(t, newECKey(t)):       jwa.ES256(),
+		pkixPEM(t, &p384.PublicKey):   jwa.ES384(),
+		pkixPEM(t, &rsaKey.PublicKey): jwa.RS256(),
+	} {
+		require.NoError(t, validateAgentPublicKeyPEM(keyPEM))
+		_, alg, err := parseAgentPublicKeyPEM(keyPEM)
+		require.NoError(t, err)
+		require.Equal(t, want, alg)
+	}
+	require.NoError(t, validateAgentPublicKeyPEM(""), "empty means no key and stays optional")
 }
 
 // The register and update paths must reject a bad key before touching the

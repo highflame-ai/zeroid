@@ -40,7 +40,7 @@ func (k IssuerKind) Valid() bool {
 // AAuthAgentProviderAlgorithms are the algorithms an AAuth Agent Provider
 // row may accept, its default: AAuth's (internal/aauth.SupportedAlgs, which
 // a test keeps equal). A row may narrow them.
-var AAuthAgentProviderAlgorithms = []string{"Ed25519", "ES256"}
+var AAuthAgentProviderAlgorithms = []string{"Ed25519", "ES256", "ES384", "RS256"}
 
 // IssuerSource says who created an external issuer.
 type IssuerSource string

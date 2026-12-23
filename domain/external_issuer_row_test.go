@@ -49,9 +49,9 @@ func TestExternalIssuerValidate(t *testing.T) {
 			e.Kind, e.Audiences, e.ClaimMapping = IssuerKindWorkload, []string{"https://zeroid.example"}, map[string]string{}
 			e.FirstContact, e.FirstContactProjectID = FirstContactAdopt, "proj"
 		}, want: "first_contact_mapping_required"},
-		{name: "aauth agent provider with RS256", mutate: func(e *ExternalIssuer) {
+		{name: "aauth agent provider with PS256", mutate: func(e *ExternalIssuer) {
 			agentProviderRow(e)
-			e.Algorithms = []string{"RS256"}
+			e.Algorithms = []string{"PS256"}
 		}, want: "invalid_algorithms"},
 		{name: "aauth agent provider with audiences", mutate: func(e *ExternalIssuer) {
 			agentProviderRow(e)

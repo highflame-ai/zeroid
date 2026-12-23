@@ -92,7 +92,7 @@ func (p *Server) subagent(ctx context.Context, parent *aauth.AgentClaims, body [
 	child := *req.JWK
 	if _, err := child.PublicKey(); err != nil {
 		return "", 0, &refusal{code: "invalid_request", status: http.StatusBadRequest,
-			description: "jwk must be an Ed25519 or ES256 public key with its alg"}
+			description: "jwk must be a public key with its alg, one of " + strings.Join(aauth.SupportedAlgs, ", ")}
 	}
 	childJKT, err := child.Thumbprint()
 	if err != nil {
