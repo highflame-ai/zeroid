@@ -19,6 +19,9 @@ type RevocationRequest struct {
 	ClientSecret        string
 	ClientAssertion     string
 	ClientAssertionType string
+	// DPoPThumbprint is the JWK thumbprint of a DPoP proof the handler has
+	// already validated, or "". See RevokeForClient.
+	DPoPThumbprint string
 }
 
 // revocationFailedDescription is the error_description of the 500 answered
@@ -63,19 +66,28 @@ const revocationFailedDescription = "the token could not be revoked; retry the r
 //
 //   - Everything else: VerifyPresentedClientAuth, then RevokeToken with the
 //     client the request identified. Refresh tokens are confined to that
-//     client; access tokens are not (possession authorizes their revocation,
-//     the rule this endpoint has always had).
+//     client; access tokens too when it is a public client, whose client_id
+//     anyone can send (RFC 7009 §2.1).
+//
+// A public client (registered or CIMD) also needs a valid proof for a
+// DPoP-bound token's key (RFC 9449); otherwise it is the same 200 no-op.
+// The legacy setting lifts both rules for registered public clients.
 func (s *OAuthService) RevokeForClient(ctx context.Context, req RevocationRequest) error {
-	cimdClientID, err := s.authorizeCIMDRevoker(ctx, req)
+	legacy := s.legacyPublicClientInspection.Load()
+	cimdClient, err := s.authorizeCIMDRevoker(ctx, req)
 	if err != nil {
 		return err
 	}
-	if cimdClientID != "" {
-		return revocationFailure(s.revokeToken(ctx, req.Token, req.TokenTypeHint,
-			revocationScope{clientID: cimdClientID, ownAccessTokensOnly: true}))
+	if cimdClient != nil {
+		scope := revocationScope{clientID: cimdClient.ClientID, ownAccessTokensOnly: true}
+		if !legacy && !authenticatedByAssertion(cimdClient) {
+			scope.requireDPoP, scope.dpopThumbprint = true, req.DPoPThumbprint
+		}
+		return revocationFailure(s.revokeToken(ctx, req.Token, req.TokenTypeHint, scope))
 	}
 
-	if err := s.VerifyPresentedClientAuth(ctx, req.ClientID, req.ClientSecret, req.ClientAssertion, req.ClientAssertionType); err != nil {
+	caller, err := s.VerifyPresentedClientAuth(ctx, req.ClientID, req.ClientSecret, req.ClientAssertion, req.ClientAssertionType)
+	if err != nil {
 		return err
 	}
 	// clientID is the client just verified (or "" for a caller that
@@ -88,7 +100,12 @@ func (s *OAuthService) RevokeForClient(ctx context.Context, req RevocationReques
 	if clientID == "" && req.ClientAssertion != "" {
 		clientID, _ = ClientIDFromAssertion(req.ClientAssertion)
 	}
-	return revocationFailure(s.RevokeToken(ctx, req.Token, req.TokenTypeHint, clientID))
+	scope := revocationScope{clientID: clientID}
+	if !legacy && caller.Class == CallerPublic {
+		scope.ownAccessTokensOnly = true
+		scope.requireDPoP, scope.dpopThumbprint = true, req.DPoPThumbprint
+	}
+	return revocationFailure(s.revokeToken(ctx, req.Token, req.TokenTypeHint, scope))
 }
 
 // revocationFailure logs a server-side revocation failure and turns it into
@@ -105,13 +122,13 @@ func revocationFailure(err error) error {
 // client, and if so authenticates it.
 //
 // Returns:
-//   - ("", nil) when the request is not a CIMD client's — a client_secret
+//   - (nil, nil) when the request is not a CIMD client's — a client_secret
 //     presented, no client identifier at all, CIMD disabled, the identifier is
 //     not CIMD-shaped, or the registry holds a row for it (a registry row
 //     always wins, see resolveClientRegistryOrCIMD). The caller falls through
 //     to the existing VerifyPresentedClientAuth path, which handles all of
 //     those exactly as before.
-//   - (clientID, nil) when the identifier resolves through CIMD and the client
+//   - (client, nil) when the identifier resolves through CIMD and the client
 //     authenticates as its document declares. The caller must constrain
 //     revocation to tokens issued to it.
 //   - an invalid_client error when the identifier is CIMD-shaped but does not
@@ -140,9 +157,9 @@ func revocationFailure(err error) error {
 // Nothing about the resolved client is used beyond its client_id and how it
 // authenticates: its grant_types grant nothing here, because the only action
 // available is revoking a token this client already holds.
-func (s *OAuthService) authorizeCIMDRevoker(ctx context.Context, req RevocationRequest) (string, error) {
+func (s *OAuthService) authorizeCIMDRevoker(ctx context.Context, req RevocationRequest) (*domain.OAuthClient, error) {
 	if req.ClientSecret != "" || !s.cimdSvc.Enabled() {
-		return "", nil
+		return nil, nil
 	}
 	clientID := req.ClientID
 	assertionPresented := clientAssertionPresented(req.ClientAssertion, req.ClientAssertionType)
@@ -150,24 +167,24 @@ func (s *OAuthService) authorizeCIMDRevoker(ctx context.Context, req RevocationR
 		clientID, _ = ClientIDFromAssertion(req.ClientAssertion)
 	}
 	if clientID == "" || !IsCIMDClientID(clientID) {
-		return "", nil
+		return nil, nil
 	}
 
 	client, viaCIMD, err := s.resolveClientRegistryOrCIMD(ctx, clientID)
 	if !viaCIMD {
 		// Registry row, registry miss, or a registry error: all of these are
 		// VerifyPresentedClientAuth's to decide, as they were before.
-		return "", nil
+		return nil, nil
 	}
 	if err != nil {
 		// Same refusal, and the same response, as before this path existed.
 		// The cause (which may describe our fetch) stays server-side.
-		return "", oauthUnauthorized("client authentication required", err)
+		return nil, oauthUnauthorized("client authentication required", err)
 	}
 	if err := s.authenticateCIMDRevoker(ctx, client, clientID, req.ClientAssertion, req.ClientAssertionType); err != nil {
-		return "", err
+		return nil, err
 	}
-	return client.ClientID, nil
+	return client, nil
 }
 
 // authenticateCIMDRevoker authenticates a resolved CIMD client as its document
@@ -202,8 +219,15 @@ func (s *OAuthService) authenticateCIMDRevoker(
 // caller cannot influence it; for a CIMD client it is the document URL itself.
 // A token without the claim is not attributable to any client and is never
 // revoked on a CIMD client's behalf.
+//
+// A token exchange writes the actor's external_id, a name its tenant chose, as
+// client_id, so an exchanged token is never attributed to a client here: an
+// agent named after a client must not be revocable as that client's token.
 func tokenIssuedToClient(parsed jwt.Token, clientID string) bool {
 	if parsed == nil || clientID == "" {
+		return false
+	}
+	if gt, _ := jwt.Get[string](parsed, "grant_type"); gt == string(domain.GrantTypeTokenExchange) {
 		return false
 	}
 	cid, err := jwt.Get[string](parsed, "client_id")

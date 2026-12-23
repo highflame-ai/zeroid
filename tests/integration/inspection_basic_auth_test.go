@@ -225,25 +225,31 @@ func TestInspectionBasicAuth_RevokeAcceptsBasic_Form(t *testing.T) {
 // TestInspectionBasicAuth_MetadataAdvertisesAuthMethods verifies the RFC 8414
 // document advertises the supported client auth methods for both endpoints.
 func TestInspectionBasicAuth_MetadataAdvertisesAuthMethods(t *testing.T) {
-	resp := get(t, "/.well-known/oauth-authorization-server", nil)
-	require.Equal(t, http.StatusOK, resp.StatusCode)
-	body := decode(t, resp)
-
-	for _, key := range []string{
-		"introspection_endpoint_auth_methods_supported",
-		"revocation_endpoint_auth_methods_supported",
-	} {
-		methods, ok := body[key].([]any)
+	methodsFor := func(key string) []any {
+		resp := get(t, "/.well-known/oauth-authorization-server", nil)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		methods, ok := decode(t, resp)[key].([]any)
 		require.True(t, ok, "metadata must include %s", key)
-		// "none" is advertised because VerifyPresentedClientAuth accepts a
-		// no-secret public/CIMD client_id on these endpoints (RFC 7009 §2.1 /
-		// RFC 7662 §2.1). "private_key_jwt" joined the list in zeroid#206, when
-		// these endpoints gained RFC 7523 §2.2 client-assertion support — a
-		// key-based client has no secret, so without it these endpoints were
-		// unreachable for one of the methods the token endpoint advertises.
-		assert.ElementsMatch(t,
-			[]any{"client_secret_post", "client_secret_basic", "private_key_jwt", "none"}, methods, key)
+		return methods
 	}
+	// "private_key_jwt" joined both lists in zeroid#206, when these endpoints
+	// gained RFC 7523 §2.2 client-assertion support. "none" is advertised for
+	// revocation, where a public client may revoke tokens issued to it (RFC
+	// 7009 §2.1), and not for introspection, which refuses a public client.
+	assert.ElementsMatch(t,
+		[]any{"client_secret_post", "client_secret_basic", "private_key_jwt", "none"},
+		methodsFor("revocation_endpoint_auth_methods_supported"))
+	assert.ElementsMatch(t,
+		[]any{"client_secret_post", "client_secret_basic", "private_key_jwt"},
+		methodsFor("introspection_endpoint_auth_methods_supported"))
+
+	// The legacy posture still accepts a public client on introspection, so
+	// it lists "none" again.
+	testZeroIDServer.SetLegacyPublicClientInspection(true)
+	t.Cleanup(func() { testZeroIDServer.SetLegacyPublicClientInspection(false) })
+	assert.ElementsMatch(t,
+		[]any{"client_secret_post", "client_secret_basic", "private_key_jwt", "none"},
+		methodsFor("introspection_endpoint_auth_methods_supported"))
 }
 
 // RFC 8414 §2 makes *_endpoint_auth_signing_alg_values_supported REQUIRED once

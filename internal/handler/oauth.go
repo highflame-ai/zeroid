@@ -323,7 +323,11 @@ type OAuthRevokeInput struct {
 	// Authorization — same optional client_secret_basic support as
 	// IntrospectInput (RFC 7009 §2.1 client authorization).
 	Authorization string `header:"Authorization" doc:"Optional HTTP Basic client authentication (client_secret_basic)"`
-	Body          struct {
+	// DPoPProof is an optional RFC 9449 proof for the key a DPoP-bound token
+	// is bound to. A public client needs it to revoke such a token
+	// (OAuthService.RevokeForClient).
+	DPoPProof string `header:"DPoP" doc:"Optional DPoP proof (RFC 9449) for the key the token is bound to"`
+	Body      struct {
 		Token string `json:"token" required:"true" minLength:"1" doc:"Access token (JWT) or refresh token to revoke"`
 		// TokenTypeHint is RFC 7009 §2.1's optional hint. It only orders the
 		// lookups; both token types are always tried, and an unknown value is
@@ -856,8 +860,15 @@ func (a *API) introspectOp(ctx context.Context, input *IntrospectInput) (*Intros
 	clientID, clientSecret, viaBasic, err := resolveBasicClientAuth(
 		input.Authorization, input.Body.ClientID, input.Body.ClientSecret,
 		input.Body.ClientAssertion, input.Body.ClientAssertionType)
+	var result map[string]any
 	if err == nil {
-		err = a.oauthSvc.VerifyPresentedClientAuth(ctx, clientID, clientSecret, input.Body.ClientAssertion, input.Body.ClientAssertionType)
+		result, err = a.oauthSvc.IntrospectForCaller(ctx, service.IntrospectionRequest{
+			Token:               input.Body.Token,
+			ClientID:            clientID,
+			ClientSecret:        clientSecret,
+			ClientAssertion:     input.Body.ClientAssertion,
+			ClientAssertionType: input.Body.ClientAssertionType,
+		})
 	}
 	if err != nil {
 		code, desc, status := extractOAuthError(err)
@@ -868,12 +879,29 @@ func (a *API) introspectOp(ctx context.Context, input *IntrospectInput) (*Intros
 		return out, nil
 	}
 
-	result, err := a.oauthSvc.Introspect(ctx, input.Body.Token)
-	if err != nil {
-		return &IntrospectOutput{Status: http.StatusOK, Body: map[string]any{"active": false}}, nil
-	}
-
 	return &IntrospectOutput{Status: http.StatusOK, Body: result}, nil
+}
+
+// revocationProofThumbprint validates a public client's optional DPoP proof
+// and returns its key's thumbprint; "" when there is none, DPoP is off, or the
+// legacy posture is on. A bad proof is invalid_dpop_proof (400).
+func (a *API) revocationProofThumbprint(ctx context.Context, proof string) (string, error) {
+	if proof == "" || a.dpopVerifier == nil || a.oauthSvc.LegacyPublicClientInspection() {
+		return "", nil
+	}
+	htu := internalMiddleware.EffectiveRequestURL(ctx)
+	if htu == "" {
+		htu = a.issuer + "/oauth2/token/revoke"
+	}
+	res, err := a.dpopVerifier.Validate(ctx, dpop.ValidateRequest{ProofJWT: proof, Method: http.MethodPost, URL: htu})
+	if err != nil {
+		if !dpop.IsClientFault(err) {
+			log.Error().Err(err).Msg("DPoP JTI store unavailable")
+			return "", service.NewOAuthError(oautherror.ServerError, "failed to validate DPoP proof", http.StatusInternalServerError)
+		}
+		return "", service.NewOAuthError(oautherror.InvalidDPoPProof, err.Error(), http.StatusBadRequest)
+	}
+	return res.Thumbprint, nil
 }
 
 func (a *API) revokeOp(ctx context.Context, input *OAuthRevokeInput) (*OAuthRevokeOutput, error) {
@@ -893,8 +921,14 @@ func (a *API) revokeOp(ctx context.Context, input *OAuthRevokeInput) (*OAuthRevo
 	// accepted here (unlike introspection) only on the condition that the
 	// token was issued to that client, so the revoke itself carries the
 	// constraint. See OAuthService.RevokeForClient.
+	// Only a public client is asked for a proof, so only its header is read.
+	var thumbprint string
+	if err == nil && service.PresentsPublicClient(clientID, clientSecret, input.Body.ClientAssertion, input.Body.ClientAssertionType) {
+		thumbprint, err = a.revocationProofThumbprint(ctx, input.DPoPProof)
+	}
 	if err == nil {
 		err = a.oauthSvc.RevokeForClient(ctx, service.RevocationRequest{
+			DPoPThumbprint:      thumbprint,
 			Token:               input.Body.Token,
 			TokenTypeHint:       input.Body.TokenTypeHint,
 			ClientID:            clientID,
