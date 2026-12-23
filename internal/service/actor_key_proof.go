@@ -2,7 +2,7 @@ package service
 
 import (
 	"context"
-	"crypto/ecdsa"
+	"crypto"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/pem"
@@ -38,7 +38,7 @@ type keyProofReplayGuard interface {
 }
 
 // verifyActorKeyProof validates a proof-of-possession assertion for actor-key
-// enrollment or rotation. The proof is a compact ES256 JWS signed by verifyKey,
+// enrollment or rotation. The proof is a compact JWS signed by verifyKey,
 // proving the caller controls that key. Required claims:
 //
 //	aud = the public-key endpoint URL  (binds the proof to this operation)
@@ -51,11 +51,13 @@ type keyProofReplayGuard interface {
 // current-key proof to one specific replacement key (RFC 8555 §7.3.5 intent), so
 // a captured current-key proof cannot be paired with an attacker's new key.
 //
-// alg is pinned to ES256 (alg=none / HS* are rejected before parsing).
+// The algorithm is keyAlg, verifyKey's own (parseAgentPublicKeyPEM); alg=none and
+// HS* are rejected before parsing.
 func verifyActorKeyProof(
 	ctx context.Context,
 	proofJWS string,
-	verifyKey *ecdsa.PublicKey,
+	verifyKey crypto.PublicKey,
+	keyAlg jwa.SignatureAlgorithm,
 	expectedAud, expectedSub, expectNKT string,
 	replay keyProofReplayGuard,
 ) error {
@@ -64,7 +66,7 @@ func verifyActorKeyProof(
 	}
 
 	tok, err := jwt.Parse([]byte(proofJWS),
-		jwt.WithKey(jwa.ES256(), verifyKey),
+		jwt.WithKey(keyAlg, verifyKey),
 		jwt.WithValidate(true),
 		jwt.WithAudience(expectedAud),
 	)
@@ -120,7 +122,7 @@ func verifyActorKeyProof(
 
 // newKeyThumbprint is the value a current-key proof must carry in its "nkt"
 // claim to authorize a rotation: base64url(SHA-256(SPKI DER)) of the new public
-// key. publicKeyPEM is assumed already validated as an SPKI EC P-256 key.
+// key. publicKeyPEM is assumed already validated.
 func newKeyThumbprint(publicKeyPEM string) (string, error) {
 	block, _ := pem.Decode([]byte(publicKeyPEM))
 	if block == nil || block.Type != "PUBLIC KEY" {

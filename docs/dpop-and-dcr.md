@@ -162,7 +162,7 @@ An **unbound** refresh token (issued without DPoP) is not retroactively bound �
 
 - **CIBA push mode**: the CIBA push delivery path mints a token server-side with no client proof available; those tokens come out as Bearer regardless. CIBA poll mode is fully DPoP-capable today (the poll's `/oauth2/token` call carries the proof normally).
 - **Resource-server SDKs**: the in-tree SDK helpers do not yet implement client-side proof generation. Tracking issue: future work.
-- **PS256 / EdDSA**: only ES256 and RS256 are advertised today via `dpop_signing_alg_values_supported`. Adding more is a one-line allow-list change.
+- **PS256 / EdDSA**: only ES256, ES384 and RS256 are advertised today via `dpop_signing_alg_values_supported`. Adding more is a one-line allow-list change.
 - **Unbound → bound upgrade on rotation**: today an unbound refresh token stays unbound across rotation even if the new request carries a proof. Upgrading on first proof is a small extension once we agree it's the desired UX.
 
 ---
@@ -381,7 +381,7 @@ A standards-conformant client walks two documents to find the registration endpo
 1. `/.well-known/oauth-protected-resource` (RFC 9728) — the *resource server's* metadata. Advertises `resource`, `authorization_servers` (pointers to the AS), `bearer_methods_supported: ["header"]`, `dpop_bound_access_tokens_required: false`. This is the document a 401 with `WWW-Authenticate: Bearer resource_metadata="…"` points the client at.
 2. `/.well-known/oauth-authorization-server` (RFC 8414) — the *authorization server's* metadata, fetched after PRM points the client here. Advertises the actual endpoints:
    - `registration_endpoint` — `{issuer}/oauth2/register` by default (the endpoint always exists in this build; every request 401s if the deployer doesn't mint `client:register`-scoped tokens). A deployer that hosts client registration elsewhere can advertise that URL instead with `token.registration_endpoint` — see [Advertising a registration endpoint hosted elsewhere](#advertising-a-registration-endpoint-hosted-elsewhere).
-   - `dpop_signing_alg_values_supported: ["ES256", "RS256"]`.
+   - `dpop_signing_alg_values_supported: ["ES256", "ES384", "RS256"]`.
 
 The two-hop PRM → AS chain is what an RFC 8414/9728-conformant client walks. Publishing both documents lets stock OAuth clients work without ZeroID-specific shimming.
 

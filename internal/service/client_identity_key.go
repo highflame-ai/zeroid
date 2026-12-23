@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/lestrrat-go/jwx/v4/jwa"
 	"github.com/lestrrat-go/jwx/v4/jwk"
 
 	"github.com/highflame-ai/zeroid/domain"
@@ -32,13 +31,13 @@ import (
 var errIdentityHasNoKey = errors.New("the identity has no registered public key")
 
 // identityKeySetOf renders an identity's registered public key as the JWK Set
-// a client that uses the identity's key is verified against: one ES256
-// signing key, its kid the identity's id.
+// a client that uses the identity's key is verified against: one signing key,
+// its kid the identity's id.
 func identityKeySetOf(identity *domain.Identity) (jwk.Set, error) {
 	if identity.PublicKeyPEM == "" {
 		return nil, errIdentityHasNoKey
 	}
-	pub, err := parseECPublicKeyPEM(identity.PublicKeyPEM)
+	pub, alg, err := parseAgentPublicKeyPEM(identity.PublicKeyPEM)
 	if err != nil {
 		return nil, err
 	}
@@ -49,7 +48,7 @@ func identityKeySetOf(identity *domain.Identity) (jwk.Set, error) {
 	if err := key.Set(jwk.KeyIDKey, identity.ID); err != nil {
 		return nil, fmt.Errorf("set the kid of the identity's key: %w", err)
 	}
-	if err := key.Set(jwk.AlgorithmKey, jwa.ES256()); err != nil {
+	if err := key.Set(jwk.AlgorithmKey, alg); err != nil {
 		return nil, fmt.Errorf("set the alg of the identity's key: %w", err)
 	}
 	if err := key.Set(jwk.KeyUsageKey, jwk.ForSignature); err != nil {
@@ -101,7 +100,7 @@ func (s *OAuthClientService) SyncIdentityKeyCopies(ctx context.Context, identity
 // the moment the replacement is written.
 //
 // It fails closed. An identity that is gone, has no key, or has one that is
-// not EC P-256 authenticates no client (invalid_client); a lookup that fails
+// not usable authenticates no client (invalid_client); a lookup that fails
 // for any other reason is a server error, as an unreachable jwks_uri is. The
 // identity's status is not checked here: each grant checks the status of the
 // identity it acts for, and refuses an identity that is not active with its
@@ -135,7 +134,7 @@ func (s *OAuthService) identityKeySet(ctx context.Context, client *domain.OAuthC
 		if errors.Is(err, errIdentityHasNoKey) {
 			return nil, oauthUnauthorized("the identity this client authenticates with has no registered public key", nil)
 		}
-		return nil, oauthUnauthorized("the public key of the identity this client authenticates with is not a valid EC P-256 key", err)
+		return nil, oauthUnauthorized("the public key of the identity this client authenticates with is not valid", err)
 	}
 	return set, nil
 }

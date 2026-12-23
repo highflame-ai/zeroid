@@ -2,14 +2,10 @@ package service
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/sha256"
-	"crypto/x509"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"net/url"
@@ -19,7 +15,6 @@ import (
 	"time"
 
 	chimiddleware "github.com/go-chi/chi/v5/middleware"
-	"github.com/lestrrat-go/jwx/v4/jwa"
 	"github.com/lestrrat-go/jwx/v4/jwt"
 	"github.com/rs/zerolog/log"
 
@@ -1270,14 +1265,14 @@ func (s *OAuthService) jwtBearer(ctx context.Context, req TokenRequest) (*domain
 		return nil, oauthBadRequest(oautherror.InvalidGrant, fmt.Sprintf("no public key registered for identity %s — register a key before using jwt_bearer", identity.ID))
 	}
 
-	agentPubKey, err := parseECPublicKeyPEM(identity.PublicKeyPEM)
+	agentPubKey, keyAlg, err := parseAgentPublicKeyPEM(identity.PublicKeyPEM)
 	if err != nil {
 		return nil, oauthBadRequestCause(oautherror.InvalidGrant, "registered public key is invalid", err)
 	}
 
 	// Fully validate the assertion JWT against the agent's registered public key.
 	assertionToken, err := jwt.Parse([]byte(req.Assertion),
-		jwt.WithKey(jwa.ES256(), agentPubKey),
+		jwt.WithKey(keyAlg, agentPubKey),
 		jwt.WithValidate(true),
 		jwt.WithAudience(s.issuer),
 	)
@@ -1465,13 +1460,13 @@ func (s *OAuthService) tokenExchange(ctx context.Context, req TokenRequest) (*do
 	}
 
 	// Fully validate the actor_token against the sub-agent's registered public key.
-	actorPubKey, err := parseECPublicKeyPEM(actorIdentity.PublicKeyPEM)
+	actorPubKey, keyAlg, err := parseAgentPublicKeyPEM(actorIdentity.PublicKeyPEM)
 	if err != nil {
 		return nil, oauthBadRequestCause(oautherror.InvalidGrant, "actor's registered public key is invalid", err)
 	}
 
 	validatedActorToken, err := jwt.Parse([]byte(req.ActorToken),
-		jwt.WithKey(jwa.ES256(), actorPubKey),
+		jwt.WithKey(keyAlg, actorPubKey),
 		jwt.WithValidate(true),
 		jwt.WithAudience(s.issuer),
 	)
@@ -4016,27 +4011,6 @@ func (s *OAuthService) refreshToken(ctx context.Context, req TokenRequest) (*dom
 	accessToken.RefreshToken = newRT.RawToken
 
 	return accessToken, nil
-}
-
-// parseECPublicKeyPEM parses a PEM-encoded EC public key and validates it is P-256.
-// Only P-256 keys are accepted because ZeroID exclusively uses ES256 (RFC 7518 section 3.4).
-func parseECPublicKeyPEM(pemStr string) (*ecdsa.PublicKey, error) {
-	block, _ := pem.Decode([]byte(pemStr))
-	if block == nil {
-		return nil, fmt.Errorf("failed to decode PEM block")
-	}
-	pub, err := x509.ParsePKIXPublicKey(block.Bytes)
-	if err != nil {
-		return nil, err
-	}
-	ecKey, ok := pub.(*ecdsa.PublicKey)
-	if !ok {
-		return nil, fmt.Errorf("key is not an ECDSA public key")
-	}
-	if ecKey.Curve != elliptic.P256() {
-		return nil, fmt.Errorf("key must use P-256 curve (got %s)", ecKey.Curve.Params().Name)
-	}
-	return ecKey, nil
 }
 
 // Introspect implements RFC 7662 token introspection.

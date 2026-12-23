@@ -1028,7 +1028,7 @@ check and the write run in one transaction, under a lock on the policy row.
 
 An identity registered by a request your `AdminAuth` layer marked with `zeroid.WithCallerIdentity` is the caller's child; the identity routes return its `parent_identity_id`, both list routes filter by it (`?parent_identity_id=`), and deactivating an identity deactivates every identity below it. See [`docs/identity-tree.md`](docs/identity-tree.md).
 
-`public_key_pem` on the agent and identity write paths must be an SPKI EC P-256 (ES256) key; anything else is a `400` naming the reason.
+`public_key_pem` on the agent and identity write paths must be an SPKI public key. The key decides the algorithm the agent signs its assertions with: EC P-256 (ES256), EC P-384 (ES384), or RSA of 3072 to 8192 bits (RS256). Anything else is a `400` naming the reason.
 The agent registry never returns the PEM: each agent carries `has_public_key` and, when a key is enrolled, `public_key_thumbprint` (its RFC 7638 JWK SHA-256 thumbprint, base64url).
 See [§5.3 of the extensions spec](docs/spec/zeroid-oauth-extensions.md#53-nhi-delegation-requires-an-actor-proof-of-possession) for the details.
 

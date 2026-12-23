@@ -125,7 +125,7 @@ type AgentResponse struct {
 	// (base64url, unpadded) — the same form as a DPoP cnf.jkt. The PEM itself
 	// is never returned on the agent registry; GET /identities/{id} carries it.
 	HasPublicKey        bool   `json:"has_public_key" doc:"Whether an actor-assertion public key is enrolled"`
-	PublicKeyThumbprint string `json:"public_key_thumbprint,omitempty" doc:"RFC 7638 JWK SHA-256 thumbprint (base64url, unpadded) of the enrolled P-256 key; omitted when none is enrolled"`
+	PublicKeyThumbprint string `json:"public_key_thumbprint,omitempty" doc:"RFC 7638 JWK SHA-256 thumbprint (base64url, unpadded) of the enrolled key; omitted when none is enrolled"`
 }
 
 // AgentRegistrationResponse is returned on agent creation — includes plaintext API key.
@@ -169,13 +169,13 @@ type UpdateAgentRequest struct {
 
 // SetPublicKeyRequest carries a self-service actor-key enrollment or rotation.
 type SetPublicKeyRequest struct {
-	// NewPublicKeyPEM is the SPKI EC P-256 public key to enroll.
+	// NewPublicKeyPEM is the SPKI public key to enroll (P-256, P-384 or RSA).
 	NewPublicKeyPEM string
-	// NewKeyProof is a compact ES256 JWS signed by the NEW private key, proving
+	// NewKeyProof is a compact JWS signed by the NEW private key, proving
 	// the caller controls the key being registered. Required for both first-set
 	// and rotation.
 	NewKeyProof string
-	// CurrentKeyProof is a compact ES256 JWS signed by the identity's CURRENT
+	// CurrentKeyProof is a compact JWS signed by the identity's CURRENT
 	// private key, authorizing the rotation (proof-of-possession, bound to the
 	// new key). Required only when the identity already has a key; ignored on
 	// first-set (trust-on-first-use).
@@ -421,7 +421,7 @@ func (s *AgentService) SetPublicKey(ctx context.Context, identityID, accountID, 
 	if req.NewPublicKeyPEM == "" {
 		return nil, fmt.Errorf("%w: new_public_key_pem is required", ErrInvalidIdentityField)
 	}
-	newKey, err := parseECPublicKeyPEM(req.NewPublicKeyPEM)
+	newKey, newAlg, err := parseAgentPublicKeyPEM(req.NewPublicKeyPEM)
 	if err != nil {
 		return nil, fmt.Errorf("%w: new_public_key_pem: %v", ErrInvalidIdentityField, err)
 	}
@@ -444,7 +444,7 @@ func (s *AgentService) SetPublicKey(ctx context.Context, identityID, accountID, 
 
 	// Always prove control of the NEW key (prevents binding a key the caller
 	// does not control).
-	if err := verifyActorKeyProof(ctx, req.NewKeyProof, newKey, aud, identity.WIMSEURI, "", s.keyProofReplay); err != nil {
+	if err := verifyActorKeyProof(ctx, req.NewKeyProof, newKey, newAlg, aud, identity.WIMSEURI, "", s.keyProofReplay); err != nil {
 		return nil, fmt.Errorf("%w: new_key_proof: %v", ErrKeyProofInvalid, err)
 	}
 
@@ -454,7 +454,7 @@ func (s *AgentService) SetPublicKey(ctx context.Context, identityID, accountID, 
 		if req.CurrentKeyProof == "" {
 			return nil, fmt.Errorf("%w: current_key_proof is required to rotate an enrolled key", ErrKeyProofInvalid)
 		}
-		currentKey, err := parseECPublicKeyPEM(identity.PublicKeyPEM)
+		currentKey, currentAlg, err := parseAgentPublicKeyPEM(identity.PublicKeyPEM)
 		if err != nil {
 			return nil, fmt.Errorf("stored public key is invalid: %w", err)
 		}
@@ -462,7 +462,7 @@ func (s *AgentService) SetPublicKey(ctx context.Context, identityID, accountID, 
 		if err != nil {
 			return nil, err
 		}
-		if err := verifyActorKeyProof(ctx, req.CurrentKeyProof, currentKey, aud, identity.WIMSEURI, nkt, s.keyProofReplay); err != nil {
+		if err := verifyActorKeyProof(ctx, req.CurrentKeyProof, currentKey, currentAlg, aud, identity.WIMSEURI, nkt, s.keyProofReplay); err != nil {
 			return nil, fmt.Errorf("%w: current_key_proof: %v", ErrKeyProofInvalid, err)
 		}
 	}
@@ -654,13 +654,13 @@ func identityToAgentResponse(identity *domain.Identity, keyPrefix string) AgentR
 
 // publicKeyThumbprint returns the RFC 7638 JWK SHA-256 thumbprint of the
 // identity's enrolled actor key, or "" when none is enrolled. Every write path
-// validates the key as P-256, so a failure here means a row written before that
+// validates the key, so a failure here means a row written before that
 // check; it is logged and reported as has_public_key with no thumbprint.
 func publicKeyThumbprint(identity *domain.Identity) string {
 	if identity.PublicKeyPEM == "" {
 		return ""
 	}
-	jkt, err := ecPublicKeyJKT(identity.PublicKeyPEM)
+	jkt, err := agentPublicKeyJKT(identity.PublicKeyPEM)
 	if err != nil {
 		log.Warn().Err(err).Str("identity_id", identity.ID).Msg("stored public_key_pem has no thumbprint")
 		return ""
@@ -668,9 +668,9 @@ func publicKeyThumbprint(identity *domain.Identity) string {
 	return jkt
 }
 
-// ecPublicKeyJKT computes the DPoP-style jkt of a PEM-encoded P-256 key.
-func ecPublicKeyJKT(publicKeyPEM string) (string, error) {
-	pub, err := parseECPublicKeyPEM(publicKeyPEM)
+// agentPublicKeyJKT computes the DPoP-style jkt of a PEM-encoded agent key.
+func agentPublicKeyJKT(publicKeyPEM string) (string, error) {
+	pub, _, err := parseAgentPublicKeyPEM(publicKeyPEM)
 	if err != nil {
 		return "", err
 	}
