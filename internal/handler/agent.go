@@ -439,8 +439,8 @@ func (a *API) registerAgentSelfServiceRoute(api huma.API) {
 type SetOwnPublicKeyInput struct {
 	Body struct {
 		NewPublicKeyPEM string `json:"new_public_key_pem" required:"true" minLength:"1" doc:"SPKI public key (PEM) to enroll or rotate to: EC P-256 (ES256), EC P-384 (ES384) or RSA of 3072 bits or more (RS256)."`
-		NewKeyProof     string `json:"new_key_proof" required:"true" minLength:"1" doc:"Compact ES256 JWS signed by the NEW key, proving control of it. Claims: aud=<issuer>/agents/self/public-key, sub=<caller WIMSE URI>, plus jti, iat, exp (lifetime <= 2m)."`
-		CurrentKeyProof string `json:"current_key_proof,omitempty" doc:"Required only when rotating an already-enrolled key: compact ES256 JWS signed by the CURRENT key, same claims plus nkt=base64url(SHA-256(new SPKI DER)) binding it to the new key."`
+		NewKeyProof     string `json:"new_key_proof" required:"true" minLength:"1" doc:"Compact JWS signed by the NEW key with that key's algorithm (ES256, ES384 or RS256), proving control of it. Claims: aud=<issuer>/agents/self/public-key, sub=<caller WIMSE URI>, plus jti, iat, exp (lifetime <= 2m)."`
+		CurrentKeyProof string `json:"current_key_proof,omitempty" doc:"Required only when rotating an already-enrolled key: compact JWS signed by the CURRENT key with that key's algorithm, same claims plus nkt=base64url(SHA-256(new SPKI DER)) binding it to the new key."`
 	}
 }
 

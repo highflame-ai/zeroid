@@ -91,6 +91,27 @@ func TestAgentMovesToAStrongerKey(t *testing.T) {
 				require.Equal(t, http.StatusBadRequest, resp.StatusCode, "only the key's own algorithm is accepted")
 			}
 
+			// The stronger key authorizes the next rotation in turn.
+			next := generateKey(t)
+			nextDER, err := x509.MarshalPKIXPublicKey(&next.PublicKey)
+			require.NoError(t, err)
+			nextSum := sha256.Sum256(nextDER)
+			resp = enrollOwnKey(t, token, map[string]any{
+				"new_public_key_pem": ecPublicKeyPEM(t, next),
+				"new_key_proof":      sign(enroll, jwa.ES256(), next, ""),
+				"current_key_proof":  sign(enroll, tc.alg, tc.key, base64.RawURLEncoding.EncodeToString(nextSum[:])),
+			})
+			body = decode(t, resp)
+			require.Equal(t, http.StatusOK, resp.StatusCode, "second rotation: %v", body)
+
+			resp = jwtBearerScope(t, sign(testIssuer, jwa.ES256(), next, ""), "")
+			body = decode(t, resp)
+			require.Equal(t, http.StatusOK, resp.StatusCode, "the replacement signs in: %v", body)
+
+			resp = jwtBearerScope(t, sign(testIssuer, tc.alg, tc.key, ""), "")
+			_ = decode(t, resp)
+			require.Equal(t, http.StatusBadRequest, resp.StatusCode, "the outgoing key no longer authenticates")
+
 			// A fresh identity with the key, acting for an orchestrator.
 			orchKey := generateKey(t)
 			orch := registerIdentity(t, uid("orch"), []string{"data:read"}, ecPublicKeyPEM(t, orchKey))

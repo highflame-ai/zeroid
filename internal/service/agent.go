@@ -171,11 +171,11 @@ type UpdateAgentRequest struct {
 type SetPublicKeyRequest struct {
 	// NewPublicKeyPEM is the SPKI public key to enroll (P-256, P-384 or RSA).
 	NewPublicKeyPEM string
-	// NewKeyProof is a compact ES256 JWS signed by the NEW private key, proving
+	// NewKeyProof is a compact JWS signed by the NEW private key, proving
 	// the caller controls the key being registered. Required for both first-set
 	// and rotation.
 	NewKeyProof string
-	// CurrentKeyProof is a compact ES256 JWS signed by the identity's CURRENT
+	// CurrentKeyProof is a compact JWS signed by the identity's CURRENT
 	// private key, authorizing the rotation (proof-of-possession, bound to the
 	// new key). Required only when the identity already has a key; ignored on
 	// first-set (trust-on-first-use).
