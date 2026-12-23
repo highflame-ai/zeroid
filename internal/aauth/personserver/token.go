@@ -27,6 +27,10 @@ const (
 	// maxResourceTokenLifetime is the longest resource token accepted: a
 	// resource SHOULD NOT issue one for longer.
 	maxResourceTokenLifetime = 5 * time.Minute
+	// maxScopeBytes bounds a requested scope: it is part of the keys of
+	// pending requests and remembered decisions, and a Postgres index entry
+	// holds about 2.7 KB.
+	maxScopeBytes = 1024
 )
 
 // The kinds of token a request asks for: a pending request's and a
@@ -117,6 +121,7 @@ func (s *Server) handleAuthToken(w http.ResponseWriter, r *http.Request) {
 	if ok, _ := s.checkResource(w, r, a, tr.resource); !ok {
 		return
 	}
+	person = a.identity.OwnerUserID // as read again, and matched to the presented token
 	switch d, err := s.authDecision(ctx, a, person, tr); {
 	case err != nil:
 		serverError(w, r, "reading consent", err)
@@ -199,6 +204,8 @@ func (s *Server) verifyAuthRequest(ctx context.Context, a *agent, req authReques
 		return tokenRequest{}, refuse("expired_resource_token", "the resource token has expired")
 	case jti == "" || sub == "" || claim("ps") == "" || claim("presented_jti") == "" || claim("agent_jkt") == "":
 		return tokenRequest{}, refuse("invalid_resource_token", "jti, sub, ps, presented_jti and agent_jkt are required")
+	case len(claim("scope")) > maxScopeBytes:
+		return tokenRequest{}, refuse("invalid_resource_token", "scope is over %d bytes", maxScopeBytes)
 	case claim("ps") != s.cfg.Issuer:
 		return tokenRequest{}, refuse("invalid_resource_token", "ps names another Person Server")
 	case claim("agent_jkt") != jkt:
@@ -215,7 +222,14 @@ func (s *Server) verifyAuthRequest(ctx context.Context, a *agent, req authReques
 		return tokenRequest{}, refuse("invalid_request", "a resource's own interaction requirement is not supported yet")
 	}
 	// The presented token is the agent's current person's: an owner change
-	// since it was issued ends what it vouched for.
+	// since it was issued ends what it vouched for. Read again, since the
+	// resource's keys may have taken seconds to fetch; the decision and the
+	// issuance then use this read.
+	current, err := s.identities.GetIdentity(ctx, a.identity.ID, a.identity.AccountID, a.identity.ProjectID)
+	if err != nil {
+		return tokenRequest{}, err
+	}
+	a.identity = current
 	if p.sub != directedSubject([]byte(s.cfg.SubjectSecret), a.identity.AccountID+":"+a.identity.OwnerUserID, resource) {
 		return tokenRequest{}, refuse("revoked_presented_token", "the agent is no longer bound to the presented token's person")
 	}

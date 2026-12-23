@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -341,6 +342,36 @@ func TestAAuthPersonServerAuthTokens(t *testing.T) {
 		require.NoError(t, testDB.NewRaw(`SELECT count(*) FROM issued_credentials WHERE parent_jti = ? AND grant_type = 'aauth_auth' AND NOT is_revoked`,
 			decodeJWTPayload(t, pt7)["jti"]).Scan(context.Background(), &live))
 		assert.Zero(t, live, "the token issued was revoked, never handed out")
+	})
+
+	t.Run("refused: the agent's person changed while the resource's keys were fetched", func(t *testing.T) {
+		res9 := newTestResource(t)
+		pt9 := p.approvedPersonToken(t, k, token, res9.url)
+		_, priv, err := ed25519.GenerateKey(rand.Reader)
+		require.NoError(t, err)
+		var fired atomic.Bool
+		res9.rotateTo(t, priv, func() {
+			if fired.CompareAndSwap(false, true) {
+				p.setOwner(t, "someone-else")
+			}
+		})
+		defer p.setOwner(t, psOwner)
+		got := p.authToken(t, k, token, res9.token(t, k, pt9, "export"), pt9) // pre-approved
+		require.True(t, fired.Load(), "the owner changed during the key fetch")
+		assert.Equal(t, http.StatusBadRequest, got.status, "body=%v", got.body)
+		assert.Equal(t, "revoked_presented_token", got.body["error"])
+	})
+
+	t.Run("refused: a scope over 1 KiB, before anything is stored", func(t *testing.T) {
+		words := make([]string, 400) // ~4 KB that no index compression shrinks
+		for i := range words {
+			b := make([]byte, 5)
+			_, _ = rand.Read(b)
+			words[i] = fmt.Sprintf("s%x", b)
+		}
+		got := p.authToken(t, k, token, res.token(t, k, pt, strings.Join(words, " ")), pt)
+		assert.Equal(t, http.StatusBadRequest, got.status, "body=%v", got.body)
+		assert.Equal(t, "invalid_resource_token", got.body["error"])
 	})
 
 	t.Run("refused: a resource key published without alg", func(t *testing.T) {

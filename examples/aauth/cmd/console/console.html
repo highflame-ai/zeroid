@@ -75,7 +75,7 @@ section h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .08em; 
 .tabs h2 { margin: 0 auto 0 0; }
 .tabs button { padding: 4px 12px; border-radius: 999px; font-size: 13px; }
 .tabs button[aria-selected="true"] { background: var(--ink); color: var(--panel); border-color: var(--ink); }
-#ladder { max-height: 62vh; display: flex; flex-direction: column; }
+#ladder:not([hidden]) { max-height: 62vh; display: flex; flex-direction: column; }
 #ladder .lad-head { flex: none; border-bottom: 1px solid var(--line); }
 #ladder .lad-body { overflow: auto; min-height: 0; }
 #ladder svg { display: block; font: 12px ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
@@ -302,7 +302,8 @@ function renderCards() {
       <div class="tag">expires ${esc(new Date(c.expires_at).toLocaleTimeString([], { hour12: false }))}</div>`;
     const actions = document.createElement("div");
     actions.className = "actions";
-    const decide = approve => fetch("/api/decide", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: c.id, approve }) });
+    const decide = approve => fetch("/api/decide", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: c.id, approve }) })
+      .then(r => { if (!r.ok) r.text().then(t => alertLine(t)); }, e => alertLine(String(e)));
     const yes = document.createElement("button"); yes.className = "primary"; yes.textContent = "Approve"; yes.onclick = () => decide(true);
     const no = document.createElement("button"); no.className = "danger"; no.textContent = "Deny"; no.onclick = () => decide(false);
     actions.append(yes, no);

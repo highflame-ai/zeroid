@@ -108,6 +108,12 @@ Signature-Key: sig=jwt;jwt="<agent token>"
 
 First, the agent's credential policy decides whether its person may be asked at all. A policy that sets `aauth_allowed_resources` (AAuth server identifiers, at most 100) lets its agents ask only about those resources: a request for any other is refused with `403` `denied` at once, and nobody is asked, so an agent fixing CI never prompts its person about their documents. A policy that lists none lets them ask about any resource. The list is read again when an approved request is collected, so narrowing it also stops approvals already given. It is separate from `allowed_resources`, which limits where an OAuth token may be bound: a policy that sets `allowed_resources` refuses every token that names no resource, AAuth agent tokens included.
 
+The Person Server reads the agent's own policy alone. So a policy placed on a child identity, or on an API key, must be within its bound's on every AAuth field too, or it is refused with a `400` naming the field:
+- no other `aauth_person_server`;
+- `aauth_consent_ttl_seconds` set and no longer, when the bound's is set;
+- `aauth_preapproved_scopes` only from the bound's list;
+- when the bound lists `aauth_allowed_resources`, a non-empty list taken from it.
+
 Then it depends on what the agent's person has said about this agent at this resource:
 
 | The person | Answer |
@@ -186,9 +192,10 @@ ZeroID checks, in this order, and answers `400` with the code shown:
 | …and unexpired, and its credential row not revoked | `expired_presented_token`, `revoked_presented_token` |
 | The resource token verifies under the resource's key, found at `{iss}/.well-known/aauth-resource.json` → `jwks_uri` (Ed25519 or ES256, each key with an `alg` that agrees with it), with `typ` `aa-resource+jwt`, `dwk` `aauth-resource.json` and a lifetime of at most 5 minutes | `invalid_resource_token` |
 | …and is unexpired | `expired_resource_token` |
+| Its `scope` is at most 1 KiB | `invalid_resource_token` |
 | Its `ps` is this Person Server, `agent_jkt` the signing key, `presented_jti` and `sub` the presented token's, and no `mission_s256` or `tenant` (this Person Server issues neither) | `invalid_resource_token` |
 | No `interaction` claim (a resource's own interaction step is not supported yet) | `invalid_request` |
-| The agent's person is still the one the presented token named | `revoked_presented_token` |
+| The agent's person, read again after the resource's keys are fetched, is still the one the presented token named | `revoked_presented_token` |
 
 The presented token is checked first, against ZeroID's own keys and rows, so ZeroID only ever fetches keys from a resource the agent's person has approved it for. A failure to fetch them is a `500`, never a refusal: it may be ZeroID's network. Metadata the resource serves but that can't be used (another `issuer`, no usable `jwks_uri`) is `400` `invalid_resource_token`, and a resource token whose `iat` is more than 60 seconds (the signature validity window) ahead of ZeroID's clock is `400` `clock_skew`. Resource keys are fetched through the SSRF-guarded client.
 
