@@ -57,48 +57,42 @@ func (s *CredentialService) setExchangeOnlyResources(byClient map[string][]strin
 	s.exchangeOnly.Store(&entries)
 }
 
-// coversExchangeOnly reports whether any value in audiences is covered by an
-// exchange-only entry. Called after checkExchangeOnly has passed, so a true
-// result means the token is the on-behalf exchange's, for the listed client.
-func (s *CredentialService) coversExchangeOnly(audiences []string) bool {
-	if s == nil {
-		return false
-	}
-	entries := s.exchangeOnly.Load()
-	if entries == nil {
-		return false
-	}
-	for _, aud := range audiences {
-		for _, e := range *entries {
-			if ResourceCovers(e.resource, aud) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // checkExchangeOnly refuses any value in audiences that an exchange-only
 // entry covers (resourceCovers), unless onBehalfClient is the client that
 // entry is listed under. onBehalfClient is non-empty only on the on-behalf
 // exchange (see IssueRequest.onBehalfClientID).
 func (s *CredentialService) checkExchangeOnly(onBehalfClient string, audiences []string) error {
+	_, err := s.exchangeOnlyAudience(onBehalfClient, audiences)
+	return err
+}
+
+// exchangeOnlyAudience is checkExchangeOnly that also reports whether any
+// value in audiences is an exchange-only resource it allowed. The check and
+// the report read one snapshot of the entries, so a reload between them
+// cannot mark a token the check did not see as exchange-only. A true result
+// means the token is the listed client's on-behalf exchange token.
+func (s *CredentialService) exchangeOnlyAudience(onBehalfClient string, audiences []string) (bool, error) {
 	if s == nil {
-		return nil // no credential service, so nothing is issued and nothing is listed
+		return false, nil // no credential service, so nothing is issued and nothing is listed
 	}
 	entries := s.exchangeOnly.Load()
 	if entries == nil {
-		return nil
+		return false, nil
 	}
+	covered := false
 	for _, aud := range audiences {
 		for _, e := range *entries {
-			if !ResourceCovers(e.resource, aud) || (onBehalfClient != "" && onBehalfClient == e.client) {
+			if !ResourceCovers(e.resource, aud) {
 				continue
 			}
-			return oauthBadRequestCause(oautherror.InvalidTarget,
+			if onBehalfClient != "" && onBehalfClient == e.client {
+				covered = true
+				continue
+			}
+			return false, oauthBadRequestCause(oautherror.InvalidTarget,
 				fmt.Sprintf("%q is issued only through the on-behalf exchange of the service that serves it", aud),
 				ErrExchangeOnlyResource)
 		}
 	}
-	return nil
+	return covered, nil
 }

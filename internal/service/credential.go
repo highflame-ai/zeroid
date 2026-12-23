@@ -1262,7 +1262,8 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 	// party will match is the one checked, however it got there.
 	if req.AAuthTokenSigner == nil {
 		signedAud, _ := token.Audience()
-		if err := s.checkExchangeOnly(req.onBehalfClientID, signedAud); err != nil {
+		exchangeOnly, err := s.exchangeOnlyAudience(req.onBehalfClientID, signedAud)
+		if err != nil {
 			return nil, nil, err
 		}
 		// A token that passed with an exchange-only audience is an
@@ -1270,7 +1271,7 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 		// token for a resource server, so it is typed as a plain JWT. A
 		// federation endpoint may refuse an at+jwt assertion, as an access
 		// token presented as an identity assertion.
-		if s.coversExchangeOnly(signedAud) {
+		if exchangeOnly {
 			typ = domain.JWTTypJWT
 		}
 	}
