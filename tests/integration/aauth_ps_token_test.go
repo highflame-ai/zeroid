@@ -602,3 +602,44 @@ func TestAAuthAuthTokensMigration(t *testing.T) {
 	assert.Equal(t, 1, count(scopeColumn))
 	assert.Equal(t, 0, count(`SELECT count(*) FROM aauth_ps_pending WHERE kind = 'auth'`), "down removed the auth requests")
 }
+
+// TestAAuthConformanceMigration applies migration 098's down and up scripts
+// inside a transaction that is rolled back, with a decision for a named
+// account and a pending one present: down must not collide on the keys it
+// restores, and up must restore the columns.
+func TestAAuthConformanceMigration(t *testing.T) {
+	p, _ := newPSFed(t)
+	res := newTestResource(t)
+	k, token := p.enroll(t)
+	pt := p.approvedPersonToken(t, k, token, res.url)
+	acct := func(a string) func(map[string]any) { return func(c map[string]any) { c["account"] = a } }
+	decided := p.authToken(t, k, token, res.token(t, k, pt, "notes", acct("work@example")), pt)
+	require.Equal(t, http.StatusOK, p.decideAndPoll(t, k, token, decided, true).status)
+	pendingID(t, p.authToken(t, k, token, res.token(t, k, pt, "notes", acct("home@example")), pt))
+
+	ctx := context.Background()
+	const name = "098_aauth_ps_conformance"
+	up, err := fs.ReadFile(zeroid.MigrationFiles(), name+".up.sql")
+	require.NoError(t, err)
+	down, err := fs.ReadFile(zeroid.MigrationFiles(), name+".down.sql")
+	require.NoError(t, err)
+	tx, err := testDB.BeginTx(ctx, &sql.TxOptions{})
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	columns := `SELECT count(*) FROM information_schema.columns WHERE
+		(table_name IN ('aauth_ps_pending', 'aauth_ps_consents') AND column_name = 'account')
+		OR (table_name = 'aauth_ps_pending' AND column_name = 'interacting_at')
+		OR (table_name = 'issued_credentials' AND column_name = 'audience')`
+	count := func(q string) int {
+		var n int
+		require.NoError(t, tx.QueryRowContext(ctx, q).Scan(&n))
+		return n
+	}
+	require.Equal(t, 4, count(columns))
+	_, err = tx.ExecContext(ctx, string(down))
+	require.NoError(t, err)
+	assert.Zero(t, count(columns))
+	_, err = tx.ExecContext(ctx, string(up))
+	require.NoError(t, err)
+	assert.Equal(t, 4, count(columns))
+}
