@@ -110,3 +110,55 @@ func TestAgentMovesToAStrongerKey(t *testing.T) {
 		})
 	}
 }
+
+// The same key types in AAuth: enrolling (hwk), signing requests under an
+// agent token, sub-agents, two-key refresh, and the DPoP proof that trades an
+// agent token for an access token.
+func TestAAuthStrongerKeys(t *testing.T) {
+	a := newAAuthFed(t, "aauth_agent", "aauth_subagent", "aauth_refresh", "aauth_bridge")
+	p384 := func(t *testing.T) agentKey {
+		k, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+		require.NoError(t, err)
+		return agentKeyOf(t, k, "ES384")
+	}
+	rsaKey := func(bits int, alg string) func(t *testing.T) agentKey {
+		return func(t *testing.T) agentKey {
+			k, err := rsa.GenerateKey(rand.Reader, bits)
+			require.NoError(t, err)
+			return agentKeyOf(t, k, alg)
+		}
+	}
+
+	for name, newKey := range map[string]func(*testing.T) agentKey{"ES384": p384, "RS256": rsaKey(3072, "RS256")} {
+		t.Run(name, func(t *testing.T) {
+			durable := newKey(t)
+			res := a.bootstrap(t, durable, a.assertion(t, nil))
+			require.Equal(t, http.StatusOK, res.status, "enroll: %v", res.body)
+			token := res.body["agent_token"].(string)
+
+			res = a.subagent(t, durable, token, newKey(t), "s1")
+			require.Equal(t, http.StatusOK, res.status, "sub-agent: %v", res.body)
+
+			eph := newKey(t)
+			res = a.refresh(t, eph, namingJWT(t, durable, eph, time.Now().Add(5*time.Minute)))
+			require.Equal(t, http.StatusOK, res.status, "refresh: %v", res.body)
+
+			res = a.bridge(t, res.body["agent_token"].(string), &eph, nil)
+			require.Equal(t, http.StatusOK, res.status, "bridge: %v", res.body)
+		})
+	}
+
+	for name, tc := range map[string]struct {
+		key  func(*testing.T) agentKey
+		code string
+	}{
+		"RSA under 3072 bits": {rsaKey(2048, "RS256"), "invalid_key"},
+		"PS256":               {rsaKey(3072, "PS256"), "unsupported_algorithm"},
+	} {
+		t.Run(name+" is refused", func(t *testing.T) {
+			res := a.bootstrap(t, tc.key(t), a.assertion(t, nil))
+			require.Equal(t, http.StatusUnauthorized, res.status, "body=%v", res.body)
+			require.Contains(t, res.headers.Get("Signature-Error"), tc.code)
+		})
+	}
+}

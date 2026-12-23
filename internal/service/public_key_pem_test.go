@@ -66,7 +66,7 @@ func TestValidateAgentPublicKeyPEM_RejectsAsCallerError(t *testing.T) {
 func TestParseAgentPublicKeyPEM_AlgorithmFollowsTheKey(t *testing.T) {
 	p384, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	require.NoError(t, err)
-	rsaKey, err := rsa.GenerateKey(rand.Reader, minAgentRSABits)
+	rsaKey, err := rsa.GenerateKey(rand.Reader, domain.MinAgentRSAKeyBits)
 	require.NoError(t, err)
 
 	for keyPEM, want := range map[string]jwa.SignatureAlgorithm{

@@ -136,13 +136,6 @@ func NewIdentityService(
 // rejection; the specific reason follows it.
 const invalidPublicKeyPEM = "invalid public_key_pem: must be a PEM-encoded P-256, P-384 or RSA (3072 bits or more) public key"
 
-// RSA agent keys: 3072 bits match P-256's nominal strength. The upper bound
-// keeps a registered key from making every verification slow.
-const (
-	minAgentRSABits = 3072
-	maxAgentRSABits = 8192
-)
-
 // parseAgentPublicKeyPEM parses the public key an identity signs its
 // assertions and key proofs with, and returns the one algorithm that key
 // verifies. The algorithm follows from the key, never from a token's header.
@@ -167,8 +160,8 @@ func parseAgentPublicKeyPEM(keyPEM string) (crypto.PublicKey, jwa.SignatureAlgor
 		}
 		return nil, none, fmt.Errorf("curve is %s, want P-256 or P-384", pub.Curve.Params().Name)
 	case *rsa.PublicKey:
-		if bits := pub.N.BitLen(); bits < minAgentRSABits || bits > maxAgentRSABits {
-			return nil, none, fmt.Errorf("RSA key is %d bits, want %d to %d", bits, minAgentRSABits, maxAgentRSABits)
+		if !domain.AgentRSAKeySizeOK(pub) {
+			return nil, none, fmt.Errorf("RSA key is %d bits, want %d to %d", pub.N.BitLen(), domain.MinAgentRSAKeyBits, domain.MaxAgentRSAKeyBits)
 		}
 		return pub, jwa.RS256(), nil
 	}

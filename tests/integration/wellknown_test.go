@@ -129,6 +129,7 @@ func TestOAuthServerMetadata(t *testing.T) {
 		algSet[s] = true
 	}
 	assert.True(t, algSet["ES256"], "DPoP must advertise ES256")
+	assert.True(t, algSet["ES384"], "DPoP must advertise ES384")
 	assert.True(t, algSet["RS256"], "DPoP must advertise RS256")
 }
 

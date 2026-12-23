@@ -87,15 +87,15 @@ func verifyNamingJWT(raw string, now time.Time) (*delegation, error) {
 	}
 	durable := *hdr.JWK
 	if hdr.Alg != durable.Alg() || !slices.Contains(aauth.SupportedAlgs, hdr.Alg) {
-		return nil, fmt.Errorf("alg %q must be the jwk's, and Ed25519 or ES256", hdr.Alg)
+		return nil, fmt.Errorf("alg %q must be the jwk's, and one of %s", hdr.Alg, strings.Join(aauth.SupportedAlgs, ", "))
 	}
 	pub, err := durable.PublicKey()
 	if err != nil {
 		return nil, fmt.Errorf("header jwk: %w", err)
 	}
-	alg := jwa.EdDSAEd25519()
-	if hdr.Alg == aauth.AlgES256 {
-		alg = jwa.ES256()
+	alg, ok := jwa.LookupSignatureAlgorithm(hdr.Alg)
+	if !ok {
+		return nil, fmt.Errorf("alg %q is not known", hdr.Alg)
 	}
 	payload, err := jws.Verify([]byte(raw), jws.WithKey(alg, pub))
 	if err != nil {
@@ -138,7 +138,7 @@ func verifyNamingJWT(raw string, now time.Time) (*delegation, error) {
 	}
 	ephemeral := *claims.Cnf.JWK
 	if _, err := ephemeral.PublicKey(); err != nil {
-		return nil, errors.New("cnf.jwk must be an Ed25519 or ES256 public key with its alg")
+		return nil, fmt.Errorf("cnf.jwk must be a public key with its alg, one of %s", strings.Join(aauth.SupportedAlgs, ", "))
 	}
 	if ej, err := ephemeral.Thumbprint(); err != nil || ej == durableJKT {
 		return nil, errors.New("the ephemeral key must differ from the durable key")

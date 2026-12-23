@@ -126,7 +126,7 @@ type AAuthPersonServerConfig struct {
 	// documents.
 	Issuer string `koanf:"issuer"`
 	// SigningKeyPath is the Person Server's private key, a JWK or PKCS#8
-	// PEM (Ed25519 or ES256): its own, or the Agent Provider's. Required
+	// PEM (Ed25519, ES256, ES384 or RS256): its own, or the Agent Provider's. Required
 	// when enabled.
 	SigningKeyPath string `koanf:"signing_key_path"`
 	// SigningKeyID is the key's kid in /ps/jwks.json. Empty means its RFC 7638
@@ -179,7 +179,7 @@ type AAuthAgentProviderConfig struct {
 	// set it when ZeroID's OAuth issuer has a port or a path, and route that
 	// host to ZeroID.
 	Issuer string `koanf:"issuer"`
-	// SigningKeyPath is a PKCS#8 PEM Ed25519 private key that signs agent
+	// SigningKeyPath is a private key, a JWK or PKCS#8 PEM, that signs agent
 	// tokens and the Agent Provider's own requests to person servers, and
 	// nothing else. Required when enabled; there is no ephemeral fallback.
 	SigningKeyPath string `koanf:"signing_key_path"`

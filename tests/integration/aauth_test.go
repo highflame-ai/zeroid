@@ -11,6 +11,7 @@ package integration_test
 
 import (
 	"context"
+	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -22,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -38,6 +40,7 @@ import (
 
 	"github.com/lestrrat-go/jwx/v4/jwa"
 	"github.com/lestrrat-go/jwx/v4/jwk"
+	"github.com/lestrrat-go/jwx/v4/jws/jwsbb"
 	"github.com/lestrrat-go/jwx/v4/jwt"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -192,22 +195,63 @@ func writeAAuthKey(t *testing.T) (string, ed25519.PrivateKey) {
 	return path, priv
 }
 
-// agentKey is an agent's Ed25519 signing key and its public JWK.
+// agentKey is an agent's signing key, its AAuth algorithm and its public JWK.
 type agentKey struct {
-	priv ed25519.PrivateKey
-	x    string
+	priv crypto.Signer
+	alg  string
+	jwk  map[string]string // the key members, without alg
+	x    string            // the jwk's x
 }
 
 func newAgentKey(t *testing.T) agentKey {
 	t.Helper()
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
-	return agentKey{priv: priv, x: base64.RawURLEncoding.EncodeToString(pub)}
+	return agentKeyOf(t, priv, aauthpkg.AlgEd25519)
+}
+
+func agentKeyOf(t *testing.T, priv crypto.Signer, alg string) agentKey {
+	t.Helper()
+	pub, err := jwk.Import[jwk.Key](priv.Public())
+	require.NoError(t, err)
+	b, err := json.Marshal(pub)
+	require.NoError(t, err)
+	k := agentKey{priv: priv, alg: alg}
+	require.NoError(t, json.Unmarshal(b, &k.jwk))
+	k.x = k.jwk["x"]
+	return k
+}
+
+// jwkWithAlg is the public JWK as AAuth carries it.
+func (k agentKey) jwkWithAlg() map[string]string {
+	m := maps.Clone(k.jwk)
+	m["alg"] = k.alg
+	return m
+}
+
+// hwk is the key as an hwk Signature-Key.
+func (k agentKey) hwk() string {
+	var sb strings.Builder
+	sb.WriteString("sig=hwk")
+	m := k.jwkWithAlg()
+	for _, name := range slices.Sorted(maps.Keys(m)) {
+		fmt.Fprintf(&sb, `;%s="%s"`, name, m[name])
+	}
+	return sb.String()
+}
+
+func (k agentKey) sign(payload string) []byte {
+	sig, err := jwsbb.Sign(k.priv, k.alg, []byte(payload), rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	return sig
 }
 
 // thumbprint is the key's RFC 7638 thumbprint.
 func (k agentKey) thumbprint() string {
-	sum := sha256.Sum256([]byte(`{"crv":"Ed25519","kty":"OKP","x":"` + k.x + `"}`))
+	b, _ := json.Marshal(k.jwk) // sorted, and only the key members
+	sum := sha256.Sum256(b)
 	return base64.RawURLEncoding.EncodeToString(sum[:])
 }
 
@@ -215,8 +259,7 @@ func (k agentKey) thumbprint() string {
 // for authority (RFC 9421, AAuth profile), created at created.
 func (a *aauthFed) signedBootstrap(t *testing.T, k agentKey, body, authority string, created time.Time) *http.Request {
 	t.Helper()
-	sigKey := fmt.Sprintf(`sig=hwk;kty="OKP";crv="Ed25519";x="%s";alg="Ed25519"`, k.x)
-	return a.signedAP(t, k, "/ap/token", sigKey, body, authority, created)
+	return a.signedAP(t, k, "/ap/token", k.hwk(), body, authority, created)
 }
 
 // signedSubagent builds POST /ap/subagent with body, signed with k under the
@@ -249,7 +292,7 @@ func (a *aauthFed) signedAP(t *testing.T, k agentKey, path, sigKey, body, author
 		`"@signature-params": ` + params,
 	}, "\n")
 	req.Header.Set("Signature-Input", "sig="+params)
-	req.Header.Set("Signature", "sig=:"+base64.StdEncoding.EncodeToString(ed25519.Sign(k.priv, []byte(base)))+":")
+	req.Header.Set("Signature", "sig=:"+base64.StdEncoding.EncodeToString(k.sign(base))+":")
 	return req
 }
 
@@ -513,9 +556,13 @@ func (k agentKey) dpopProof(t *testing.T, htu string) string {
 		require.NoError(t, err)
 		return base64.RawURLEncoding.EncodeToString(b)
 	}
-	head := enc(map[string]any{"typ": "dpop+jwt", "alg": "EdDSA", "jwk": map[string]string{"kty": "OKP", "crv": "Ed25519", "x": k.x}})
+	alg := k.alg
+	if alg == aauthpkg.AlgEd25519 {
+		alg = "EdDSA"
+	}
+	head := enc(map[string]any{"typ": "dpop+jwt", "alg": alg, "jwk": k.jwk})
 	body := enc(map[string]any{"jti": uid("dpop"), "htm": "POST", "htu": htu, "iat": time.Now().Unix()})
-	return head + "." + body + "." + base64.RawURLEncoding.EncodeToString(ed25519.Sign(k.priv, []byte(head+"."+body)))
+	return head + "." + body + "." + base64.RawURLEncoding.EncodeToString(k.sign(head+"."+body))
 }
 
 // bridge exchanges agentToken at the token endpoint. proofKey, when set,
@@ -790,7 +837,7 @@ func TestAAuthFirstContact(t *testing.T) {
 // parentToken; disc may be empty.
 func (a *aauthFed) subagent(t *testing.T, parentKey agentKey, parentToken string, child agentKey, disc string) apResponse {
 	t.Helper()
-	body := map[string]any{"jwk": map[string]string{"kty": "OKP", "crv": "Ed25519", "x": child.x, "alg": "Ed25519"}}
+	body := map[string]any{"jwk": child.jwkWithAlg()}
 	if disc != "" {
 		body["discriminator"] = disc
 	}
@@ -866,7 +913,7 @@ func TestAAuthSubagents(t *testing.T) {
 		assert.NotEmpty(t, res.headers.Get("Signature-Error"))
 
 		hwk := a.do(t, a.signedAP(t, pk, "/ap/subagent",
-			fmt.Sprintf(`sig=hwk;kty="OKP";crv="Ed25519";x="%s";alg="Ed25519"`, pk.x), `{}`, aauthHost, time.Now()))
+			pk.hwk(), `{}`, aauthHost, time.Now()))
 		assert.Equal(t, http.StatusUnauthorized, hwk.status)
 		assert.Contains(t, hwk.headers.Get("Signature-Error"), "unsupported_scheme")
 	})
@@ -1275,13 +1322,10 @@ func namingJWT(t *testing.T, durable, ephemeral agentKey, exp time.Time) string 
 		require.NoError(t, err)
 		return base64.RawURLEncoding.EncodeToString(b)
 	}
-	jwkOf := func(k agentKey) map[string]string {
-		return map[string]string{"kty": "OKP", "crv": "Ed25519", "x": k.x, "alg": "Ed25519"}
-	}
-	signing := enc(map[string]any{"typ": "jkt-s256+jwt", "alg": "Ed25519", "jwk": jwkOf(durable)}) + "." +
+	signing := enc(map[string]any{"typ": "jkt-s256+jwt", "alg": durable.alg, "jwk": durable.jwkWithAlg()}) + "." +
 		enc(map[string]any{"iss": "urn:jkt:sha-256:" + durable.thumbprint(), "iat": time.Now().Unix(), "exp": exp.Unix(),
-			"jti": uid("naming"), "cnf": map[string]any{"jwk": jwkOf(ephemeral)}})
-	return signing + "." + base64.RawURLEncoding.EncodeToString(ed25519.Sign(durable.priv, []byte(signing)))
+			"jti": uid("naming"), "cnf": map[string]any{"jwk": ephemeral.jwkWithAlg()}})
+	return signing + "." + base64.RawURLEncoding.EncodeToString(durable.sign(signing))
 }
 
 // refresh posts to /ap/refresh signed by ephemeral under jkt-jwt with naming.

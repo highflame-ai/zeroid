@@ -107,7 +107,7 @@ func TestIdentityKeyClient_StrongerKeys(t *testing.T) {
 	t.Parallel()
 	p384, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	require.NoError(t, err)
-	rsaKey, err := rsa.GenerateKey(rand.Reader, minAgentRSABits)
+	rsaKey, err := rsa.GenerateKey(rand.Reader, domain.MinAgentRSAKeyBits)
 	require.NoError(t, err)
 
 	for alg, key := range map[jwa.SignatureAlgorithm]crypto.Signer{jwa.ES384(): p384, jwa.RS256(): rsaKey} {

@@ -12,26 +12,31 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/rsa"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
 
 	"github.com/lestrrat-go/jwx/v4/jwk"
 
+	"github.com/highflame-ai/zeroid/domain"
 	"github.com/highflame-ai/zeroid/pkg/dpop"
 )
 
 // Algorithm identifiers (fully specified, per the AAuth signature profile).
-// Every party must support Ed25519; ES256 is a SHOULD. The polymorphic EdDSA
-// identifier is refused.
+// Every party must support Ed25519; ES256 is a SHOULD; the profile allows any
+// other fully specified asymmetric one, so a party that uses ES384 or RS256
+// must know its peers accept it. The polymorphic EdDSA identifier is refused.
 const (
 	AlgEd25519 = "Ed25519"
 	AlgES256   = "ES256"
+	AlgES384   = "ES384"
+	AlgRS256   = "RS256"
 )
 
 // SupportedAlgs is the exact set this server verifies, in the order it
 // advertises them in Accept-Signature-Alg. Each has an entry in algKeys.
-var SupportedAlgs = []string{AlgEd25519, AlgES256}
+var SupportedAlgs = []string{AlgEd25519, AlgES256, AlgES384, AlgRS256}
 
 // algKeys is AAuth's algorithm rule, the one thing this file decides: the
 // algs a request may use, and the key type each needs. Parsing keys and
@@ -39,10 +44,19 @@ var SupportedAlgs = []string{AlgEd25519, AlgES256}
 // algorithm is an entry here and in SupportedAlgs, once jwx implements it.
 var algKeys = map[string]func(crypto.PublicKey) bool{
 	AlgEd25519: func(k crypto.PublicKey) bool { _, ok := k.(ed25519.PublicKey); return ok },
-	AlgES256: func(k crypto.PublicKey) bool {
-		ec, ok := k.(*ecdsa.PublicKey)
-		return ok && ec.Curve == elliptic.P256()
+	AlgES256:   onCurve(elliptic.P256()),
+	AlgES384:   onCurve(elliptic.P384()),
+	AlgRS256: func(k crypto.PublicKey) bool {
+		pub, ok := k.(*rsa.PublicKey)
+		return ok && domain.AgentRSAKeySizeOK(pub)
 	},
+}
+
+func onCurve(c elliptic.Curve) func(crypto.PublicKey) bool {
+	return func(k crypto.PublicKey) bool {
+		ec, ok := k.(*ecdsa.PublicKey)
+		return ok && ec.Curve == c
+	}
 }
 
 // errUnsupportedAlg marks an alg the profile does not support, answered

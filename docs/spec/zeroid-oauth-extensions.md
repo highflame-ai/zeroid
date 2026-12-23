@@ -1388,7 +1388,7 @@ baseline:
 
 | Field | Value (reference deployment) | Source spec |
 |---|---|---|
-| `dpop_signing_alg_values_supported` | `["ES256","RS256"]` | RFC 9449 §5.1 |
+| `dpop_signing_alg_values_supported` | `["ES256","ES384","RS256"]` | RFC 9449 §5.1 |
 | `backchannel_authentication_endpoint` | `<issuer>/oauth2/bc-authorize` | CIBA Core |
 | `backchannel_token_delivery_modes_supported` | `["poll","ping","push"]` | CIBA Core |
 | `backchannel_user_code_parameter_supported` | `false` | CIBA Core |
@@ -1450,7 +1450,7 @@ does not define:
 | Field | Value | Source spec |
 |---|---|---|
 | `subject_types_supported` | `["public"]` | OIDC Discovery §3 |
-| `id_token_signing_alg_values_supported` | derived from the live keyset (`["ES256","RS256"]` in the reference deployment) | OIDC Discovery §3 |
+| `id_token_signing_alg_values_supported` | derived from the live keyset (`["ES256","ES384","RS256"]` in the reference deployment) | OIDC Discovery §3 |
 
 The document exists for **federation trust establishment**, not for OIDC login.
 It is the discovery path the cloud relying parties in Section 10 fetch to locate
