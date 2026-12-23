@@ -177,6 +177,12 @@ func ValidateServerIdentifier(s string) (string, error) {
 	case s != strings.ToLower(s):
 		return "", errors.New("not lower case")
 	}
+	// An internationalized name in its ASCII form (A-labels, RFC 5890).
+	for _, c := range u.Host {
+		if c > 0x7f {
+			return "", errors.New("not ASCII: use the A-label (xn--) form")
+		}
+	}
 	return u.Host, nil
 }
 
