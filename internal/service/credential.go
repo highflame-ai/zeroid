@@ -1256,16 +1256,12 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 	exchangeOnly := false
 	if req.AAuthTokenSigner == nil {
 		signedAud, _ := token.Audience()
-		var err error
-		exchangeOnly, err = s.exchangeOnlyAudience(req.onBehalfClientID, signedAud)
+		exchangeOnly, err = s.checkExchangeOnly(req.onBehalfClientID, signedAud)
 		if err != nil {
 			return nil, nil, err
 		}
-		// A token that passed with an exchange-only audience is an
-		// assertion for a third party's federation (RFC 7523), not an access
-		// token for a resource server, so it is typed as a plain JWT. A
-		// federation endpoint may refuse an at+jwt assertion, as an access
-		// token presented as an identity assertion.
+		// An assertion for a third party, not an access token (see
+		// exchange_only.go).
 		if exchangeOnly {
 			typ = domain.JWTTypJWT
 		}
@@ -1339,22 +1335,13 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 	if req.DPoPKeyThumbprint != "" {
 		tokenType = "DPoP"
 	}
-	issuedTokenType := ""
-	if exchangeOnly {
-		// RFC 8693 §2.2.1: a token that is not an access token is reported
-		// as token_type N_A, and §3 names it by issued_token_type jwt, so the
-		// response says what the typ header says.
-		tokenType = tokenTypeNotApplicable
-		issuedTokenType = SubjectTokenTypeJWT
-	}
 	accessToken := &domain.AccessToken{
-		AccessToken:     string(signed),
-		IssuedTokenType: issuedTokenType,
-		TokenType:       tokenType,
-		ExpiresIn:       ttl,
-		Scope:           strings.Join(req.Scopes, " "),
-		JTI:             jti,
-		IssuedAt:        now.Unix(),
+		AccessToken: string(signed),
+		TokenType:   tokenType,
+		ExpiresIn:   ttl,
+		Scope:       strings.Join(req.Scopes, " "),
+		JTI:         jti,
+		IssuedAt:    now.Unix(),
 		// The tenant the JWT's account_id/project_id claims carry, named on
 		// the response for every grant. Several grants derive the tenant
 		// rather than read it from the request (jwt-bearer from the
@@ -1364,6 +1351,12 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 		// request-body fallback (AuthN's metering) has no tenant at all.
 		AccountID: req.Identity.AccountID,
 		ProjectID: req.Identity.ProjectID,
+	}
+	if exchangeOnly {
+		// RFC 8693 §2.2.1: not an access token, so the response says what the
+		// typ header says.
+		accessToken.TokenType = tokenTypeNotApplicable
+		accessToken.IssuedTokenType = SubjectTokenTypeJWT
 	}
 
 	return accessToken, cred, nil

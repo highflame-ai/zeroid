@@ -228,7 +228,8 @@ from the JWKS. `typ` is `at+jwt` (RFC 9068 §2.1),
 unless the identity's credential policy sets `jwt_typ = JWT` so the token stays
 a conformant JWT-SVID (JWT-SVID
 §2.3 permits only `JWT` or `JOSE`, so a token can satisfy one of the two specs,
-not both). Beyond the RFC 7519 registered claims, ZeroID emits the following.
+not both). A token for an exchange-only resource is always `JWT`
+(Section 5.8). Beyond the RFC 7519 registered claims, ZeroID emits the following.
 
 Tokens are issued in one **token profile** (Section 4.4), `rfc8693`, which
 adopts the RFC 8693 delegation semantics. The earlier `legacy` profile is
@@ -447,7 +448,8 @@ keep `allowed_scopes`.
 
 The response carries `issued_token_type`
 (`urn:ietf:params:oauth:token-type:access_token`, RFC 8693 §2.2.1) on every
-exchange mode.
+exchange mode, except that a token for an exchange-only resource reports
+`urn:ietf:params:oauth:token-type:jwt` (Section 5.8).
 
 A delegated credential can therefore never hold a scope its delegator lacked,
 nor one the sub-agent's policy forbids. Requesting a scope outside the
@@ -883,7 +885,11 @@ custom claims, and proof tokens (`400`). No entry may overlap another
 client's, and each client id must be covered by `reserved_client_ids`. This is
 for a third party that trusts ZeroID tokens by `iss`, `aud` and a subject
 claim, such as a cloud platform's workload federation policy, and must only
-see tokens the service obtained for a verified caller.
+see tokens the service obtained for a verified caller. Such a token is an
+assertion to that third party, not an access token. Its `typ` is `JWT`,
+whatever the credential policy's `jwt_typ` says, and the response carries
+`issued_token_type` `urn:ietf:params:oauth:token-type:jwt` and `token_type`
+`N_A` (RFC 8693 §2.2.1).
 
 ### 5.8.1 What a resource server checks
 

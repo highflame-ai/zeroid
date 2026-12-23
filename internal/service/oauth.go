@@ -890,7 +890,7 @@ func (s *OAuthService) Token(ctx context.Context, req TokenRequest) (tok *domain
 	// covers the on-behalf exchange skipped here and audiences that do not
 	// come from this parameter.
 	if !s.isOnBehalfCandidate(req) {
-		if err := s.credentialSvc.checkExchangeOnly("", req.Resource); err != nil {
+		if _, err := s.credentialSvc.checkExchangeOnly("", req.Resource); err != nil {
 			return nil, err
 		}
 	}

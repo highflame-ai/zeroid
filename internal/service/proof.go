@@ -56,7 +56,7 @@ func (s *ProofService) GenerateProofToken(ctx context.Context, identity *domain.
 	}
 
 	if s.audiences != nil {
-		if err := s.audiences.checkExchangeOnly("", []string{audience}); err != nil {
+		if _, err := s.audiences.checkExchangeOnly("", []string{audience}); err != nil {
 			return "", err
 		}
 	}
