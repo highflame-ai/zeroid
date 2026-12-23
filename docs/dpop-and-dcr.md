@@ -155,7 +155,7 @@ ZeroID checks the proof itself in two places: the agent endpoints that take an a
 
 - A DPoP-bound token is accepted only under the `DPoP` scheme, with one valid proof by its key for that token (`ath`), method and URL. Sent as `Bearer` it is refused.
 - A token that isn't bound is a Bearer token, and is refused under the `DPoP` scheme.
-- An assertion for a `service_tokens.exchange_only_resources` audience is refused. It was issued for a third party, which holds it.
+- An assertion for a `service_tokens.exchange_only_resources` audience is refused. It was issued for a third party, which holds it. Its signed `exchange_only` claim keeps it refused after the audience is removed from the configuration.
 
 A refusal is `401` with a `WWW-Authenticate` challenge. `/credentials/{id}/rotate` refuses a credential that is DPoP-bound, delegated, issued with a refresh token, or acting for a person with `409`, and leaves it active: rotation could only replace it with a token without that tie.
 

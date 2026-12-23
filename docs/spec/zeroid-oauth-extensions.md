@@ -892,7 +892,10 @@ assertion to that third party, not an access token. Its `typ` is `JWT`,
 whatever the credential policy's `jwt_typ` says, and the response carries
 `issued_token_type` `urn:ietf:params:oauth:token-type:jwt` and `token_type`
 `N_A` (RFC 8693 §2.2.1). It is never DPoP-bound: a proof sent with the
-request is still verified, but the token carries no `cnf`.
+request is still verified, but the token carries no `cnf`. Its
+`exchange_only` claim is `true`: ZeroID refuses such a token as an access
+token (forward-auth and the agent endpoints), also after its resource is
+removed from the configuration.
 
 ### 5.8.1 What a resource server checks
 

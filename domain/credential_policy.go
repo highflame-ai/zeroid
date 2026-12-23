@@ -146,6 +146,12 @@ const (
 	JWTTypJWT = "JWT"
 )
 
+// ClaimExchangeOnly is the claim, always true, that marks a token as an
+// assertion for a third party (service_tokens.exchange_only_resources). It is
+// signed into the token so ZeroID keeps refusing it as an access token after
+// the resource leaves the configuration.
+const ClaimExchangeOnly = "exchange_only"
+
 // ValidJWTTyp reports whether v is a typ a policy may choose; empty means the
 // profile default.
 func ValidJWTTyp(v string) bool {

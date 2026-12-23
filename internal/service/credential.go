@@ -1271,6 +1271,7 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 		if exchangeOnly {
 			typ = domain.JWTTypJWT
 			req.DPoPKeyThumbprint = ""
+			_ = token.Set(domain.ClaimExchangeOnly, true)
 		}
 	}
 

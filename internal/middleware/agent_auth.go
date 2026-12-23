@@ -10,6 +10,7 @@ import (
 	"github.com/lestrrat-go/jwx/v4/jwt"
 	"github.com/rs/zerolog/log"
 
+	"github.com/highflame-ai/zeroid/domain"
 	"github.com/highflame-ai/zeroid/internal/jwtalg"
 	"github.com/highflame-ai/zeroid/pkg/dpop"
 )
@@ -76,7 +77,7 @@ type AgentAuthConfig struct {
 	DPoPVerifier *dpop.Verifier
 	// IsExchangeOnly reports whether a token with this aud is an assertion for
 	// a third party (service_tokens.exchange_only_resources), which is not an
-	// access token here. Nil means none is.
+	// access token here. One with the exchange_only claim is refused anyway.
 	IsExchangeOnly func(audiences []string) bool
 }
 
@@ -155,7 +156,7 @@ func AgentAuthMiddleware(cfg AgentAuthConfig) func(http.Handler) http.Handler {
 
 			claims := extractAgentClaims(parsed)
 
-			if cfg.IsExchangeOnly != nil && cfg.IsExchangeOnly(claims.Audience) {
+			if parsed.Has(domain.ClaimExchangeOnly) || cfg.IsExchangeOnly != nil && cfg.IsExchangeOnly(claims.Audience) {
 				writeAgentAuthError(w, "invalid_token", "the token is not an access token", "the token is not an access token", cfg.ResourceMetadataURL)
 				return
 			}

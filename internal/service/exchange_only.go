@@ -26,7 +26,8 @@ import (
 // §2.1), whatever the identity policy's jwt_typ says. A federation endpoint
 // may refuse an at+jwt assertion, as an access token presented as an identity
 // assertion. It is never DPoP-bound (no cnf), because the third party receives
-// no proof with it.
+// no proof with it. Its exchange_only claim keeps ZeroID from accepting it
+// back, also once its resource is no longer listed.
 //
 // The check runs on the aud IssueCredential is about to sign, not where
 // `resource` is parsed, so it also covers audiences that arrive without a
@@ -65,9 +66,11 @@ func (s *CredentialService) setExchangeOnlyResources(byClient map[string][]strin
 	s.exchangeOnly.Store(&entries)
 }
 
-// IsExchangeOnly reports whether any of a token's audiences is an exchange-only
-// resource. Such a token is an assertion this server issued for a third party,
-// which holds it, so no endpoint may accept it back as an access token.
+// IsExchangeOnly reports whether any of a token's audiences is listed as an
+// exchange-only resource now. Such a token is an assertion this server issued
+// for a third party, which holds it, so no endpoint may accept it back as an
+// access token. Check domain.ClaimExchangeOnly too: it outlives the listing,
+// and this covers assertions issued before the claim existed.
 func (s *CredentialService) IsExchangeOnly(audiences []string) bool {
 	entries := s.exchangeOnly.Load()
 	if entries == nil {

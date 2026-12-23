@@ -155,16 +155,26 @@ func TestExchangeOnlyAssertion_IsNotAnAccessToken(t *testing.T) {
 	}
 
 	assertion := exchange(exchangeOnlyResource)
-	status, user := verifyForwarded(t, "Bearer "+assertion, "")
-	assert.Equal(t, http.StatusUnauthorized, status)
-	assert.Empty(t, user)
-	resp := post(t, selfKeyPath, map[string]any{"new_public_key_pem": "x", "new_key_proof": "x"},
-		map[string]string{"Authorization": "Bearer " + assertion})
-	_ = resp.Body.Close()
-	assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+	refused := func(when string) {
+		t.Helper()
+		status, user := verifyForwarded(t, "Bearer "+assertion, "")
+		assert.Equal(t, http.StatusUnauthorized, status, when)
+		assert.Empty(t, user, when)
+		resp := post(t, selfKeyPath, map[string]any{"new_public_key_pem": "x", "new_key_proof": "x"},
+			map[string]string{"Authorization": "Bearer " + assertion})
+		_ = resp.Body.Close()
+		assert.Equal(t, http.StatusUnauthorized, resp.StatusCode, when)
+	}
+	refused("while its resource is listed")
 
-	status, _ = verifyForwarded(t, "Bearer "+exchange(receiverResource), "")
+	other := exchange(receiverResource)
+	assert.NotContains(t, decodeJWTPayload(t, other), "exchange_only")
+	status, _ := verifyForwarded(t, "Bearer "+other, "")
 	assert.Equal(t, http.StatusOK, status, "the same exchange for any other resource still verifies")
+
+	testZeroIDServer.SetServiceTokens(testServiceTokens)
+	refused("after its resource was removed from the configuration")
+	assert.Equal(t, true, introspect(t, assertion)["exchange_only"], "introspection says what it is")
 }
 
 // Rotation issues a plain token for the identity, so it refuses a credential

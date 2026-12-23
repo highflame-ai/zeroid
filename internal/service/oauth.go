@@ -221,6 +221,8 @@ var reservedClaims = map[string]bool{
 	"user_email": true, "user_name": true,
 	// ZeroID internal claims
 	"act": true, "token_exchange": true, "trusted_by": true, "user_id_iss": true,
+	// Set at issuance on an assertion for a third party, and refused here.
+	domain.ClaimExchangeOnly: true,
 	// grant_profile names the authorization grant profile a token was minted
 	// from (a Workload Authorization Grant); only that grant writes it.
 	GrantProfileClaim: true,
@@ -4081,7 +4083,7 @@ func (s *OAuthService) Introspect(ctx context.Context, tokenStr string) (map[str
 	// declared owner_user_id and user_id fields that were always undefined.
 	for _, claim := range []string{
 		"agent_id", "trust_level", "identity_type", "external_id", "delegation_depth", "act", "cnf", "authorization_details",
-		"client_id", "mission_id", "owner_user_id", "user_id",
+		"client_id", "mission_id", "owner_user_id", "user_id", domain.ClaimExchangeOnly,
 		// RFC 9068 §2.2.3.1 groups: what a resource server decides by group on.
 		"groups",
 	} {

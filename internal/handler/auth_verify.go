@@ -11,6 +11,7 @@ import (
 	"github.com/lestrrat-go/jwx/v4/jwt"
 	"github.com/rs/zerolog/log"
 
+	"github.com/highflame-ai/zeroid/domain"
 	"github.com/highflame-ai/zeroid/internal/middleware"
 	"github.com/highflame-ai/zeroid/internal/oautherror"
 )
@@ -139,7 +140,7 @@ func (a *API) authVerifyHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if aud, _ := claims["aud"].([]string); a.credSvc.IsExchangeOnly(aud) {
+	if aud, _ := claims["aud"].([]string); claims[domain.ClaimExchangeOnly] != nil || a.credSvc.IsExchangeOnly(aud) {
 		w.Header().Set("WWW-Authenticate", middleware.WWWAuthenticate(oautherror.InvalidToken, "the token is not an access token", prm))
 		http.Error(w, fmt.Sprintf(`{"error":%q}`, oautherror.InvalidToken), http.StatusUnauthorized)
 		return
