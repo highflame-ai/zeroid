@@ -130,11 +130,20 @@ func VerifyRequest(r *http.Request, body []byte, opt VerifyOptions) (*Verified, 
 	if err != nil {
 		return nil, SigErr(ErrCodeInvalidSignature, "Signature-Input is not a structured dictionary")
 	}
-	label, ok := SelectLabel(inputs)
-	if !ok {
-		return nil, SigErr(ErrCodeInvalidSignature, "Signature-Input has no %q signature", SignatureLabel)
+	keys, err := httpsfv.UnmarshalDictionary(sigKey)
+	if err != nil {
+		return nil, SigErr(ErrCodeInvalidSignature, "Signature-Key is not a structured dictionary")
 	}
-	member, _ := inputs.Get(label)
+	// Signature-Key carries exactly one member, and its label names the
+	// signature to verify (AAuth 1.0 "Verification (Server)").
+	label, ok := SelectLabel(keys)
+	if !ok {
+		return nil, SigErr(ErrCodeInvalidSignature, "Signature-Key must carry exactly one member")
+	}
+	member, ok := inputs.Get(label)
+	if !ok {
+		return nil, SigErr(ErrCodeInvalidSignature, "Signature-Input has no %q signature", label)
+	}
 	il, ok := member.(httpsfv.InnerList)
 	if !ok {
 		return nil, SigErr(ErrCodeInvalidSignature, "Signature-Input %q is not an inner list", label)
@@ -159,6 +168,9 @@ func VerifyRequest(r *http.Request, body []byte, opt VerifyOptions) (*Verified, 
 		covered = append(covered, name)
 	}
 	required := BaseComponents()
+	if r.URL.RawQuery != "" {
+		required = append(required, "@query") // a query is covered whenever there is one
+	}
 	required = append(required, opt.RequiredComponents...)
 	if opt.RequireBodyCoverage && len(body) > 0 {
 		required = append(required, "content-digest", "content-type")
@@ -204,15 +216,8 @@ func VerifyRequest(r *http.Request, body []byte, opt VerifyOptions) (*Verified, 
 		}
 	}
 
-	// 4. The Signature-Key member for this label, and its scheme.
-	keys, err := httpsfv.UnmarshalDictionary(sigKey)
-	if err != nil {
-		return nil, SigErr(ErrCodeInvalidSignature, "Signature-Key is not a structured dictionary")
-	}
-	km, ok := keys.Get(label)
-	if !ok {
-		return nil, SigErr(ErrCodeInvalidSignature, "Signature-Key has no member for %q", label)
-	}
+	// 4. The Signature-Key member, and its scheme.
+	km, _ := keys.Get(label)
 	kItem, ok := km.(httpsfv.Item)
 	if !ok {
 		return nil, SigErr(ErrCodeInvalidSignature, "Signature-Key %q is not an item", label)
@@ -288,17 +293,14 @@ func VerifyRequest(r *http.Request, body []byte, opt VerifyOptions) (*Verified, 
 	return &Verified{Key: jwk, Scheme: string(schemeTok), Params: params, Created: createdAt}, nil
 }
 
-// SelectLabel picks the signature to verify from a Signature-Input
-// dictionary: the AAuth label "sig", or the only signature present.
-func SelectLabel(inputs *httpsfv.Dictionary) (string, bool) {
-	names := inputs.Names()
-	if slices.Contains(names, SignatureLabel) {
-		return SignatureLabel, true
+// SelectLabel is the label of the signature to verify: that of the one
+// member of the request's Signature-Key, false when it has none or more.
+func SelectLabel(keys *httpsfv.Dictionary) (string, bool) {
+	names := keys.Names()
+	if len(names) != 1 {
+		return "", false
 	}
-	if len(names) == 1 {
-		return names[0], true
-	}
-	return "", false
+	return names[0], true
 }
 
 func paramValue(p *httpsfv.Params, name string) (any, bool) {

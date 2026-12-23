@@ -85,6 +85,23 @@ func testSignAsServer(t *testing.T, priv crypto.Signer) {
 	}); err != nil {
 		t.Fatalf("verify poll: %v", err)
 	}
+
+	// A pending URL with a query: the signature covers @query, which a
+	// verifier requires whenever there is one.
+	qpoll, _ := http.NewRequest(http.MethodGet, "https://ps.example:443/pending/1?t=abc", nil)
+	if err := k.signAsServer(qpoll, nil, "https://ap.example", now); err != nil {
+		t.Fatal(err)
+	}
+	qpoll.Host = "ps.example"
+	if !strings.Contains(qpoll.Header.Get(aauth.HeaderSignatureInput), `"@query"`) {
+		t.Fatalf("@query not covered: %s", qpoll.Header.Get(aauth.HeaderSignatureInput))
+	}
+	if _, err := aauth.VerifyRequest(qpoll, nil, aauth.VerifyOptions{
+		Now: now, Authority: "ps.example", Schemes: []string{"jwks_uri"},
+		ResolveKey: func(string, map[string]any) (aauth.JWK, error) { return jwk, nil },
+	}); err != nil {
+		t.Fatalf("verify a poll with a query: %v", err)
+	}
 }
 
 // TestJWKStrictBase64 refuses a non-canonical encoding of a key: the spare
