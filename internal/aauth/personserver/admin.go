@@ -47,8 +47,11 @@ const maxCodeFailures = 10
 // used or for a decided request is ErrInvalidCode, and counts against the
 // tenant's attempts.
 func (s *Server) PendingByCode(ctx context.Context, accountID, projectID, code string) (*Pending, error) {
+	// Each lookup reserves an attempt atomically before its code is
+	// checked, so concurrent guesses cannot outrun the budget; a code that
+	// is found gives it back.
 	key := "code:" + accountID + "/" + projectID
-	if s.codeFails.Spent(ctx, key) {
+	if ok, _ := s.codeFails.Allow(ctx, key); !ok {
 		return nil, ErrCodeAttempts
 	}
 	now, h := s.now(), hashCode(code)
@@ -58,20 +61,23 @@ func (s *Server) PendingByCode(ctx context.Context, accountID, projectID, code s
 			h, accountID, projectID, statusPending, now).
 		Returning(strings.Join(pendingColumns, ", ")).Scan(ctx, &p)
 	if err == nil {
+		s.codeFails.Refund(ctx, key)
 		return &p, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
+		s.codeFails.Refund(ctx, key)
 		return nil, err
 	}
 	// Still stored only on a request that expired before anyone arrived.
 	if n, err := s.db.NewSelect().Table("aauth_ps_pending").
 		Where("code_hash = ? AND account_id = ? AND project_id = ?", h, accountID, projectID).Count(ctx); err != nil {
+		s.codeFails.Refund(ctx, key)
 		return nil, err
 	} else if n > 0 {
+		s.codeFails.Refund(ctx, key) // a recognized code, only expired
 		return nil, ErrCodeExpired
 	}
-	s.codeFails.Allow(ctx, key)
-	return nil, ErrInvalidCode
+	return nil, ErrInvalidCode // its reserved attempt stays counted
 }
 
 func (s *Server) tenantPending(ctx context.Context, accountID, projectID, where string, arg any) (*Pending, error) {

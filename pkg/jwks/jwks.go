@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/lestrrat-go/jwx/v4/jwk"
@@ -56,11 +55,12 @@ type Client struct {
 	lastOnDemand     time.Time
 	lastOnDemandErr  error
 	onDemandInterval time.Duration
-	// minFetchInterval, when set, spaces an on-demand fetch from the last
-	// fetch of any kind (lastFetch, unix nanoseconds). See
-	// WithMinFetchInterval.
+	// minFetchInterval, when set, spaces every fetch from the last one;
+	// a fetch it blocks returns that one's error. See WithMinFetchInterval.
 	minFetchInterval time.Duration
-	lastFetch        atomic.Int64
+	fetchMu          sync.Mutex
+	lastFetchAt      time.Time
+	lastFetchErr     error
 
 	// validate, when set, inspects the raw fetched document before it is
 	// parsed. See WithKeySetValidator.
@@ -105,11 +105,12 @@ func WithOnDemandRefreshInterval(d time.Duration) Option {
 	}
 }
 
-// WithMinFetchInterval spaces an on-demand fetch (RefreshIfMissing) at
-// least d after the last fetch of any kind: the first, a background
-// refresh or an earlier on-demand one. WithOnDemandRefreshInterval spaces
-// on-demand fetches only from each other. For protocols that bound how
-// often an issuer's set is fetched at all (AAuth: once per minute).
+// WithMinFetchInterval spaces every fetch of the set at least d after the
+// last one, whatever asked for it: the first load and its retries, a
+// background refresh, or an unknown kid. A fetch it blocks returns the last
+// fetch's error, so an outage still reads as one. WithOnDemandRefreshInterval
+// spaces on-demand fetches only from each other. For protocols that bound
+// how often an issuer's set is fetched at all (AAuth: once per minute).
 func WithMinFetchInterval(d time.Duration) Option {
 	return func(c *Client) {
 		c.minFetchInterval = d
@@ -323,9 +324,6 @@ func (c *Client) RefreshIfMissingErr(ctx context.Context, kid string) (bool, err
 	if c.onDemandInterval > 0 && time.Since(c.lastOnDemand) < c.onDemandInterval {
 		return false, c.lastOnDemandErr
 	}
-	if c.minFetchInterval > 0 && time.Since(time.Unix(0, c.lastFetch.Load())) < c.minFetchInterval {
-		return false, c.lastOnDemandErr
-	}
 	c.lastOnDemand = time.Now()
 
 	c.logger.Info().Str("kid", kid).Msg("unknown kid, refreshing JWKS")
@@ -344,8 +342,29 @@ func (c *Client) Close() {
 	<-c.done
 }
 
+// refresh fetches the set, unless WithMinFetchInterval's floor since the
+// last fetch has not passed: then it fetches nothing and returns that
+// fetch's error.
 func (c *Client) refresh(ctx context.Context) error {
-	c.lastFetch.Store(time.Now().UnixNano())
+	if c.minFetchInterval <= 0 {
+		return c.fetch(ctx)
+	}
+	c.fetchMu.Lock()
+	if !c.lastFetchAt.IsZero() && time.Since(c.lastFetchAt) < c.minFetchInterval {
+		err := c.lastFetchErr
+		c.fetchMu.Unlock()
+		return err
+	}
+	c.lastFetchAt = time.Now()
+	c.fetchMu.Unlock()
+	err := c.fetch(ctx)
+	c.fetchMu.Lock()
+	c.lastFetchErr = err
+	c.fetchMu.Unlock()
+	return err
+}
+
+func (c *Client) fetch(ctx context.Context) error {
 	fetchCtx, cancel := context.WithTimeout(ctx, c.requestTimeout)
 	defer cancel()
 

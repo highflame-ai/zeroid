@@ -639,7 +639,24 @@ func TestAAuthConformanceMigration(t *testing.T) {
 	_, err = tx.ExecContext(ctx, string(down))
 	require.NoError(t, err)
 	assert.Zero(t, count(columns))
+
+	// As 097 left them: a waiting auth request whose verified request names
+	// an account, and an auth approval that recorded none.
+	// This test's agent only: other tests leave rows of their own.
+	_, err = tx.ExecContext(ctx, `UPDATE aauth_ps_pending SET status = 'pending', expires_at = now() + interval '5 minutes'
+		WHERE identity_id = ? AND kind = 'auth' AND auth_request->>'account' = 'home@example'`, p.agent)
+	require.NoError(t, err)
+	_, err = tx.ExecContext(ctx, `INSERT INTO aauth_ps_consents
+		(identity_id, person_user_id, resource, kind, scope, account_id, project_id, approved, decided_at, expires_at)
+		SELECT identity_id, person_user_id, resource, 'auth', 'notes', account_id, project_id, true, now(), now() + interval '1 day'
+		FROM aauth_ps_pending WHERE identity_id = ? AND kind = 'auth' AND auth_request->>'account' = 'home@example'`, p.agent)
+	require.NoError(t, err)
+
 	_, err = tx.ExecContext(ctx, string(up))
 	require.NoError(t, err)
 	assert.Equal(t, 4, count(columns))
+	assert.Equal(t, 1, count(`SELECT count(*) FROM aauth_ps_pending WHERE status = 'pending' AND account = 'home@example' AND identity_id = '`+p.agent+`'`),
+		"a waiting request takes its account from its verified request")
+	assert.Zero(t, count(`SELECT count(*) FROM aauth_ps_consents WHERE kind = 'auth' AND approved`),
+		"an approval that recorded no account is dropped: the agent asks again")
 }

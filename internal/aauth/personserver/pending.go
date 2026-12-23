@@ -236,7 +236,8 @@ func preferWait(r *http.Request) time.Duration {
 
 // awaitDecision holds a poll on a pending request for up to wait (and no
 // later than its expiry), reading it again every half second, and returns
-// it as soon as it is no longer pending, or as it is at the end.
+// it as soon as it is no longer pending or its person has arrived, or as
+// it was last read at the end.
 //
 // ponytail: polls the row; a LISTEN/NOTIFY wake-up if many agents wait.
 func (s *Server) awaitDecision(ctx context.Context, p *Pending, wait time.Duration) *Pending {
@@ -257,8 +258,13 @@ func (s *Server) awaitDecision(ctx context.Context, p *Pending, wait time.Durati
 		if err != nil {
 			return p
 		}
-		if again.Status != statusPending {
-			return &again
+		// Answered as soon as it is decided, or the person arrives with
+		// the code (the agent then stops prompting them); the latest row
+		// is kept either way.
+		arrived := p.InteractingAt == nil && again.InteractingAt != nil
+		p = &again
+		if again.Status != statusPending || arrived {
+			return p
 		}
 	}
 	return p

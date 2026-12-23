@@ -17,13 +17,12 @@ type sharedLimiter struct {
 	perMinute int
 }
 
-// Spent reports whether key has used its whole budget in this window,
-// without counting anything. A failure to read lets the request through.
-func (l *sharedLimiter) Spent(ctx context.Context, key string) bool {
-	var count int
-	err := l.db.NewRaw(`SELECT count FROM aauth_ps_rate_limits
-		WHERE key = ? AND window_start = date_trunc('minute', now())`, key).Scan(ctx, &count)
-	return err == nil && count >= l.perMinute
+// Refund gives back one request Allow counted for key in this window.
+func (l *sharedLimiter) Refund(ctx context.Context, key string) {
+	if _, err := l.db.NewRaw(`UPDATE aauth_ps_rate_limits SET count = count - 1
+		WHERE key = ? AND window_start = date_trunc('minute', now()) AND count > 0`, key).Exec(ctx); err != nil {
+		log.Warn().Err(err).Str("key", key).Msg("aauth: person server: could not refund a counted request")
+	}
 }
 
 // Allow counts a request for key and reports whether it is within the

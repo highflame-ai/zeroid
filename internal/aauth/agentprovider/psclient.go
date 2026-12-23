@@ -112,7 +112,7 @@ func (p *Server) revokeAtPersonServer(ctx context.Context, endpoint string, r pe
 		// revocation_unavailable (AAuth 1.0 "Revocation Response"); a
 		// repeat is idempotent, so it is retried.
 		var obj map[string]jsontext.Value
-		if len(bytes.TrimSpace(raw)) > 0 && json.Unmarshal(raw, &obj) != nil {
+		if len(bytes.TrimSpace(raw)) > 0 && (json.Unmarshal(raw, &obj) != nil || obj == nil) {
 			return "", &errPSRetry{err: errors.New("a 200 whose body is not a JSON object: revocation_unavailable")}
 		}
 		return psOutcomeRevoked, nil

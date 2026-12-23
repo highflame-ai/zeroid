@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -416,6 +417,26 @@ func TestAAuthPersonServerCoHosted(t *testing.T) {
 		require.Equal(t, http.StatusOK, status, "%v", body)
 	})
 
+	t.Run("interaction: a long poll is answered as soon as the person arrives", func(t *testing.T) {
+		k, token := p.enroll(t)
+		res := p.personToken(t, k, token, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`)
+		code := strings.TrimSuffix(strings.SplitN(res.headers.Get("AAuth-Requirement"), `code="`, 2)[1], `"`)
+		done := make(chan apResponse, 1)
+		go func() {
+			req := p.pendingReq(t, k, http.MethodGet, "/ps/pending/"+pendingID(t, res), token)
+			req.Header.Set("Prefer", "wait=8")
+			done <- p.do(t, req)
+		}()
+		time.Sleep(700 * time.Millisecond)
+		start := time.Now()
+		status, _ := p.f.call(t, http.MethodPost, "/aauth/person-server/pending/lookup", map[string]any{"code": code}, p.tn.headers)
+		require.Equal(t, http.StatusOK, status)
+		got := <-done
+		assert.Equal(t, http.StatusAccepted, got.status, "body=%v", got.body)
+		assert.Equal(t, "interacting", got.body["status"], "the arrival seen during the wait")
+		assert.Less(t, time.Since(start), 3*time.Second, "answered on arrival, not at the end of the wait")
+	})
+
 	t.Run("interaction: an expired request's code is expired; one opened and left is abandoned", func(t *testing.T) {
 		k, token := p.enroll(t)
 		code := func(res apResponse) string {
@@ -451,10 +472,26 @@ func TestAAuthPersonServerCoHosted(t *testing.T) {
 		k, token := p.enroll(t)
 		res := p.personToken(t, k, token, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`)
 		good := strings.TrimSuffix(strings.SplitN(res.headers.Get("AAuth-Requirement"), `code="`, 2)[1], `"`)
-		for i := range 10 {
-			status, _ := p.f.call(t, http.MethodPost, "/aauth/person-server/pending/lookup", map[string]any{"code": fmt.Sprintf("ZZZZ-%04d", i)}, p.tn.headers)
-			require.Equal(t, http.StatusGone, status)
+		// Twenty guesses at once: each reserves an attempt before its code
+		// is checked, so exactly ten are tried.
+		var wg sync.WaitGroup
+		var gone, limited atomic.Int64
+		for i := range 20 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				status, _ := p.f.call(t, http.MethodPost, "/aauth/person-server/pending/lookup", map[string]any{"code": fmt.Sprintf("ZZZZ-%04d", i)}, p.tn.headers)
+				switch status {
+				case http.StatusGone:
+					gone.Add(1)
+				case http.StatusTooManyRequests:
+					limited.Add(1)
+				}
+			}()
 		}
+		wg.Wait()
+		require.Equal(t, int64(10), gone.Load(), "tried")
+		require.Equal(t, int64(10), limited.Load(), "refused before their code was checked")
 		status, _ := p.f.call(t, http.MethodPost, "/aauth/person-server/pending/lookup", map[string]any{"code": good}, p.tn.headers)
 		assert.Equal(t, http.StatusTooManyRequests, status, "every lookup waits out the minute, the right code too")
 	})

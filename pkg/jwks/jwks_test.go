@@ -162,6 +162,37 @@ func TestMinFetchInterval(t *testing.T) {
 		t.Fatalf("an unknown kid right after the first fetch caused %d fetches, want 0", got)
 	}
 
+	// Every path is held to it: retries of a failed first load return that
+	// failure without fetching, and a background refresh due sooner waits.
+	var down atomic.Bool
+	down.Store(true)
+	var hits2 atomic.Int64
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits2.Add(1)
+		if down.Load() {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write(body)
+	}))
+	defer srv2.Close()
+	c3, err := New(srv2.URL, WithMinFetchInterval(time.Hour), WithRefreshInterval(20*time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c3.Close()
+	first := hits2.Load()
+	for range 3 {
+		if err := c3.EnsureLoaded(context.Background()); err == nil {
+			t.Fatal("a failed load reported no error")
+		}
+	}
+	down.Store(false)
+	time.Sleep(100 * time.Millisecond) // several background ticks
+	if got := hits2.Load() - first; got != 0 {
+		t.Fatalf("within the floor, retries and background refreshes fetched %d times, want 0", got)
+	}
+
 	c2, err := New(srv.URL, WithOnDemandRefreshInterval(0))
 	if err != nil {
 		t.Fatal(err)

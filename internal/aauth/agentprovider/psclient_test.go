@@ -68,6 +68,7 @@ func TestRevocationResponseBody(t *testing.T) {
 		`{"downstream":[]}`: true,
 		`<html>oops</html>`: false,
 		`[1,2]`:             false,
+		`null`:              false,
 	} {
 		body = b
 		outcome, err := p.revokeAtPersonServer(context.Background(), srv.URL+"/ps/revoke", r)

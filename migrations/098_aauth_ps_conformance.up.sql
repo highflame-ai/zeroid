@@ -8,11 +8,18 @@
 SET LOCAL lock_timeout = '3s';
 
 ALTER TABLE aauth_ps_pending ADD COLUMN IF NOT EXISTS account TEXT NOT NULL DEFAULT '';
+-- A waiting auth request already holds its account in the verified request
+-- it keeps; the person must see it, and the decision is remembered for it.
+UPDATE aauth_ps_pending SET account = auth_request->>'account'
+    WHERE kind = 'auth' AND COALESCE(auth_request->>'account', '') <> '';
 DROP INDEX IF EXISTS idx_aauth_ps_pending_open;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_aauth_ps_pending_open
     ON aauth_ps_pending (identity_id, kind, resource, scope, account) WHERE status = 'pending';
 
 ALTER TABLE aauth_ps_consents ADD COLUMN IF NOT EXISTS account TEXT NOT NULL DEFAULT '';
+-- An auth approval remembered before now did not record which account it
+-- was for, so none can be read as any one account's: the agent asks again.
+DELETE FROM aauth_ps_consents WHERE kind = 'auth' AND approved;
 ALTER TABLE aauth_ps_consents DROP CONSTRAINT IF EXISTS aauth_ps_consents_pkey;
 ALTER TABLE aauth_ps_consents ADD PRIMARY KEY (identity_id, person_user_id, resource, kind, scope, account);
 
