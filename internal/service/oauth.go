@@ -905,9 +905,11 @@ func (s *OAuthService) Token(ctx context.Context, req TokenRequest) (tok *domain
 		// token-exchange response. Stamped here, at the one dispatch point,
 		// so all three exchange modes (NHI delegation, the trusted-broker
 		// principal exchange, OIDC ID-token federation) carry it and a new
-		// mode cannot forget to. Every mode issues a ZeroID access token.
+		// mode cannot forget to. Every mode issues a ZeroID access token,
+		// except a token with an exchange-only audience, which
+		// IssueCredential already labels as a JWT assertion.
 		tok, err = s.tokenExchange(ctx, req)
-		if tok != nil {
+		if tok != nil && tok.IssuedTokenType == "" {
 			tok.IssuedTokenType = TokenTypeAccessToken
 		}
 		return tok, err
