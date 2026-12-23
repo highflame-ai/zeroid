@@ -36,6 +36,7 @@ type ClientJWKSCache struct {
 	entries map[string]*list.Element // key -> element in lru
 	lru     *list.List               // front = most recently used; values are *clientJWKSEntry
 	opts    []jwks.Option
+	ed25519 bool // Ed25519 keys accepted too (NewAAuthJWKSCache)
 }
 
 type clientJWKSEntry struct {
@@ -57,6 +58,15 @@ func NewClientJWKSCache(maxSize int, opts ...jwks.Option) *ClientJWKSCache {
 		lru:     list.New(),
 		opts:    opts,
 	}
+}
+
+// NewAAuthJWKSCache is NewClientJWKSCache for AAuth parties' key sets, which
+// may also hold Ed25519 keys, AAuth's mandatory algorithm. Private material is
+// refused all the same.
+func NewAAuthJWKSCache(maxSize int, opts ...jwks.Option) *ClientJWKSCache {
+	c := NewClientJWKSCache(maxSize, opts...)
+	c.ed25519 = true
+	return c
 }
 
 // Get returns a JWKS client for the given client_id + jwks_uri, creating one on
@@ -93,7 +103,7 @@ func (c *ClientJWKSCache) Get(clientID, jwksURI string) (*jwks.Client, error) {
 	// refused as a whole. Appended last so no caller-supplied option can
 	// replace it.
 	opts := append(slices.Clone(c.opts), jwks.WithKeySetValidator(func(raw []byte) error {
-		err := refusePrivateJWKSMaterial(raw)
+		err := refuseKeyMaterial(raw, c.ed25519)
 		if errors.Is(err, errNotJWKSet) {
 			// A body that is not a key set at all (an HTML error page served
 			// as 200, a truncated read) exposes no key material. Left to the

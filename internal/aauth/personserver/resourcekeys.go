@@ -6,7 +6,11 @@ import (
 	"net/http"
 	"sync"
 
+	"github.com/rs/zerolog/log"
+
+	"github.com/highflame-ai/zeroid/internal/aauth"
 	"github.com/highflame-ai/zeroid/internal/service"
+	"github.com/highflame-ai/zeroid/pkg/jwks"
 )
 
 // ResourceMetadataDWK is a resource's metadata document, the dwk of its
@@ -46,8 +50,25 @@ func (k *resourceKeys) keyFor(ctx context.Context, resource string) func(kid str
 		if err != nil {
 			return nil, err
 		}
-		return service.JWKSPublicKey(ctx, set, kid)
+		return publishedKey(ctx, set, kid, resource)
 	}
+}
+
+// publishedKey is the key with kid in set, read under AAuth's rules: nil
+// for a kid set lacks, or one it publishes without a usable alg (refused as
+// an unknown key, and logged), an error when set can't be read.
+func publishedKey(ctx context.Context, set *jwks.Client, kid, publisher string) (crypto.PublicKey, error) {
+	key, err := service.JWKSKey(ctx, set, kid)
+	if key == nil {
+		return nil, err
+	}
+	pub, err := aauth.JWKSPublicKey(key)
+	if err != nil {
+		log.Warn().Err(err).Str("kid", kid).Str("publisher", publisher).
+			Msg("aauth: person server: refusing a published key AAuth does not allow")
+		return nil, nil
+	}
+	return pub, nil
 }
 
 func (k *resourceKeys) jwksURI(ctx context.Context, resource string) (string, error) {

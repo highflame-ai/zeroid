@@ -219,6 +219,23 @@ func TestRefusePrivateJWKSMaterial(t *testing.T) {
 	} {
 		assert.Error(t, refusePrivateJWKSMaterial(raw), name)
 	}
+
+	// An AAuth party's set may hold Ed25519 keys too, never private ones.
+	for name, raw := range map[string]json.RawMessage{
+		"Ed25519 public":   setJSON(t, f.okpPub),
+		"ES256 + Ed25519":  setJSON(t, f.ecPub, f.okpPub),
+		"EC public, still": setJSON(t, f.ecPub),
+	} {
+		assert.NoError(t, refuseKeyMaterial(raw, true), name)
+	}
+	for name, raw := range map[string]json.RawMessage{
+		"Ed25519 private": setJSON(t, with(f.okpPub, "d", "AAAA")),
+		"X25519":          setJSON(t, with(f.okpPub, "crv", "X25519")),
+		"oct":             setJSON(t, f.oct),
+		"EC private":      setJSON(t, f.ecPriv),
+	} {
+		assert.Error(t, refuseKeyMaterial(raw, true), name)
+	}
 }
 
 // Every registration surface reaches the same check. RegisterClient and

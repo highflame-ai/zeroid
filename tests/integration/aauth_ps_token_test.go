@@ -2,7 +2,9 @@ package integration_test
 
 import (
 	"context"
+	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"database/sql"
@@ -40,6 +42,12 @@ func (r *testResource) rotate(t *testing.T, hook func()) {
 	t.Helper()
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
+	r.rotateTo(t, priv, hook)
+}
+
+// rotateTo is rotate to the key priv.
+func (r *testResource) rotateTo(t *testing.T, priv crypto.Signer, hook func()) {
+	t.Helper()
 	next, err := aauth.NewSigningKey(priv, uid("res"))
 	require.NoError(t, err)
 	r.mu.Lock()
@@ -307,6 +315,57 @@ func TestAAuthPersonServerAuthTokens(t *testing.T) {
 		require.NoError(t, testDB.NewRaw(`SELECT count(*) FROM issued_credentials WHERE parent_jti = ? AND grant_type = 'aauth_auth' AND NOT is_revoked`,
 			decodeJWTPayload(t, pt5)["jti"]).Scan(context.Background(), &live))
 		assert.Equal(t, 1, live, "only the earlier write token stands: the step-up's was revoked")
+	})
+
+	t.Run("an auth token is not handed out once the agent token that signed for it is revoked during issuance", func(t *testing.T) {
+		res7 := newTestResource(t)
+		pt7 := p.approvedPersonToken(t, k, token, res7.url) // under token
+		// A second agent token on the same key: the person token still
+		// verifies, but it hangs from the first.
+		second := p.bootstrap(t, k, p.assertion(t, nil))
+		require.Equal(t, http.StatusOK, second.status, "body=%v", second.body)
+		token2 := second.body["agent_token"].(string)
+
+		var fired atomic.Bool
+		jti := decodeJWTPayload(t, token2)["jti"]
+		res7.rotate(t, func() {
+			if _, err := testDB.NewRaw(`UPDATE issued_credentials SET is_revoked = true WHERE jti = ?`, jti).Exec(context.Background()); err == nil {
+				fired.Store(true)
+			}
+		})
+		got := p.authToken(t, k, token2, res7.token(t, k, pt7, "export"), pt7) // pre-approved
+		require.True(t, fired.Load(), "the keys were fetched after the agent token was checked")
+		assert.Equal(t, http.StatusUnauthorized, got.status, "body=%v", got.body)
+		assert.Contains(t, got.headers.Get("Signature-Error"), "revoked_jwt")
+		var live int
+		require.NoError(t, testDB.NewRaw(`SELECT count(*) FROM issued_credentials WHERE parent_jti = ? AND grant_type = 'aauth_auth' AND NOT is_revoked`,
+			decodeJWTPayload(t, pt7)["jti"]).Scan(context.Background(), &live))
+		assert.Zero(t, live, "the token issued was revoked, never handed out")
+	})
+
+	t.Run("refused: a resource key published without alg", func(t *testing.T) {
+		res8 := newTestResource(t)
+		pt8 := p.approvedPersonToken(t, k, token, res8.url)
+		_, priv, err := ed25519.GenerateKey(rand.Reader)
+		require.NoError(t, err)
+		res8.rotateTo(t, priv, nil)
+		res8.mu.Lock()
+		res8.extra.JWK = aauth.NewJWK(priv.Public(), "").WithID(res8.extra.JWK.Kid(), "sig")
+		res8.mu.Unlock()
+		got := p.authToken(t, k, token, res8.token(t, k, pt8, "export"), pt8) // pre-approved
+		assert.Equal(t, http.StatusBadRequest, got.status, "body=%v", got.body)
+		assert.Equal(t, "invalid_resource_token", got.body["error"])
+	})
+
+	t.Run("a resource signing with Ed25519, its key set beside an ES256 key", func(t *testing.T) {
+		res6 := newTestResource(t)
+		pt6 := p.approvedPersonToken(t, k, token, res6.url)
+		_, priv, err := ed25519.GenerateKey(rand.Reader)
+		require.NoError(t, err)
+		res6.rotateTo(t, priv, nil)
+		got := p.authToken(t, k, token, res6.token(t, k, pt6, "export"), pt6) // pre-approved
+		require.Equal(t, http.StatusOK, got.status, "body=%v", got.body)
+		assert.Equal(t, "export", decodeJWTPayload(t, got.body["auth_token"].(string))["scope"])
 	})
 
 	t.Run("an approved request is refused once an overlapping scope is denied", func(t *testing.T) {

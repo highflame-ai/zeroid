@@ -184,7 +184,7 @@ ZeroID checks, in this order, and answers `400` with the code shown:
 | The resource token is addressed (`aud`) to this Person Server, from an AAuth server identifier (`iss`) | `invalid_resource_token` |
 | The presented token is a person or auth token this Person Server issued to this agent, for that resource (`aud` = the resource token's `iss`), bound to the key that signed the request | `invalid_presented_token` |
 | …and unexpired, and its credential row not revoked | `expired_presented_token`, `revoked_presented_token` |
-| The resource token verifies under the resource's key, found at `{iss}/.well-known/aauth-resource.json` → `jwks_uri` (Ed25519 or ES256), with `typ` `aa-resource+jwt`, `dwk` `aauth-resource.json` and a lifetime of at most 5 minutes | `invalid_resource_token` |
+| The resource token verifies under the resource's key, found at `{iss}/.well-known/aauth-resource.json` → `jwks_uri` (Ed25519 or ES256, each key with an `alg` that agrees with it), with `typ` `aa-resource+jwt`, `dwk` `aauth-resource.json` and a lifetime of at most 5 minutes | `invalid_resource_token` |
 | …and is unexpired | `expired_resource_token` |
 | Its `ps` is this Person Server, `agent_jkt` the signing key, `presented_jti` and `sub` the presented token's, and no `mission_s256` or `tenant` (this Person Server issues neither) | `invalid_resource_token` |
 | No `interaction` claim (a resource's own interaction step is not supported yet) | `invalid_request` |
@@ -216,7 +216,7 @@ Scopes are compared as sets: `write read write` is `read write`, the form shown 
 | `jti`, `iat`, `exp` | At most an hour, never past the agent token, the presented token, or the policy's `max_ttl_seconds` |
 | `cnf.jwk` | The agent's key, with `alg` |
 
-Each auth token is a credential row with grant type `aauth_auth`, the child of the person token behind it: the one the agent presented, or the one the auth token it presented was issued on. Revoking that person token, or the agent token above it, revokes it, and a step-up never deepens the chain. An approved request whose presented token expired or was revoked before its poll is answered once (`expired_presented_token`, `revoked_presented_token`) and then gone (`410`). A remote agent's auth token is also linked to its agent token, as its person tokens are.
+Each auth token is a credential row with grant type `aauth_auth`, the child of the person token behind it: the one the agent presented, or the one the auth token it presented was issued on. Revoking that person token, or the agent token above it, revokes it, and a step-up never deepens the chain. An approved request whose presented token expired or was revoked before its poll is answered once (`expired_presented_token`, `revoked_presented_token`) and then gone (`410`). A remote agent's auth token is also linked to its agent token, as its person tokens are. A local agent may sign the request with another of its agent tokens on the same key. That one is checked as the token is issued, but revoking it alone later does not revoke the auth token. Revoking the agent token above the person token does, as does revoking or deactivating the agent.
 
 **Step up.** An agent holding an auth token for `read` that meets a write needing `write` presents that auth token; the resource asks for `write`; the person approves `write`; the new token carries `write` alone.
 
@@ -257,7 +257,7 @@ POST /external-issuers
  "first_contact": "adopt", "first_contact_project_id": "prod", "first_contact_credential_policy_id": "<a policy listing aauth_person>"}
 ```
 
-- ZeroID reads `{issuer}/.well-known/aauth-agent.json`, whose `issuer` must match exactly, and its `jwks_uri`; it accepts keys of any algorithm AAuth supports (Ed25519, ES256). Such a row takes no audiences, claim mapping, claim constraints or propagated claims.
+- ZeroID reads `{issuer}/.well-known/aauth-agent.json`, whose `issuer` must match exactly, and its `jwks_uri`; it accepts keys of any algorithm AAuth supports (Ed25519, ES256), each with an `alg` that agrees with the key; a key with none is refused. Such a row takes no audiences, claim mapping, claim constraints or propagated claims.
 - Several accounts may trust one Agent Provider, a row each, while none of their rows has first contact on. An agent then belongs to the account whose enabled binding names its agent identifier, and an agent is bound in one account at most: binding it in a second is refused (`409` `binding_held_elsewhere`). An agent no account has bound is refused (`403` `access_denied`). A row with first contact on registers or adopts the provider's unknown agents into its own account, so it holds the provider alone: another account's row, or turning first contact on while another account trusts it, is refused (`409` `issuer_already_trusted`).
 - Only the deployer writes these rows and their bindings: a calling identity is refused with `403`.
 - The agents' tokens must name this Person Server as their `ps`.

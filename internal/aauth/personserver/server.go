@@ -177,7 +177,7 @@ func New(cfg Config, ap AgentProvider, deps Deps) (*Server, error) {
 		client = attestation.NewSSRFGuardedHTTPClient(false)
 	}
 	s.resources = &resourceKeys{client: client, allowHTTP: deps.AllowHTTPResources, jwksURIs: map[string]string{},
-		sets: service.NewClientJWKSCache(maxResources, jwks.WithHTTPClient(client), jwks.WithRequestTimeout(5*time.Second))}
+		sets: service.NewAAuthJWKSCache(maxResources, jwks.WithHTTPClient(client), jwks.WithRequestTimeout(5*time.Second))}
 	return s, nil
 }
 

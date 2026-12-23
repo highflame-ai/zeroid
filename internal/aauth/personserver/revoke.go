@@ -195,7 +195,7 @@ func (s *Server) agentProviderKey(ctx context.Context, rows []*domain.ExternalIs
 // rowKey is the key with kid that entry's Agent Provider publishes, if its
 // algorithm is one the row accepts (its algorithms, AAuth's by default).
 func rowKey(ctx context.Context, entry *service.ExternalIssuerEntry, kid string) (crypto.PublicKey, error) {
-	pub, err := entry.PublicKey(ctx, kid)
+	pub, err := publishedKey(ctx, entry.JWKS, kid, entry.Row.Issuer)
 	if pub == nil || !slices.Contains(entry.Row.Algorithms, aauth.AlgFor(pub)) {
 		return nil, err
 	}

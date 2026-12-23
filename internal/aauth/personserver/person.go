@@ -417,6 +417,26 @@ func (s *Server) issue(w http.ResponseWriter, r *http.Request, a *agent, person 
 			return false
 		}
 	}
+	// A local agent's auth token hangs from the person token, whose parent
+	// may be another of the agent's tokens on the same key than the one
+	// that signed this request. The signer was checked before the
+	// resource's keys were fetched, so a revocation since then is caught
+	// here.
+	// ponytail: checked during the request only; a later revocation of
+	// that agent token alone does not reach the auth token (the person
+	// token's own agent token's does). A second link if that matters.
+	if req.auth != nil && a.row != nil {
+		signer, err := s.creds.CredentialByJTI(ctx, a.claims.JTI)
+		if err != nil || signer.IsRevoked {
+			discard("aauth: agent token revoked during issuance")
+			if err != nil {
+				serverError(w, r, "reading the agent token", err)
+			} else {
+				aauth.WriteSigError(w, r, aauth.SigErr(aauth.ErrCodeRevokedJWT, "the agent token was revoked"))
+			}
+			return false
+		}
+	}
 	// A step-up's parent is the person token, which Create checked under its
 	// lock. The auth token it presented was checked before the resource's
 	// keys were fetched, so a revocation since then is caught here.
