@@ -51,8 +51,7 @@ func postToAgentAuth(t *testing.T, token string) int {
 	return resp.StatusCode
 }
 
-// issueJWTBearerToken mints a token through the jwt-bearer grant, which signs
-// ES256 — the counterpart to issueAPIKeyToken, which signs RS256.
+// issueJWTBearerToken mints a token through the jwt-bearer grant.
 func issueJWTBearerToken(t *testing.T, externalID string) string {
 	t.Helper()
 	key := generateKey(t)
@@ -65,6 +64,19 @@ func issueJWTBearerToken(t *testing.T, externalID string) string {
 	}, nil)
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	return decode(t, resp)["access_token"].(string)
+}
+
+// resignES256 returns token as ZeroID signed it before the RSA key took over:
+// the same claims, signed with the server's EC key.
+func resignES256(t *testing.T, token string) string {
+	t.Helper()
+	tok, err := jwt.ParseInsecure([]byte(token))
+	require.NoError(t, err)
+	hdrs := jws.NewHeaders()
+	require.NoError(t, hdrs.Set(jws.KeyIDKey, testKeyID))
+	raw, err := jwt.Sign(tok, jwt.WithKey(jwa.ES256(), testServerPrivKey, jws.WithProtectedHeaders(hdrs)))
+	require.NoError(t, err)
+	return string(raw)
 }
 
 // headerAlgOf decodes the JOSE header and returns its alg, so a test can pin
@@ -99,14 +111,7 @@ func TestRFC7515_S4_1_4_KidSelectsTheVerificationKey(t *testing.T) {
 	require.Equal(t, "RS256", headerAlgOf(t, agent), "agent grants use the same key")
 
 	// The agent token as an earlier version signed it.
-	tok, err := jwt.ParseInsecure([]byte(agent))
-	require.NoError(t, err)
-	hdrs := jws.NewHeaders()
-	require.NoError(t, hdrs.Set(jws.KeyIDKey, testKeyID))
-	raw, err := jwt.Sign(tok, jwt.WithKey(jwa.ES256(), testServerPrivKey, jws.WithProtectedHeaders(hdrs)))
-	require.NoError(t, err)
-	es256 := string(raw)
-	require.Equal(t, "ES256", headerAlgOf(t, es256))
+	es256 := resignES256(t, agent)
 
 	for name, token := range map[string]string{
 		"RS256 api_key":                  rs256,

@@ -958,11 +958,16 @@ type KeysConfig struct {
 	RetireECKey bool `koanf:"retire_ec_key"`
 }
 
+// hasRSA reports whether an RSA key pair is configured.
+func (k KeysConfig) hasRSA() bool {
+	return k.RSAPrivateKeyPath != "" && k.RSAPublicKeyPath != ""
+}
+
 // validate checks that the configured signing keys exist and agree with the
 // signing options.
 func (k KeysConfig) validate() error {
 	if k.RetireECKey {
-		if k.RSAPrivateKeyPath == "" || k.RSAPublicKeyPath == "" {
+		if !k.hasRSA() {
 			return fmt.Errorf("keys.retire_ec_key requires keys.rsa_private_key_path and keys.rsa_public_key_path")
 		}
 		return nil // the EC key files are not read

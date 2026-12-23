@@ -1821,9 +1821,9 @@ func (s *OAuthService) parentPrincipal(subjectParsed jwt.Token, subjectCred *dom
 // ZeroID trusts the caller (verified by TrustedServiceValidator), refuses a
 // workload URI as user_id, verifies a presented subject_token
 // (verifyExternalPrincipalSubject) unless the deployment opted out, and issues
-// a ZeroID-signed RS256 token with the external principal's claims embedded. A
+// a ZeroID-signed token with the external principal's claims embedded. A
 // deployer's own grant calling this in-process presents no subject_token.
-// ExternalPrincipalExchange issues an RS256 token for an externally-authenticated principal.
+// ExternalPrincipalExchange issues a token for an externally-authenticated principal.
 // Exported so deployers can call it from custom grant handlers.
 func (s *OAuthService) ExternalPrincipalExchange(ctx context.Context, req TokenRequest) (*domain.AccessToken, error) {
 	trace := scopeTraceFrom(ctx)
@@ -2393,7 +2393,7 @@ func (s *OAuthService) resolveAPIKeyContext(ctx context.Context, apiKey string) 
 	}, nil
 }
 
-// apiKeyGrant validates a zid_sk_* API key and issues an RS256 JWT.
+// apiKeyGrant validates a zid_sk_* API key and issues a JWT.
 // Tenant is derived from the API key record — no caller-supplied headers needed.
 func (s *OAuthService) apiKeyGrant(ctx context.Context, req TokenRequest) (*domain.AccessToken, error) {
 	if req.APIKey == "" {

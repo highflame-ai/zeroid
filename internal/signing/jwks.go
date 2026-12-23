@@ -16,22 +16,17 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
-// JWKSService manages the issuer's signing key pairs (ECDSA P-256 and optional RSA)
-// and exposes a combined JWKS endpoint so verifiers can validate tokens from either.
+// JWKSService holds the key new tokens are signed with and the JWKS that verifies
+// them. Load the EC key first when both are used: the last key loaded signs, and
+// every loaded key is published.
 type JWKSService struct {
-	// ECDSA P-256 — signs (ES256) only when no RSA key is loaded; otherwise
-	// it stays published so tokens it already signed keep verifying. Nil when
-	// the deployer retired it (NewRSAOnlyJWKSService).
-	ecPrivateKey *ecdsa.PrivateKey
-	ecPublicKey  *ecdsa.PublicKey
-	ecKeyID      string
+	signingKey SigningKey
+	keySet     jwk.Set
+}
 
-	// RSA — optional. Signs every token (RS256) when loaded.
-	rsaPrivateKey *rsa.PrivateKey
-	rsaPublicKey  *rsa.PublicKey
-	rsaKeyID      string
-
-	keySet jwk.Set
+// NewJWKSService returns a service with no keys. Load at least one.
+func NewJWKSService() *JWKSService {
+	return &JWKSService{keySet: jwk.NewSet()}
 }
 
 // SigningKey is an issuer key with the alg and kid its tokens carry.
@@ -53,76 +48,56 @@ func (k SigningKey) Option(typ string) jwt.SignOption {
 // SigningKey is the key every new token is signed with: the RSA key when one is
 // loaded, else the EC key.
 func (s *JWKSService) SigningKey() SigningKey {
-	if s.HasRSAKeys() {
-		return SigningKey{Alg: jwa.RS256(), Key: s.rsaPrivateKey, KeyID: s.rsaKeyID}
-	}
-	return SigningKey{Alg: jwa.ES256(), Key: s.ecPrivateKey, KeyID: s.ecKeyID}
+	return s.signingKey
 }
 
 // recommendedRSABits is the RSA modulus size CNSA 1.0 asks for.
 const recommendedRSABits = 3072
 
-// NewRSAOnlyJWKSService builds a service with no EC key: nothing is signed with
-// ES256, and the JWKS neither publishes nor trusts an EC key.
-func NewRSAOnlyJWKSService(privateKeyPath, publicKeyPath, keyID string) (*JWKSService, error) {
-	s := &JWKSService{keySet: jwk.NewSet()}
-	if err := s.LoadRSAKeys(privateKeyPath, publicKeyPath, keyID); err != nil {
-		return nil, err
-	}
-	return s, nil
-}
-
-// NewJWKSService loads the ECDSA P-256 key pair from disk and builds a JWKS.
-// RSA keys are loaded separately via LoadRSAKeys (optional).
-func NewJWKSService(privateKeyPath, publicKeyPath, keyID string) (*JWKSService, error) {
+// LoadECKeys loads an ECDSA P-256 key pair and adds the public key to the JWKS.
+func (s *JWKSService) LoadECKeys(privateKeyPath, publicKeyPath, keyID string) error {
 	privPEM, err := os.ReadFile(privateKeyPath)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read private key file: %w", err)
+		return fmt.Errorf("failed to read private key file: %w", err)
 	}
 	block, _ := pem.Decode(privPEM)
 	if block == nil {
-		return nil, fmt.Errorf("failed to decode PEM block from private key")
+		return fmt.Errorf("failed to decode PEM block from private key")
 	}
 	privKey, err := x509.ParseECPrivateKey(block.Bytes)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse EC private key: %w", err)
+		return fmt.Errorf("failed to parse EC private key: %w", err)
 	}
 
 	pubPEM, err := os.ReadFile(publicKeyPath)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read public key file: %w", err)
+		return fmt.Errorf("failed to read public key file: %w", err)
 	}
 	block, _ = pem.Decode(pubPEM)
 	if block == nil {
-		return nil, fmt.Errorf("failed to decode PEM block from public key")
+		return fmt.Errorf("failed to decode PEM block from public key")
 	}
 	pubInterface, err := x509.ParsePKIXPublicKey(block.Bytes)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse public key: %w", err)
+		return fmt.Errorf("failed to parse public key: %w", err)
 	}
 	pubKey, ok := pubInterface.(*ecdsa.PublicKey)
 	if !ok {
-		return nil, fmt.Errorf("public key is not ECDSA")
+		return fmt.Errorf("public key is not ECDSA")
 	}
 
-	keySet := jwk.NewSet()
-	if err := addToKeySet(keySet, pubKey, keyID, jwa.ES256(), "sig"); err != nil {
-		return nil, fmt.Errorf("failed to add EC key to JWKS: %w", err)
+	if err := addToKeySet(s.keySet, pubKey, keyID, jwa.ES256(), "sig"); err != nil {
+		return fmt.Errorf("failed to add EC key to JWKS: %w", err)
 	}
 
-	log.Info().Str("key_id", keyID).Msg("JWKS service initialized with ECDSA P-256 key pair")
+	log.Info().Str("key_id", keyID).Msg("JWKS service loaded ECDSA P-256 key pair")
 
-	return &JWKSService{
-		ecPrivateKey: privKey,
-		ecPublicKey:  pubKey,
-		ecKeyID:      keyID,
-		keySet:       keySet,
-	}, nil
+	s.signingKey = SigningKey{Alg: jwa.ES256(), Key: privKey, KeyID: keyID}
+	return nil
 }
 
 // LoadRSAKeys loads an RSA key pair and adds the public key to the JWKS.
-// This is optional — if not called, the service only supports ES256. Once
-// loaded, the RSA key signs every new token.
+// From then on the RSA key signs every new token.
 func (s *JWKSService) LoadRSAKeys(privateKeyPath, publicKeyPath, keyID string) error {
 	privPEM, err := os.ReadFile(privateKeyPath)
 	if err != nil {
@@ -174,9 +149,7 @@ func (s *JWKSService) LoadRSAKeys(privateKeyPath, publicKeyPath, keyID string) e
 		return fmt.Errorf("failed to add RSA key to JWKS: %w", err)
 	}
 
-	s.rsaPrivateKey = rsaPrivKey
-	s.rsaPublicKey = rsaPubKey
-	s.rsaKeyID = keyID
+	s.signingKey = SigningKey{Alg: jwa.RS256(), Key: rsaPrivKey, KeyID: keyID}
 
 	log.Info().Str("key_id", keyID).Msg("JWKS service loaded RSA key pair for RS256 signing")
 	return nil
@@ -184,7 +157,7 @@ func (s *JWKSService) LoadRSAKeys(privateKeyPath, publicKeyPath, keyID string) e
 
 // HasRSAKeys returns true if RSA keys have been loaded.
 func (s *JWKSService) HasRSAKeys() bool {
-	return s.rsaPrivateKey != nil
+	return s.signingKey.Alg == jwa.RS256()
 }
 
 // KeySet returns the JWKS containing all public keys (EC + RSA if loaded).

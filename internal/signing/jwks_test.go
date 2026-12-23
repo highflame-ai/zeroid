@@ -60,8 +60,8 @@ func TestSigningKeyMigration(t *testing.T) {
 	rsaPriv, rsaPub := rsaFiles(t)
 
 	// No RSA key: ES256.
-	s, err := NewJWKSService(ecPriv, ecPub, "ec")
-	require.NoError(t, err)
+	s := NewJWKSService()
+	require.NoError(t, s.LoadECKeys(ecPriv, ecPub, "ec"))
 	oldToken, alg, kid := sign(t, s)
 	require.Equal(t, "ES256", alg)
 	require.Equal(t, "ec", kid)
@@ -73,17 +73,17 @@ func TestSigningKeyMigration(t *testing.T) {
 	require.Equal(t, "rsa", kid)
 	require.Equal(t, 2, s.KeySet().Len())
 	for _, tok := range [][]byte{oldToken, newToken} {
-		_, err = jwt.Parse(tok, jwt.WithKeySet(s.KeySet()))
+		_, err := jwt.Parse(tok, jwt.WithKeySet(s.KeySet()))
 		require.NoError(t, err)
 	}
 
 	// retire_ec_key: the EC key is neither published nor trusted.
-	retired, err := NewRSAOnlyJWKSService(rsaPriv, rsaPub, "rsa")
-	require.NoError(t, err)
+	retired := NewJWKSService()
+	require.NoError(t, retired.LoadRSAKeys(rsaPriv, rsaPub, "rsa"))
 	require.Equal(t, 1, retired.KeySet().Len())
 	_, alg, _ = sign(t, retired)
 	require.Equal(t, "RS256", alg)
-	_, err = jwt.Parse(newToken, jwt.WithKeySet(retired.KeySet()))
+	_, err := jwt.Parse(newToken, jwt.WithKeySet(retired.KeySet()))
 	require.NoError(t, err)
 	_, err = jwt.Parse(oldToken, jwt.WithKeySet(retired.KeySet()))
 	require.Error(t, err, "a retired EC key must not verify anything")

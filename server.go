@@ -792,14 +792,11 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 		log.Info().Str("issuer", cfg.AAuthPersonServerIssuer()).Msg("AAuth Person Server enabled")
 	}
 
-	// AgentAuthMiddleware config — verifies an agent's own ZeroID-issued ES256
+	// AgentAuthMiddleware config — verifies an agent's own ZeroID-issued
 	// access token and sets tenant/identity from the validated claims. Shared by
 	// the self-service group below (public) and the proof-generation group on the
 	// admin router further down.
 	agentAuthCfg := internalMiddleware.AgentAuthConfig{
-		// The whole JWKS, not jwksSvc.PublicKey(): the grants sign RS256
-		// whenever RSA keys are loaded, so a single EC key verified none of
-		// the tokens this server issues (#357).
 		KeySet: jwksSvc.KeySet(),
 		Issuer: cfg.Token.Issuer,
 		// RFC 9728 §5.1 breadcrumb on 401s — points cold-start clients at the PRM
@@ -1141,7 +1138,7 @@ func (s *Server) ResolveAPIKey(ctx context.Context, apiKey string) (*APIKeyResol
 	return s.oauthSvc.ResolveAPIKey(ctx, apiKey)
 }
 
-// ExternalPrincipalExchange issues an RS256 token for an externally-authenticated user.
+// ExternalPrincipalExchange issues a token for an externally-authenticated user.
 // The caller (a trusted internal service) has already verified the user's identity and
 // resolved tenant context. ZeroID trusts the caller and issues a token with the provided claims.
 // This is the building block for custom grant types like "user_session".
@@ -2858,22 +2855,15 @@ func structuredLoggingMiddleware(next http.Handler) http.Handler {
 
 // newJWKSService loads the issuer's signing keys as cfg asks.
 func newJWKSService(cfg KeysConfig) (*signing.JWKSService, error) {
-	if cfg.RetireECKey {
-		svc, err := signing.NewRSAOnlyJWKSService(cfg.RSAPrivateKeyPath, cfg.RSAPublicKeyPath, cfg.RSAKeyID)
-		if err != nil {
-			return nil, fmt.Errorf("failed to initialize JWKS service without an EC key: %w", err)
+	svc := signing.NewJWKSService()
+	if !cfg.RetireECKey {
+		if err := svc.LoadECKeys(cfg.PrivateKeyPath, cfg.PublicKeyPath, cfg.KeyID); err != nil {
+			return nil, fmt.Errorf("failed to initialize JWKS service — run 'make setup-keys': %w", err)
 		}
-		return svc, nil
 	}
-
-	svc, err := signing.NewJWKSService(cfg.PrivateKeyPath, cfg.PublicKeyPath, cfg.KeyID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to initialize JWKS service — run 'make setup-keys': %w", err)
-	}
-
 	// RSA keys are optional — required for the api_key grant, and once loaded
 	// they sign every new token.
-	if cfg.RSAPrivateKeyPath != "" && cfg.RSAPublicKeyPath != "" {
+	if cfg.hasRSA() {
 		if err := svc.LoadRSAKeys(cfg.RSAPrivateKeyPath, cfg.RSAPublicKeyPath, cfg.RSAKeyID); err != nil {
 			return nil, fmt.Errorf("failed to load RSA keys for RS256 signing: %w", err)
 		}

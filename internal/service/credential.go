@@ -1117,7 +1117,6 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 	if len(req.Scopes) > 0 {
 		_ = token.Set("scopes", req.Scopes)
 	}
-	// Generic claims for RS256 tokens (api_key grant).
 	if req.ApplicationID != "" {
 		_ = token.Set("application_id", req.ApplicationID)
 	}
