@@ -327,7 +327,10 @@ func (c *Client) RefreshIfMissingErr(ctx context.Context, kid string) (bool, err
 	c.lastOnDemand = time.Now()
 
 	c.logger.Info().Str("kid", kid).Msg("unknown kid, refreshing JWKS")
-	if err := c.refresh(ctx); err != nil {
+	// Detached from the caller, as EnsureLoaded's fetch is: the result, a
+	// failure included, answers other callers until the interval passes, so
+	// one that hangs up must not decide it. The request timeout bounds it.
+	if err := c.refresh(context.WithoutCancel(ctx)); err != nil {
 		c.logger.Error().Err(err).Msg("on-demand JWKS refresh failed")
 		c.lastOnDemandErr = err
 		return false, err

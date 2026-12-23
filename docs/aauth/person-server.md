@@ -13,7 +13,7 @@ It runs beside ZeroID's [Agent Provider](agent-provider.md) and trusts that Agen
 
 To see it in action, run the [Person Server example](../../examples/aauth/person-server/README.md).
 
-The baseline is `draft-hardt-oauth-aauth-protocol-11`. Interop is tested against [aauth-go](https://github.com/aauth-dev/aauth-go), the reference implementation: its client gets person and auth tokens from ZeroID, and its resource guard accepts them.
+The baseline is AAuth Protocol 1.0 (draft 00, `openid/aauth-protocol`). Interop is tested against [aauth-go](https://github.com/aauth-dev/aauth-go), the reference implementation: its client gets person and auth tokens from ZeroID, and its resource guard accepts them.
 
 ---
 
@@ -124,7 +124,7 @@ Then it depends on what the agent's person has said about this agent at this res
 | Asked too often: over `requests_per_minute` for this agent | `429` `rate_limited`, with `Retry-After` |
 | Can't be asked: an agent with no owner; or no consent notifier and the agent didn't declare the `interaction` capability (or no `interaction_url` is set) | `403` `user_unreachable` |
 
-A repeat request while one is waiting gets the same pending URL, and the person isn't asked again. With `interaction` it gets the same code, so one the person already holds keeps working.
+A repeat request while one is waiting gets the same pending URL, and the person isn't asked again. With `interaction` it gets the same code, so one the person already holds keeps working. Once the person has used the code, the answer is `202` with `status: "interacting"` and no code.
 
 ### The 202 and polling
 
@@ -147,7 +147,7 @@ The agent polls the pending URL with a signed `GET` (no body). Only the agent th
 | Approved | `200` with the person token, once |
 | Denied | `403` `denied`, once |
 | Approved, but the agent's owner has changed since | `403` `revoked` (the agent's binding to the person was revoked) |
-| Approved, but a token the request depends on was revoked since (an auth request's presented token), or it is polled with another key than the resource named | `403` `revoked`, or `403` `denied` for the key |
+| Approved, but a token the request depends on was revoked since (an auth request's presented token), or it is polled with another key than the resource named | `403` `revoked`, or `403` `denied` for the key (the approval stays for the key it was given to) |
 | Approved, but the presented token has expired since | `408` `expired` |
 | Not decided in 10 minutes | `408` `expired`, or `403` `abandoned` when the person arrived with the code but did not answer |
 | Answered already (any terminal answer above is given once), or cancelled | `410` |
@@ -194,7 +194,7 @@ ZeroID checks, in this order, and answers `400` with the code shown:
 | …and unexpired, and its credential row not revoked | `expired_presented_token`, `revoked_presented_token` |
 | The resource token verifies under the resource's key, found at `{iss}/.well-known/aauth-resource.json` → `jwks_uri` (the key the `kid` names: Ed25519, ES256, ES384 or RS256, with an `alg` that agrees with it; other keys in the set, of any type, are ignored, and a set carrying private or symmetric key material is refused), with `typ` `aa-resource+jwt`, `dwk` `aauth-resource.json` and a lifetime of at most 5 minutes | `invalid_resource_token` |
 | …and is unexpired | `expired_resource_token` |
-| Its `scope` is at most 1 KiB | `invalid_resource_token` |
+| Its `scope` is at most 1 KiB, and its `account` at most 256 bytes | `invalid_resource_token` |
 | Its `ps` is this Person Server, `agent_jkt` the signing key, `presented_jti` and `sub` the presented token's, and no `mission_s256` or `tenant` (this Person Server issues neither) | `invalid_resource_token` |
 | No `interaction` claim (a resource's own interaction step is not supported yet) | `invalid_request` |
 | The agent's person, read again after the resource's keys are fetched, is still the one the presented token named | `revoked_presented_token` |
@@ -269,7 +269,7 @@ POST /external-issuers
 ```
 
 - ZeroID reads `{issuer}/.well-known/aauth-agent.json`, whose `issuer` must match exactly, and its `jwks_uri`; it accepts keys of any algorithm AAuth supports (Ed25519, ES256, ES384, RS256), each with an `alg` that agrees with the key; a key with none is refused. Such a row takes no audiences, claim mapping, claim constraints or propagated claims.
-- Several accounts may trust one Agent Provider, a row each, while none of their rows has first contact on. An agent then belongs to the account whose enabled binding names its agent identifier, and an agent is bound in one account at most: binding it in a second is refused (`409` `binding_held_elsewhere`). An agent no account has bound is refused (`403` `access_denied`). A row with first contact on registers or adopts the provider's unknown agents into its own account, so it holds the provider alone: another account's row, or turning first contact on while another account trusts it, is refused (`409` `issuer_already_trusted`).
+- Several accounts may trust one Agent Provider, a row each, while none of their rows has first contact on. An agent then belongs to the account whose enabled binding names its agent identifier, and an agent is bound in one account at most: binding it in a second is refused (`409` `binding_held_elsewhere`). An agent no account has bound is refused (`403` `denied`). A row with first contact on registers or adopts the provider's unknown agents into its own account, so it holds the provider alone: another account's row, or turning first contact on while another account trusts it, is refused (`409` `issuer_already_trusted`).
 - Only the deployer writes these rows and their bindings: a calling identity is refused with `403`.
 - The agents' tokens must name this Person Server as their `ps`.
 - Remote Agent Providers need issuer rows in the database: `federation.issuer_store: db`.

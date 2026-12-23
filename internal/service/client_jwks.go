@@ -59,13 +59,6 @@ func NewClientJWKSCache(maxSize int, opts ...jwks.Option) *ClientJWKSCache {
 	}
 }
 
-// NewAAuthJWKSCache is NewClientJWKSCache for AAuth parties' key sets
-// (AAuth 1.0 "JWKS Discovery and Caching"): a set is fetched at most once per
-// AAuthKeySetRefetchInterval, unless opts set another floor.
-func NewAAuthJWKSCache(maxSize int, opts ...jwks.Option) *ClientJWKSCache {
-	return NewClientJWKSCache(maxSize, append([]jwks.Option{jwks.WithMinFetchInterval(AAuthKeySetRefetchInterval)}, opts...)...)
-}
-
 // Get returns a JWKS client for the given client_id + jwks_uri, creating one on
 // a miss and evicting the least-recently-used entry when the cache is full.
 // The construction is deliberately performed OUTSIDE the lock.

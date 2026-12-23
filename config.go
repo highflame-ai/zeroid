@@ -2102,8 +2102,8 @@ func (c AAuthAgentProviderConfig) display() aauth.DisplayMetadata {
 		DocumentationURI: c.DocumentationURI, TOSURI: c.TOSURI, PolicyURI: c.PolicyURI}
 }
 
-// validateInteractionURL accepts an empty URL or an https URL without
-// userinfo or fragment. It is the deployer's own consent page, which may sit
+// validateInteractionURL accepts an empty URL or one
+// domain.ValidateEndpointURL accepts. It is the deployer's own consent page, which may sit
 // on an internal network; draft -12's refusal of private interaction URLs
 // is for the ones a resource supplies (auth tokens).
 func validateInteractionURL(v string) error {

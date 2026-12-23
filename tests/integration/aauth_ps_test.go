@@ -426,10 +426,17 @@ func TestAAuthPersonServerCoHosted(t *testing.T) {
 		// Consumed on arrival (AAuth 1.0 "Interaction Code Format").
 		status, _ = p.lookup(t, code)
 		assert.Equal(t, http.StatusGone, status, "a code works once")
+		for range 12 { // page reloads: past the tenant's budget for unrecognized codes
+			status, _ = p.lookup(t, code)
+			require.Equal(t, http.StatusGone, status, "a used code is not a guess")
+		}
 		poll := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+id, token)
 		require.Equal(t, http.StatusAccepted, poll.status, "body=%v", poll.body)
 		assert.Equal(t, "interacting", poll.body["status"], "the agent stops prompting its person")
-		p.personToken(t, k, token, resource, `,"capabilities":["interaction"]`) // a repeat request
+		again = p.personToken(t, k, token, resource, `,"capabilities":["interaction"]`)
+		assert.Equal(t, id, pendingID(t, again))
+		assert.Equal(t, "interacting", again.body["status"], "a repeat request says what a poll does")
+		assert.Empty(t, again.headers.Get("AAuth-Requirement"), "and does not hand out the used code")
 		status, _ = p.lookup(t, code)
 		assert.Equal(t, http.StatusGone, status, "a repeat request does not bring the code back")
 

@@ -181,7 +181,7 @@ func (e *ExternalIssuerEntry) PublicKey(ctx context.Context, kid string) (crypto
 
 // AAuthKeySetRefetchInterval is the least time between two fetches of one
 // AAuth party's key set (AAuth 1.0 "JWKS Discovery and Caching": at most
-// once per minute), when a kid it does not know asks for a new one.
+// once per minute), whatever asks for the fetch.
 const AAuthKeySetRefetchInterval = time.Minute
 
 // JWKSPublicKey returns the key with kid that c's key set publishes,

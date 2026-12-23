@@ -10,7 +10,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -22,7 +21,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/highflame-ai/zeroid"
 	"github.com/highflame-ai/zeroid/internal/aauth"
 )
 
@@ -121,13 +119,13 @@ func (r *testResource) token(t *testing.T, k agentKey, presented, scope string, 
 	return tok
 }
 
-// approvedPersonToken gets the agent a person token for resource, its
-// person approving unless the approval is remembered.
 // forAccount sets a resource token's account claim.
 func forAccount(account string) func(map[string]any) {
 	return func(c map[string]any) { c["account"] = account }
 }
 
+// approvedPersonToken gets the agent a person token for resource, its
+// person approving unless the approval is remembered.
 func (p *psFed) approvedPersonToken(t *testing.T, k agentKey, token, resource string) string {
 	t.Helper()
 	res := p.personToken(t, k, token, resource)
@@ -470,7 +468,7 @@ func TestAAuthPersonServerAuthTokens(t *testing.T) {
 		assert.Equal(t, "denied", got.body["error"])
 	})
 
-	t.Run("an approved request polled with another key than the resource named is denied", func(t *testing.T) {
+	t.Run("an approved request polled with another key than the resource named is denied, and kept for that key", func(t *testing.T) {
 		first := p.authToken(t, k, token, res.token(t, k, pt, "share"), pt)
 		require.Equal(t, http.StatusAccepted, first.status, "body=%v", first.body)
 		id := pendingID(t, first)
@@ -481,7 +479,7 @@ func TestAAuthPersonServerAuthTokens(t *testing.T) {
 		assert.Equal(t, http.StatusForbidden, got.status, "body=%v", got.body)
 		assert.Equal(t, "denied", got.body["error"])
 		again := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+id, token)
-		assert.Equal(t, http.StatusGone, again.status, "a 403 ends polling (AAuth 1.0 state machine): %v", again.body)
+		assert.Equal(t, http.StatusOK, again.status, "another replica's poll does not use up the approval: %v", again.body)
 	})
 
 	refusals := map[string]struct {
@@ -584,10 +582,8 @@ func TestAAuthAuthTokensMigration(t *testing.T) {
 
 	ctx := context.Background()
 	const name = "097_aauth_auth_tokens"
-	up, err := fs.ReadFile(zeroid.MigrationFiles(), name+".up.sql")
-	require.NoError(t, err)
-	down, err := fs.ReadFile(zeroid.MigrationFiles(), name+".down.sql")
-	require.NoError(t, err)
+	up := readMigration(t, name+".up.sql")
+	down := readMigration(t, name+".down.sql")
 	tx, err := testDB.BeginTx(ctx, &sql.TxOptions{})
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
@@ -597,10 +593,10 @@ func TestAAuthAuthTokensMigration(t *testing.T) {
 		require.NoError(t, tx.QueryRowContext(ctx, q).Scan(&n))
 		return n
 	}
-	_, err = tx.ExecContext(ctx, string(down))
+	_, err = tx.ExecContext(ctx, down)
 	require.NoError(t, err)
 	assert.Zero(t, count(scopeColumn))
-	_, err = tx.ExecContext(ctx, string(up))
+	_, err = tx.ExecContext(ctx, up)
 	require.NoError(t, err)
 	assert.Equal(t, 1, count(scopeColumn))
 	assert.Equal(t, 0, count(`SELECT count(*) FROM aauth_ps_pending WHERE kind = 'auth'`), "down removed the auth requests")
@@ -621,10 +617,8 @@ func TestAAuthConformanceMigration(t *testing.T) {
 
 	ctx := context.Background()
 	const name = "098_aauth_ps_conformance"
-	up, err := fs.ReadFile(zeroid.MigrationFiles(), name+".up.sql")
-	require.NoError(t, err)
-	down, err := fs.ReadFile(zeroid.MigrationFiles(), name+".down.sql")
-	require.NoError(t, err)
+	up := readMigration(t, name+".up.sql")
+	down := readMigration(t, name+".down.sql")
 	tx, err := testDB.BeginTx(ctx, &sql.TxOptions{})
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
@@ -638,7 +632,7 @@ func TestAAuthConformanceMigration(t *testing.T) {
 		return n
 	}
 	require.Equal(t, 4, count(columns))
-	_, err = tx.ExecContext(ctx, string(down))
+	_, err = tx.ExecContext(ctx, down)
 	require.NoError(t, err)
 	assert.Zero(t, count(columns))
 
@@ -661,7 +655,7 @@ func TestAAuthConformanceMigration(t *testing.T) {
 		WHERE identity_id = ? AND kind = 'auth' AND auth_request->>'account' = 'work@example'`, p.agent)
 	require.NoError(t, err)
 
-	_, err = tx.ExecContext(ctx, string(up))
+	_, err = tx.ExecContext(ctx, up)
 	require.NoError(t, err, "a long legacy account does not stop the upgrade")
 	assert.Equal(t, 4, count(columns))
 	assert.Equal(t, 1, count(`SELECT count(*) FROM aauth_ps_pending WHERE status = 'expired' AND octet_length(auth_request->>'account') > 256 AND identity_id = '`+p.agent+`'`),

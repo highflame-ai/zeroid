@@ -90,8 +90,8 @@ func (s *Server) ownPending(ctx context.Context, w http.ResponseWriter, r *http.
 }
 
 // handlePoll is GET /ps/pending/{id} (protocol draft, "Deferred
-// Responses"): still waiting (202), the person token once approved, denied
-// (403) or expired (408), and 410 Gone once the answer was delivered or the
+// Responses"): still waiting (202), the token once approved, denied or
+// abandoned (403) or expired (408), and 410 Gone once the answer was delivered or the
 // agent cancelled.
 func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 	// One policy read for the whole request: the resource check and issuance.
@@ -125,6 +125,14 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 		// The requirement and its code were given once, in the first 202.
 		writePending(w, p.ID, p.InteractingAt != nil)
 	case statusApproved:
+		// Checked before the claim: replicas of one workload share an agent
+		// identity, and a poll by one must not use up another's approval.
+		if p.AuthRequest != nil {
+			if jkt, err := a.claims.Cnf.Thumbprint(); err != nil || jkt != p.AuthRequest.AgentJKT {
+				aauth.WriteError(w, r, http.StatusForbidden, "denied", "the agent signs with another key than the resource token names")
+				return
+			}
+		}
 		s.claim(ctx, w, r, p.ID, statusApproved, statusDelivered, func() {
 			// The binding is checked again, read fresh since the poll may
 			// have waited: an agent whose owner changed since the request
@@ -147,7 +155,7 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 				}
 				return
 			}
-			req, ok, final := s.approvedRequest(ctx, w, r, a, p)
+			req, ok, final := s.approvedRequest(ctx, w, r, p)
 			if ok {
 				// A denial recorded since the approval wins, as it would for
 				// a new request: the person's at the resource or, for an
@@ -187,18 +195,13 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 
 // approvedRequest is the token approved pending request p issues, or why
 // not, written with the polling error codes, and whether that is final. An
-// auth token is issued from the tokens its request verified, so the agent
-// must still sign with the key the resource named, and the token it
-// presented must still stand: otherwise, an auth token as well as a person
-// token, it never can be.
-func (s *Server) approvedRequest(ctx context.Context, w http.ResponseWriter, r *http.Request, a *agent, p *Pending) (req tokenRequest, ok, final bool) {
+// auth token is issued from the tokens its request verified, so the token
+// the agent presented must still stand: otherwise it never can be. The
+// caller has checked that the agent signs with the key the resource named.
+func (s *Server) approvedRequest(ctx context.Context, w http.ResponseWriter, r *http.Request, p *Pending) (req tokenRequest, ok, final bool) {
 	req = tokenRequest{resource: p.Resource, scope: p.Scope, auth: p.AuthRequest, polled: true}
 	if req.auth == nil {
 		return req, true, false
-	}
-	if jkt, err := a.claims.Cnf.Thumbprint(); err != nil || jkt != req.auth.AgentJKT {
-		aauth.WriteError(w, r, http.StatusForbidden, "denied", "the agent signs with another key than the resource token names")
-		return req, false, true
 	}
 	if !s.now().Before(req.auth.PresentedExp) {
 		presentedExpired(w, r, true)

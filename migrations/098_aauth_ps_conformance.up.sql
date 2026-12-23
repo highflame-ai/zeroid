@@ -5,6 +5,12 @@
 -- person's accounts at the resource a grant is for, and different accounts
 -- yield different auth tokens. A pending request and a remembered decision
 -- are therefore for one account ('' for none, and for person tokens).
+--
+-- ROLLOUT. Only deployments with aauth.person_server enabled are affected.
+-- Once the keys below are replaced, a pod on the previous release answers 500
+-- to an agent whose request needs a person, and to every decision, until it is
+-- replaced: its ON CONFLICT clauses name the old keys. Rolling the application
+-- back past this release means running this migration down first.
 SET LOCAL lock_timeout = '3s';
 
 ALTER TABLE aauth_ps_pending ADD COLUMN IF NOT EXISTS account TEXT NOT NULL DEFAULT '';
@@ -29,7 +35,7 @@ ALTER TABLE aauth_ps_consents DROP CONSTRAINT IF EXISTS aauth_ps_consents_pkey;
 ALTER TABLE aauth_ps_consents ADD PRIMARY KEY (identity_id, person_user_id, resource, kind, scope, account);
 
 -- Interaction codes are single-use: the person's arrival with a code
--- consumes it (code_hash cleared) and is recorded here, so a poll says
+-- consumes it and is recorded here, so a poll says
 -- "interacting", and a request that then expires undecided is "abandoned".
 ALTER TABLE aauth_ps_pending ADD COLUMN IF NOT EXISTS interacting_at TIMESTAMPTZ;
 

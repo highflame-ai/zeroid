@@ -225,9 +225,6 @@ func TestMinFetchInterval(t *testing.T) {
 	}
 }
 
-// TestKeySetValidator: a document the validator refuses is never parsed into
-// the cache, the refusal is distinguishable from an unreachable endpoint, and
-// keys cached from an earlier good fetch are dropped rather than kept serving.
 // A call made while a fetch is in flight gets that fetch's result.
 func TestMinFetchIntervalWaitsForInFlightFetch(t *testing.T) {
 	k1, k2 := keySetJSON(t, "k1"), keySetJSON(t, "k2")
@@ -260,6 +257,36 @@ func TestMinFetchIntervalWaitsForInFlightFetch(t *testing.T) {
 	}
 }
 
+// A caller that has hung up does not fail the fetch for everyone else, whose
+// answer its result is until the interval passes.
+func TestRefreshIfMissing_CanceledCallerStillFetches(t *testing.T) {
+	k1, k2 := keySetJSON(t, "k1"), keySetJSON(t, "k2")
+	var rotated atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if rotated.Load() {
+			_, _ = w.Write(k2)
+			return
+		}
+		_, _ = w.Write(k1)
+	}))
+	defer srv.Close()
+	c, err := New(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	rotated.Store(true)
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	c.RefreshIfMissing(gone, "k2")
+	if !c.HasKID("k2") {
+		t.Fatal("a canceled caller's refresh fetched nothing, and no other is allowed until the interval passes")
+	}
+}
+
+// TestKeySetValidator: a document the validator refuses is never parsed into
+// the cache, the refusal is distinguishable from an unreachable endpoint, and
+// keys cached from an earlier good fetch are dropped rather than kept serving.
 func TestKeySetValidator(t *testing.T) {
 	good := keySetJSON(t, "k1")
 	bad := []byte(`{"keys":[{"kty":"oct","k":"c2VjcmV0"}]}`)
