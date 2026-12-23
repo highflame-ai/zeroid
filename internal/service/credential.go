@@ -1929,7 +1929,7 @@ func (s *CredentialService) resolveIdentityPolicyID(ctx context.Context, identit
 	return policy.ID, nil
 }
 
-// RotateCredential revokes an existing credential and immediately issues a new one for the same identity.
+// RotateCredential issues a new credential for the same identity and revokes the existing one.
 // The new credential inherits the scopes and TTL of the old one unless overridden.
 func (s *CredentialService) RotateCredential(ctx context.Context, credID, accountID, projectID string, identity *domain.Identity) (*domain.AccessToken, *domain.IssuedCredential, error) {
 	old, err := s.repo.GetByID(ctx, credID, accountID, projectID)
@@ -1978,16 +1978,9 @@ func (s *CredentialService) RotateCredential(ctx context.Context, credID, accoun
 		return nil, nil, fmt.Errorf("%w: it acts for a person; repeat the grant that issued it", ErrCredentialNotRotatable)
 	}
 
-	// Revoke the old credential (cascades to descendants and fires the
-	// RevocationNotifier per affected JTI, same as any other revoke path).
-	revoked, err := s.repo.Revoke(ctx, credID, accountID, projectID, "rotated")
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to revoke old credential during rotation: %w", err)
-	}
-	s.dispatchRevocations(ctx, revoked, "rotated")
-
-	// Issue a new one with the same parameters.
-	return s.IssueCredential(ctx, IssueRequest{
+	// Issue first: a policy or scope tightened since may refuse the new token,
+	// and the old one must then keep working.
+	token, issued, err := s.IssueCredential(ctx, IssueRequest{
 		Identity:              identity,
 		Scopes:                old.Scopes,
 		TTL:                   old.TTLSeconds,
@@ -1996,6 +1989,18 @@ func (s *CredentialService) RotateCredential(ctx context.Context, credID, accoun
 		FederatedClientAuth:   old.FederatedClientAuth,
 		ResolveIdentityPolicy: true,
 	})
+	if err != nil {
+		return nil, nil, err
+	}
+	// Revoke the old credential (cascades to descendants and fires the
+	// RevocationNotifier per affected JTI, same as any other revoke path).
+	revoked, err := s.repo.Revoke(ctx, credID, accountID, projectID, "rotated")
+	if err != nil {
+		// The new token is never returned, so nobody holds it.
+		return nil, nil, fmt.Errorf("failed to revoke old credential during rotation: %w", err)
+	}
+	s.dispatchRevocations(ctx, revoked, "rotated")
+	return token, issued, nil
 }
 
 // coalesceScopeSlice returns an empty slice if scopes is nil (avoids DB NOT NULL violations).

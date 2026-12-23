@@ -97,7 +97,8 @@ func (s *Server) PendingByCode(ctx context.Context, accountID, projectID, code s
 		}
 		var spent bool
 		err = tx.NewSelect().Table("aauth_ps_pending").
-			ColumnExpr("interacting_at IS NOT NULL OR status NOT IN (?, ?)", statusPending, statusExpired).
+			// Not by status alone: the agent's poll makes an expired one delivered.
+			ColumnExpr("interacting_at IS NOT NULL OR decided_at IS NOT NULL OR status = ?", statusCancelled).
 			Where("code_hash = ? AND account_id = ? AND project_id = ?", h, accountID, projectID).Scan(ctx, &spent)
 		switch {
 		case errors.Is(err, sql.ErrNoRows):

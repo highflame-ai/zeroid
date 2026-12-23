@@ -352,3 +352,39 @@ func TestRevokedToken_AtZeroIDsOwnEndpoints(t *testing.T) {
 		})
 	}
 }
+
+// Caddy's forward_auth passes the client's own query on when its uri has none,
+// so a resource named there is the client's word, not the proxy's.
+func TestForwardAuth_ClientCannotNameTheResource(t *testing.T) {
+	const mine = "https://orders.example.test/mcp"
+	bound := boundParentToken(t, "verify-spoof", mine)
+	for name, tc := range map[string]struct {
+		query, clientQuery string
+		want               int
+	}{
+		"the client's query passed on":  {"?resource=" + mine, "?resource=" + mine, http.StatusUnauthorized},
+		"named by the proxy":            {"?resource=" + mine, "?page=2", http.StatusOK},
+		"named by the client only":      {"", "?resource=" + mine, http.StatusUnauthorized},
+		"by the proxy, client has none": {"?resource=" + mine, "", http.StatusOK},
+	} {
+		t.Run(name, func(t *testing.T) {
+			resp := get(t, verifyPath+tc.query, map[string]string{
+				"Authorization": "Bearer " + bound, "X-Forwarded-Method": http.MethodGet, "X-Forwarded-Uri": forwardedPath + tc.clientQuery,
+			})
+			_ = resp.Body.Close()
+			assert.Equal(t, tc.want, resp.StatusCode)
+		})
+	}
+}
+
+// An agent gets proofs in its own name only.
+func TestGenerateProof_OwnIdentityOnly(t *testing.T) {
+	token, own := issueClientCredentialsToken(t, "proof-own")
+	other := registerIdentity(t, uid("proof-other"), []string{"data:read"}).ID
+	for id, want := range map[string]int{own: http.StatusOK, other: http.StatusForbidden} {
+		resp := post(t, adminPath("/proof/generate"), map[string]any{"identity_id": id, "audience": "https://a.example.test"},
+			map[string]string{"Authorization": "Bearer " + token})
+		_ = resp.Body.Close()
+		assert.Equal(t, want, resp.StatusCode)
+	}
+}

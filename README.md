@@ -1006,8 +1006,8 @@ check and the write run in one transaction, under a lock on the policy row.
 | DELETE | `/attestation-policies/{id}` | Delete attestation policy |
 | POST | `/signals/ingest` | Ingest CAE signal |
 | GET | `/signals/stream` | SSE signal stream |
-| POST | `/proofs/generate` | Generate WIMSE proof token |
-| POST | `/proofs/verify` | Verify WIMSE proof token |
+| POST | `/proof/generate` | Generate a WIMSE proof token for the calling agent |
+| POST | `/proof/verify` | Verify WIMSE proof token |
 | GET | `/delegations/graph` | Depth-bounded delegation subgraph centered on an identity (`?identity_id=&depth=`) |
 | GET | `/delegations/by-jti/{jti}` | Full lineage root → leaf for any credential (forensic provenance walk) |
 | GET | `/delegations/chains` | List delegation tree summaries in a time window (`?since=&until=&limit=`) |

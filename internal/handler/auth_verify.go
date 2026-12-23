@@ -31,6 +31,16 @@ func forwardedRequest(r *http.Request) (method, target string, ok bool) {
 	return method, self.Scheme + "://" + self.Host + uri, true
 }
 
+// namedResources returns the resources the proxy says its upstream is, from the
+// verify URL it calls. Caddy passes the client's own query on when its `uri` has
+// none, so a query that is only the client's names nothing.
+func namedResources(r *http.Request) []string {
+	if _, clientQuery, _ := strings.Cut(r.Header.Get("X-Forwarded-Uri"), "?"); clientQuery == r.URL.RawQuery {
+		return nil
+	}
+	return r.URL.Query()["resource"]
+}
+
 // tokenHasPrincipalType reports whether a token carries the principal_type
 // claim, which only rfc8693-profile tokens do. Called only after Introspect
 // has verified the token's signature and that it is active, so reading its
@@ -86,7 +96,7 @@ func tokenHasPrincipalType(token string) bool {
 //
 //	# Caddy (sets X-Forwarded-Method and X-Forwarded-Uri itself, as Traefik does)
 //	forward_auth zeroid:8899 {
-//	  uri /oauth2/token/verify
+//	  uri /oauth2/token/verify?   # the ? drops the client's own query
 //	  copy_headers X-Forwarded-User X-Zeroid-Subject X-Zeroid-Principal-Type X-Zeroid-Actor X-Zeroid-Identity-Type X-Zeroid-Trust-Level X-Zeroid-Account-ID X-Zeroid-Project-ID
 //	}
 //
@@ -154,7 +164,7 @@ func (a *API) authVerifyHandler(w http.ResponseWriter, r *http.Request) {
 	// is none. This only narrows: a match is no proof the token was minted for
 	// the upstream (see bindResourceOnIssue), as an unbound token passes too.
 	aud, _ := claims["aud"].([]string)
-	accepted := append(r.URL.Query()["resource"], a.issuer)
+	accepted := append(namedResources(r), a.issuer)
 	if !slices.ContainsFunc(aud, func(id string) bool { return slices.Contains(accepted, id) }) {
 		refuse(middleware.WWWAuthenticate, oautherror.InvalidToken, "the token is bound to another resource")
 		return
