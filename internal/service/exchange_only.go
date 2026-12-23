@@ -24,7 +24,8 @@ import (
 // signed with typ "JWT" instead of the at+jwt access-token type (RFC 9068
 // §2.1), whatever the identity policy's jwt_typ says. A federation endpoint
 // may refuse an at+jwt assertion, as an access token presented as an identity
-// assertion.
+// assertion. It is never DPoP-bound (no cnf), because the third party receives
+// no proof with it.
 //
 // The check runs on the aud IssueCredential is about to sign, not where
 // `resource` is parsed, so it also covers audiences that arrive without a

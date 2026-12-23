@@ -537,7 +537,8 @@ func (a *API) registerOAuthRoutes(api huma.API) {
 			"**DPoP (RFC 9449):** Clients may attach a `DPoP` header carrying a proof JWT to bind the issued token to a key. " +
 			"When the proof validates, the response sets `token_type: \"DPoP\"` (instead of `\"Bearer\"`) and the issued JWT carries " +
 			"a `cnf.jkt` claim equal to the proof key's JWK thumbprint. Resource servers retrieve `cnf` via introspection and " +
-			"validate the caller's per-request DPoP proof themselves. Proof JTIs are single-use within a 60s freshness window.",
+			"validate the caller's per-request DPoP proof themselves. Proof JTIs are single-use within a 60s freshness window. " +
+			"A token for an exchange-only resource is an assertion, not an access token: it is never bound, and its `token_type` is `N_A`.",
 		Tags: []string{"OAuth"},
 	}, a.tokenOp)
 

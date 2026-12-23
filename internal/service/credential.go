@@ -1243,11 +1243,6 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 		_ = token.Set("act", actClaim)
 	}
 
-	// DPoP binding: embed cnf.jkt so resource servers can match the proof key (RFC 9449 §6.1).
-	if req.DPoPKeyThumbprint != "" {
-		_ = token.Set("cnf", map[string]string{"jkt": req.DPoPKeyThumbprint})
-	}
-
 	// Sign with the issuer's current key, the same one for every grant. See
 	// accessTokenTyp for typ.
 	typ := accessTokenTyp(identityPolicy)
@@ -1261,11 +1256,19 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 			return nil, nil, err
 		}
 		// An assertion for a third party, not an access token (see
-		// exchange_only.go).
+		// exchange_only.go). It is presented without a DPoP proof, so it is
+		// not bound to the key of the proof sent with the request.
 		if exchangeOnly {
 			typ = domain.JWTTypJWT
+			req.DPoPKeyThumbprint = ""
 		}
 	}
+
+	// DPoP binding: embed cnf.jkt so resource servers can match the proof key (RFC 9449 §6.1).
+	if req.DPoPKeyThumbprint != "" {
+		_ = token.Set("cnf", map[string]string{"jkt": req.DPoPKeyThumbprint})
+	}
+
 	var signed []byte
 	var signErr error
 	if req.AAuthTokenSigner != nil {

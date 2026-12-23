@@ -6,6 +6,9 @@
 package integration_test
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"net/http"
 	"testing"
 
@@ -44,6 +47,27 @@ func TestExchangeOnlyResources(t *testing.T) {
 		assert.Equal(t, "JWT", headerTyp(t, got["access_token"].(string)))
 		assert.Equal(t, "urn:ietf:params:oauth:token-type:jwt", got["issued_token_type"])
 		assert.Equal(t, "N_A", got["token_type"])
+	})
+
+	t.Run("a DPoP proof does not bind it to a key", func(t *testing.T) {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		require.NoError(t, err)
+		exchange := func(resource string) map[string]any {
+			code, got := postStatus(t, "/oauth2/token", gw.auth(t, onBehalf(subject, resource)),
+				map[string]string{"DPoP": buildCustomDPoPProof(t, key, nil, nil)})
+			require.Equal(t, http.StatusOK, code, "%v", got)
+			return got
+		}
+
+		got := exchange(exchangeOnlyResource)
+		assert.NotContains(t, decodeJWTPayload(t, got["access_token"].(string)), "cnf")
+		assert.NotContains(t, introspect(t, got["access_token"].(string)), "cnf")
+		assert.Equal(t, "N_A", got["token_type"])
+
+		// The same exchange for any other resource is still bound.
+		got = exchange(receiverResource)
+		assert.Contains(t, decodeJWTPayload(t, got["access_token"].(string)), "cnf")
+		assert.Equal(t, "DPoP", got["token_type"])
 	})
 
 	t.Run("another service's on-behalf exchange is refused", func(t *testing.T) {
