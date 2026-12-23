@@ -218,8 +218,8 @@ func TestAAuthPersonServerCoHosted(t *testing.T) {
 		res := p.subagent(t, pk, parent, child, "ps1")
 		require.Equal(t, http.StatusOK, res.status, "body=%v", res.body)
 		got := p.psRequest(t, child, "/ps/person", res.body["agent_token"].(string), aauthHost)
-		assert.Equal(t, http.StatusBadRequest, got.status, "body=%v", got.body)
-		assert.Equal(t, "invalid_request", got.body["error"])
+		assert.Equal(t, http.StatusForbidden, got.status, "body=%v", got.body)
+		assert.Equal(t, "denied", got.body["error"], "AAuth 1.0: a sub-agent's token request is denied")
 	})
 
 	t.Run("a revoked agent token is refused", func(t *testing.T) {
@@ -436,6 +436,10 @@ func TestAAuthPersonServerCoHosted(t *testing.T) {
 		assert.Equal(t, "abandoned", got.body["error"])
 		got = p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+pendingID(t, unseen), token)
 		assert.Equal(t, http.StatusRequestTimeout, got.status, "body=%v", got.body)
+		for _, res := range []apResponse{left, unseen} {
+			again := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+pendingID(t, res), token)
+			assert.Equal(t, http.StatusGone, again.status, "a terminal answer is given once, then 410: %v", again.body)
+		}
 	})
 
 	t.Run("interaction: unrecognized codes are limited per tenant", func(t *testing.T) {
@@ -601,7 +605,7 @@ func TestAAuthPersonServerCoHosted(t *testing.T) {
 		defer p.setOwner(t, psOwner)
 		res := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+id, token)
 		assert.Equal(t, http.StatusForbidden, res.status, "body=%v", res.body)
-		assert.Equal(t, "denied", res.body["error"])
+		assert.Equal(t, "revoked", res.body["error"], "the agent's binding to the person was revoked")
 	})
 
 	t.Run("a poll of an unknown id counts nothing", func(t *testing.T) {

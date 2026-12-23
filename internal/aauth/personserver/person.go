@@ -192,6 +192,9 @@ func (s *Server) consent(ctx context.Context, identityID, person, resource strin
 type tokenRequest struct {
 	resource, scope, justification string
 	auth                           *authGrant
+	// polled is set when the token is issued on a poll of an approved
+	// request, whose failures take the polling error codes.
+	polled bool
 }
 
 // account is the resource's account the request is for: its resource
@@ -366,13 +369,9 @@ func (s *Server) issue(w http.ResponseWriter, r *http.Request, a *agent, person 
 		}
 		if g.PresentedExp.Before(notAfter) {
 			notAfter = g.PresentedExp
-			expired = func() {
-				aauth.WriteError(w, r, http.StatusBadRequest, "expired_presented_token", "the presented token has expired")
-			}
+			expired = func() { presentedExpired(w, r, req.polled) }
 		}
-		revoked = func() {
-			aauth.WriteError(w, r, http.StatusBadRequest, "revoked_presented_token", "the presented token was revoked")
-		}
+		revoked = func() { presentedRevoked(w, r, req.polled) }
 	} else {
 		claims["sub"] = directedSubject([]byte(s.cfg.SubjectSecret), a.identity.AccountID+":"+person, req.resource)
 		if jkt, err = a.claims.Cnf.Thumbprint(); err != nil {
@@ -472,6 +471,28 @@ func (s *Server) issue(w http.ResponseWriter, r *http.Request, a *agent, person 
 	}
 	aauth.WriteJSON(w, http.StatusOK, map[string]any{field: issued.AccessToken, "expires_in": issued.ExpiresIn})
 	return true
+}
+
+// presentedExpired answers that the token an auth request presented has
+// expired: expired_presented_token on the request (AAuth 1.0 "Token
+// Endpoint Error Codes"), 408 expired on a poll ("Polling Error Codes"),
+// after which the agent starts over with fresh tokens.
+func presentedExpired(w http.ResponseWriter, r *http.Request, polled bool) {
+	if polled {
+		aauth.WriteError(w, r, http.StatusRequestTimeout, "expired", "the presented token has expired")
+		return
+	}
+	aauth.WriteError(w, r, http.StatusBadRequest, "expired_presented_token", "the presented token has expired")
+}
+
+// presentedRevoked answers that the token an auth request presented was
+// revoked: revoked_presented_token on the request, 403 revoked on a poll.
+func presentedRevoked(w http.ResponseWriter, r *http.Request, polled bool) {
+	if polled {
+		aauth.WriteError(w, r, http.StatusForbidden, "revoked", "the presented token was revoked")
+		return
+	}
+	aauth.WriteError(w, r, http.StatusBadRequest, "revoked_presented_token", "the presented token was revoked")
 }
 
 // directedSubject is a person's identifier at one resource (protocol draft,

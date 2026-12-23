@@ -83,10 +83,10 @@ Every request to `/ps/*` but the metadata and keys passes these checks. A body o
 | The request is signed under the AAuth profile of RFC 9421 for this Person Server's host. A body is covered (`content-digest`, `content-type`), and `created` is within 60 seconds. | `401`, `Signature-Error: invalid_signature`; `invalid_input` (with `required_input`) when a required component isn't covered; `clock_skew` when `created` is more than 60 seconds ahead of the server's clock. |
 | The Signature-Key scheme is `jwt`. Agents may not use `hwk` or `jwks_uri` here. | `401` `unsupported_scheme`, with `Accept-Signature-Scheme: jwt` |
 | The `jwt` is an agent token from the co-hosted Agent Provider, or from a remote one an enabled `aauth_agent_provider` row trusts (chosen by its `iss` before any key is fetched), signed with a key that provider publishes, and bound to the key that signed the request. | `401` `invalid_jwt`, or `expired_jwt` |
-| The agent token's `ps` is this Person Server. | `403` `invalid_request` |
-| The agent isn't a sub-agent: a sub-agent's parent requests for it. | `400` `invalid_request` |
+| The agent token's `ps` is this Person Server. | `403` `denied` |
+| The agent isn't a sub-agent: a sub-agent's parent requests for it. | `403` `denied` |
 | For the co-hosted Agent Provider's agent: the agent token's credential is neither revoked nor unknown, and its identity is active. | `401` `revoked_jwt` |
-| For a remote agent: an enabled binding under the row maps its agent identifier to an active identity, or the row's first contact registers or adopts one. | `403` `access_denied` |
+| For a remote agent: an enabled binding under the row maps its agent identifier to an active identity, or the row's first contact registers or adopts one. | `403` `denied` |
 
 Errors use the AAuth problem format, `application/problem+json` with `error` and `detail`, plus `error_trace_id`: a random id ZeroID makes for that error and logs with it, with the request's `request_id` and, for a `500`, the cause. Signature failures carry the code in `Signature-Error`.
 
@@ -143,12 +143,14 @@ The agent polls the pending URL with a signed `GET` (no body). Only the agent th
 
 | State | Poll answer |
 |---|---|
-| Waiting, within 10 minutes | `202` `{"status": "pending"}`, `Retry-After: 5` |
+| Waiting, within 10 minutes | `202` `{"status": "pending"}`, or `"interacting"` once the person has arrived with the code; `Retry-After: 5` |
 | Approved | `200` with the person token, once |
 | Denied | `403` `denied`, once |
-| Approved, but the agent's owner has changed since | `403` `denied` |
-| Not decided in 10 minutes | `408` `expired` |
-| Answered already, or cancelled | `410` |
+| Approved, but the agent's owner has changed since | `403` `revoked` (the agent's binding to the person was revoked) |
+| Approved, but a token the request depends on was revoked since (an auth request's presented token), or it is polled with another key than the resource named | `403` `revoked`, or `403` `denied` for the key |
+| Approved, but the presented token has expired since | `408` `expired` |
+| Not decided in 10 minutes | `408` `expired`, or `403` `abandoned` when the person arrived with the code but did not answer |
+| Answered already (any terminal answer above is given once), or cancelled | `410` |
 | Polled more than twice `requests_per_minute` in a minute | `429` `slow_down`, with `Retry-After` |
 
 A poll may send `Prefer: wait=N` to be held until the person decides, for up to `N` seconds (at most 10, inside the server's write timeout) and never past the request's expiry; the answer carries `Preference-Applied: wait=N`. Without it a poll answers at once.
@@ -223,7 +225,7 @@ Scopes are compared as sets: `write read write` is `read write`, the form shown 
 | `jti`, `iat`, `exp` | At most an hour, never past the agent token, the presented token, or the policy's `max_ttl_seconds` |
 | `cnf.jwk` | The agent's key, with `alg` |
 
-Each auth token is a credential row with grant type `aauth_auth`, the child of the person token behind it: the one the agent presented, or the one the auth token it presented was issued on. Revoking that person token, or the agent token above it, revokes it, and a step-up never deepens the chain. An approved request whose presented token expired or was revoked before its poll is answered once (`expired_presented_token`, `revoked_presented_token`) and then gone (`410`). A remote agent's auth token is also linked to its agent token, as its person tokens are. A local agent may sign the request with another of its agent tokens on the same key. That one is checked as the token is issued, but revoking it alone later does not revoke the auth token. Revoking the agent token above the person token does, as does revoking or deactivating the agent.
+Each auth token is a credential row with grant type `aauth_auth`, the child of the person token behind it: the one the agent presented, or the one the auth token it presented was issued on. Revoking that person token, or the agent token above it, revokes it, and a step-up never deepens the chain. An approved request whose presented token expired or was revoked before its poll is answered once (`408` `expired`, `403` `revoked`: the polling codes) and then gone (`410`). A remote agent's auth token is also linked to its agent token, as its person tokens are. A local agent may sign the request with another of its agent tokens on the same key. That one is checked as the token is issued, but revoking it alone later does not revoke the auth token. Revoking the agent token above the person token does, as does revoking or deactivating the agent.
 
 **Step up.** An agent holding an auth token for `read` that meets a write needing `write` presents that auth token; the resource asks for `write`; the person approves `write`; the new token carries `write` alone.
 

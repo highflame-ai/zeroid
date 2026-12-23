@@ -413,6 +413,6 @@ func TestAAuthPersonServerSharedAgentProvider(t *testing.T) {
 		r.call(t, http.MethodPatch, "/external-issuers/"+r.rowID, map[string]any{"enabled": false}, http.StatusOK)
 		res := ask(t, k, token)
 		assert.Equal(t, http.StatusForbidden, res.status, "body=%v", res.body)
-		assert.Equal(t, "access_denied", res.body["error"])
+		assert.Equal(t, "denied", res.body["error"])
 	})
 }

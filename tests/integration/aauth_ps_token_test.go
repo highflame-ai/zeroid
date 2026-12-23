@@ -276,8 +276,8 @@ func TestAAuthPersonServerAuthTokens(t *testing.T) {
 		require.Equal(t, http.StatusAccepted, first.status, "body=%v", first.body)
 		p.revokeAgentToken(t, pt4) // by jti: the person token's row
 		got := p.decideAndPoll(t, k, token, first, true)
-		assert.Equal(t, http.StatusBadRequest, got.status, "body=%v", got.body)
-		assert.Equal(t, "revoked_presented_token", got.body["error"])
+		assert.Equal(t, http.StatusForbidden, got.status, "body=%v", got.body)
+		assert.Equal(t, "revoked", got.body["error"], "a poll takes the polling codes")
 		again := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+pendingID(t, first), token)
 		assert.Equal(t, http.StatusGone, again.status, "final: not reopened, %v", again.body)
 	})
@@ -290,8 +290,8 @@ func TestAAuthPersonServerAuthTokens(t *testing.T) {
 		require.Equal(t, http.StatusAccepted, first.status, "body=%v", first.body)
 		p.revokeAgentToken(t, stepFrom) // by jti: that auth token's row alone
 		polled := p.decideAndPoll(t, k, token, first, true)
-		assert.Equal(t, http.StatusBadRequest, polled.status, "body=%v", polled.body)
-		assert.Equal(t, "revoked_presented_token", polled.body["error"])
+		assert.Equal(t, http.StatusForbidden, polled.status, "body=%v", polled.body)
+		assert.Equal(t, "revoked", polled.body["error"])
 		again := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+pendingID(t, first), token)
 		assert.Equal(t, http.StatusGone, again.status, "final: not reopened, %v", again.body)
 	})
@@ -463,7 +463,7 @@ func TestAAuthPersonServerAuthTokens(t *testing.T) {
 		assert.Equal(t, "denied", got.body["error"])
 	})
 
-	t.Run("an approved request issues only to the key the resource named", func(t *testing.T) {
+	t.Run("an approved request polled with another key than the resource named is denied", func(t *testing.T) {
 		first := p.authToken(t, k, token, res.token(t, k, pt, "share"), pt)
 		require.Equal(t, http.StatusAccepted, first.status, "body=%v", first.body)
 		id := pendingID(t, first)
@@ -471,10 +471,10 @@ func TestAAuthPersonServerAuthTokens(t *testing.T) {
 		require.Equal(t, http.StatusOK, status, "%v", body)
 		k2, token2 := p.enroll(t) // the same agent, another key
 		got := p.pendingCall(t, k2, http.MethodGet, "/ps/pending/"+id, token2)
-		assert.Equal(t, http.StatusBadRequest, got.status, "body=%v", got.body)
-		assert.Equal(t, "invalid_resource_token", got.body["error"])
+		assert.Equal(t, http.StatusForbidden, got.status, "body=%v", got.body)
+		assert.Equal(t, "denied", got.body["error"])
 		again := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+id, token)
-		assert.Equal(t, http.StatusOK, again.status, "the right key still gets it: %v", again.body)
+		assert.Equal(t, http.StatusGone, again.status, "a 403 ends polling (AAuth 1.0 state machine): %v", again.body)
 	})
 
 	refusals := map[string]struct {
@@ -560,8 +560,8 @@ func TestAAuthPersonServerAuthTokenPresentedExpires(t *testing.T) {
 	require.Equal(t, http.StatusAccepted, first.status, "body=%v", first.body)
 	time.Sleep(time.Until(time.Unix(int64(decodeJWTPayload(t, pt)["exp"].(float64)), 0).Add(100 * time.Millisecond)))
 	got := p.decideAndPoll(t, k, token, first, true)
-	assert.Equal(t, http.StatusBadRequest, got.status, "body=%v", got.body)
-	assert.Equal(t, "expired_presented_token", got.body["error"])
+	assert.Equal(t, http.StatusRequestTimeout, got.status, "body=%v", got.body)
+	assert.Equal(t, "expired", got.body["error"], "a poll takes the polling codes")
 	again := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+pendingID(t, first), token)
 	assert.Equal(t, http.StatusGone, again.status, "final: not reopened, %v", again.body)
 }

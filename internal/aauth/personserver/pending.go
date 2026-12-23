@@ -109,11 +109,14 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 	switch p.Status {
 	case statusPending, statusExpired:
 		if p.Status == statusExpired || !s.now().Before(p.ExpiresAt) {
-			if p.InteractingAt != nil {
-				aauth.WriteError(w, r, http.StatusForbidden, "abandoned", "the person opened the request but did not answer")
-				return
-			}
-			aauth.WriteError(w, r, http.StatusRequestTimeout, "expired", "the person did not answer in time")
+			// Answered once, then 410 (AAuth 1.0 "Pending URL Security").
+			s.claim(ctx, w, r, p.ID, p.Status, statusDelivered, func() {
+				if p.InteractingAt != nil {
+					aauth.WriteError(w, r, http.StatusForbidden, "abandoned", "the person opened the request but did not answer")
+					return
+				}
+				aauth.WriteError(w, r, http.StatusRequestTimeout, "expired", "the person did not answer in time")
+			})
 			return
 		}
 		// The requirement and its code were given once, in the first 202.
@@ -131,7 +134,7 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 			}
 			a.identity = current
 			if a.identity.OwnerUserID != p.PersonUserID {
-				aauth.WriteError(w, r, http.StatusForbidden, "denied", "the agent's person changed since the approval")
+				aauth.WriteError(w, r, http.StatusForbidden, "revoked", "the agent's binding to the person was revoked: its person changed since the approval")
 				return
 			}
 			// And the policy: one narrowed since no longer lets it ask.
@@ -180,22 +183,22 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 }
 
 // approvedRequest is the token approved pending request p issues, or why
-// not, written, and whether that is final. An auth token is issued from
-// the tokens its request verified, so the agent must still sign with the
-// key the resource named (it may poll again with it), and the token it
-// presented must still stand: one since expired or revoked, an auth token
-// as well as a person token, means it never can be.
+// not, written with the polling error codes, and whether that is final. An
+// auth token is issued from the tokens its request verified, so the agent
+// must still sign with the key the resource named, and the token it
+// presented must still stand: otherwise, an auth token as well as a person
+// token, it never can be.
 func (s *Server) approvedRequest(ctx context.Context, w http.ResponseWriter, r *http.Request, a *agent, p *Pending) (req tokenRequest, ok, final bool) {
-	req = tokenRequest{resource: p.Resource, scope: p.Scope, auth: p.AuthRequest}
+	req = tokenRequest{resource: p.Resource, scope: p.Scope, auth: p.AuthRequest, polled: true}
 	if req.auth == nil {
 		return req, true, false
 	}
 	if jkt, err := a.claims.Cnf.Thumbprint(); err != nil || jkt != req.auth.AgentJKT {
-		aauth.WriteError(w, r, http.StatusBadRequest, "invalid_resource_token", "the agent signs with another key than the resource token names")
-		return req, false, false
+		aauth.WriteError(w, r, http.StatusForbidden, "denied", "the agent signs with another key than the resource token names")
+		return req, false, true
 	}
 	if !s.now().Before(req.auth.PresentedExp) {
-		aauth.WriteError(w, r, http.StatusBadRequest, "expired_presented_token", "the presented token has expired")
+		presentedExpired(w, r, true)
 		return req, false, true
 	}
 	row, err := s.creds.CredentialByJTI(ctx, req.auth.PresentedJTI)
@@ -204,7 +207,7 @@ func (s *Server) approvedRequest(ctx context.Context, w http.ResponseWriter, r *
 		serverError(w, r, "reading the presented token", err)
 		return req, false, false
 	case err != nil || row.IsRevoked:
-		aauth.WriteError(w, r, http.StatusBadRequest, "revoked_presented_token", "the presented token was revoked")
+		presentedRevoked(w, r, true)
 		return req, false, true
 	}
 	return req, true, false

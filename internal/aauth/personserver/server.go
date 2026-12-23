@@ -269,12 +269,12 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (*agent, [
 	}
 	// The agent asks the Person Server its token names, and no other.
 	if claims.PS != s.cfg.Issuer {
-		aauth.WriteError(w, r, http.StatusForbidden, "invalid_request", "the agent token names another Person Server ("+claims.PS+")")
+		aauth.WriteError(w, r, http.StatusForbidden, "denied", "the agent token names another Person Server ("+claims.PS+")")
 		return nil, nil, false
 	}
 	// A sub-agent's parent requests for it (protocol draft, "Sub-Agents").
 	if claims.ParentAgent != "" {
-		aauth.WriteError(w, r, http.StatusBadRequest, "invalid_request", "a sub-agent may not call the Person Server; its parent requests for it")
+		aauth.WriteError(w, r, http.StatusForbidden, "denied", "a sub-agent may not call the Person Server; its parent requests for it")
 		return nil, nil, false
 	}
 	if remote != nil {
@@ -295,7 +295,7 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (*agent, [
 		var oe *service.OAuthError
 		switch {
 		case errors.As(err, &oe) && oe.HTTPStatus < http.StatusInternalServerError:
-			aauth.WriteError(w, r, http.StatusForbidden, "access_denied", oe.Description)
+			aauth.WriteError(w, r, http.StatusForbidden, "denied", oe.Description)
 			return nil, nil, false
 		case err != nil:
 			serverError(w, r, "resolving a remote agent", err)
