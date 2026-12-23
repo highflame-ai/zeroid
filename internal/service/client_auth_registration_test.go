@@ -2,7 +2,12 @@ package service
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -116,6 +121,30 @@ func TestClientJWKSCache(t *testing.T) {
 		stillA, err := c.Get("c", "https://1.example.com/jwks.json")
 		require.NoError(t, err)
 		require.Same(t, a, stillA, "the most-recently-used entry must survive eviction")
+	})
+
+	t.Run("concurrent first lookups fetch once", func(t *testing.T) {
+		var hits atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			time.Sleep(50 * time.Millisecond)
+			_, _ = w.Write([]byte(`{"keys":[]}`))
+		}))
+		defer srv.Close()
+		c := NewClientJWKSCache(4, authjwt.WithHTTPClient(srv.Client()))
+		defer c.Close()
+
+		clients := make([]*authjwt.JWKSClient, 20)
+		var wg sync.WaitGroup
+		for i := range clients {
+			wg.Go(func() { clients[i], _ = c.Get("c", srv.URL) })
+		}
+		wg.Wait()
+		require.EqualValues(t, 1, hits.Load())
+		for _, got := range clients {
+			require.NotNil(t, got)
+			require.Same(t, clients[0], got)
+		}
 	})
 
 	t.Run("a zero or negative cap falls back to the default", func(t *testing.T) {
