@@ -100,12 +100,25 @@ func TestTokenInspectionBranches_CIMDPublicDPoPBound(t *testing.T) {
 	assert.Equal(t, false, introspectAs(access)["active"], "a proof for the bound key revokes")
 }
 
-// An anonymous caller (where the deployment allows one) is unchanged: it
-// revokes a DPoP-bound token it presents without a proof, and a stray DPoP
-// header is not read.
-func TestTokenInspectionBranches_AnonymousUnchanged(t *testing.T) {
-	_, owner := foreignToken(t)
-	bound, _ := publicClientTokens(t, generateKey(t))
-	revokeAs(t, map[string]any{"token": bound}, map[string]string{"DPoP": "not-a-proof"})
-	assert.False(t, activeByConfidential(t, bound, owner))
+// An anonymous caller (where the deployment allows one) needs a bound token's
+// proof like a public client, or leaving out client_id would skip it.
+func TestTokenInspectionBranches_AnonymousNeedsProof(t *testing.T) {
+	unbound, owner := foreignToken(t)
+	revokeAs(t, map[string]any{"token": unbound}, map[string]string{"DPoP": "not-a-proof"})
+	assert.False(t, activeByConfidential(t, unbound, owner), "possession revokes an unbound token; the header is not read")
+
+	_, owner = foreignToken(t)
+	key := generateKey(t)
+	for _, kind := range []string{"access_token", "refresh_token"} {
+		access, refresh := publicClientTokens(t, key)
+		body := map[string]any{"token": access}
+		if kind == "refresh_token" {
+			body["token"] = refresh
+		}
+		revokeRefusedForProof(t, body, nil, kind+", no proof")
+		revokeRefusedForProof(t, body, revokeProof(t, testServer.URL, generateKey(t)), kind+", another key's proof")
+		assert.True(t, activeByConfidential(t, access, owner), kind)
+		revokeAs(t, body, revokeProof(t, testServer.URL, key))
+		assert.False(t, activeByConfidential(t, access, owner), kind)
+	}
 }

@@ -39,7 +39,7 @@ const revocationFailedDescription = "the token could not be revoked; retry the r
 //
 //   - the presented client authentication is refused: invalid_client / 401
 //     (or invalid_request / 400 for a malformed one);
-//   - a public client's own live token is DPoP-bound and the request has no
+//   - a public client's own (or an anonymous caller's) live token is DPoP-bound and the request has no
 //     valid proof for its key: invalid_dpop_proof / 400;
 //   - the server failed to look up or revoke the token: server_error / 500.
 //     Answering 200 would tell the client its token is dead when it may not be
@@ -85,10 +85,11 @@ const revocationFailedDescription = "the token could not be revoked; retry the r
 // is bound. For a refresh token whose family has nothing live left, a missing
 // or bad proof is no error.
 //
-// An anonymous caller, where the deployment allows one, needs no proof:
-// possession of the token is its authorization.
+// An anonymous caller, where the deployment allows one, needs the proof too, or
+// leaving out client_id would skip it. For an unbound token, possession is its
+// authorization.
 //
-// The legacy setting lifts the DPoP rule for every public client, and the
+// The legacy setting lifts the DPoP rule for every caller, and the
 // own-token rule for registered ones.
 func (s *OAuthService) RevokeForClient(ctx context.Context, req RevocationRequest) error {
 	legacy := s.legacyPublicClientInspection.Load()
@@ -119,8 +120,10 @@ func (s *OAuthService) RevokeForClient(ctx context.Context, req RevocationReques
 		clientID, _ = ClientIDFromAssertion(req.ClientAssertion)
 	}
 	scope := revocationScope{clientID: clientID, proofThumbprint: req.ProofThumbprint}
-	if !legacy && caller.Class == CallerPublic {
-		scope.ownAccessTokensOnly, scope.allowNoClient, scope.requireDPoP = true, true, true
+	if !legacy {
+		scope.requireDPoP = caller.Class == CallerPublic || caller.Class == CallerAnonymous
+		scope.ownAccessTokensOnly = caller.Class == CallerPublic
+		scope.allowNoClient = caller.Class == CallerPublic
 	}
 	return revocationFailure(s.revokeToken(ctx, req.Token, req.TokenTypeHint, scope))
 }

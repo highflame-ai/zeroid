@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/rs/zerolog/log"
@@ -73,6 +74,11 @@ func (a *API) generateProofOp(ctx context.Context, input *GenerateProofInput) (*
 	tenant, err := internalMiddleware.GetTenant(ctx)
 	if err != nil {
 		return nil, huma.Error401Unauthorized("missing tenant context")
+	}
+	// A token bound to another audience is held by that audience too, which
+	// must not get proofs in the agent's name.
+	if c, ok := internalMiddleware.GetAgentClaims(ctx); !ok || !slices.Contains(c.Audience, c.Issuer) {
+		return nil, huma.Error403Forbidden("proof generation needs a token whose audience is this issuer, not one bound to another audience")
 	}
 
 	identity, err := a.identitySvc.GetIdentity(ctx, input.Body.IdentityID, tenant.AccountID, tenant.ProjectID)

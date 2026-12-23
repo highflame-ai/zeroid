@@ -147,7 +147,7 @@ CREATE TABLE dpop_jti (
 
 ZeroID does not gate introspection on a downstream DPoP proof: `/oauth2/token/introspect` answers an authenticated caller for the token under either auth scheme, and returns `cnf` so the resource server can check the proof itself. The proof check is the resource server's job, and resource servers reach for `ValidateProofForToken` (passes `accessToken` so the `ath` check fires) rather than `ValidateProof`.
 
-Revocation is the exception. A public client (one that sends its `client_id` alone) may revoke a DPoP-bound token, access or refresh, only when it sends a `DPoP` header with a valid proof for the key the token is bound to (`htm` POST, `htu` the revocation endpoint). Without one the request is refused with `400 invalid_dpop_proof` and the token stays live. The header is not looked at for an unbound token, an access token that is already revoked or expired, or another client's token. For a refresh token with nothing live left in its family, a missing or bad proof is no error: the answer is `200`. So whoever holds a live bound token can learn from the `400` that it is live and which public client it was issued to, but cannot revoke it as that client. Confidential clients are not asked for a proof. Neither are anonymous callers, where `token.allow_unauthenticated_token_inspection` lets them revoke (off by default in production): there, possession of a token is enough to revoke it, bound or not. `token.legacy_public_client_inspection` turns this off.
+Revocation is the exception. A public client (one that sends its `client_id` alone) may revoke a DPoP-bound token, access or refresh, only when it sends a `DPoP` header with a valid proof for the key the token is bound to (`htm` POST, `htu` the revocation endpoint). Without one the request is refused with `400 invalid_dpop_proof` and the token stays live. The header is not looked at for an unbound token, an access token that is already revoked or expired, or another client's token. For a refresh token with nothing live left in its family, a missing or bad proof is no error: the answer is `200`. So whoever holds a live bound token can learn from the `400` that it is live and which public client it was issued to, but cannot revoke it as that client. Confidential clients are not asked for a proof. An anonymous caller, where `token.allow_unauthenticated_token_inspection` allows one (off by default in production), needs the proof too. `token.legacy_public_client_inspection` turns this off.
 
 ### Where ZeroID is the resource server
 
@@ -155,9 +155,10 @@ ZeroID checks the proof itself in three places: the agent endpoints that take an
 
 - A DPoP-bound token is accepted only under the `DPoP` scheme, with one valid proof by its key for that token (`ath`), method and URL. Sent as `Bearer` it is refused.
 - A token that isn't bound is a Bearer token, and is refused under the `DPoP` scheme.
+- A token bound to another resource or audience is refused. For forward-auth, the proxy says which resource its upstream is (see below).
 - An assertion for a `service_tokens.exchange_only_resources` audience is refused. It was issued for a third party, which holds it. Its signed `exchange_only` claim marks it, so it stays refused after the audience is removed from the configuration. `pkg/authjwt` refuses it too, unless the verifier is configured with its audience.
 
-A refusal is `401` with a `WWW-Authenticate` challenge. `/credentials/{id}/rotate` refuses a credential that is DPoP-bound, delegated, bound to an audience, issued with a refresh token, or acting for a person with `409`, and leaves it active: rotation could only replace it with a token without that tie.
+A refusal is `401` with a `WWW-Authenticate` challenge. `/credentials/{id}/rotate` refuses a credential that is DPoP-bound, delegated, bound to an audience, issued with a refresh token, or acting for a person with `409`, and leaves it active: rotation could only replace it with a token without that tie. Any other credential keeps its `client_id`. A credential issued before ZeroID recorded audiences is refused too, because it may have been bound to one; request a new token.
 
 #### Forward-auth
 
@@ -179,6 +180,16 @@ proxy_set_header  X-Forwarded-Uri     $request_uri;
 ```
 
 The proxy must overwrite these headers, never pass on a client's own values: whoever sets them chooses the request a proof is checked against. Without them a DPoP-bound token is refused. Bearer tokens don't need them.
+
+A token bound to a resource (RFC 8707 `resource`) or another audience is refused unless the proxy names that resource in the URL it calls. Use the identifier clients request, exactly, and repeat the parameter for an upstream with more than one:
+
+| Proxy | Setting |
+|---|---|
+| nginx | `proxy_pass http://zeroid:8899/oauth2/token/verify?resource=https://orders.example.com/mcp;` |
+| Caddy | `uri /oauth2/token/verify?resource=https://orders.example.com/mcp` |
+| Traefik | `address: http://zeroid:8899/oauth2/token/verify?resource=https://orders.example.com/mcp` |
+
+Percent-encode an identifier that contains `&`, `#`, `+` or `%`. Tokens bound to nothing, whose `aud` is the issuer, are accepted for any upstream. An upstream that must have a bound token checks the `resource` claim itself (`Claims.RequireResource` in `pkg/authjwt`).
 
 ### Refresh-token binding (RFC 9449 §5)
 

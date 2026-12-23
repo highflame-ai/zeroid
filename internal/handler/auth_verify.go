@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
@@ -55,12 +56,14 @@ func tokenHasPrincipalType(token string) bool {
 //  1. Reads the Bearer or DPoP access token from the Authorization header.
 //  2. Introspects it (signature + revocation check).
 //  3. Refuses an assertion issued for a third party (exchange-only resource).
-//  4. Checks a DPoP-bound token's proof against the original request, whose
+//  4. Refuses a token bound to another resource. The proxy names its upstream
+//     in the verify URL, as ?resource=<id>, repeated for more than one.
+//  5. Checks a DPoP-bound token's proof against the original request, whose
 //     method and path the proxy sends in X-Forwarded-Method and
 //     X-Forwarded-Uri, overwriting any the client sent. The scheme and host
 //     follow server.forwarded_headers, as for every other proof.
-//  5. On success: returns 200 with identity claims as response headers.
-//  6. On failure: returns 401.
+//  6. On success: returns 200 with identity claims as response headers.
+//  7. On failure: returns 401.
 //
 // Proxy config snippets:
 //
@@ -144,6 +147,16 @@ func (a *API) authVerifyHandler(w http.ResponseWriter, r *http.Request) {
 
 	if claims[domain.ClaimExchangeOnly] != nil {
 		refuse(middleware.WWWAuthenticate(oautherror.InvalidToken, "the token is not an access token", prm), oautherror.InvalidToken)
+		return
+	}
+
+	// `aud` names every binding, RFC 8707 or other, and is the issuer when there
+	// is none. This only narrows: a match is no proof the token was minted for
+	// the upstream (see bindResourceOnIssue), as an unbound token passes too.
+	aud, _ := claims["aud"].([]string)
+	accepted := append(r.URL.Query()["resource"], a.issuer)
+	if !slices.ContainsFunc(aud, func(id string) bool { return slices.Contains(accepted, id) }) {
+		refuse(middleware.WWWAuthenticate(oautherror.InvalidToken, "the token is bound to another resource", prm), oautherror.InvalidToken)
 		return
 	}
 

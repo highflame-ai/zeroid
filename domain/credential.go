@@ -213,12 +213,19 @@ type IssuedCredential struct {
 	// Bearer tokens. When non-empty, the access token carries a cnf.jkt claim
 	// and must be presented with a valid DPoP proof at the protected resource.
 	DPoPKeyThumbprint string `bun:"dpop_key_thumbprint,type:text" json:"dpop_key_thumbprint,omitempty"`
-	// Audience is the aud the token was issued for. AAuth 1.0 requires a
-	// Person Server to record it for each person token ("Person Token",
-	// Retention), and rotation refuses a credential bound to one. Empty when
-	// none was asked for (aud is then the issuer) and on rows from before it
-	// was recorded.
+	// Audience is the token's aud: the issuer when none was asked for. AAuth
+	// 1.0 requires a Person Server to record it for each person token ("Person
+	// Token", Retention), and rotation refuses a credential bound to one.
+	// Empty on AAuth tokens without one and on rows from before it was
+	// recorded.
 	Audience []string `bun:"audience,array" json:"audience,omitempty"`
+	// ClientID and ClientAuth are the token's client_id and client_auth claims,
+	// and ResourceBound says it carries a resource claim. Rotation carries the
+	// first two over and refuses the third. Unset on rows from before they
+	// were recorded.
+	ClientID      string `bun:"client_id,nullzero" json:"client_id,omitempty"`
+	ClientAuth    string `bun:"client_auth,nullzero" json:"-"`
+	ResourceBound bool   `bun:"resource_bound" json:"-"`
 	// AuditRetentionUntil is the evidence clock, decoupled from ExpiresAt
 	// (the operational clock): how long the row remains queryable so the
 	// delegation graph (parent_jti walks, mission_id aggregates) survives

@@ -1131,8 +1131,8 @@ type TokenConfig struct {
 	// revocation, for one release while a dependent moves off it. Default
 	// false: introspection refuses a public client with invalid_client, and a
 	// public client revokes only tokens issued to it (RFC 7009 §2.1) or that
-	// record no client, a DPoP-bound one only with a proof for its key
-	// (RFC 9449).
+	// record no client. True also lets a public or anonymous caller revoke a
+	// DPoP-bound token without a proof for its key (RFC 9449).
 	LegacyPublicClientInspection bool `koanf:"legacy_public_client_inspection"`
 
 	// InspectionTrustedServices names the internal services that may call

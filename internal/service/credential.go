@@ -1295,6 +1295,13 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 	// graph reads expired rows within the retention window (see the
 	// cleanup worker's two-clock prune).
 	auditRetentionUntil := expiresAt.Add(s.auditRetention)
+	if req.AAuthTokenSigner != nil {
+		aud = req.Audience // an AAuth token doesn't carry the default
+	}
+	clientAuth := ""
+	if req.FederatedClientAuth {
+		clientAuth = ClientAuthFederatedAssertion
+	}
 	cred := &domain.IssuedCredential{
 		ID:                  uuid.New().String(),
 		IdentityID:          stringPtrOrNil(req.Identity.ID),
@@ -1313,7 +1320,10 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 		MissionID:           missionID,
 		RefreshFamilyID:     req.RefreshFamilyID,
 		DPoPKeyThumbprint:   req.DPoPKeyThumbprint,
-		Audience:            req.Audience,
+		Audience:            aud,
+		ClientID:            req.ClientID,
+		ClientAuth:          clientAuth,
+		ResourceBound:       len(boundResources(req.CustomClaims)) > 0,
 		AuditRetentionUntil: &auditRetentionUntil,
 		// Persisted for every tenant, whatever its token profile, so a chain
 		// minted today is reachable by per-user revocation (phase 2).
@@ -1958,7 +1968,9 @@ func (s *CredentialService) RotateCredential(ctx context.Context, credID, accoun
 		return nil, nil, fmt.Errorf("%w: it was delegated from another token; repeat the token exchange", ErrCredentialNotRotatable)
 	case old.RefreshFamilyID != "":
 		return nil, nil, fmt.Errorf("%w: it was issued with a refresh token; use that instead", ErrCredentialNotRotatable)
-	case len(old.Audience) > 0 && !slices.Equal(old.Audience, []string{s.issuer}):
+	case len(old.Audience) == 0:
+		return nil, nil, fmt.Errorf("%w: it was issued before audiences were recorded, so it may be bound to one; request a new token", ErrCredentialNotRotatable)
+	case old.ResourceBound || !slices.Equal(old.Audience, []string{s.issuer}):
 		return nil, nil, fmt.Errorf("%w: it is bound to an audience; request a new token for it", ErrCredentialNotRotatable)
 	case old.PrincipalType == domain.PrincipalUser:
 		return nil, nil, fmt.Errorf("%w: it acts for a person; repeat the grant that issued it", ErrCredentialNotRotatable)
@@ -1978,6 +1990,8 @@ func (s *CredentialService) RotateCredential(ctx context.Context, credID, accoun
 		Scopes:                old.Scopes,
 		TTL:                   old.TTLSeconds,
 		GrantType:             old.GrantType,
+		ClientID:              old.ClientID,
+		FederatedClientAuth:   old.ClientAuth == ClientAuthFederatedAssertion,
 		ResolveIdentityPolicy: true,
 	})
 }

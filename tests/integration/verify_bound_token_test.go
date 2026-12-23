@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"net/http"
+	"net/url"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	zeroid "github.com/highflame-ai/zeroid"
+	"github.com/highflame-ai/zeroid/internal/service"
 )
 
 // The places where ZeroID itself is the resource server (forward-auth and the
@@ -106,6 +108,49 @@ func TestBoundToken_ForwardAuth(t *testing.T) {
 		status, _ := verifyForwarded(t, "DPoP "+unbound, resourceProof(t, key, http.MethodPut, htu, unbound))
 		assert.Equal(t, http.StatusUnauthorized, status)
 	})
+}
+
+// The proxy names its upstream in the verify URL. A token bound to a resource
+// or audience passes only where that is named.
+func TestForwardAuth_TokenForAnotherResource(t *testing.T) {
+	const mine, other = "https://orders.example.test/mcp", "https://billing.example.test/mcp"
+	issue := func(resource string) string {
+		body := dpopRegisterAndTokenRequest(t, "verify-resource")
+		if resource != "" {
+			body["resource"] = resource
+		}
+		resp := post(t, "/oauth2/token", body, nil)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		return decode(t, resp)["access_token"].(string)
+	}
+	resp := post(t, adminPath("/credentials/issue"), map[string]any{
+		"identity_id": registerIdentity(t, uid("verify-audience"), nil).ID, "grant_type": "client_credentials", "audience": []string{mine},
+	}, adminHeaders())
+	require.Equal(t, http.StatusCreated, resp.StatusCode)
+	audienceOnly := decode(t, resp)["token"].(map[string]any)["access_token"].(string)
+
+	bound, unbound, toIssuer := issue(mine), issue(""), issue(testIssuer)
+	for name, tc := range map[string]struct {
+		token string
+		named []string
+		want  int
+	}{
+		"bound, upstream not named":           {bound, nil, http.StatusUnauthorized},
+		"bound, another upstream":             {bound, []string{other}, http.StatusUnauthorized},
+		"bound, its upstream":                 {bound, []string{mine}, http.StatusOK},
+		"bound, one of the upstream's names":  {bound, []string{other, mine}, http.StatusOK},
+		"audience only, upstream not named":   {audienceOnly, nil, http.StatusUnauthorized},
+		"audience only, its upstream":         {audienceOnly, []string{mine}, http.StatusOK},
+		"unbound, any upstream":               {unbound, []string{mine}, http.StatusOK},
+		"bound to the issuer, as PRM directs": {toIssuer, []string{mine}, http.StatusOK},
+	} {
+		t.Run(name, func(t *testing.T) {
+			resp := get(t, verifyPath+"?"+url.Values{"resource": tc.named}.Encode(), map[string]string{"Authorization": "Bearer " + tc.token})
+			_ = resp.Body.Close()
+			assert.Equal(t, tc.want, resp.StatusCode)
+			assert.Equal(t, tc.want == http.StatusOK, resp.Header.Get("X-Forwarded-User") != "", "only an accepted token names a user")
+		})
+	}
 }
 
 // boundAgentToken is an agent's own access token, bound to key.
@@ -202,8 +247,21 @@ func TestExchangeOnlyAssertion_IsNotAnAccessToken(t *testing.T) {
 
 	other := exchange(receiverResource)
 	assert.NotContains(t, decodeJWTPayload(t, other), "exchange_only")
+	// Without the claim, like an assertion from before it existed, the
+	// audience alone keeps it out of everywhere but its own resource.
 	status, _ := verifyForwarded(t, "Bearer "+other, "")
-	assert.Equal(t, http.StatusOK, status, "the same exchange for any other resource still verifies")
+	assert.Equal(t, http.StatusUnauthorized, status, "forward-auth for an upstream that is not its resource")
+	for path, body := range map[string]map[string]any{
+		selfKeyPath:                  {"new_public_key_pem": "x", "new_key_proof": "x"},
+		adminPath("/proof/generate"): {"identity_id": uuid.NewString(), "audience": "https://a.example.test"},
+	} {
+		resp := post(t, path, body, map[string]string{"Authorization": "Bearer " + other})
+		_ = resp.Body.Close()
+		assert.Equal(t, http.StatusForbidden, resp.StatusCode, path)
+	}
+	resp := get(t, verifyPath+"?"+url.Values{"resource": {receiverResource}}.Encode(), map[string]string{"Authorization": "Bearer " + other})
+	_ = resp.Body.Close()
+	assert.Equal(t, http.StatusOK, resp.StatusCode, "forward-auth for its resource")
 
 	testZeroIDServer.SetServiceTokens(testServiceTokens)
 	refused("after its resource was removed from the configuration")
@@ -226,6 +284,10 @@ func TestRotate_RefusesCredentialsItCannotReplace(t *testing.T) {
 	resp := post(t, "/oauth2/token", request, nil)
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	resourceBound := decode(t, resp)["access_token"].(string)
+	request["resource"] = testIssuer
+	resp = post(t, "/oauth2/token", request, nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	issuerBound := decode(t, resp)["access_token"].(string)
 
 	// Linked to an identity: rotation needs one, whatever the token.
 	policy := createRichCredentialPolicy(t, map[string]any{
@@ -247,8 +309,9 @@ func TestRotate_RefusesCredentialsItCannotReplace(t *testing.T) {
 
 	for name, token := range map[string]string{
 		"bound": bound, "delegated": delegated, "bound to an audience": resourceBound,
-		"issued with a refresh token": signIn("authorization_code", "refresh_token"),
-		"acting for a person":         signIn("authorization_code"),
+		"bound to the issuer as a resource": issuerBound,
+		"issued with a refresh token":       signIn("authorization_code", "refresh_token"),
+		"acting for a person":               signIn("authorization_code"),
 	} {
 		t.Run(name, func(t *testing.T) {
 			resp := post(t, adminPath("/credentials/"+credentialIDOf(t, decodeJWTPayload(t, token)["jti"].(string))+"/rotate"), nil, adminHeaders())
@@ -257,4 +320,37 @@ func TestRotate_RefusesCredentialsItCannotReplace(t *testing.T) {
 			assert.Equal(t, true, introspect(t, token)["active"], "a refused rotation revokes nothing")
 		})
 	}
+}
+
+// A credential from before audiences were recorded may have been bound to one.
+func TestRotate_RefusesUnknownAudience(t *testing.T) {
+	resp := post(t, "/oauth2/token", dpopRegisterAndTokenRequest(t, "rotate-unknown"), nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	token := decode(t, resp)["access_token"].(string)
+	id := credentialIDOf(t, decodeJWTPayload(t, token)["jti"].(string))
+	_, err := testDB.NewUpdate().Table("issued_credentials").Set("audience = NULL").Where("id = ?", id).Exec(context.Background())
+	require.NoError(t, err)
+
+	resp = post(t, adminPath("/credentials/"+id+"/rotate"), nil, adminHeaders())
+	_ = resp.Body.Close()
+	assert.Equal(t, http.StatusConflict, resp.StatusCode)
+	assert.Equal(t, true, introspect(t, token)["active"], "a refused rotation revokes nothing")
+}
+
+// The replacement names the same client, authenticated the same way: without
+// client_auth it could enroll a key the old token could not.
+func TestRotate_KeepsTheClient(t *testing.T) {
+	request := dpopRegisterAndTokenRequest(t, "rotate-client-id")
+	resp := post(t, "/oauth2/token", request, nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	id := credentialIDOf(t, decodeJWTPayload(t, decode(t, resp)["access_token"].(string))["jti"].(string))
+	_, err := testDB.NewUpdate().Table("issued_credentials").Set("client_auth = ?", service.ClientAuthFederatedAssertion).
+		Where("id = ?", id).Exec(context.Background())
+	require.NoError(t, err)
+
+	resp = post(t, adminPath("/credentials/"+id+"/rotate"), nil, adminHeaders())
+	require.Equal(t, http.StatusCreated, resp.StatusCode)
+	claims := decodeJWTPayload(t, decode(t, resp)["token"].(map[string]any)["access_token"].(string))
+	assert.Equal(t, request["client_id"], claims["client_id"])
+	assert.Equal(t, service.ClientAuthFederatedAssertion, claims[service.ClientAuthClaim])
 }
