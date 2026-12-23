@@ -825,7 +825,6 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 		// document so they can chain resource → PRM → AS metadata.
 		ResourceMetadataURL: cfg.Token.Issuer + "/.well-known/oauth-protected-resource",
 		DPoPVerifier:        dpopVerifier,
-		IsExchangeOnly:      credentialSvc.IsExchangeOnly,
 	}
 
 	// Agent self-service group — authenticated by the agent's OWN access token

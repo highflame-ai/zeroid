@@ -79,9 +79,14 @@ const revocationFailedDescription = "the token could not be revoked; retry the r
 // A public client (registered or CIMD) also needs a valid proof for a
 // DPoP-bound token's key (RFC 9449). Without one the request is refused, not
 // answered 200: the token is the client's own and still live, and a client
-// told otherwise would discard it. The proof is not looked at for any other
-// token, so a bad one neither blocks a revocation that needs none nor says
-// whether another client's token is bound.
+// told otherwise would discard it. The proof is not looked at for an unbound
+// token, a dead access token or another client's token, so a bad one neither
+// blocks a revocation that needs none nor says whether another client's token
+// is bound. For a refresh token whose family has nothing live left, a missing
+// or bad proof is no error.
+//
+// An anonymous caller, where the deployment allows one, needs no proof:
+// possession of the token is its authorization.
 //
 // The legacy setting lifts the DPoP rule for every public client, and the
 // own-token rule for registered ones.
@@ -92,9 +97,9 @@ func (s *OAuthService) RevokeForClient(ctx context.Context, req RevocationReques
 		return err
 	}
 	if cimdClient != nil {
-		scope := revocationScope{clientID: cimdClient.ClientID, ownAccessTokensOnly: true}
+		scope := revocationScope{clientID: cimdClient.ClientID, ownAccessTokensOnly: true, proofThumbprint: req.ProofThumbprint}
 		if !legacy && !authenticatedByAssertion(cimdClient) {
-			scope.requireDPoP, scope.proofThumbprint = true, req.ProofThumbprint
+			scope.requireDPoP = true
 		}
 		return revocationFailure(s.revokeToken(ctx, req.Token, req.TokenTypeHint, scope))
 	}
@@ -113,10 +118,9 @@ func (s *OAuthService) RevokeForClient(ctx context.Context, req RevocationReques
 	if clientID == "" && req.ClientAssertion != "" {
 		clientID, _ = ClientIDFromAssertion(req.ClientAssertion)
 	}
-	scope := revocationScope{clientID: clientID}
+	scope := revocationScope{clientID: clientID, proofThumbprint: req.ProofThumbprint}
 	if !legacy && caller.Class == CallerPublic {
-		scope.ownAccessTokensOnly, scope.allowNoClient = true, true
-		scope.requireDPoP, scope.proofThumbprint = true, req.ProofThumbprint
+		scope.ownAccessTokensOnly, scope.allowNoClient, scope.requireDPoP = true, true, true
 	}
 	return revocationFailure(s.revokeToken(ctx, req.Token, req.TokenTypeHint, scope))
 }

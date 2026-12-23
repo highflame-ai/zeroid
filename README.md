@@ -961,7 +961,7 @@ trusted caller class only. The check runs on the decoded request values, so it d
 depend on how the body was spelled. The same mark is required to issue any credential for an
 approval channel: API keys, key rotation, `public_key_pem` writes, and OAuth clients bound to
 the identity or whose `client_id` is its `external_id`, admin `/credentials/issue` and
-`/credentials/{id}/rotate` (refused before anything is revoked, as it is with `409` for any credential that is DPoP-bound, delegated, issued with a refresh token, or acting for a person), plus rotating the secret of,
+`/credentials/{id}/rotate` (refused before anything is revoked, as it is with `409` for any credential that is DPoP-bound, delegated, bound to an audience, issued with a refresh token, or acting for a person), plus rotating the secret of,
 deleting, or revoking a client or API key registered under the mark. Discovery ingest and
 the discovery source sweeps (prune, release, purge) leave approval channels unchanged.
 Clients declared in configuration are registered under the mark only when

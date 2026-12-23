@@ -1,7 +1,6 @@
 package integration_test
 
 import (
-	"crypto/ecdsa"
 	"net/http"
 	"net/url"
 	"testing"
@@ -92,15 +91,12 @@ func TestTokenInspectionBranches_CIMDPublicDPoPBound(t *testing.T) {
 		s, b := postFormTo(t, srvURL, "/oauth2/token/revoke", url.Values{"token": {access}, "client_id": {clientID}}, headers)
 		require.Equal(t, wantStatus, s, "%v", b)
 	}
-	proofBy := func(k *ecdsa.PrivateKey) map[string]string {
-		return revokeProof(t, srvURL, k)
-	}
 
 	revoke(nil, http.StatusBadRequest)
 	assert.Equal(t, true, introspectAs(access)["active"], "no proof: nothing revoked")
-	revoke(proofBy(other), http.StatusBadRequest)
+	revoke(revokeProof(t, srvURL, other), http.StatusBadRequest)
 	assert.Equal(t, true, introspectAs(access)["active"], "a proof for another key: nothing revoked")
-	revoke(proofBy(key), http.StatusOK)
+	revoke(revokeProof(t, srvURL, key), http.StatusOK)
 	assert.Equal(t, false, introspectAs(access)["active"], "a proof for the bound key revokes")
 }
 

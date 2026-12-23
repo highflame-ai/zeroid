@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -133,40 +132,41 @@ func (a *API) authVerifyHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	refuse := func(challenge, code string) {
+		w.Header().Set("WWW-Authenticate", challenge)
+		http.Error(w, fmt.Sprintf(`{"error":%q}`, code), http.StatusUnauthorized)
+	}
 	active, _ := claims["active"].(bool)
 	if !active {
-		w.Header().Set("WWW-Authenticate", middleware.WWWAuthenticate(oautherror.InvalidToken, "", prm))
-		http.Error(w, fmt.Sprintf(`{"error":%q}`, oautherror.InvalidToken), http.StatusUnauthorized)
+		refuse(middleware.WWWAuthenticate(oautherror.InvalidToken, "", prm), oautherror.InvalidToken)
 		return
 	}
 
-	if aud, _ := claims["aud"].([]string); claims[domain.ClaimExchangeOnly] != nil || a.credSvc.IsExchangeOnly(aud) {
-		w.Header().Set("WWW-Authenticate", middleware.WWWAuthenticate(oautherror.InvalidToken, "the token is not an access token", prm))
-		http.Error(w, fmt.Sprintf(`{"error":%q}`, oautherror.InvalidToken), http.StatusUnauthorized)
+	if claims[domain.ClaimExchangeOnly] != nil {
+		refuse(middleware.WWWAuthenticate(oautherror.InvalidToken, "the token is not an access token", prm), oautherror.InvalidToken)
 		return
 	}
 
-	method, target, known := forwardedRequest(r)
-	if claims["cnf"] != nil && scheme == middleware.SchemeDPoP && !known {
-		// The proof is for the client's request, not this call, so it cannot
-		// be checked. Logged because only the proxy's operator can fix it.
-		const desc = "the proxy must send X-Forwarded-Method and X-Forwarded-Uri to verify a DPoP-bound token"
-		log.Warn().Msg("auth/verify: " + desc)
-		w.Header().Set("WWW-Authenticate", middleware.DPoPChallenge(oautherror.InvalidDPoPProof, desc, prm))
-		http.Error(w, fmt.Sprintf(`{"error":%q}`, oautherror.InvalidDPoPProof), http.StatusUnauthorized)
-		return
-	}
-	if err := middleware.CheckTokenBinding(r.Context(), a.dpopVerifier, middleware.TokenPresentation{
-		Token: token, Scheme: scheme, Proofs: r.Header.Values("DPoP"), Method: method, URL: target, Cnf: claims["cnf"],
-	}); err != nil {
-		var refused *middleware.BindingError
-		if !errors.As(err, &refused) {
-			log.Error().Err(err).Msg("auth/verify: DPoP proof could not be checked")
-			http.Error(w, fmt.Sprintf(`{"error":%q}`, oautherror.ServerError), http.StatusInternalServerError)
+	presented := middleware.TokenPresentation{Token: token, Scheme: scheme, Proofs: r.Header.Values("DPoP"), Cnf: claims["cnf"]}
+	if presented.Cnf != nil && scheme == middleware.SchemeDPoP {
+		// The proof is for the client's request, not this call.
+		var known bool
+		if presented.Method, presented.URL, known = forwardedRequest(r); !known {
+			// Logged because only the proxy's operator can fix it.
+			const desc = "the proxy must send X-Forwarded-Method and X-Forwarded-Uri to verify a DPoP-bound token"
+			log.Warn().Msg("auth/verify: " + desc)
+			refuse(middleware.DPoPChallenge(oautherror.InvalidDPoPProof, desc, prm), oautherror.InvalidDPoPProof)
 			return
 		}
-		w.Header().Set("WWW-Authenticate", middleware.DPoPChallenge(refused.Code, refused.Description, prm))
-		http.Error(w, fmt.Sprintf(`{"error":%q}`, refused.Code), http.StatusUnauthorized)
+	}
+	refused, err := middleware.CheckTokenBinding(r.Context(), a.dpopVerifier, presented)
+	if err != nil {
+		log.Error().Err(err).Msg("auth/verify: DPoP proof could not be checked")
+		http.Error(w, fmt.Sprintf(`{"error":%q}`, oautherror.ServerError), http.StatusInternalServerError)
+		return
+	}
+	if refused != nil {
+		refuse(middleware.DPoPChallenge(refused.Code, refused.Description, prm), refused.Code)
 		return
 	}
 

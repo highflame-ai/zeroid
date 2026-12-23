@@ -106,9 +106,9 @@ func (c *ClientJWKSCache) cached(key string) *jwks.Client {
 	return el.Value.(*clientJWKSEntry).client
 }
 
-// build constructs key's client and caches it. Get runs one at a time per key.
+// build constructs key's client and caches it. Get runs at most one build per
+// key at a time.
 func (c *ClientJWKSCache) build(key, clientID, jwksURI string) (*jwks.Client, error) {
-
 	// Every set fetched for a client is checked on its raw bytes before it is
 	// parsed, so a jwks_uri (or a CIMD document's) that publishes private or
 	// symmetric key material is refused as a whole. Appended last so no

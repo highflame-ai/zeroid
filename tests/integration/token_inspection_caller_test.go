@@ -264,9 +264,6 @@ func TestTokenInspectionCaller_ConfidentialRevokeUnchanged(t *testing.T) {
 func TestTokenInspectionCaller_PublicClientRevokeDPoPBound(t *testing.T) {
 	_, client := foreignToken(t)
 	key, other := generateKey(t), generateKey(t)
-	proof := func(k *ecdsa.PrivateKey) map[string]string {
-		return revokeProof(t, testServer.URL, k)
-	}
 
 	for _, kind := range []string{"access_token", "refresh_token"} {
 		t.Run(kind, func(t *testing.T) {
@@ -280,10 +277,10 @@ func TestTokenInspectionCaller_PublicClientRevokeDPoPBound(t *testing.T) {
 			revokeRefusedForProof(t, body, nil, "no proof")
 			assert.True(t, activeByConfidential(t, access, client), "no proof: nothing revoked")
 
-			revokeRefusedForProof(t, body, proof(other), "a proof for another key")
+			revokeRefusedForProof(t, body, revokeProof(t, testServer.URL, other), "a proof for another key")
 			assert.True(t, activeByConfidential(t, access, client), "a proof for another key: nothing revoked")
 
-			revokeAs(t, body, proof(key))
+			revokeAs(t, body, revokeProof(t, testServer.URL, key))
 			assert.False(t, activeByConfidential(t, access, client), "a proof for the bound key revokes")
 		})
 	}
@@ -406,10 +403,7 @@ func TestTokenInspectionCaller_PublicClientRevocationWaitsForRefresh(t *testing.
 		defer close(done)
 		revokeAs(t, map[string]any{"token": refresh, "token_type_hint": "refresh_token", "client_id": testMCPClientID}, proof)
 	}()
-	select { // it must wait for the refresh; without that it has answered by now
-	case <-done:
-	case <-time.After(300 * time.Millisecond):
-	}
+	waitForLockWait(t) // on the refresh; without the wait it would answer at once
 	require.NoError(t, tx.Commit())
 	<-done
 	var state string

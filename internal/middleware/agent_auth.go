@@ -3,7 +3,6 @@ package middleware
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 
 	"github.com/lestrrat-go/jwx/v4/jwk"
@@ -73,15 +72,11 @@ type AgentAuthConfig struct {
 	// discovery).
 	ResourceMetadataURL string
 	// DPoPVerifier checks the proof a DPoP-bound token is presented with. Nil
-	// refuses every bound token.
+	// makes a bound token a server error.
 	DPoPVerifier *dpop.Verifier
-	// IsExchangeOnly reports whether a token with this aud is an assertion for
-	// a third party (service_tokens.exchange_only_resources), which is not an
-	// access token here. One with the exchange_only claim is refused anyway.
-	IsExchangeOnly func(audiences []string) bool
 }
 
-// AgentAuthMiddleware validates Bearer tokens issued by ZeroID and injects agent claims into context.
+// AgentAuthMiddleware validates Bearer and DPoP tokens issued by ZeroID and injects agent claims into context.
 // It also sets the TenantContext so downstream handlers can call GetTenant() as usual.
 func AgentAuthMiddleware(cfg AgentAuthConfig) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
@@ -156,23 +151,23 @@ func AgentAuthMiddleware(cfg AgentAuthConfig) func(http.Handler) http.Handler {
 
 			claims := extractAgentClaims(parsed)
 
-			if parsed.Has(domain.ClaimExchangeOnly) || cfg.IsExchangeOnly != nil && cfg.IsExchangeOnly(claims.Audience) {
+			if parsed.Has(domain.ClaimExchangeOnly) {
 				writeAgentAuthError(w, "invalid_token", "the token is not an access token", "the token is not an access token", cfg.ResourceMetadataURL)
 				return
 			}
 
 			cnf, _ := jwt.Get[any](parsed, "cnf")
-			if err := CheckTokenBinding(r.Context(), cfg.DPoPVerifier, TokenPresentation{
+			refused, err := CheckTokenBinding(r.Context(), cfg.DPoPVerifier, TokenPresentation{
 				Token: tokenStr, Scheme: scheme, Proofs: r.Header.Values("DPoP"),
 				Method: r.Method, URL: EffectiveRequestURL(r.Context()), Cnf: cnf,
-			}); err != nil {
-				var refused *BindingError
-				if !errors.As(err, &refused) {
-					log.Error().Err(err).Str("path", r.URL.Path).Msg("Agent JWT: DPoP proof could not be checked")
-					http.Error(w, `{"error":"server_error"}`, http.StatusInternalServerError)
-					return
-				}
-				log.Warn().Err(err).Str("path", r.URL.Path).Msg("Agent JWT rejected: key binding")
+			})
+			if err != nil {
+				log.Error().Err(err).Str("path", r.URL.Path).Msg("Agent JWT: DPoP proof could not be checked")
+				http.Error(w, `{"error":"server_error"}`, http.StatusInternalServerError)
+				return
+			}
+			if refused != nil {
+				log.Warn().Str("reason", refused.Description).Str("path", r.URL.Path).Msg("Agent JWT rejected: key binding")
 				writeAgentAuthChallenge(w, DPoPChallenge(refused.Code, refused.Description, cfg.ResourceMetadataURL), refused.Description)
 				return
 			}

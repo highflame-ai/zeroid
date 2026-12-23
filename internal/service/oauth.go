@@ -4133,7 +4133,7 @@ func (s *OAuthService) Revoke(ctx context.Context, tokenStr string) error {
 // whether the token was issued to the client making the revocation request").
 // When it is empty, possession of the token is the authorization — the same
 // rule this endpoint has always applied to access tokens. Access tokens are
-// not checked against clientID here; a CIMD client's revocation, which must
+// not checked against clientID here; a public client's revocation, which must
 // confine access tokens too, goes through RevokeForClient instead.
 //
 // Revoking a refresh token revokes its whole family — the grant — together
@@ -4228,8 +4228,8 @@ func revocationLookupOrder(tokenTypeHint string) []revocationKind {
 // access-token revocation keeps the rule this endpoint has always had
 // (possession of the token authorizes its revocation). When it is set, a
 // token whose verified `client_id` claim does not name scope.clientID (and is
-// not one allowNoClient admits) is left alone and reported as found, so the response is the same 200 as for the
-// caller's own token.
+// not one allowNoClient admits) is left alone and reported as found, so the
+// response is the same 200 as for the caller's own token.
 func (s *OAuthService) revokeAccessToken(ctx context.Context, tokenStr string, scope revocationScope) (bool, error) {
 	// Parse without full validation — token may already be expired but still revocable.
 	parsed, err := s.parseToken(tokenStr, false)
@@ -4288,7 +4288,8 @@ func (s *OAuthService) revokeParsed(ctx context.Context, parsed jwt.Token, scope
 // left alone and reported as found, so the response is the same 200 as for a
 // token the caller owns.
 //
-// The family is revoked whatever state the presented row is in. A rotated-out
+// Once checkProof passes, the family is revoked whatever state the presented
+// row is in. A rotated-out
 // or already-revoked token still names the grant the client asked to end, and
 // revoking an already-revoked family is a no-op.
 func (s *OAuthService) revokeRefreshToken(ctx context.Context, tokenStr string, scope revocationScope) (bool, error) {
@@ -4307,20 +4308,18 @@ func (s *OAuthService) revokeRefreshToken(ctx context.Context, tokenStr string, 
 			Msg("oauth2 revocation: refresh token not issued to the requesting client; nothing revoked")
 		return true, nil
 	}
-	if scope.requireDPoP && row.DPoPKeyThumbprint != "" {
-		// Liveness only softens a refusal. With the proof, always go on to
-		// revoke: RevokeFamily waits for a refresh in flight, whose new token
-		// refreshFamilyLive cannot see yet.
-		if proofErr := scope.checkProof(ctx, row.DPoPKeyThumbprint); proofErr != nil {
-			live, err := s.refreshFamilyLive(ctx, row.FamilyID)
-			if err != nil {
-				return true, fmt.Errorf("revocation: check refresh token family: %w", err)
-			}
-			if live {
-				return true, proofErr
-			}
-			return true, nil // nothing left to revoke — success per RFC 7009 §2.2
+	// Liveness only softens a refusal. With the proof, always go on to revoke:
+	// RevokeFamily waits for a refresh in flight, whose new token
+	// refreshFamilyLive cannot see yet.
+	if proofErr := scope.checkProof(ctx, row.DPoPKeyThumbprint); proofErr != nil {
+		live, err := s.refreshFamilyLive(ctx, row.FamilyID)
+		if err != nil {
+			return true, fmt.Errorf("revocation: check refresh token family: %w", err)
 		}
+		if live {
+			return true, proofErr
+		}
+		return true, nil // nothing left to revoke — success per RFC 7009 §2.2
 	}
 
 	if _, err := s.refreshTokenSvc.RevokeFamily(ctx, row.FamilyID, "oauth2_revocation"); err != nil {

@@ -37,9 +37,10 @@ const dcrClientRegisterScope = "client:register"
 // ── DCR types ────────────────────────────────────────────────────────────────
 
 // DCRRegisterInput is the RFC 7591 §3.1 registration request, with the
-// initial access token presented as a Bearer header.
+// initial access token in the Authorization header.
 type DCRRegisterInput struct {
-	Authorization string `header:"Authorization" required:"true" doc:"Initial access token: Bearer <jwt>"`
+	Authorization string `header:"Authorization" required:"true" doc:"Initial access token: Bearer <jwt>, or DPoP <jwt> when it is DPoP-bound"`
+	DPoP          string `header:"DPoP" doc:"DPoP proof for a DPoP-bound initial access token (RFC 9449 §7)"`
 	Body          struct {
 		ClientName              string   `json:"client_name" required:"true" doc:"Human-readable client name"`
 		GrantTypes              []string `json:"grant_types,omitempty" doc:"OAuth grant types (defaults to client_credentials)"`
@@ -158,7 +159,7 @@ func (a *API) registerDynamicRegistrationRoutes(api huma.API) {
 // ── DCR ops ──────────────────────────────────────────────────────────────────
 
 func (a *API) dcrRegisterOp(ctx context.Context, input *DCRRegisterInput) (*DCROutput, error) {
-	iatClaims, err := a.validateInitialAccessToken(input.Authorization)
+	iatClaims, err := a.validateInitialAccessToken(ctx, input.Authorization, input.DPoP)
 	if err != nil {
 		return a.dcrErr(err), nil
 	}
@@ -375,6 +376,7 @@ type dcrError struct {
 	status int
 	code   string
 	desc   string
+	dpop   bool // the challenge names the DPoP scheme
 }
 
 func (e *dcrError) Error() string { return e.code + ": " + e.desc }
@@ -387,7 +389,11 @@ func (a *API) dcrErr(de *dcrError) *DCROutput {
 	// error code and description echo what the body already carries so a
 	// client that only inspects headers gets the same signal.
 	if de.status == http.StatusUnauthorized {
-		out.WWWAuthenticate = middleware.WWWAuthenticate(de.code, de.desc, a.prmURL())
+		challenge := middleware.WWWAuthenticate
+		if de.dpop {
+			challenge = middleware.DPoPChallenge
+		}
+		out.WWWAuthenticate = challenge(de.code, de.desc, a.prmURL())
 	}
 	return out
 }
@@ -401,27 +407,27 @@ type initialAccessTokenClaims struct {
 	ProjectID string
 }
 
-// validateInitialAccessToken parses the Authorization header as `Bearer <jwt>`,
-// verifies against the server's JWKS, and requires:
+// validateInitialAccessToken parses the Authorization header as `Bearer <jwt>`
+// or `DPoP <jwt>`, verifies against the server's JWKS, and requires:
 //   - iss equal to the configured issuer (defense against tokens from another AS),
 //   - aud containing the configured issuer (defense against tokens minted for a
 //     different protected resource being replayed at /oauth2/register; per
 //     RFC 9068 §3, ZeroID-issued access tokens default to aud=[issuer]),
+//   - a valid proof by its key when the token is DPoP-bound (CheckTokenBinding),
 //   - the `client:register` scope present in the scopes claim.
 //
 // Returns the extracted tenant claims on success or a *dcrError on failure.
-func (a *API) validateInitialAccessToken(authHeader string) (*initialAccessTokenClaims, *dcrError) {
-	// Bearer only: RFC 7591 defines no DPoP-bound initial access token, so
-	// the scheme set stays narrow here. The match is still case-insensitive
-	// per RFC 9110 §11.1.
-	tokenStr, _, ok := middleware.ExtractAuthToken(authHeader, middleware.SchemeBearer)
+func (a *API) validateInitialAccessToken(ctx context.Context, authHeader, proof string) (*initialAccessTokenClaims, *dcrError) {
+	// The initial access token is an ordinary ZeroID access token, so it is
+	// DPoP-bound when it was requested with a proof.
+	tokenStr, scheme, ok := middleware.ExtractAuthToken(authHeader, middleware.SchemeBearer, middleware.SchemeDPoP)
 	if !ok || tokenStr == "" {
-		// RFC 6750 §3.1 — a missing/non-Bearer scheme is a malformed request,
+		// RFC 6750 §3.1 — a missing or other scheme is a malformed request,
 		// not a bad token, so the WWW-Authenticate challenge `error` (which
 		// dcrErr mirrors from this code) must be invalid_request. invalid_token
-		// is reserved for a syntactically valid Bearer credential that fails
+		// is reserved for a syntactically valid credential that fails
 		// validation (see the jwt.Parse failure path below).
-		return nil, &dcrError{status: http.StatusUnauthorized, code: oautherror.InvalidRequest, desc: "Authorization header with Bearer initial access token is required"}
+		return nil, &dcrError{status: http.StatusUnauthorized, code: oautherror.InvalidRequest, desc: "Authorization header with a Bearer or DPoP initial access token is required"}
 	}
 
 	parsed, err := jwt.Parse([]byte(tokenStr),
@@ -433,6 +439,23 @@ func (a *API) validateInitialAccessToken(authHeader string) (*initialAccessToken
 	if err != nil {
 		log.Info().Err(err).Msg("DCR: initial access token rejected")
 		return nil, &dcrError{status: http.StatusUnauthorized, code: oautherror.InvalidToken, desc: "initial access token is invalid or expired"}
+	}
+
+	cnf, _ := jwt.Get[any](parsed, "cnf")
+	presented := middleware.TokenPresentation{
+		Token: tokenStr, Scheme: scheme, Method: http.MethodPost, URL: middleware.EffectiveRequestURL(ctx), Cnf: cnf,
+	}
+	if proof != "" {
+		presented.Proofs = []string{proof}
+	}
+	refused, err := middleware.CheckTokenBinding(ctx, a.dpopVerifier, presented)
+	if err != nil {
+		log.Error().Err(err).Msg("DCR: DPoP proof could not be checked")
+		return nil, &dcrError{status: http.StatusInternalServerError, code: oautherror.ServerError, desc: "the DPoP proof could not be checked"}
+	}
+	if refused != nil {
+		log.Info().Str("reason", refused.Description).Msg("DCR: initial access token rejected")
+		return nil, &dcrError{status: http.StatusUnauthorized, code: refused.Code, desc: refused.Description, dpop: true}
 	}
 
 	// The scopes claim may decode as []string (when jwx preserves the issuance

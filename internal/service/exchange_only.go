@@ -3,7 +3,6 @@ package service
 import (
 	"errors"
 	"fmt"
-	"slices"
 
 	"github.com/highflame-ai/zeroid/internal/oautherror"
 )
@@ -13,10 +12,10 @@ import (
 // on-behalf exchange. An entry ending in "/" covers every resource under it,
 // so a deployment can reserve a gateway namespace once and leave each
 // integration's own audience under it out of the config. A third party that
-// trusts ZeroID tokens for such an audience, such as a cloud platform's federation policy matching iss, aud and
-// one subject claim, then trusts only tokens that service obtained on a
-// caller's behalf: no agent can mint the audience itself and go around the
-// service.
+// trusts ZeroID tokens for such an audience, such as a cloud platform's
+// federation policy matching iss, aud and one subject claim, then trusts only
+// tokens that service obtained on a caller's behalf: no agent can mint the
+// audience itself and go around the service.
 //
 // This is the registry oauth_resource.go's header asks for before a resource
 // may widen anything. Every other resource still only narrows.
@@ -64,21 +63,6 @@ func (s *CredentialService) setExchangeOnlyResources(byClient map[string][]strin
 		return
 	}
 	s.exchangeOnly.Store(&entries)
-}
-
-// IsExchangeOnly reports whether any of a token's audiences is listed as an
-// exchange-only resource now. Such a token is an assertion this server issued
-// for a third party, which holds it, so no endpoint may accept it back as an
-// access token. Check domain.ClaimExchangeOnly too: it outlives the listing,
-// and this covers assertions issued before the claim existed.
-func (s *CredentialService) IsExchangeOnly(audiences []string) bool {
-	entries := s.exchangeOnly.Load()
-	if entries == nil {
-		return false
-	}
-	return slices.ContainsFunc(audiences, func(aud string) bool {
-		return slices.ContainsFunc(*entries, func(e exchangeOnlyEntry) bool { return ResourceCovers(e.resource, aud) })
-	})
 }
 
 // checkExchangeOnly refuses any value in audiences that an exchange-only
