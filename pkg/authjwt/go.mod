@@ -5,7 +5,7 @@ go 1.27.0
 toolchain go1.27.5
 
 require (
-	github.com/highflame-ai/zeroid/pkg/jwks v1.49.0
+	github.com/highflame-ai/zeroid/pkg/jwks v1.50.2
 	github.com/lestrrat-go/jwx/v4 v4.7.0
 	github.com/rs/zerolog v1.35.1
 	github.com/stretchr/testify v1.12.1
