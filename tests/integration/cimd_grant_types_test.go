@@ -253,7 +253,7 @@ func TestCIMD_KeyBasedClientCannotAuthenticateForIntrospection(t *testing.T) {
 	// genuinely holds this key. The ONLY thing standing between it and success
 	// is that introspection refuses to resolve CIMD.
 	assertion := clientAssertionFor(t, key, clientID)
-	err = oauthSvc.VerifyPresentedClientAuth(ctx, clientID, "", assertion, clientAssertionType)
+	_, err = oauthSvc.VerifyPresentedClientAuth(ctx, clientID, "", assertion, clientAssertionType)
 
 	require.Error(t, err,
 		"a self-published client must not authenticate for introspection, however well it signs — "+
