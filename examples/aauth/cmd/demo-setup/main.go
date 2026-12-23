@@ -1,7 +1,7 @@
 // Command demo-setup does what an admin does once, through ZeroID's own admin
 // API: a credential policy that opts into AAuth, an agent identity, the
 // cluster's workload issuer row and the service account's binding. It is
-// idempotent enough for a demo: run against a fresh database.
+// idempotent: a database it has seeded is left as it is.
 package main
 
 import (
@@ -28,9 +28,17 @@ func main() {
 	}
 
 	waitFor(admin + "/health")
+	// Seeded already (a restart, or a rebuild of the demo image): done.
+	items, _ := call(admin, http.MethodGet, "/external-issuers", headers, nil)["items"].([]any)
+	for _, row := range items {
+		if r, _ := row.(map[string]any); r["issuer"] == clusterIssuer {
+			fmt.Println("already seeded")
+			return
+		}
+	}
 	policy := call(admin, http.MethodPost, "/credential-policies", headers, map[string]any{
 		"name":                "aauth-demo",
-		"allowed_grant_types": []string{"aauth_agent", "aauth_bridge", "aauth_person"},
+		"allowed_grant_types": []string{"aauth_agent", "aauth_bridge", "aauth_person", "aauth_auth"},
 		"allowed_scopes":      []string{"tools:read"},
 		"max_ttl_seconds":     3600,
 	})
@@ -75,12 +83,19 @@ func call(base, method, path string, headers map[string]string, body any) map[st
 		log.Fatal(err)
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		log.Fatalf("%s %s: reading the response: %v", method, path, err)
+	}
 	if resp.StatusCode/100 != 2 {
 		log.Printf("%s %s: %d %s", method, path, resp.StatusCode, raw)
 		os.Exit(1)
 	}
 	out := map[string]any{}
-	_ = json.Unmarshal(raw, &out)
+	if len(bytes.TrimSpace(raw)) > 0 {
+		if err := json.Unmarshal(raw, &out); err != nil {
+			log.Fatalf("%s %s: decoding the response: %v", method, path, err)
+		}
+	}
 	return out
 }

@@ -186,6 +186,20 @@ func (e *ExternalIssuerEntry) PublicKey(ctx context.Context, kid string) (crypto
 // (aauth.ParseJWT's key lookup contract). Whether its algorithm is one the caller accepts is the
 // verifier's to check.
 func JWKSPublicKey(ctx context.Context, c *jwks.Client, kid string) (crypto.PublicKey, error) {
+	key, err := JWKSKey(ctx, c, kid)
+	if key == nil {
+		return nil, err
+	}
+	pub, err := jwk.Export[crypto.PublicKey](key)
+	if err != nil {
+		return nil, nil
+	}
+	return pub, nil
+}
+
+// JWKSKey is JWKSPublicKey's lookup, returning the JWK as published, alg
+// and all, for a caller with rules of its own about its members.
+func JWKSKey(ctx context.Context, c *jwks.Client, kid string) (jwk.Key, error) {
 	if kid == "" {
 		return nil, nil
 	}
@@ -200,11 +214,7 @@ func JWKSPublicKey(ctx context.Context, c *jwks.Client, kid string) (crypto.Publ
 	if !ok {
 		return nil, nil
 	}
-	pub, err := jwk.Export[crypto.PublicKey](key)
-	if err != nil {
-		return nil, nil
-	}
-	return pub, nil
+	return key, nil
 }
 
 func (r *ExternalIssuerRegistry) resolveKind(ctx context.Context, iss string, claims map[string]any,

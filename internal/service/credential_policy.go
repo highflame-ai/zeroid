@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -171,6 +172,9 @@ type CreatePolicyRequest struct {
 	RequiredPrincipalType string
 	// UserGrantScopes caps what the identity may hold for a person.
 	UserGrantScopes []string
+	// AAuthPreapprovedScopes are the resource scopes the Person Server
+	// issues an auth token for with no prompt.
+	AAuthPreapprovedScopes []string
 	// AllowedResources lists the resources a token may be bound to; empty
 	// means no restriction.
 	AllowedResources []string
@@ -224,6 +228,9 @@ func (s *CredentialPolicyService) CreatePolicy(ctx context.Context, req CreatePo
 	if err := validateAAuthAllowedResources(req.AAuthAllowedResources); err != nil {
 		return nil, err
 	}
+	if err := validateAAuthPreapprovedScopes(req.AAuthPreapprovedScopes); err != nil {
+		return nil, err
+	}
 	allowedResources, err := validateAllowedResources(req.AllowedResources)
 	if err != nil {
 		return nil, err
@@ -249,6 +256,7 @@ func (s *CredentialPolicyService) CreatePolicy(ctx context.Context, req CreatePo
 		RequiredPrincipalType:  req.RequiredPrincipalType,
 		UserGrantScopes:        req.UserGrantScopes,
 		AllowedResources:       allowedResources,
+		AAuthPreapprovedScopes: req.AAuthPreapprovedScopes,
 		AAuthPersonServer:      req.AAuthPersonServer,
 		AAuthConsentTTLSeconds: req.AAuthConsentTTL,
 		AAuthAllowedResources:  req.AAuthAllowedResources,
@@ -343,6 +351,8 @@ type UpdatePolicyRequest struct {
 	RequiredPrincipalType *string
 	// UserGrantScopes: nil leaves it unchanged; an empty list clears it.
 	UserGrantScopes []string
+	// AAuthPreapprovedScopes: nil leaves it unchanged; an empty list clears it.
+	AAuthPreapprovedScopes []string
 	// AllowedResources: nil leaves it unchanged; an empty list clears it.
 	AllowedResources []string
 	// AAuthPersonServer: nil leaves it unchanged; "" clears it.
@@ -457,6 +467,12 @@ func applyPolicyUpdate(policy *domain.CredentialPolicy, req UpdatePolicyRequest)
 	}
 	if req.UserGrantScopes != nil {
 		policy.UserGrantScopes = req.UserGrantScopes
+	}
+	if req.AAuthPreapprovedScopes != nil {
+		if err := validateAAuthPreapprovedScopes(req.AAuthPreapprovedScopes); err != nil {
+			return err
+		}
+		policy.AAuthPreapprovedScopes = req.AAuthPreapprovedScopes
 	}
 	if req.AllowedResources != nil {
 		allowed, err := validateAllowedResources(req.AllowedResources)
@@ -674,6 +690,10 @@ func (s *CredentialPolicyService) EnforceSubset(narrower, wider *domain.Credenti
 		}
 	}
 
+	if err := aauthSubset(narrower, wider); err != nil {
+		return err
+	}
+
 	// Grant-type ceiling. Note the inverted empty-list semantic vs. scopes:
 	// at runtime EnforcePolicy rejects any grant type not in the policy's
 	// allowed_grant_types list, so an empty list there means "no grants
@@ -724,6 +744,39 @@ func (s *CredentialPolicyService) EnforceSubset(narrower, wider *domain.Credenti
 		}
 	}
 
+	return nil
+}
+
+// aauthSubset is EnforceSubset's AAuth axes. The ZeroID Person Server reads
+// the agent's own policy alone, with no wider one intersected at runtime,
+// so a narrower policy may not name another person server, remember an
+// approval longer, pre-approve a scope the wider does not, or (when the
+// wider lists resources) list none or another resource.
+func aauthSubset(narrower, wider *domain.CredentialPolicy) error {
+	violation := func(format string, args ...any) error {
+		return fmt.Errorf("%w: "+format, append([]any{ErrPolicySubsetViolation}, args...)...)
+	}
+	if narrower.AAuthPersonServer != "" && narrower.AAuthPersonServer != wider.AAuthPersonServer {
+		return violation("aauth_person_server %q is not identity policy's %q", narrower.AAuthPersonServer, wider.AAuthPersonServer)
+	}
+	if w := wider.AAuthConsentTTLSeconds; w > 0 && (narrower.AAuthConsentTTLSeconds == 0 || narrower.AAuthConsentTTLSeconds > w) {
+		return violation("aauth_consent_ttl_seconds must be set, at most identity policy's %d", w)
+	}
+	for _, scope := range narrower.AAuthPreapprovedScopes {
+		if !slices.Contains(wider.AAuthPreapprovedScopes, scope) {
+			return violation("aauth_preapproved_scopes %q is not pre-approved by identity policy", scope)
+		}
+	}
+	if len(wider.AAuthAllowedResources) > 0 {
+		if len(narrower.AAuthAllowedResources) == 0 {
+			return violation("aauth_allowed_resources must be set: identity policy lists %d", len(wider.AAuthAllowedResources))
+		}
+		for _, r := range narrower.AAuthAllowedResources {
+			if !slices.Contains(wider.AAuthAllowedResources, r) {
+				return violation("aauth_allowed_resources %q is not allowed by identity policy", r)
+			}
+		}
+	}
 	return nil
 }
 
@@ -784,6 +837,30 @@ func validateAAuthAllowedResources(v []string) error {
 			return fmt.Errorf("%w: aauth_allowed_resources lists %q twice", ErrInvalidPolicyField, r)
 		}
 		seen[r] = true
+	}
+	return nil
+}
+
+// maxAAuthPreapprovedScopes bounds a policy's aauth_preapproved_scopes.
+const maxAAuthPreapprovedScopes = 100
+
+// validateAAuthPreapprovedScopes accepts up to maxAAuthPreapprovedScopes
+// scope values (RFC 6749 §3.3 scope-token: printable ASCII with no space,
+// quote or backslash), each once. A value with a space would never match: a
+// requested scope is compared one value at a time.
+func validateAAuthPreapprovedScopes(v []string) error {
+	if len(v) > maxAAuthPreapprovedScopes {
+		return fmt.Errorf("%w: aauth_preapproved_scopes lists at most %d scopes, got %d", ErrInvalidPolicyField, maxAAuthPreapprovedScopes, len(v))
+	}
+	seen := make(map[string]bool, len(v))
+	for _, sc := range v {
+		if sc == "" || strings.ContainsFunc(sc, func(c rune) bool { return c < 0x21 || c > 0x7e || c == '"' || c == '\\' }) {
+			return fmt.Errorf("%w: aauth_preapproved_scopes: %q is not one scope value (printable ASCII with no space, quote or backslash)", ErrInvalidPolicyField, sc)
+		}
+		if seen[sc] {
+			return fmt.Errorf("%w: aauth_preapproved_scopes lists %q twice", ErrInvalidPolicyField, sc)
+		}
+		seen[sc] = true
 	}
 	return nil
 }

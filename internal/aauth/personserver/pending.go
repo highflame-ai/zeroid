@@ -18,25 +18,30 @@ import (
 	"github.com/highflame-ai/zeroid/internal/service"
 )
 
-// Pending is a request waiting on a person, as stored. Justification is
-// the agent's own words, unverified.
+// Pending is a request waiting on a person, as stored. Kind is person (a
+// person token for Resource) or auth (an auth token for Scope there, both
+// from the resource's signed resource token). Justification is the agent's
+// own words, unverified: a consent page shows it apart from the rest.
 type Pending struct {
-	ID            string    `bun:"id" json:"id"`
-	AccountID     string    `bun:"account_id" json:"-"`
-	ProjectID     string    `bun:"project_id" json:"-"`
-	IdentityID    string    `bun:"identity_id" json:"agent_identity_id"`
-	PersonUserID  string    `bun:"person_user_id" json:"person_user_id"`
-	Resource      string    `bun:"resource" json:"resource"`
-	Justification string    `bun:"justification" json:"justification"`
-	Status        string    `bun:"status" json:"status"`
-	CreatedAt     time.Time `bun:"created_at" json:"created_at"`
-	ExpiresAt     time.Time `bun:"expires_at" json:"expires_at"`
+	ID            string     `bun:"id" json:"id"`
+	AccountID     string     `bun:"account_id" json:"-"`
+	ProjectID     string     `bun:"project_id" json:"-"`
+	IdentityID    string     `bun:"identity_id" json:"agent_identity_id"`
+	PersonUserID  string     `bun:"person_user_id" json:"person_user_id"`
+	Kind          string     `bun:"kind" json:"kind"`
+	Resource      string     `bun:"resource" json:"resource"`
+	Scope         string     `bun:"scope" json:"scope,omitempty"`
+	AuthRequest   *authGrant `bun:"auth_request,type:jsonb" json:"-"`
+	Justification string     `bun:"justification" json:"justification"`
+	Status        string     `bun:"status" json:"status"`
+	CreatedAt     time.Time  `bun:"created_at" json:"created_at"`
+	ExpiresAt     time.Time  `bun:"expires_at" json:"expires_at"`
 }
 
 // pendingColumns are Pending's columns, named rather than SELECT *: a column
 // added to the table later is never scanned by accident.
 var pendingColumns = []string{"id", "account_id", "project_id", "identity_id", "person_user_id",
-	"resource", "justification", "status", "created_at", "expires_at"}
+	"kind", "resource", "scope", "auth_request", "justification", "status", "created_at", "expires_at"}
 
 // selectPending starts a query for pending requests, reading Pending's columns.
 func (s *Server) selectPending() *bun.SelectQuery {
@@ -129,18 +134,32 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 				}
 				return
 			}
-			// And the person's decisions: a denial since the approval wins,
-			// as it would for a new request.
-			switch approved, decided, err := s.consent(ctx, a.identity.ID, p.PersonUserID, p.Resource); {
-			case err != nil:
-				serverError(w, r, "reading the person's decision", err)
-				s.reopen(ctx, p.ID)
-				return
-			case decided && !approved:
-				aauth.WriteError(w, r, http.StatusForbidden, "denied", "the person has since denied the agent at this resource")
-				return
+			req, ok, final := s.approvedRequest(ctx, w, r, a, p)
+			if ok {
+				// A denial recorded since the approval wins, as it would for
+				// a new request: the person's at the resource or, for an
+				// auth token, an overlapping scope's.
+				var d decision
+				var err error
+				if req.auth != nil {
+					d, err = s.authDecision(ctx, a, p.PersonUserID, req)
+				} else {
+					d, err = s.consent(ctx, a.identity.ID, p.PersonUserID, p.Resource)
+				}
+				switch {
+				case err != nil:
+					serverError(w, r, "reading the person's decisions", err)
+					ok = false
+				case d == decisionDeny:
+					aauth.WriteError(w, r, http.StatusForbidden, "denied", "the person has since denied this request")
+					ok, final = false, true
+				}
 			}
-			if !s.issue(w, r, a, p.Resource, p.PersonUserID) {
+			if ok {
+				ok = s.issue(w, r, a, p.PersonUserID, req)
+			}
+			// Unless it can never succeed, the agent may poll again.
+			if !ok && !final {
 				s.reopen(ctx, p.ID)
 			}
 		})
@@ -151,6 +170,37 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeGone(w, r)
 	}
+}
+
+// approvedRequest is the token approved pending request p issues, or why
+// not, written, and whether that is final. An auth token is issued from
+// the tokens its request verified, so the agent must still sign with the
+// key the resource named (it may poll again with it), and the token it
+// presented must still stand: one since expired or revoked, an auth token
+// as well as a person token, means it never can be.
+func (s *Server) approvedRequest(ctx context.Context, w http.ResponseWriter, r *http.Request, a *agent, p *Pending) (req tokenRequest, ok, final bool) {
+	req = tokenRequest{resource: p.Resource, scope: p.Scope, auth: p.AuthRequest}
+	if req.auth == nil {
+		return req, true, false
+	}
+	if jkt, err := a.claims.Cnf.Thumbprint(); err != nil || jkt != req.auth.AgentJKT {
+		aauth.WriteError(w, r, http.StatusBadRequest, "invalid_resource_token", "the agent signs with another key than the resource token names")
+		return req, false, false
+	}
+	if !s.now().Before(req.auth.PresentedExp) {
+		aauth.WriteError(w, r, http.StatusBadRequest, "expired_presented_token", "the presented token has expired")
+		return req, false, true
+	}
+	row, err := s.creds.CredentialByJTI(ctx, req.auth.PresentedJTI)
+	switch {
+	case err != nil && !errors.Is(err, sql.ErrNoRows):
+		serverError(w, r, "reading the presented token", err)
+		return req, false, false
+	case err != nil || row.IsRevoked:
+		aauth.WriteError(w, r, http.StatusBadRequest, "revoked_presented_token", "the presented token was revoked")
+		return req, false, true
+	}
+	return req, true, false
 }
 
 // maxWait bounds a poll's Prefer: wait, inside the server's write timeout

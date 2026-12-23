@@ -85,12 +85,13 @@ func rawJWKString(key map[string]json.RawMessage, name string) (string, bool, er
 }
 
 // checkPublicJWKMaterial refuses a key that carries private or symmetric key
-// material, or whose type is not EC or RSA. It is the check shared by every key
+// material, or whose type is not EC or RSA (or, with ed25519, an Ed25519 OKP
+// key, which AAuth parties sign with). It is the check shared by every key
 // set this server accepts for a client: inline registrations, the stored copy
 // read back at authentication, and sets fetched from a jwks_uri.
 //
 // Errors name the offending member or type, never a value from the key.
-func checkPublicJWKMaterial(key map[string]json.RawMessage) (string, error) {
+func checkPublicJWKMaterial(key map[string]json.RawMessage, ed25519 bool) (string, error) {
 	// Compared case-insensitively: a member spelled "D" is not the RFC's
 	// private exponent, but it would be stored verbatim all the same, and
 	// whatever it carries has no business in a public key set.
@@ -108,7 +109,13 @@ func checkPublicJWKMaterial(key map[string]json.RawMessage) (string, error) {
 	if !ok {
 		return "", errors.New("jwks key has no kty")
 	}
-	if kty != "EC" && kty != "RSA" {
+	switch {
+	case kty == "EC" || kty == "RSA":
+	case ed25519 && kty == "OKP":
+		if crv, _, err := rawJWKString(key, "crv"); err != nil || crv != "Ed25519" {
+			return "", errors.New("jwks OKP key is not accepted; only Ed25519 is")
+		}
+	default:
 		return "", fmt.Errorf("jwks key type %.16q is not accepted; only EC and RSA signing keys are", kty)
 	}
 
@@ -121,12 +128,18 @@ func checkPublicJWKMaterial(key map[string]json.RawMessage) (string, error) {
 // registration (a fetched jwks_uri, a stored row that predates the check), where
 // it refuses what is unsafe to hold rather than everything that is unusual.
 func refusePrivateJWKSMaterial(raw []byte) error {
+	return refuseKeyMaterial(raw, false)
+}
+
+// refuseKeyMaterial is refusePrivateJWKSMaterial, accepting Ed25519 keys too
+// when ed25519 is set.
+func refuseKeyMaterial(raw []byte, ed25519 bool) error {
 	keys, err := rawJWKSKeys(raw)
 	if err != nil {
 		return err
 	}
 	for _, k := range keys {
-		if _, err := checkPublicJWKMaterial(k); err != nil {
+		if _, err := checkPublicJWKMaterial(k, ed25519); err != nil {
 			return err
 		}
 	}
@@ -150,7 +163,7 @@ func validatePublicSigningJWKS(raw []byte) error {
 	}
 
 	for _, k := range keys {
-		kty, err := checkPublicJWKMaterial(k)
+		kty, err := checkPublicJWKMaterial(k, false)
 		if err != nil {
 			return err
 		}

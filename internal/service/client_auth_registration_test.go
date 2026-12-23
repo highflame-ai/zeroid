@@ -74,9 +74,9 @@ func TestClientJWKSCache(t *testing.T) {
 		c := NewClientJWKSCache(4)
 		defer c.Close()
 
-		first, err := c.get("client-a", "https://a.example.com/jwks.json")
+		first, err := c.Get("client-a", "https://a.example.com/jwks.json")
 		require.NoError(t, err)
-		again, err := c.get("client-a", "https://a.example.com/jwks.json")
+		again, err := c.Get("client-a", "https://a.example.com/jwks.json")
 		require.NoError(t, err)
 		require.Same(t, first, again, "a repeat lookup must not build a second JWKS client")
 	})
@@ -87,9 +87,9 @@ func TestClientJWKSCache(t *testing.T) {
 		c := NewClientJWKSCache(4)
 		defer c.Close()
 
-		before, err := c.get("client-b", "https://old.example.com/jwks.json")
+		before, err := c.Get("client-b", "https://old.example.com/jwks.json")
 		require.NoError(t, err)
-		after, err := c.get("client-b", "https://new.example.com/jwks.json")
+		after, err := c.Get("client-b", "https://new.example.com/jwks.json")
 		require.NoError(t, err)
 		require.NotSame(t, before, after, "rotating jwks_uri must not reuse the old endpoint's client")
 	})
@@ -98,22 +98,22 @@ func TestClientJWKSCache(t *testing.T) {
 		c := NewClientJWKSCache(2)
 		defer c.Close()
 
-		a, err := c.get("c", "https://1.example.com/jwks.json")
+		a, err := c.Get("c", "https://1.example.com/jwks.json")
 		require.NoError(t, err)
-		_, err = c.get("c", "https://2.example.com/jwks.json")
+		_, err = c.Get("c", "https://2.example.com/jwks.json")
 		require.NoError(t, err)
 
 		// Touch #1 so #2 becomes the least-recently-used, then insert #3.
-		aAgain, err := c.get("c", "https://1.example.com/jwks.json")
+		aAgain, err := c.Get("c", "https://1.example.com/jwks.json")
 		require.NoError(t, err)
 		require.Same(t, a, aAgain)
 
-		_, err = c.get("c", "https://3.example.com/jwks.json")
+		_, err = c.Get("c", "https://3.example.com/jwks.json")
 		require.NoError(t, err)
 		require.Equal(t, 2, c.lru.Len(), "the cache must never exceed its cap")
 
 		// #1 was touched most recently, so it survived; #2 was evicted.
-		stillA, err := c.get("c", "https://1.example.com/jwks.json")
+		stillA, err := c.Get("c", "https://1.example.com/jwks.json")
 		require.NoError(t, err)
 		require.Same(t, a, stillA, "the most-recently-used entry must survive eviction")
 	})
@@ -128,7 +128,7 @@ func TestClientJWKSCache(t *testing.T) {
 
 	t.Run("Close is idempotent and empties the cache", func(t *testing.T) {
 		c := NewClientJWKSCache(2, authjwt.WithRefreshInterval(0))
-		_, err := c.get("c", "https://x.example.com/jwks.json")
+		_, err := c.Get("c", "https://x.example.com/jwks.json")
 		require.NoError(t, err)
 		c.Close()
 		require.Equal(t, 0, c.lru.Len())

@@ -114,8 +114,8 @@ type AAuthConfig struct {
 // /.well-known/aauth-person.json and /ps/jwks.json, and issues person tokens
 // at /ps/person once the agent's person has consented. It trusts the
 // co-hosted Agent Provider's agents and those of remote Agent Providers a
-// tenant trusts (issuer rows of kind aauth_agent_provider), and does not
-// issue auth tokens yet.
+// tenant trusts (issuer rows of kind aauth_agent_provider), and issues
+// auth tokens (three-party).
 type AAuthPersonServerConfig struct {
 	// Enabled turns the Person Server on (default off).
 	Enabled bool `koanf:"enabled"`
@@ -149,8 +149,8 @@ type AAuthPersonServerConfig struct {
 	// person there with a code; the page looks the request up by that code.
 	// Empty means prompts go only through the consent notifier.
 	InteractionURL string `koanf:"interaction_url"`
-	// RequestsPerMinute bounds one agent's /ps/person requests, and one
-	// pending request's polls at twice that. Zero means 60.
+	// RequestsPerMinute bounds one agent's /ps/person and /ps/token
+	// requests, and one pending request's polls at twice that. Zero means 60.
 	RequestsPerMinute int `koanf:"requests_per_minute"`
 	// Optional display members of /.well-known/aauth-person.json: what an
 	// agent shows its person about this Person Server. URLs must be https.
