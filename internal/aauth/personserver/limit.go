@@ -17,6 +17,15 @@ type sharedLimiter struct {
 	perMinute int
 }
 
+// Spent reports whether key has used its whole budget in this window,
+// without counting anything. A failure to read lets the request through.
+func (l *sharedLimiter) Spent(ctx context.Context, key string) bool {
+	var count int
+	err := l.db.NewRaw(`SELECT count FROM aauth_ps_rate_limits
+		WHERE key = ? AND window_start = date_trunc('minute', now())`, key).Scan(ctx, &count)
+	return err == nil && count >= l.perMinute
+}
+
 // Allow counts a request for key and reports whether it is within the
 // limit, and if not, how long until the window ends.
 func (l *sharedLimiter) Allow(ctx context.Context, key string) (bool, time.Duration) {

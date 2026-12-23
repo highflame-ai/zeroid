@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -21,6 +22,11 @@ var (
 	ErrPendingNotFound = errors.New("no such pending request")
 	ErrNotThePerson    = errors.New("only the agent's person may decide this request")
 	ErrNotPending      = errors.New("the request is no longer pending")
+	// Interaction code lookups (AAuth 1.0 "Interaction Code Format"); each
+	// message starts with the spec's code for the product to relay.
+	ErrInvalidCode  = errors.New("invalid_code: the interaction code is not recognized or was already used")
+	ErrCodeExpired  = errors.New("expired: the request this interaction code was for has expired")
+	ErrCodeAttempts = errors.New("invalid_code: too many unrecognized interaction codes; try again in a minute")
 )
 
 // Pending looks up pending request id in a tenant.
@@ -28,10 +34,44 @@ func (s *Server) Pending(ctx context.Context, accountID, projectID, id string) (
 	return s.tenantPending(ctx, accountID, projectID, "id = ?", id)
 }
 
-// PendingByCode looks up the pending request an interaction code names, in
-// a tenant. A code works until its request is decided.
+// maxCodeFailures is how many unrecognized interaction codes a tenant may
+// present in a minute before every lookup is refused for the rest of it.
+// An unrecognized code names no request, so attempts are counted per
+// tenant: with 40-bit codes this leaves guessing hopeless.
+const maxCodeFailures = 10
+
+// PendingByCode finds the pending request an interaction code names, in a
+// tenant, and consumes the code: it works once (AAuth 1.0 "Interaction
+// Code Format"). The product keeps the request's id from then on. A code
+// whose request has expired is ErrCodeExpired; one not recognized, already
+// used or for a decided request is ErrInvalidCode, and counts against the
+// tenant's attempts.
 func (s *Server) PendingByCode(ctx context.Context, accountID, projectID, code string) (*Pending, error) {
-	return s.tenantPending(ctx, accountID, projectID, "code_hash = ? AND status = 'pending'", hashCode(code))
+	key := "code:" + accountID + "/" + projectID
+	if s.codeFails.Spent(ctx, key) {
+		return nil, ErrCodeAttempts
+	}
+	now, h := s.now(), hashCode(code)
+	var p Pending
+	err := s.db.NewUpdate().Table("aauth_ps_pending").Set("code_hash = NULL").Set("interacting_at = ?", now).
+		Where("code_hash = ? AND account_id = ? AND project_id = ? AND status = ? AND expires_at > ?",
+			h, accountID, projectID, statusPending, now).
+		Returning(strings.Join(pendingColumns, ", ")).Scan(ctx, &p)
+	if err == nil {
+		return &p, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	// Still stored only on a request that expired before anyone arrived.
+	if n, err := s.db.NewSelect().Table("aauth_ps_pending").
+		Where("code_hash = ? AND account_id = ? AND project_id = ?", h, accountID, projectID).Count(ctx); err != nil {
+		return nil, err
+	} else if n > 0 {
+		return nil, ErrCodeExpired
+	}
+	s.codeFails.Allow(ctx, key)
+	return nil, ErrInvalidCode
 }
 
 func (s *Server) tenantPending(ctx context.Context, accountID, projectID, where string, arg any) (*Pending, error) {

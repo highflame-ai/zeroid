@@ -142,6 +142,7 @@ type Server struct {
 	oauth      *service.OAuthService
 	limits     *sharedLimiter
 	polls      *sharedLimiter
+	codeFails  *sharedLimiter // unrecognized interaction codes, per tenant
 	resources  *resourceKeys
 	now        func() time.Time
 
@@ -176,6 +177,7 @@ func New(cfg Config, ap AgentProvider, deps Deps) (*Server, error) {
 	}
 	s.limits = &sharedLimiter{db: deps.DB, perMinute: perMinute}
 	s.polls = &sharedLimiter{db: deps.DB, perMinute: 2 * perMinute}
+	s.codeFails = &sharedLimiter{db: deps.DB, perMinute: maxCodeFailures}
 	client := deps.HTTPClient
 	if client == nil {
 		client = attestation.NewSSRFGuardedHTTPClient(false)

@@ -1,6 +1,8 @@
 -- 098_aauth_ps_conformance.down.sql
 SET LOCAL lock_timeout = '3s';
 
+ALTER TABLE aauth_ps_pending DROP COLUMN IF EXISTS interacting_at;
+
 -- Rows for a named account would collide once the column goes.
 DELETE FROM aauth_ps_consents WHERE account <> '';
 ALTER TABLE aauth_ps_consents DROP CONSTRAINT IF EXISTS aauth_ps_consents_pkey;

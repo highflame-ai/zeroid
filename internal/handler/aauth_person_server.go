@@ -61,8 +61,9 @@ func (a *API) registerAAuthPersonServerRoutes(api huma.API) {
 		Method:      http.MethodPost,
 		Path:        "/aauth/person-server/pending/lookup",
 		Summary:     "Find a request waiting on a person by its interaction code",
-		Description: "For the consent page the agent sent its person to. A code works until the request is decided. 404 for an unknown or used code.",
-		Tags:        tags,
+		Description: "For the consent page the agent sent its person to. The code is consumed: it works once, so keep the request's id. " +
+			"410 invalid_code for a code not recognized or already used, 408 expired for one whose request expired, and 429 after too many unrecognized codes in a minute.",
+		Tags: tags,
 	}, func(ctx context.Context, in *aauthPendingCodeInput) (*aauthPendingOutput, error) {
 		return a.pendingOp(ctx, func(acct, proj string) (*personserver.Pending, error) {
 			return a.personServer.PendingByCode(ctx, acct, proj, in.Body.Code)
@@ -101,6 +102,12 @@ func (a *API) pendingOp(ctx context.Context, op func(accountID, projectID string
 		return nil, huma.Error403Forbidden(err.Error())
 	case errors.Is(err, personserver.ErrNotPending):
 		return nil, huma.Error409Conflict(err.Error())
+	case errors.Is(err, personserver.ErrCodeAttempts):
+		return nil, huma.Error429TooManyRequests(err.Error())
+	case errors.Is(err, personserver.ErrInvalidCode):
+		return nil, huma.Error410Gone(err.Error())
+	case errors.Is(err, personserver.ErrCodeExpired):
+		return nil, huma.NewError(http.StatusRequestTimeout, err.Error())
 	case err != nil:
 		log.Error().Err(err).Msg("aauth: person server decision API")
 		return nil, huma.Error500InternalServerError("")

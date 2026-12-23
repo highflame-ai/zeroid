@@ -395,14 +395,64 @@ func TestAAuthPersonServerCoHosted(t *testing.T) {
 		assert.Equal(t, id, pendingID(t, again))
 		assert.Equal(t, req, again.headers.Get("AAuth-Requirement"))
 
-		status, view := p.f.call(t, http.MethodPost, "/aauth/person-server/pending/lookup", map[string]any{"code": strings.ToLower(code)}, p.tn.headers)
+		lookup := func(code string) (int, map[string]any) {
+			return p.f.call(t, http.MethodPost, "/aauth/person-server/pending/lookup", map[string]any{"code": code}, p.tn.headers)
+		}
+		status, view := lookup(strings.ToLower(code))
 		require.Equal(t, http.StatusOK, status, "%v", view)
 		assert.Equal(t, id, view["id"])
 
+		// Consumed on arrival (AAuth 1.0 "Interaction Code Format").
+		status, _ = lookup(code)
+		assert.Equal(t, http.StatusGone, status, "a code works once")
+		poll := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+id, token)
+		require.Equal(t, http.StatusAccepted, poll.status, "body=%v", poll.body)
+		assert.Equal(t, "interacting", poll.body["status"], "the agent stops prompting its person")
+		p.personToken(t, k, token, resource, `,"capabilities":["interaction"]`) // a repeat request
+		status, _ = lookup(code)
+		assert.Equal(t, http.StatusGone, status, "a repeat request does not bring the code back")
+
 		status, body := p.decide(t, id, psOwner, true, p.tn.headers)
 		require.Equal(t, http.StatusOK, status, "%v", body)
-		status, _ = p.f.call(t, http.MethodPost, "/aauth/person-server/pending/lookup", map[string]any{"code": code}, p.tn.headers)
-		assert.Equal(t, http.StatusNotFound, status, "a used code")
+	})
+
+	t.Run("interaction: an expired request's code is expired; one opened and left is abandoned", func(t *testing.T) {
+		k, token := p.enroll(t)
+		code := func(res apResponse) string {
+			return strings.TrimSuffix(strings.SplitN(res.headers.Get("AAuth-Requirement"), `code="`, 2)[1], `"`)
+		}
+		left := p.personToken(t, k, token, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`)
+		unseen := p.personToken(t, k, token, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`)
+		status, _ := p.f.call(t, http.MethodPost, "/aauth/person-server/pending/lookup", map[string]any{"code": code(left)}, p.tn.headers)
+		require.Equal(t, http.StatusOK, status)
+		for _, res := range []apResponse{left, unseen} {
+			_, err := testDB.NewRaw(`UPDATE aauth_ps_pending SET expires_at = now() - interval '1 second' WHERE id = ?`, pendingID(t, res)).Exec(context.Background())
+			require.NoError(t, err)
+		}
+		status, _ = p.f.call(t, http.MethodPost, "/aauth/person-server/pending/lookup", map[string]any{"code": code(unseen)}, p.tn.headers)
+		assert.Equal(t, http.StatusRequestTimeout, status, "expired")
+		got := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+pendingID(t, left), token)
+		assert.Equal(t, http.StatusForbidden, got.status, "body=%v", got.body)
+		assert.Equal(t, "abandoned", got.body["error"])
+		got = p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+pendingID(t, unseen), token)
+		assert.Equal(t, http.StatusRequestTimeout, got.status, "body=%v", got.body)
+	})
+
+	t.Run("interaction: unrecognized codes are limited per tenant", func(t *testing.T) {
+		clear := func() {
+			_, _ = testDB.NewRaw(`DELETE FROM aauth_ps_rate_limits WHERE key LIKE 'code:%'`).Exec(context.Background())
+		}
+		clear() // the earlier subtests' used codes counted too
+		t.Cleanup(clear)
+		k, token := p.enroll(t)
+		res := p.personToken(t, k, token, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`)
+		good := strings.TrimSuffix(strings.SplitN(res.headers.Get("AAuth-Requirement"), `code="`, 2)[1], `"`)
+		for i := range 10 {
+			status, _ := p.f.call(t, http.MethodPost, "/aauth/person-server/pending/lookup", map[string]any{"code": fmt.Sprintf("ZZZZ-%04d", i)}, p.tn.headers)
+			require.Equal(t, http.StatusGone, status)
+		}
+		status, _ := p.f.call(t, http.MethodPost, "/aauth/person-server/pending/lookup", map[string]any{"code": good}, p.tn.headers)
+		assert.Equal(t, http.StatusTooManyRequests, status, "every lookup waits out the minute, the right code too")
 	})
 
 	t.Run("refused: a decision from anyone but the agent's person", func(t *testing.T) {

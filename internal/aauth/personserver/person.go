@@ -260,7 +260,7 @@ func (s *Server) openPending(ctx context.Context, a *agent, person string, req t
 		if !inserted {
 			h := hashCode(code)
 			if _, err := s.db.NewUpdate().Table("aauth_ps_pending").Set("code_hash = ?", h).
-				Where("id = ? AND status = ? AND code_hash IS DISTINCT FROM ?", id, statusPending, h).Exec(ctx); err != nil {
+				Where("id = ? AND status = ? AND interacting_at IS NULL AND code_hash IS DISTINCT FROM ?", id, statusPending, h).Exec(ctx); err != nil {
 				return "", "", err
 			}
 		}
@@ -306,12 +306,20 @@ func writeAccepted(w http.ResponseWriter, id, interactionURL, code string) {
 const pollSeconds = "5"
 
 // writePending answers 202: still waiting, poll the pending URL.
-func writePending(w http.ResponseWriter, id string) {
+func writePending(w http.ResponseWriter, id string) { writePendingStatus(w, id, false) }
+
+// writePendingStatus is writePending, saying "interacting" once the person
+// has arrived with the code, so the agent stops prompting them.
+func writePendingStatus(w http.ResponseWriter, id string, interacting bool) {
 	h := w.Header()
 	h.Set("Location", pathPending+id)
 	h.Set("Retry-After", pollSeconds)
 	h.Set("Cache-Control", "no-store")
-	aauth.WriteJSON(w, http.StatusAccepted, map[string]string{"status": "pending"})
+	status := "pending"
+	if interacting {
+		status = "interacting"
+	}
+	aauth.WriteJSON(w, http.StatusAccepted, map[string]string{"status": status})
 }
 
 // issue issues the agent the token req asks for, for person, and answers

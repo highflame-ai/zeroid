@@ -242,10 +242,12 @@ Either way, your product authenticates the person (through your own sign-in, for
 
 These admin routes are tenant-scoped (`X-Account-ID`, `X-Project-ID`) and refused with `403` to a calling identity: only the deployer decides.
 
+Protect them. AAuth 1.0 requires the Person Server to authenticate whoever approves before acting on a decision ("PS Approval Endpoint Authentication"). ZeroID takes `user_id` as your product asserts it, after your product signs the person in, so these routes must be reachable only by your product: through the admin plane's `AdminAuth` hook, or network rules. An agent that could reach them could approve its own request.
+
 | Method | Path | |
 |---|---|---|
 | GET | `/aauth/person-server/pending/{id}` | The request: `id`, `status`, `agent_identity_id`, `person_user_id`, `kind` (`person` or `auth`), `resource`, `scope` and `account` (an auth token's), `justification`, `created_at`, `expires_at`. `404` outside the tenant. |
-| POST | `/aauth/person-server/pending/lookup` | The same, found by `{"code": "..."}`. Codes are matched case-insensitively, ignoring the dash; a code works until its request is decided, cancelled or expired; the agent asking again gets the same code. |
+| POST | `/aauth/person-server/pending/lookup` | The same, found by `{"code": "..."}`, matched case-insensitively and ignoring the dash. The lookup consumes the code (AAuth 1.0: a code works once), so keep the request's `id` for the rest of the page's life, a reload included; the agent's poll then reads `status: "interacting"`, and a request left undecided until it expires ends as `abandoned`. `410` (`invalid_code`) for a code not recognized or already used, `408` (`expired`) for one whose request expired, and `429` for the rest of the minute after 10 unrecognized codes in the tenant (an unrecognized code names no request, so attempts are counted per tenant). |
 | POST | `/aauth/person-server/pending/{id}/decision` | `{"user_id": "...", "approve": true}`. `403` unless `user_id` is the agent's person (the request stays pending); `409` once it isn't pending, including once it is past `expires_at` (a request past it still shows `status: "pending"` until a new one replaces it, so check `expires_at` before showing it). |
 
 Show the person the agent, the resource and the scope from ZeroID's record (the scope is the resource's, from its signed resource token), apart from the agent's `justification`, which is the agent's own claim.

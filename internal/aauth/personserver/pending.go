@@ -35,6 +35,8 @@ type Pending struct {
 	AuthRequest   *authGrant `bun:"auth_request,type:jsonb" json:"-"`
 	Justification string     `bun:"justification" json:"justification"`
 	Status        string     `bun:"status" json:"status"`
+	// InteractingAt is when the person arrived with the interaction code.
+	InteractingAt *time.Time `bun:"interacting_at" json:"interacting_at,omitempty"`
 	CreatedAt     time.Time  `bun:"created_at" json:"created_at"`
 	ExpiresAt     time.Time  `bun:"expires_at" json:"expires_at"`
 }
@@ -42,7 +44,7 @@ type Pending struct {
 // pendingColumns are Pending's columns, named rather than SELECT *: a column
 // added to the table later is never scanned by accident.
 var pendingColumns = []string{"id", "account_id", "project_id", "identity_id", "person_user_id",
-	"kind", "resource", "scope", "account", "auth_request", "justification", "status", "created_at", "expires_at"}
+	"kind", "resource", "scope", "account", "auth_request", "justification", "status", "interacting_at", "created_at", "expires_at"}
 
 // selectPending starts a query for pending requests, reading Pending's columns.
 func (s *Server) selectPending() *bun.SelectQuery {
@@ -107,11 +109,15 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 	switch p.Status {
 	case statusPending, statusExpired:
 		if p.Status == statusExpired || !s.now().Before(p.ExpiresAt) {
+			if p.InteractingAt != nil {
+				aauth.WriteError(w, r, http.StatusForbidden, "abandoned", "the person opened the request but did not answer")
+				return
+			}
 			aauth.WriteError(w, r, http.StatusRequestTimeout, "expired", "the person did not answer in time")
 			return
 		}
 		// The requirement and its code were given once, in the first 202.
-		writePending(w, p.ID)
+		writePendingStatus(w, p.ID, p.InteractingAt != nil)
 	case statusApproved:
 		s.claim(ctx, w, r, p.ID, statusApproved, statusDelivered, func() {
 			// The binding is checked again, read fresh since the poll may

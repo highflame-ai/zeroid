@@ -15,3 +15,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_aauth_ps_pending_open
 ALTER TABLE aauth_ps_consents ADD COLUMN IF NOT EXISTS account TEXT NOT NULL DEFAULT '';
 ALTER TABLE aauth_ps_consents DROP CONSTRAINT IF EXISTS aauth_ps_consents_pkey;
 ALTER TABLE aauth_ps_consents ADD PRIMARY KEY (identity_id, person_user_id, resource, kind, scope, account);
+
+-- Interaction codes are single-use: the person's arrival with a code
+-- consumes it (code_hash cleared) and is recorded here, so a poll says
+-- "interacting", and a request that then expires undecided is "abandoned".
+ALTER TABLE aauth_ps_pending ADD COLUMN IF NOT EXISTS interacting_at TIMESTAMPTZ;
