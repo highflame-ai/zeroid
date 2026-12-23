@@ -46,9 +46,10 @@ const maxCodeFailures = 10
 // PendingByCode finds the pending request an interaction code names, in a
 // tenant, and consumes the code: it works once (AAuth 1.0 "Interaction
 // Code Format"). The product keeps the request's id from then on. A code
-// whose request has expired is ErrCodeExpired; one already used or for a
-// decided request is ErrInvalidCode; so is one not recognized, which alone
-// counts against the tenant's attempts (reloading a consent page doesn't).
+// whose request has expired is ErrCodeExpired. One already used, or for a
+// decided or cancelled request, is ErrInvalidCode; so is one not recognized,
+// which alone counts against the tenant's attempts (reloading a consent page
+// doesn't).
 // An unrecognized code names no request, so attempts are counted per tenant:
 // with 40-bit codes this leaves guessing hopeless.
 //
@@ -94,14 +95,16 @@ func (s *Server) PendingByCode(ctx context.Context, accountID, projectID, code s
 		case !errors.Is(err, sql.ErrNoRows):
 			return err
 		}
-		var used bool
-		err = tx.NewSelect().Table("aauth_ps_pending").ColumnExpr("interacting_at IS NOT NULL OR decided_at IS NOT NULL").
-			Where("code_hash = ? AND account_id = ? AND project_id = ?", h, accountID, projectID).Scan(ctx, &used)
+		var spent bool
+		err = tx.NewSelect().Table("aauth_ps_pending").
+			// Not by status alone: the agent's poll makes an expired one delivered.
+			ColumnExpr("interacting_at IS NOT NULL OR decided_at IS NOT NULL OR status = ?", statusCancelled).
+			Where("code_hash = ? AND account_id = ? AND project_id = ?", h, accountID, projectID).Scan(ctx, &spent)
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
 			outcome = ErrInvalidCode
 			_, _, err = rateIncrement(ctx, tx, key)
-		case used:
+		case spent:
 			outcome = ErrInvalidCode
 		case err == nil:
 			outcome = ErrCodeExpired

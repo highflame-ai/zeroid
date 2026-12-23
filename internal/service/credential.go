@@ -662,8 +662,7 @@ func (s *CredentialService) resolvePrincipal(req IssueRequest) resolvedPrincipal
 var ErrGrantTypeNotIssuable = errors.New("grant type is issued only by its own endpoint")
 
 // ErrCredentialNotRotatable is returned for a credential that rotation would
-// turn into a different kind of token: AAuth tokens are re-issued by their own
-// endpoints, never rotated.
+// turn into a different kind of token. See RotateCredential.
 var ErrCredentialNotRotatable = errors.New("credential cannot be rotated")
 
 // checkAAuthIssuance keeps the AAuth grant types to their own endpoints, so
@@ -758,14 +757,6 @@ func (s *CredentialService) issueTTL(req IssueRequest) (ttl int, requested bool,
 		ttl = req.MaxTTL
 	}
 	return ttl, requested, nil
-}
-
-// aauthAudience is the aud an AAuth token's row records, nil for any other.
-func aauthAudience(req IssueRequest) []string {
-	if req.AAuthTokenSigner == nil {
-		return nil
-	}
-	return req.Audience
 }
 
 // IssueCredential issues a short-lived JWT for an identity.
@@ -1251,11 +1242,6 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 		_ = token.Set("act", actClaim)
 	}
 
-	// DPoP binding: embed cnf.jkt so resource servers can match the proof key (RFC 9449 §6.1).
-	if req.DPoPKeyThumbprint != "" {
-		_ = token.Set("cnf", map[string]string{"jkt": req.DPoPKeyThumbprint})
-	}
-
 	// Sign with the issuer's current key, the same one for every grant. See
 	// accessTokenTyp for typ.
 	typ := accessTokenTyp(identityPolicy)
@@ -1264,20 +1250,25 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 	exchangeOnly := false
 	if req.AAuthTokenSigner == nil {
 		signedAud, _ := token.Audience()
-		var err error
-		exchangeOnly, err = s.exchangeOnlyAudience(req.onBehalfClientID, signedAud)
+		exchangeOnly, err = s.checkExchangeOnly(req.onBehalfClientID, signedAud)
 		if err != nil {
 			return nil, nil, err
 		}
-		// A token that passed with an exchange-only audience is an
-		// assertion for a third party's federation (RFC 7523), not an access
-		// token for a resource server, so it is typed as a plain JWT. A
-		// federation endpoint may refuse an at+jwt assertion, as an access
-		// token presented as an identity assertion.
+		// An assertion for a third party, not an access token (see
+		// exchange_only.go). It is presented without a DPoP proof, so it is
+		// not bound to the key of the proof sent with the request.
 		if exchangeOnly {
 			typ = domain.JWTTypJWT
+			req.DPoPKeyThumbprint = ""
+			_ = token.Set(domain.ClaimExchangeOnly, true)
 		}
 	}
+
+	// DPoP binding: embed cnf.jkt so resource servers can match the proof key (RFC 9449 §6.1).
+	if req.DPoPKeyThumbprint != "" {
+		_ = token.Set("cnf", map[string]string{"jkt": req.DPoPKeyThumbprint})
+	}
+
 	var signed []byte
 	var signErr error
 	if req.AAuthTokenSigner != nil {
@@ -1301,6 +1292,13 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 	// graph reads expired rows within the retention window (see the
 	// cleanup worker's two-clock prune).
 	auditRetentionUntil := expiresAt.Add(s.auditRetention)
+	// The binding as signed, however it got there. An AAuth token has its own
+	// claims, not these.
+	recordedAud, resourceBound := req.Audience, false
+	if req.AAuthTokenSigner == nil {
+		recordedAud, _ = token.Audience()
+		resourceBound = token.Has("resource")
+	}
 	cred := &domain.IssuedCredential{
 		ID:                  uuid.New().String(),
 		IdentityID:          stringPtrOrNil(req.Identity.ID),
@@ -1319,7 +1317,10 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 		MissionID:           missionID,
 		RefreshFamilyID:     req.RefreshFamilyID,
 		DPoPKeyThumbprint:   req.DPoPKeyThumbprint,
-		Audience:            aauthAudience(req),
+		Audience:            recordedAud,
+		ClientID:            req.ClientID,
+		FederatedClientAuth: req.FederatedClientAuth,
+		ResourceBound:       resourceBound,
 		AuditRetentionUntil: &auditRetentionUntil,
 		// Persisted for every tenant, whatever its token profile, so a chain
 		// minted today is reachable by per-user revocation (phase 2).
@@ -1348,22 +1349,13 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 	if req.DPoPKeyThumbprint != "" {
 		tokenType = "DPoP"
 	}
-	issuedTokenType := ""
-	if exchangeOnly {
-		// RFC 8693 §2.2.1: a token that is not an access token is reported
-		// as token_type N_A, and §3 names it by issued_token_type jwt, so the
-		// response says what the typ header says.
-		tokenType = tokenTypeNotApplicable
-		issuedTokenType = SubjectTokenTypeJWT
-	}
 	accessToken := &domain.AccessToken{
-		AccessToken:     string(signed),
-		IssuedTokenType: issuedTokenType,
-		TokenType:       tokenType,
-		ExpiresIn:       ttl,
-		Scope:           strings.Join(req.Scopes, " "),
-		JTI:             jti,
-		IssuedAt:        now.Unix(),
+		AccessToken: string(signed),
+		TokenType:   tokenType,
+		ExpiresIn:   ttl,
+		Scope:       strings.Join(req.Scopes, " "),
+		JTI:         jti,
+		IssuedAt:    now.Unix(),
 		// The tenant the JWT's account_id/project_id claims carry, named on
 		// the response for every grant. Several grants derive the tenant
 		// rather than read it from the request (jwt-bearer from the
@@ -1373,6 +1365,12 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 		// request-body fallback (AuthN's metering) has no tenant at all.
 		AccountID: req.Identity.AccountID,
 		ProjectID: req.Identity.ProjectID,
+	}
+	if exchangeOnly {
+		// RFC 8693 §2.2.1: not an access token, so the response says what the
+		// typ header says.
+		accessToken.TokenType = tokenTypeNotApplicable
+		accessToken.IssuedTokenType = SubjectTokenTypeJWT
 	}
 
 	return accessToken, cred, nil
@@ -1928,8 +1926,8 @@ func (s *CredentialService) resolveIdentityPolicyID(ctx context.Context, identit
 	return policy.ID, nil
 }
 
-// RotateCredential revokes an existing credential and immediately issues a new one for the same identity.
-// The new credential inherits the scopes and TTL of the old one unless overridden.
+// RotateCredential issues a new credential for the same identity and revokes the existing one.
+// The new credential has the old one's scopes, TTL, grant type and client.
 func (s *CredentialService) RotateCredential(ctx context.Context, credID, accountID, projectID string, identity *domain.Identity) (*domain.AccessToken, *domain.IssuedCredential, error) {
 	old, err := s.repo.GetByID(ctx, credID, accountID, projectID)
 	if err != nil {
@@ -1955,22 +1953,53 @@ func (s *CredentialService) RotateCredential(ctx context.Context, credID, accoun
 		return nil, nil, fmt.Errorf("%w: %s tokens are re-issued by their AAuth endpoint", ErrCredentialNotRotatable, old.GrantType)
 	}
 
-	// Revoke the old credential (cascades to descendants and fires the
-	// RevocationNotifier per affected JTI, same as any other revoke path).
-	revoked, err := s.repo.Revoke(ctx, credID, accountID, projectID, "rotated")
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to revoke old credential during rotation: %w", err)
+	// Rotation issues a plain token for the identity. It has no proof, subject
+	// token, API key, refresh family, audience or person to carry over, so the
+	// replacement would work without the key, outlive the token, API key or
+	// sign-in the old one ends with, be accepted elsewhere, or stop naming the
+	// person it acted for.
+	switch {
+	case old.DPoPKeyThumbprint != "":
+		return nil, nil, fmt.Errorf("%w: it is bound to a DPoP key; request a new token with a proof", ErrCredentialNotRotatable)
+	case old.ParentJTI != "":
+		return nil, nil, fmt.Errorf("%w: it was delegated from another token; repeat the token exchange", ErrCredentialNotRotatable)
+	case old.GrantType == domain.GrantTypeAPIKey:
+		return nil, nil, fmt.Errorf("%w: it was issued from an API key; use the key to request a new token", ErrCredentialNotRotatable)
+	case old.RefreshFamilyID != "":
+		return nil, nil, fmt.Errorf("%w: it was issued with a refresh token; use that instead", ErrCredentialNotRotatable)
+	case len(old.Audience) == 0:
+		return nil, nil, fmt.Errorf("%w: it was issued before audiences were recorded, so it may be bound to one; request a new token", ErrCredentialNotRotatable)
+	case old.ResourceBound || !slices.Equal(old.Audience, []string{s.issuer}):
+		return nil, nil, fmt.Errorf("%w: it is bound to an audience; request a new token for it", ErrCredentialNotRotatable)
+	case old.PrincipalType == domain.PrincipalUser:
+		return nil, nil, fmt.Errorf("%w: it acts for a person; repeat the grant that issued it", ErrCredentialNotRotatable)
 	}
-	s.dispatchRevocations(ctx, revoked, "rotated")
 
-	// Issue a new one with the same parameters.
-	return s.IssueCredential(ctx, IssueRequest{
+	// Issue first: a policy or scope tightened since may refuse the new token,
+	// and the old one must then keep working.
+	token, issued, err := s.IssueCredential(ctx, IssueRequest{
 		Identity:              identity,
 		Scopes:                old.Scopes,
 		TTL:                   old.TTLSeconds,
 		GrantType:             old.GrantType,
+		ClientID:              old.ClientID,
+		FederatedClientAuth:   old.FederatedClientAuth,
 		ResolveIdentityPolicy: true,
 	})
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := s.RevokeCredential(ctx, credID, accountID, projectID, "rotated"); err != nil {
+		// Nobody receives the new token, but it is live until revoked.
+		if rerr := s.RevokeCredential(ctx, issued.ID, accountID, projectID, "rotation_failed"); rerr != nil {
+			log.Error().Err(rerr).Str("jti", issued.JTI).Msg("failed to revoke the replacement of a credential that could not be rotated")
+		}
+		if errors.Is(err, ErrCredentialNotFound) { // revoked or expired since it was read above
+			return nil, nil, fmt.Errorf("%w: issue a new credential instead of rotating", domain.ErrCredentialAlreadyRevoked)
+		}
+		return nil, nil, fmt.Errorf("failed to revoke old credential during rotation: %w", err)
+	}
+	return token, issued, nil
 }
 
 // coalesceScopeSlice returns an empty slice if scopes is nil (avoids DB NOT NULL violations).

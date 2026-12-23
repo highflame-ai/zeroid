@@ -143,7 +143,7 @@ ZeroID issues one claim shape, `rfc8693`. It is the only value `PUT /tenant-sett
 | `scope` (RFC 9068 space-delimited string) | present beside `scopes` |
 | api-key tokens | no `act` |
 
-Tokens are typed `at+jwt` (RFC 9068 §2.1; a credential policy can choose `JWT` with `jwt_typ` to keep an agent's tokens valid JWT-SVIDs), exchange responses carry `issued_token_type`, exchanged and ID-JAG tokens carry `client_id`, and introspection returns `client_id`, `aud`, `mission_id`, `owner_user_id` and the recorded principal (`principal_type`, `principal_sub`, `principal_iss`). Setting `rfc8693` also revokes the tenant's user access tokens longer-lived than the short default; refresh-capable clients simply refresh.
+Tokens are typed `at+jwt` (RFC 9068 §2.1; a credential policy can choose `JWT` with `jwt_typ` to keep an agent's tokens valid JWT-SVIDs, and tokens for `exchange_only_resources` are always `JWT`), exchange responses carry `issued_token_type`, exchanged and ID-JAG tokens carry `client_id`, and introspection returns `client_id`, `aud`, `mission_id`, `owner_user_id` and the recorded principal (`principal_type`, `principal_sub`, `principal_iss`). Setting `rfc8693` also revokes the tenant's user access tokens longer-lived than the short default; refresh-capable clients simply refresh.
 
 **The retired `legacy` profile.** Before this shape, an exchanged token's `sub` was the actor and `act` held a single level, so the chain's principal was lost at each hop. That profile is retired: it can no longer be selected, and a tenant still set to it must be moved with `PUT /tenant-settings` before the schema migration that drops it will run. **Reading one is unaffected** — a legacy token issued before the retirement stays valid until it expires, and `pkg/authjwt` still reads it: `PrincipalType()`, `CurrentActor()`, `PriorActors()`, `IsLegacyProfile()`. Readers tell the shapes apart by the presence of `principal_type`, never by a tenant setting.
 
@@ -909,11 +909,11 @@ graph TD
 | GET | `/.well-known/spiffe-trust-bundle.json` | SPIFFE JWT-SVID trust bundle |
 | POST | `/oauth2/token` | Issue token (7 grant types, including `urn:openid:params:grant-type:ciba`) |
 | POST | `/oauth2/token/introspect` | Token introspection (RFC 7662) |
-| POST | `/oauth2/token/revoke` | Token revocation (RFC 7009): access tokens and refresh tokens. Revoking a refresh token revokes its whole family and the access tokens issued from it; when the request identifies a client, only that client's refresh tokens are revoked. `200` for unknown, invalid or already-revoked tokens; `500 server_error` if the revocation could not be carried out |
+| POST | `/oauth2/token/revoke` | Token revocation (RFC 7009): access tokens and refresh tokens. Revoking a refresh token revokes its whole family and the access tokens issued from it; when the request identifies a client, only that client's refresh tokens are revoked. A public client also revokes only its own access tokens (a registered one, also those that record no client). `200` for unknown, invalid or already-revoked tokens, and for another client's; `400 invalid_dpop_proof` if a public client's token is DPoP-bound and the request has no valid proof for its key; `500 server_error` if the revocation could not be carried out |
 | POST | `/oauth2/bc-authorize` | CIBA backchannel authorization request (OpenID CIBA Core §7) |
 | POST | `/oauth2/register` | Dynamic client registration (RFC 7591). Requires initial access token with `client:register` scope. |
 | GET / PUT / DELETE | `/oauth2/register/{client_id}` | Client management (RFC 7592). Authenticated by `registration_access_token`. |
-| GET | `/oauth2/token/verify` | Forward-auth endpoint for reverse proxies (nginx `auth_request`, Caddy `forward_auth`) |
+| GET | `/oauth2/token/verify` | Forward-auth endpoint for reverse proxies (nginx `auth_request`, Caddy `forward_auth`). A DPoP-bound token needs the `DPoP` scheme, its proof, and the original request in `X-Forwarded-Method` and `X-Forwarded-Uri`. A token bound to a resource needs that resource named in `?resource=` ([setup](docs/dpop-and-dcr.md#forward-auth)) |
 | POST | `/ap/token`, `/ap/subagent`, `/ap/refresh` | AAuth Agent Provider: enrollment, sub-agents, two-key refresh. Signed requests (RFC 9421); only when `aauth.agent_provider.enabled` ([reference](docs/aauth/agent-provider.md)) |
 | GET | `/ap/jwks.json`, `/.well-known/aauth-agent.json` | AAuth Agent Provider signing keys and metadata |
 | POST | `/ps/person` | AAuth Person Server person token endpoint: a person token once the agent's person approves, else `202` with a pending URL. Signed requests (RFC 9421); only when `aauth.person_server.enabled` ([reference](docs/aauth/person-server.md)) |
@@ -1006,8 +1006,8 @@ check and the write run in one transaction, under a lock on the policy row.
 | DELETE | `/attestation-policies/{id}` | Delete attestation policy |
 | POST | `/signals/ingest` | Ingest CAE signal |
 | GET | `/signals/stream` | SSE signal stream |
-| POST | `/proofs/generate` | Generate WIMSE proof token |
-| POST | `/proofs/verify` | Verify WIMSE proof token |
+| POST | `/proof/generate` | Generate a WIMSE proof token for the calling agent |
+| POST | `/proof/verify` | Verify WIMSE proof token |
 | GET | `/delegations/graph` | Depth-bounded delegation subgraph centered on an identity (`?identity_id=&depth=`) |
 | GET | `/delegations/by-jti/{jti}` | Full lineage root → leaf for any credential (forensic provenance walk) |
 | GET | `/delegations/chains` | List delegation tree summaries in a time window (`?since=&until=&limit=`) |

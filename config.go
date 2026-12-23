@@ -1042,6 +1042,9 @@ type TokenConfig struct {
 	// deployment (ODIS-L1-09 secret-zero/holder-of-key posture) turns it on.
 	// Existing unbound refresh tokens keep working: the client starts sending
 	// a proof and the rotation binds the new token to that key.
+	// A token for a service_tokens.exchange_only_resources audience still
+	// needs a proof on the request but is not bound to its key: it is an
+	// assertion the caller hands to a third party.
 	RequireDPoP bool `koanf:"require_dpop"`
 
 	// ExternalPrincipalRefreshTokenTTL is the lifetime (seconds) of a refresh
@@ -1127,8 +1130,9 @@ type TokenConfig struct {
 	// client (one that presents its client_id alone) on introspection and
 	// revocation, for one release while a dependent moves off it. Default
 	// false: introspection refuses a public client with invalid_client, and a
-	// public client revokes only tokens issued to it (RFC 7009 §2.1), a
-	// DPoP-bound one only with a proof for its key (RFC 9449).
+	// public client revokes only tokens issued to it (RFC 7009 §2.1) or that
+	// record no client. True also lets a public or anonymous caller revoke a
+	// DPoP-bound token without a proof for its key (RFC 9449).
 	LegacyPublicClientInspection bool `koanf:"legacy_public_client_inspection"`
 
 	// InspectionTrustedServices names the internal services that may call

@@ -444,6 +444,14 @@ func TestAAuthPersonServerCoHosted(t *testing.T) {
 		require.Equal(t, http.StatusOK, status, "%v", body)
 	})
 
+	t.Run("interaction: a cancelled request's code is invalid, not expired", func(t *testing.T) {
+		k, token := p.enroll(t)
+		res := p.personToken(t, k, token, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`)
+		require.Equal(t, http.StatusNoContent, p.pendingCall(t, k, http.MethodDelete, "/ps/pending/"+pendingID(t, res), token).status)
+		status, _ := p.lookup(t, requirementCode(t, res))
+		assert.Equal(t, http.StatusGone, status)
+	})
+
 	t.Run("interaction: a long poll is answered as soon as the person arrives", func(t *testing.T) {
 		k, token := p.enroll(t)
 		res := p.personToken(t, k, token, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`)
@@ -481,6 +489,8 @@ func TestAAuthPersonServerCoHosted(t *testing.T) {
 		assert.Equal(t, "abandoned", got.body["error"])
 		got = p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+pendingID(t, unseen), token)
 		assert.Equal(t, http.StatusRequestTimeout, got.status, "body=%v", got.body)
+		status, _ = p.lookup(t, requirementCode(t, unseen))
+		assert.Equal(t, http.StatusRequestTimeout, status, "still expired once the agent has been told")
 		for _, res := range []apResponse{left, unseen} {
 			again := p.pendingCall(t, k, http.MethodGet, "/ps/pending/"+pendingID(t, res), token)
 			assert.Equal(t, http.StatusGone, again.status, "a terminal answer is given once, then 410: %v", again.body)

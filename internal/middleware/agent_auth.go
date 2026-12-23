@@ -9,7 +9,9 @@ import (
 	"github.com/lestrrat-go/jwx/v4/jwt"
 	"github.com/rs/zerolog/log"
 
+	"github.com/highflame-ai/zeroid/domain"
 	"github.com/highflame-ai/zeroid/internal/jwtalg"
+	"github.com/highflame-ai/zeroid/pkg/dpop"
 )
 
 // AgentClaims holds the agent identity claims extracted from a validated JWT.
@@ -69,9 +71,12 @@ type AgentAuthConfig struct {
 	// for legacy deployments that haven't migrated to issuer-anchored
 	// discovery).
 	ResourceMetadataURL string
+	// DPoPVerifier checks the proof a DPoP-bound token is presented with. Nil
+	// makes a bound token a server error.
+	DPoPVerifier *dpop.Verifier
 }
 
-// AgentAuthMiddleware validates Bearer tokens issued by ZeroID and injects agent claims into context.
+// AgentAuthMiddleware validates Bearer and DPoP tokens issued by ZeroID and injects agent claims into context.
 // It also sets the TenantContext so downstream handlers can call GetTenant() as usual.
 func AgentAuthMiddleware(cfg AgentAuthConfig) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
@@ -119,8 +124,8 @@ func AgentAuthMiddleware(cfg AgentAuthConfig) func(http.Handler) http.Handler {
 			// RFC 9449 §7.1: the DPoP scheme asserts a proof accompanies the
 			// token. Refuse the request when it does not, so the scheme can
 			// never be used to present a token under weaker terms than
-			// Bearer. This is a syntactic check only — the proof is verified
-			// against cnf.jkt further down, once the claims are parsed.
+			// Bearer. This is a syntactic check only — CheckTokenBinding
+			// verifies the proof further down, once the claims are parsed.
 			if scheme == SchemeDPoP && r.Header.Get("DPoP") == "" {
 				writeAgentAuthError(w, "invalid_request", "DPoP scheme requires a DPoP proof header", "DPoP scheme requires a DPoP proof header", cfg.ResourceMetadataURL)
 				return
@@ -145,6 +150,27 @@ func AgentAuthMiddleware(cfg AgentAuthConfig) func(http.Handler) http.Handler {
 			}
 
 			claims := extractAgentClaims(parsed)
+
+			if parsed.Has(domain.ClaimExchangeOnly) {
+				writeAgentAuthError(w, "invalid_token", "the token is not an access token", "the token is not an access token", cfg.ResourceMetadataURL)
+				return
+			}
+
+			cnf, _ := jwt.Get[any](parsed, "cnf")
+			refused, err := CheckTokenBinding(r.Context(), cfg.DPoPVerifier, TokenPresentation{
+				Token: tokenStr, Scheme: scheme, Proofs: r.Header.Values("DPoP"),
+				Method: r.Method, URL: EffectiveRequestURL(r.Context()), Cnf: cnf,
+			})
+			if err != nil {
+				log.Error().Err(err).Str("path", r.URL.Path).Msg("Agent JWT: DPoP proof could not be checked")
+				http.Error(w, `{"error":"server_error"}`, http.StatusInternalServerError)
+				return
+			}
+			if refused != nil {
+				log.Warn().Str("reason", refused.Description).Str("path", r.URL.Path).Msg("Agent JWT rejected: key binding")
+				writeAgentAuthChallenge(w, DPoPChallenge(refused.Code, refused.Description, cfg.ResourceMetadataURL), refused.Description)
+				return
+			}
 
 			if claims.AccountID == "" || claims.ProjectID == "" {
 				writeAgentAuthError(w, "invalid_token", "token missing required tenant claims", "token missing required tenant claims", cfg.ResourceMetadataURL)
@@ -262,7 +288,12 @@ func extractAgentClaims(token jwt.Token) AgentClaims {
 // When resourceMetadataURL is non-empty, RFC 9728 §5.1's resource_metadata
 // parameter is appended so cold-start clients can discover the PRM document.
 func writeAgentAuthError(w http.ResponseWriter, errorCode, headerMessage, bodyMessage, resourceMetadataURL string) {
-	w.Header().Set("WWW-Authenticate", WWWAuthenticate(errorCode, headerMessage, resourceMetadataURL))
+	writeAgentAuthChallenge(w, WWWAuthenticate(errorCode, headerMessage, resourceMetadataURL), bodyMessage)
+}
+
+// writeAgentAuthChallenge writes a 401 with a ready WWW-Authenticate value.
+func writeAgentAuthChallenge(w http.ResponseWriter, challenge, bodyMessage string) {
+	w.Header().Set("WWW-Authenticate", challenge)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusUnauthorized)
 	_ = json.NewEncoder(w).Encode(map[string]any{
