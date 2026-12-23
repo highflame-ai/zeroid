@@ -166,7 +166,7 @@ func (p *CredentialPolicy) IsExpired() bool {
 // query or fragment.
 func ValidateEndpointURL(raw string) error {
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return fmt.Errorf("must be an https URL without userinfo, query or fragment, got %q", raw)
 	}
 	return nil

@@ -6,6 +6,7 @@ package agentprovider
 import (
 	"bytes"
 	"context"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -105,13 +106,13 @@ func (p *Server) revokeAtPersonServer(ctx context.Context, endpoint string, r pe
 		Error  string `json:"error"`
 		Detail string `json:"detail"`
 	}
-	perr := json.Unmarshal(raw, &problem) // fails for anything but an object or null
+	_ = json.Unmarshal(raw, &problem)
 	switch {
 	case res.StatusCode == http.StatusOK:
 		// A non-empty body it cannot parse as a JSON object is read as
 		// revocation_unavailable (AAuth 1.0 "Revocation Response"); a
 		// repeat is idempotent, so it is retried.
-		if body := bytes.TrimSpace(raw); len(body) > 0 && (perr != nil || string(body) == "null") {
+		if body := jsontext.Value(bytes.TrimSpace(raw)); len(body) > 0 && (!body.IsValid() || body.Kind() != '{') {
 			return "", &errPSRetry{err: errors.New("a 200 whose body is not a JSON object: revocation_unavailable")}
 		}
 		return psOutcomeRevoked, nil

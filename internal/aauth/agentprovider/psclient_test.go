@@ -63,12 +63,13 @@ func TestRevocationResponseBody(t *testing.T) {
 	p.cfg.Issuer = "https://ap.example"
 	r := pendingPSRevocation{JTI: "j1", ExpiresAt: time.Now().Add(time.Hour)}
 	for b, recorded := range map[string]bool{
-		"":                  true,
-		`{}`:                true,
-		`{"downstream":[]}`: true,
-		`<html>oops</html>`: false,
-		`[1,2]`:             false,
-		`null`:              false,
+		"":                            true,
+		`{}`:                          true,
+		`{"downstream":[]}`:           true,
+		`{"detail":{"revoked":true}}`: true,
+		`<html>oops</html>`:           false,
+		`[1,2]`:                       false,
+		`null`:                        false,
 	} {
 		body = b
 		outcome, err := p.revokeAtPersonServer(context.Background(), srv.URL+"/ps/revoke", r)

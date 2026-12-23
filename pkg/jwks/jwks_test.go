@@ -228,6 +228,38 @@ func TestMinFetchInterval(t *testing.T) {
 // TestKeySetValidator: a document the validator refuses is never parsed into
 // the cache, the refusal is distinguishable from an unreachable endpoint, and
 // keys cached from an earlier good fetch are dropped rather than kept serving.
+// A call made while a fetch is in flight gets that fetch's result.
+func TestMinFetchIntervalWaitsForInFlightFetch(t *testing.T) {
+	k1, k2 := keySetJSON(t, "k1"), keySetJSON(t, "k2")
+	var rotated atomic.Bool
+	arrived, release := make(chan struct{}, 1), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if !rotated.Load() {
+			_, _ = w.Write(k1)
+			return
+		}
+		arrived <- struct{}{}
+		<-release
+		_, _ = w.Write(k2)
+	}))
+	defer srv.Close()
+	c, err := New(srv.URL, WithOnDemandRefreshInterval(0), WithMinFetchInterval(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	rotated.Store(true)
+	c.fetchMu.Lock()
+	c.lastFetchAt = time.Time{} // the floor has passed
+	c.fetchMu.Unlock()
+	go func() { _ = c.refresh(context.Background()) }() // a background refresh
+	<-arrived
+	go func() { time.Sleep(100 * time.Millisecond); close(release) }()
+	if found, err := c.RefreshIfMissingErr(context.Background(), "k2"); !found || err != nil {
+		t.Fatalf("found=%v err=%v: a call during the fetch did not get its result", found, err)
+	}
+}
+
 func TestKeySetValidator(t *testing.T) {
 	good := keySetJSON(t, "k1")
 	bad := []byte(`{"keys":[{"kty":"oct","k":"c2VjcmV0"}]}`)

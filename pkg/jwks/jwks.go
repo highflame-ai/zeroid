@@ -349,19 +349,18 @@ func (c *Client) refresh(ctx context.Context) error {
 	if c.minFetchInterval <= 0 {
 		return c.fetch(ctx)
 	}
+	// Held across the fetch, so a call made while one is in flight gets its
+	// result, not the one before it.
+	// ponytail: one lock per key set; fetches are a minute apart, and each
+	// is bounded by the request timeout.
 	c.fetchMu.Lock()
+	defer c.fetchMu.Unlock()
 	if !c.lastFetchAt.IsZero() && time.Since(c.lastFetchAt) < c.minFetchInterval {
-		err := c.lastFetchErr
-		c.fetchMu.Unlock()
-		return err
+		return c.lastFetchErr
 	}
+	c.lastFetchErr = c.fetch(ctx)
 	c.lastFetchAt = time.Now()
-	c.fetchMu.Unlock()
-	err := c.fetch(ctx)
-	c.fetchMu.Lock()
-	c.lastFetchErr = err
-	c.fetchMu.Unlock()
-	return err
+	return c.lastFetchErr
 }
 
 func (c *Client) fetch(ctx context.Context) error {
