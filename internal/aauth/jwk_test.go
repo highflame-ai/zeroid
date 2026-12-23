@@ -39,7 +39,9 @@ func TestJWKRefusals(t *testing.T) {
 		{"no alg", `{"kty":"OKP","crv":"Ed25519","x":"` + x + `"}`, unsupported},
 		{"polymorphic EdDSA", `{"kty":"OKP","crv":"Ed25519","x":"` + x + `","alg":"EdDSA"}`, unsupported},
 		{"none", `{"kty":"OKP","crv":"Ed25519","x":"` + x + `","alg":"none"}`, unsupported},
-		{"RSA", `{"kty":"RSA","n":"sXch","e":"AQAB","alg":"RS256"}`, unsupported},
+		{"RSA, too short", `{"kty":"RSA","n":"sXch","e":"AQAB","alg":"RS256"}`, invalid},
+		{"RSA with PSS", `{"kty":"RSA","n":"sXch","e":"AQAB","alg":"PS256"}`, unsupported},
+		{"P-256 named ES384", `{"kty":"EC","crv":"P-256","x":"` + ecX + `","y":"` + ecY + `","alg":"ES384"}`, invalid},
 		{"HMAC", `{"kty":"oct","k":"c2VjcmV0","alg":"HS256"}`, unsupported},
 		{"padded x", `{"kty":"OKP","crv":"Ed25519","x":"` + x + `=","alg":"Ed25519"}`, invalid},
 		{"short x", `{"kty":"OKP","crv":"Ed25519","x":"` + x[:20] + `","alg":"Ed25519"}`, invalid},
@@ -134,7 +136,8 @@ func TestJWKSPublicKey(t *testing.T) {
 		"no alg":                  published(ed, ""),
 		"polymorphic EdDSA":       published(ed, "EdDSA"),
 		"alg not the key's":       published(p256, AlgEd25519),
-		"an alg AAuth lacks":      published(p256, "ES384"),
+		"an alg AAuth lacks":      published(p256, "ES512"),
+		"another curve's alg":     published(p256, AlgES384),
 		"an Ed25519 key as ES256": published(ed, AlgES256),
 	} {
 		if _, err := JWKSPublicKey(key); err == nil {

@@ -39,7 +39,7 @@ Each tenant then opts in by listing `aauth_person` in a credential policy's `all
 |---|---|---|
 | `enabled` | `ZEROID_AAUTH_PERSON_SERVER_ENABLED` | Turns the Person Server on. |
 | `issuer` | `ZEROID_AAUTH_PERSON_SERVER_ISSUER` | Its issuer: an AAuth server identifier (https, host only, lower case). Empty means the Agent Provider's issuer, so both roles share one host. |
-| `signing_key_path` | `ZEROID_AAUTH_PERSON_SERVER_SIGNING_KEY_PATH` | A private key, as a JWK or a PKCS#8 PEM, of an algorithm AAuth supports (Ed25519 or ES256): it signs under the key's own algorithm (a JWK's `alg`, else the one for its key type). Required. |
+| `signing_key_path` | `ZEROID_AAUTH_PERSON_SERVER_SIGNING_KEY_PATH` | A private key, as a JWK or a PKCS#8 PEM, of an algorithm AAuth supports (Ed25519, ES256, ES384 or RS256): it signs under the key's own algorithm (a JWK's `alg`, else the one for its key type). Required. |
 | `signing_key_id` | `ZEROID_AAUTH_PERSON_SERVER_SIGNING_KEY_ID` | The key's `kid`. Empty means its RFC 7638 thumbprint. |
 | `retired_signing_key_paths` | `ZEROID_AAUTH_PERSON_SERVER_RETIRED_SIGNING_KEY_PATHS` | Earlier keys, still published but never used to sign. They work as the [Agent Provider's do](agent-provider.md#key-rotation). |
 | `subject_secret` | `ZEROID_AAUTH_PERSON_SERVER_SUBJECT_SECRET` | Keys the [directed `sub`](#person-tokens) of every token. At least 32 bytes; required. Changing it changes every person's `sub` at every resource. |
@@ -190,7 +190,7 @@ ZeroID checks, in this order, and answers `400` with the code shown:
 | The resource token is addressed (`aud`) to this Person Server, from an AAuth server identifier (`iss`) | `invalid_resource_token` |
 | The presented token is a person or auth token this Person Server issued to this agent, for that resource (`aud` = the resource token's `iss`), bound to the key that signed the request | `invalid_presented_token` |
 | …and unexpired, and its credential row not revoked | `expired_presented_token`, `revoked_presented_token` |
-| The resource token verifies under the resource's key, found at `{iss}/.well-known/aauth-resource.json` → `jwks_uri` (Ed25519 or ES256, each key with an `alg` that agrees with it), with `typ` `aa-resource+jwt`, `dwk` `aauth-resource.json` and a lifetime of at most 5 minutes | `invalid_resource_token` |
+| The resource token verifies under the resource's key, found at `{iss}/.well-known/aauth-resource.json` → `jwks_uri` (Ed25519, ES256, ES384 or RS256, each key with an `alg` that agrees with it), with `typ` `aa-resource+jwt`, `dwk` `aauth-resource.json` and a lifetime of at most 5 minutes | `invalid_resource_token` |
 | …and is unexpired | `expired_resource_token` |
 | Its `scope` is at most 1 KiB | `invalid_resource_token` |
 | Its `ps` is this Person Server, `agent_jkt` the signing key, `presented_jti` and `sub` the presented token's, and no `mission_s256` or `tenant` (this Person Server issues neither) | `invalid_resource_token` |
@@ -264,7 +264,7 @@ POST /external-issuers
  "first_contact": "adopt", "first_contact_project_id": "prod", "first_contact_credential_policy_id": "<a policy listing aauth_person>"}
 ```
 
-- ZeroID reads `{issuer}/.well-known/aauth-agent.json`, whose `issuer` must match exactly, and its `jwks_uri`; it accepts keys of any algorithm AAuth supports (Ed25519, ES256), each with an `alg` that agrees with the key; a key with none is refused. Such a row takes no audiences, claim mapping, claim constraints or propagated claims.
+- ZeroID reads `{issuer}/.well-known/aauth-agent.json`, whose `issuer` must match exactly, and its `jwks_uri`; it accepts keys of any algorithm AAuth supports (Ed25519, ES256, ES384, RS256), each with an `alg` that agrees with the key; a key with none is refused. Such a row takes no audiences, claim mapping, claim constraints or propagated claims.
 - Several accounts may trust one Agent Provider, a row each, while none of their rows has first contact on. An agent then belongs to the account whose enabled binding names its agent identifier, and an agent is bound in one account at most: binding it in a second is refused (`409` `binding_held_elsewhere`). An agent no account has bound is refused (`403` `access_denied`). A row with first contact on registers or adopts the provider's unknown agents into its own account, so it holds the provider alone: another account's row, or turning first contact on while another account trusts it, is refused (`409` `issuer_already_trusted`).
 - Only the deployer writes these rows and their bindings: a calling identity is refused with `403`.
 - The agents' tokens must name this Person Server as their `ps`.

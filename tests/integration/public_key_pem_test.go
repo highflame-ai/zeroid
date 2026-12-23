@@ -29,11 +29,11 @@ func badKeyPEMs(t *testing.T) map[string]struct{ pem, reason string } {
 	}
 	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
-	p384, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	p521, err := ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
 	require.NoError(t, err)
 	return map[string]struct{ pem, reason string }{
-		"rsa":     {pkix(&rsaKey.PublicKey), "key type is RSA, want ECDSA"},
-		"p384":    {pkix(&p384.PublicKey), "curve is P-384, want P-256"},
+		"rsa":     {pkix(&rsaKey.PublicKey), "RSA key is 2048 bits, want 3072 to 8192"},
+		"p521":    {pkix(&p521.PublicKey), "curve is P-521, want P-256 or P-384"},
 		"garbage": {"definitely not a key", "no PEM block found"},
 	}
 }
@@ -43,7 +43,7 @@ func requireBadKey400(t *testing.T, resp *http.Response, reason string) {
 	require.Equal(t, http.StatusBadRequest, resp.StatusCode)
 	body := decode(t, resp)
 	detail, _ := body["detail"].(string)
-	assert.Contains(t, detail, "invalid public_key_pem: must be a PEM-encoded P-256 (ES256) public key")
+	assert.Contains(t, detail, "invalid public_key_pem: must be a PEM-encoded P-256, P-384 or RSA (3072 bits or more) public key")
 	assert.Contains(t, detail, reason)
 }
 

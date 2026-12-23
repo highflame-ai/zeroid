@@ -338,7 +338,7 @@ func (a *API) buildASMetadata() map[string]any {
 		// RFC 9449 — Demonstrating Proof of Possession (DPoP). Algorithms the
 		// token endpoint will accept on the DPoP header. Symmetric algs are
 		// excluded by spec.
-		"dpop_signing_alg_values_supported": []string{"ES256", "RS256"},
+		"dpop_signing_alg_values_supported": []string{"ES256", "ES384", "RS256"},
 		// RFC 9449 §5.1 — true only under token.require_dpop, where the
 		// token endpoint refuses proof-less issuance.
 		"dpop_bound_access_tokens_required": a.dpopRequired.Load(),

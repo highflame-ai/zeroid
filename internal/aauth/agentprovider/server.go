@@ -104,7 +104,7 @@ type Config struct {
 	// Issuer is ZeroID's issuer. It is also the Agent Provider's issuer and
 	// must be an AAuth server identifier: https, host only.
 	Issuer string
-	// SigningKeyPath is a PKCS#8 PEM Ed25519 private key. Required.
+	// SigningKeyPath is a private key, a JWK or PKCS#8 PEM. Required.
 	SigningKeyPath string
 	// SigningKeyID is the key's kid; empty means its thumbprint.
 	SigningKeyID string

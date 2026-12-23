@@ -19,7 +19,7 @@ type tokenExtras struct {
 	ParentAgent string // parent_agent
 }
 
-// sign returns the signed agent token: typ aa-agent+jwt, alg Ed25519, the
+// sign returns the signed agent token: typ aa-agent+jwt, the key's alg, the
 // common claims (iss, dwk, jti, iat, exp, cnf), sub, the agent identifier,
 // and the optional ps and parent_agent.
 func (k *signingKey) sign(issuer, sub string, cnf aauth.JWK, jti string, iat, exp time.Time, extra tokenExtras) (string, error) {
