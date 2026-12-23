@@ -20,3 +20,8 @@ ALTER TABLE aauth_ps_consents ADD PRIMARY KEY (identity_id, person_user_id, reso
 -- consumes it (code_hash cleared) and is recorded here, so a poll says
 -- "interacting", and a request that then expires undecided is "abandoned".
 ALTER TABLE aauth_ps_pending ADD COLUMN IF NOT EXISTS interacting_at TIMESTAMPTZ;
+
+-- A Person Server records each person token's jti, aud and exp ("Person
+-- Token", Retention); issued_credentials had no aud. Set for AAuth tokens
+-- only. Nullable, so adding it rewrites nothing.
+ALTER TABLE issued_credentials ADD COLUMN IF NOT EXISTS audience TEXT[];

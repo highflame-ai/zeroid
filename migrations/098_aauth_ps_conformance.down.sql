@@ -2,6 +2,7 @@
 SET LOCAL lock_timeout = '3s';
 
 ALTER TABLE aauth_ps_pending DROP COLUMN IF EXISTS interacting_at;
+ALTER TABLE issued_credentials DROP COLUMN IF EXISTS audience;
 
 -- Rows for a named account would collide once the column goes.
 DELETE FROM aauth_ps_consents WHERE account <> '';

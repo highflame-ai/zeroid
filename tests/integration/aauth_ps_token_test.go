@@ -193,6 +193,10 @@ func TestAAuthPersonServerAuthTokens(t *testing.T) {
 
 		row := p.credential(t, c["jti"].(string))
 		assert.Equal(t, "aauth_auth", row["grant_type"])
+		// Each token's jti, aud and exp are recorded (AAuth 1.0, "Person
+		// Token": Retention).
+		assert.Equal(t, []any{res.url}, row["audience"])
+		assert.Equal(t, []any{res.url}, p.credential(t, ptc["jti"].(string))["audience"], "the person token's aud")
 		assert.Equal(t, ptc["jti"], row["parent_jti"], "it hangs from the person token it was asked with")
 	})
 
