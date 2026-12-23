@@ -10,8 +10,13 @@ SET LOCAL lock_timeout = '3s';
 ALTER TABLE aauth_ps_pending ADD COLUMN IF NOT EXISTS account TEXT NOT NULL DEFAULT '';
 -- A waiting auth request already holds its account in the verified request
 -- it keeps; the person must see it, and the decision is remembered for it.
+-- Accounts had no length limit before (now 256 bytes, so the index entry
+-- stays bounded): a waiting request with a longer one is expired, and the
+-- agent asks again, rather than its account truncated.
+UPDATE aauth_ps_pending SET status = 'expired'
+    WHERE kind = 'auth' AND status = 'pending' AND octet_length(auth_request->>'account') > 256;
 UPDATE aauth_ps_pending SET account = auth_request->>'account'
-    WHERE kind = 'auth' AND COALESCE(auth_request->>'account', '') <> '';
+    WHERE kind = 'auth' AND status = 'pending' AND COALESCE(auth_request->>'account', '') <> '';
 DROP INDEX IF EXISTS idx_aauth_ps_pending_open;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_aauth_ps_pending_open
     ON aauth_ps_pending (identity_id, kind, resource, scope, account) WHERE status = 'pending';

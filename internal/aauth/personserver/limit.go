@@ -17,14 +17,6 @@ type sharedLimiter struct {
 	perMinute int
 }
 
-// Refund gives back one request Allow counted for key in this window.
-func (l *sharedLimiter) Refund(ctx context.Context, key string) {
-	if _, err := l.db.NewRaw(`UPDATE aauth_ps_rate_limits SET count = count - 1
-		WHERE key = ? AND window_start = date_trunc('minute', now()) AND count > 0`, key).Exec(ctx); err != nil {
-		log.Warn().Err(err).Str("key", key).Msg("aauth: person server: could not refund a counted request")
-	}
-}
-
 // Allow counts a request for key and reports whether it is within the
 // limit, and if not, how long until the window ends.
 func (l *sharedLimiter) Allow(ctx context.Context, key string) (bool, time.Duration) {

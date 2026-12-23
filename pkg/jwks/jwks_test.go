@@ -176,7 +176,9 @@ func TestMinFetchInterval(t *testing.T) {
 		_, _ = w.Write(body)
 	}))
 	defer srv2.Close()
-	c3, err := New(srv2.URL, WithMinFetchInterval(time.Hour), WithRefreshInterval(20*time.Millisecond))
+	// Set directly: WithRefreshInterval ignores anything under 30 seconds.
+	fastTicks := func(c *Client) { c.refreshInterval = 20 * time.Millisecond }
+	c3, err := New(srv2.URL, WithMinFetchInterval(time.Hour), fastTicks)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,6 +193,23 @@ func TestMinFetchInterval(t *testing.T) {
 	time.Sleep(100 * time.Millisecond) // several background ticks
 	if got := hits2.Load() - first; got != 0 {
 		t.Fatalf("within the floor, retries and background refreshes fetched %d times, want 0", got)
+	}
+	// The same ticks fetch without the floor, so the check above saw them.
+	var hits3 atomic.Int64
+	srv3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits3.Add(1)
+		_, _ = w.Write(body)
+	}))
+	defer srv3.Close()
+	c4, err := New(srv3.URL, fastTicks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c4.Close()
+	base := hits3.Load()
+	time.Sleep(100 * time.Millisecond)
+	if hits3.Load() == base {
+		t.Fatal("background ticks fetched nothing without the floor: the test would prove nothing")
 	}
 
 	c2, err := New(srv.URL, WithOnDemandRefreshInterval(0))

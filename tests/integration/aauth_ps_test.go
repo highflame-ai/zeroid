@@ -496,6 +496,35 @@ func TestAAuthPersonServerCoHosted(t *testing.T) {
 		assert.Equal(t, http.StatusTooManyRequests, status, "every lookup waits out the minute, the right code too")
 	})
 
+	t.Run("interaction: right codes never use the budget, however many at once", func(t *testing.T) {
+		clear := func() {
+			_, _ = testDB.NewRaw(`DELETE FROM aauth_ps_rate_limits WHERE key LIKE 'code:%'`).Exec(context.Background())
+		}
+		clear()
+		t.Cleanup(clear)
+		k, token := p.enroll(t)
+		codes := make([]string, 20)
+		for i := range codes {
+			res := p.personToken(t, k, token, "https://"+uid("res")+".example", `,"capabilities":["interaction"]`)
+			codes[i] = strings.TrimSuffix(strings.SplitN(res.headers.Get("AAuth-Requirement"), `code="`, 2)[1], `"`)
+		}
+		var wg sync.WaitGroup
+		var ok atomic.Int64
+		for _, c := range codes {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if status, _ := p.f.call(t, http.MethodPost, "/aauth/person-server/pending/lookup", map[string]any{"code": c}, p.tn.headers); status == http.StatusOK {
+					ok.Add(1)
+				}
+			}()
+		}
+		wg.Wait()
+		assert.Equal(t, int64(20), ok.Load())
+		status, _ := p.f.call(t, http.MethodPost, "/aauth/person-server/pending/lookup", map[string]any{"code": "ZZZZ-0000"}, p.tn.headers)
+		assert.Equal(t, http.StatusGone, status, "a wrong code is still tried: nothing was spent")
+	})
+
 	t.Run("refused: a decision from anyone but the agent's person", func(t *testing.T) {
 		k, token := p.enroll(t)
 		id := pendingID(t, p.personToken(t, k, token, "https://"+uid("res")+".example"))

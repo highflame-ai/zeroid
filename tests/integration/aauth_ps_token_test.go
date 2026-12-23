@@ -652,9 +652,18 @@ func TestAAuthConformanceMigration(t *testing.T) {
 		FROM aauth_ps_pending WHERE identity_id = ? AND kind = 'auth' AND auth_request->>'account' = 'home@example'`, p.agent)
 	require.NoError(t, err)
 
-	_, err = tx.ExecContext(ctx, string(up))
+	// And one whose account, unbounded before, is too long to index: about
+	// 3 KB that does not compress.
+	_, err = tx.ExecContext(ctx, `UPDATE aauth_ps_pending SET status = 'pending', expires_at = now() + interval '5 minutes', scope = 'long',
+		auth_request = jsonb_set(auth_request, '{account}', to_jsonb((SELECT string_agg(md5(i::text), '') FROM generate_series(1, 100) i)))
+		WHERE identity_id = ? AND kind = 'auth' AND auth_request->>'account' = 'work@example'`, p.agent)
 	require.NoError(t, err)
+
+	_, err = tx.ExecContext(ctx, string(up))
+	require.NoError(t, err, "a long legacy account does not stop the upgrade")
 	assert.Equal(t, 4, count(columns))
+	assert.Equal(t, 1, count(`SELECT count(*) FROM aauth_ps_pending WHERE status = 'expired' AND octet_length(auth_request->>'account') > 256 AND identity_id = '`+p.agent+`'`),
+		"it is expired, its account never truncated")
 	assert.Equal(t, 1, count(`SELECT count(*) FROM aauth_ps_pending WHERE status = 'pending' AND account = 'home@example' AND identity_id = '`+p.agent+`'`),
 		"a waiting request takes its account from its verified request")
 	assert.Zero(t, count(`SELECT count(*) FROM aauth_ps_consents WHERE kind = 'auth' AND approved`),
