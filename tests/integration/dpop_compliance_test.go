@@ -387,13 +387,16 @@ func TestRFC9449_S7_1_DPoPSchemeIsAccepted(t *testing.T) {
 	//
 	// RFC 9110 §11.1 makes the scheme token case-insensitive, so every
 	// spelling below denotes this same scheme.
-	token := issueAPIKeyToken(t, uid("rfc9449-s71-scheme"))
+	key := generateKey(t)
+	token := boundAgentToken(t, key)
 
 	for _, scheme := range []string{"DPoP", "dpop", "DPOP", "dPoP"} {
 		t.Run(scheme, func(t *testing.T) {
 			resp := get(t, "/oauth2/token/verify", map[string]string{
-				"Authorization": scheme + " " + token,
-				"DPoP":          "proof-placeholder",
+				"Authorization":      scheme + " " + token,
+				"DPoP":               resourceProof(t, key, http.MethodGet, testServer.URL+"/app", token),
+				"X-Forwarded-Method": http.MethodGet,
+				"X-Forwarded-Uri":    "/app",
 			})
 			defer func() { _ = resp.Body.Close() }()
 

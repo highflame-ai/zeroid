@@ -3,6 +3,7 @@ package service
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/highflame-ai/zeroid/internal/oautherror"
 )
@@ -62,6 +63,19 @@ func (s *CredentialService) setExchangeOnlyResources(byClient map[string][]strin
 		return
 	}
 	s.exchangeOnly.Store(&entries)
+}
+
+// IsExchangeOnly reports whether any of a token's audiences is an exchange-only
+// resource. Such a token is an assertion this server issued for a third party,
+// which holds it, so no endpoint may accept it back as an access token.
+func (s *CredentialService) IsExchangeOnly(audiences []string) bool {
+	entries := s.exchangeOnly.Load()
+	if entries == nil {
+		return false
+	}
+	return slices.ContainsFunc(audiences, func(aud string) bool {
+		return slices.ContainsFunc(*entries, func(e exchangeOnlyEntry) bool { return ResourceCovers(e.resource, aud) })
+	})
 }
 
 // checkExchangeOnly refuses any value in audiences that an exchange-only

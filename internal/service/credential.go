@@ -662,8 +662,10 @@ func (s *CredentialService) resolvePrincipal(req IssueRequest) resolvedPrincipal
 var ErrGrantTypeNotIssuable = errors.New("grant type is issued only by its own endpoint")
 
 // ErrCredentialNotRotatable is returned for a credential that rotation would
-// turn into a different kind of token: AAuth tokens are re-issued by their own
-// endpoints, never rotated.
+// turn into a different kind of token: AAuth tokens, which are re-issued by
+// their own endpoints, and any token bound to a DPoP key, a parent token, a
+// refresh family or a person, which rotation could only replace with one that
+// is not.
 var ErrCredentialNotRotatable = errors.New("credential cannot be rotated")
 
 // checkAAuthIssuance keeps the AAuth grant types to their own endpoints, so
@@ -1940,6 +1942,21 @@ func (s *CredentialService) RotateCredential(ctx context.Context, credID, accoun
 	// anything is revoked, so a refused rotation leaves the token alive.
 	if old.GrantType.IsAAuth() {
 		return nil, nil, fmt.Errorf("%w: %s tokens are re-issued by their AAuth endpoint", ErrCredentialNotRotatable, old.GrantType)
+	}
+
+	// Rotation issues a plain token for the identity. It has no proof, subject
+	// token, refresh family or person to carry over, so the replacement would
+	// work without the key, outlive the token or sign-in the old one ends
+	// with, or stop naming the person it acted for.
+	switch {
+	case old.DPoPKeyThumbprint != "":
+		return nil, nil, fmt.Errorf("%w: it is bound to a DPoP key; request a new token with a proof", ErrCredentialNotRotatable)
+	case old.ParentJTI != "":
+		return nil, nil, fmt.Errorf("%w: it was delegated from another token; repeat the token exchange", ErrCredentialNotRotatable)
+	case old.RefreshFamilyID != "":
+		return nil, nil, fmt.Errorf("%w: it was issued with a refresh token; use that instead", ErrCredentialNotRotatable)
+	case old.PrincipalType == domain.PrincipalUser:
+		return nil, nil, fmt.Errorf("%w: it acts for a person; repeat the grant that issued it", ErrCredentialNotRotatable)
 	}
 
 	// Revoke the old credential (cascades to descendants and fires the
