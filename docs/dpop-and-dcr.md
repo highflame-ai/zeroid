@@ -143,7 +143,9 @@ CREATE TABLE dpop_jti (
 
 ### When the DPoP-bound token reaches a downstream resource server
 
-ZeroID does not gate its **own** endpoints on a downstream DPoP proof — `/oauth2/token/introspect` and `/oauth2/token/revoke` accept the access token under either auth scheme. The proof check is the resource server's job, and resource servers reach for `ValidateProofForToken` (passes `accessToken` so the `ath` check fires) rather than `ValidateProof`.
+ZeroID does not gate introspection on a downstream DPoP proof: `/oauth2/token/introspect` answers an authenticated caller for the token under either auth scheme, and returns `cnf` so the resource server can check the proof itself. The proof check is the resource server's job, and resource servers reach for `ValidateProofForToken` (passes `accessToken` so the `ath` check fires) rather than `ValidateProof`.
+
+Revocation is the exception. A public client (one that sends its `client_id` alone) may revoke a DPoP-bound token, access or refresh, only when it sends a `DPoP` header with a valid proof for the key the token is bound to (`htm` POST, `htu` the revocation endpoint). Without one the response is the usual `200` and nothing is revoked (RFC 7009 §2.2). Confidential clients are not asked for a proof. `token.legacy_public_client_inspection` turns this off.
 
 ### Refresh-token binding (RFC 9449 §5)
 
