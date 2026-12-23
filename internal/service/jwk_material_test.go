@@ -220,19 +220,26 @@ func TestRefusePrivateJWKSMaterial(t *testing.T) {
 		assert.Error(t, refusePrivateJWKSMaterial(raw), name)
 	}
 
-	// An AAuth party's set may hold Ed25519 keys too, never private ones.
+	// An AAuth party's set holds keys of any type, a key being checked when
+	// a kid selects it (AAuth 1.0: never fail on an unselected member), but
+	// never private or symmetric material.
+	akp := map[string]any{"kty": "AKP", "alg": "ML-DSA-44", "pub": "AAAA", "kid": "pq"}
+	ed448 := map[string]any{"kty": "OKP", "crv": "Ed448", "x": "AAAA", "alg": "Ed448"}
 	for name, raw := range map[string]json.RawMessage{
-		"Ed25519 public":   setJSON(t, f.okpPub),
-		"ES256 + Ed25519":  setJSON(t, f.ecPub, f.okpPub),
-		"EC public, still": setJSON(t, f.ecPub),
+		"Ed25519 public":           setJSON(t, f.okpPub),
+		"ES256 + Ed25519":          setJSON(t, f.ecPub, f.okpPub),
+		"Ed25519 beside ML-DSA":    setJSON(t, f.okpPub, akp),
+		"Ed25519 beside Ed448":     setJSON(t, f.okpPub, ed448),
+		"Ed25519 beside X25519":    setJSON(t, f.okpPub, with(f.okpPub, "crv", "X25519")),
+		"an RSA key it won't sign": setJSON(t, f.okpPub, f.rsaPub),
 	} {
 		assert.NoError(t, refuseKeyMaterial(raw, true), name)
 	}
 	for name, raw := range map[string]json.RawMessage{
-		"Ed25519 private": setJSON(t, with(f.okpPub, "d", "AAAA")),
-		"X25519":          setJSON(t, with(f.okpPub, "crv", "X25519")),
-		"oct":             setJSON(t, f.oct),
-		"EC private":      setJSON(t, f.ecPriv),
+		"Ed25519 private":        setJSON(t, with(f.okpPub, "d", "AAAA")),
+		"oct":                    setJSON(t, f.oct),
+		"EC private":             setJSON(t, f.ecPriv),
+		"good key + private key": setJSON(t, f.okpPub, f.ecPriv),
 	} {
 		assert.Error(t, refuseKeyMaterial(raw, true), name)
 	}

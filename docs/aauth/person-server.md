@@ -190,7 +190,7 @@ ZeroID checks, in this order, and answers `400` with the code shown:
 | The resource token is addressed (`aud`) to this Person Server, from an AAuth server identifier (`iss`) | `invalid_resource_token` |
 | The presented token is a person or auth token this Person Server issued to this agent, for that resource (`aud` = the resource token's `iss`), bound to the key that signed the request | `invalid_presented_token` |
 | …and unexpired, and its credential row not revoked | `expired_presented_token`, `revoked_presented_token` |
-| The resource token verifies under the resource's key, found at `{iss}/.well-known/aauth-resource.json` → `jwks_uri` (Ed25519 or ES256, each key with an `alg` that agrees with it), with `typ` `aa-resource+jwt`, `dwk` `aauth-resource.json` and a lifetime of at most 5 minutes | `invalid_resource_token` |
+| The resource token verifies under the resource's key, found at `{iss}/.well-known/aauth-resource.json` → `jwks_uri` (the key the `kid` names: Ed25519 or ES256, with an `alg` that agrees with it; other keys in the set, of any type, are ignored, and a set carrying private or symmetric key material is refused), with `typ` `aa-resource+jwt`, `dwk` `aauth-resource.json` and a lifetime of at most 5 minutes | `invalid_resource_token` |
 | …and is unexpired | `expired_resource_token` |
 | Its `scope` is at most 1 KiB | `invalid_resource_token` |
 | Its `ps` is this Person Server, `agent_jkt` the signing key, `presented_jti` and `sub` the presented token's, and no `mission_s256` or `tenant` (this Person Server issues neither) | `invalid_resource_token` |

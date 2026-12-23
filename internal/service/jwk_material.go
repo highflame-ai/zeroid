@@ -85,23 +85,15 @@ func rawJWKString(key map[string]json.RawMessage, name string) (string, bool, er
 }
 
 // checkPublicJWKMaterial refuses a key that carries private or symmetric key
-// material, or whose type is not EC or RSA (or, with ed25519, an Ed25519 OKP
-// key, which AAuth parties sign with). It is the check shared by every key
+// material, or whose type is not EC or RSA. It is the check shared by every key
 // set this server accepts for a client: inline registrations, the stored copy
 // read back at authentication, and sets fetched from a jwks_uri.
 //
 // Errors name the offending member or type, never a value from the key.
-func checkPublicJWKMaterial(key map[string]json.RawMessage, ed25519 bool) (string, error) {
-	// Compared case-insensitively: a member spelled "D" is not the RFC's
-	// private exponent, but it would be stored verbatim all the same, and
-	// whatever it carries has no business in a public key set.
-	for name := range key {
-		lower := strings.ToLower(name)
-		if slices.Contains(privateJWKMembers, lower) {
-			return "", fmt.Errorf("jwks key carries private or symmetric key material (%q); publish only public keys", lower)
-		}
+func checkPublicJWKMaterial(key map[string]json.RawMessage) (string, error) {
+	if err := refusePrivateMembers(key); err != nil {
+		return "", err
 	}
-
 	kty, ok, err := rawJWKString(key, "kty")
 	if err != nil {
 		return "", err
@@ -109,17 +101,25 @@ func checkPublicJWKMaterial(key map[string]json.RawMessage, ed25519 bool) (strin
 	if !ok {
 		return "", errors.New("jwks key has no kty")
 	}
-	switch {
-	case kty == "EC" || kty == "RSA":
-	case ed25519 && kty == "OKP":
-		if crv, _, err := rawJWKString(key, "crv"); err != nil || crv != "Ed25519" {
-			return "", errors.New("jwks OKP key is not accepted; only Ed25519 is")
-		}
-	default:
+	if kty != "EC" && kty != "RSA" {
 		return "", fmt.Errorf("jwks key type %.16q is not accepted; only EC and RSA signing keys are", kty)
 	}
 
 	return kty, nil
+}
+
+// refusePrivateMembers refuses a key carrying private or symmetric key
+// material. Compared case-insensitively: a member spelled "D" is not the
+// RFC's private exponent, but it would be stored verbatim all the same, and
+// whatever it carries has no business in a public key set.
+func refusePrivateMembers(key map[string]json.RawMessage) error {
+	for name := range key {
+		lower := strings.ToLower(name)
+		if slices.Contains(privateJWKMembers, lower) {
+			return fmt.Errorf("jwks key carries private or symmetric key material (%q); publish only public keys", lower)
+		}
+	}
+	return nil
 }
 
 // refusePrivateJWKSMaterial checks every key of a raw JWK Set with
@@ -131,15 +131,23 @@ func refusePrivateJWKSMaterial(raw []byte) error {
 	return refuseKeyMaterial(raw, false)
 }
 
-// refuseKeyMaterial is refusePrivateJWKSMaterial, accepting Ed25519 keys too
-// when ed25519 is set.
-func refuseKeyMaterial(raw []byte, ed25519 bool) error {
+// refuseKeyMaterial is refusePrivateJWKSMaterial; for an AAuth party's set
+// (aauth) it refuses only private or symmetric material. AAuth 1.0 "JWKS
+// Discovery and Caching": a verifier MUST NOT fail because a key it does
+// not select names a type or algorithm it does not implement, so a key's
+// type and alg are checked when a kid selects it (aauth.JWKSPublicKey).
+func refuseKeyMaterial(raw []byte, aauth bool) error {
 	keys, err := rawJWKSKeys(raw)
 	if err != nil {
 		return err
 	}
 	for _, k := range keys {
-		if _, err := checkPublicJWKMaterial(k, ed25519); err != nil {
+		if aauth {
+			err = refusePrivateMembers(k)
+		} else {
+			_, err = checkPublicJWKMaterial(k)
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -163,7 +171,7 @@ func validatePublicSigningJWKS(raw []byte) error {
 	}
 
 	for _, k := range keys {
-		kty, err := checkPublicJWKMaterial(k, false)
+		kty, err := checkPublicJWKMaterial(k)
 		if err != nil {
 			return err
 		}

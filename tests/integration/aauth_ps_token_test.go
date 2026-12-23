@@ -35,6 +35,7 @@ type testResource struct {
 	mu     sync.Mutex
 	extra  *aauth.SigningKey // served beside the first key once set
 	onJWKS func()            // run before the keys are served
+	others []map[string]any  // further keys served as they are
 }
 
 // rotate signs this resource's next tokens with a new key, published only
@@ -71,16 +72,22 @@ func newTestResource(t *testing.T) *testResource {
 			_ = json.NewEncoder(w).Encode(map[string]string{"issuer": r.url, "jwks_uri": r.url + "/jwks"})
 		case "/jwks":
 			r.mu.Lock()
-			extra, hook := r.extra, r.onJWKS
+			extra, hook, others := r.extra, r.onJWKS, r.others
 			r.mu.Unlock()
 			if hook != nil {
 				hook()
 			}
-			set := key.JWKS()
-			if extra != nil {
-				set["keys"] = append(set["keys"].([]aauth.JWK), extra.JWK)
+			var keys []any
+			for _, k := range key.JWKS()["keys"].([]aauth.JWK) {
+				keys = append(keys, k)
 			}
-			_ = json.NewEncoder(w).Encode(set)
+			if extra != nil {
+				keys = append(keys, extra.JWK)
+			}
+			for _, o := range others {
+				keys = append(keys, o)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"keys": keys})
 		default:
 			http.NotFound(w, req)
 		}
@@ -415,6 +422,17 @@ func TestAAuthPersonServerAuthTokens(t *testing.T) {
 		got := p.authToken(t, k, token, res.token(t, k, pt, "read", func(c map[string]any) { c["account"] = strings.Repeat("a", 257) }), pt)
 		assert.Equal(t, http.StatusBadRequest, got.status, "body=%v", got.body)
 		assert.Equal(t, "invalid_resource_token", got.body["error"])
+	})
+
+	t.Run("a resource whose key set also holds keys ZeroID does not implement", func(t *testing.T) {
+		res11 := newTestResource(t)
+		res11.others = []map[string]any{
+			{"kty": "AKP", "alg": "ML-DSA-44", "pub": "AAAA", "kid": "pq-1"},
+			{"kty": "OKP", "crv": "Ed448", "x": "AAAA", "alg": "Ed448", "kid": "ed448-1"},
+		}
+		pt11 := p.approvedPersonToken(t, k, token, res11.url)
+		got := p.authToken(t, k, token, res11.token(t, k, pt11, "export"), pt11) // pre-approved
+		assert.Equal(t, http.StatusOK, got.status, "the key the kid selects is all that counts: body=%v", got.body)
 	})
 
 	t.Run("a resource signing with Ed25519, its key set beside an ES256 key", func(t *testing.T) {
