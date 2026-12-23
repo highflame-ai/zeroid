@@ -494,8 +494,9 @@ func (r *CredentialPolicyRepository) Delete(ctx context.Context, id, accountID, 
 }
 
 // auditActionUpdateKeyPolicy is the audit action of a key whose
-// credential_policy_id changed. Only a policy delete changes it, by clearing
-// it on a revoked key.
+// credential_policy_id changed. A policy delete changes it, by clearing it on
+// a revoked key; migration 098 cleared it on each active key that stored its
+// identity's policy.
 const auditActionUpdateKeyPolicy = "UPDATE_KEY_POLICY"
 
 // clearRevokedKeyPolicies sets credential_policy_id to NULL on every key that

@@ -16,9 +16,10 @@ import (
 // coverage than unit tests stubbed against mocks.
 
 // TestRegisterAgent_CustomCredentialPolicy_Propagates verifies that a
-// caller-supplied credential_policy_id on POST /agents/register propagates all
-// the way to the auto-created API key. Regression coverage for the wiring in
-// AgentService.RegisterAgent → APIKeyService.CreateKey.
+// caller-supplied credential_policy_id on POST /agents/register governs the
+// auto-created API key: the identity stores it, and the key stores no copy, so
+// it follows the identity to any policy it is moved to later. Regression
+// coverage for the wiring in AgentService.RegisterAgent → APIKeyService.CreateKey.
 func TestRegisterAgent_CustomCredentialPolicy_Propagates(t *testing.T) {
 	policyID := createCredentialPolicy(t, uid("agent-cp-propagation"), adminHeaders())
 
@@ -48,8 +49,10 @@ func TestRegisterAgent_CustomCredentialPolicy_Propagates(t *testing.T) {
 	require.Len(t, keys, 1, "register-agent should auto-create exactly one API key for the identity")
 
 	got := keys[0].(map[string]any)
-	assert.Equal(t, policyID, got["credential_policy_id"],
-		"custom credential_policy_id supplied at register-agent must be stored on the auto-created key")
+	assert.Equal(t, policyID, identity["credential_policy_id"],
+		"custom credential_policy_id supplied at register-agent must be stored on the identity")
+	assert.Equal(t, "", got["credential_policy_id"],
+		"the auto-created key must store no copy of its identity's policy")
 }
 
 // TestRegisterAgent_ApiKeyPolicyNarrowerThanIdentity verifies the two-layer
