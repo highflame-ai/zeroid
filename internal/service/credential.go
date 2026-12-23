@@ -1265,6 +1265,14 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 		if err := s.checkExchangeOnly(req.onBehalfClientID, signedAud); err != nil {
 			return nil, nil, err
 		}
+		// A token that passed with an exchange-only audience is an
+		// assertion for a third party's federation (RFC 7523), not an access
+		// token for a resource server, so it is typed as a plain JWT. A
+		// federation endpoint may refuse an at+jwt assertion, as an access
+		// token presented as an identity assertion.
+		if s.coversExchangeOnly(signedAud) {
+			typ = domain.JWTTypJWT
+		}
 	}
 	var signed []byte
 	var signErr error

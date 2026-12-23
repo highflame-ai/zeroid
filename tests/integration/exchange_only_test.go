@@ -39,6 +39,8 @@ func TestExchangeOnlyResources(t *testing.T) {
 		claims := decodeJWTPayload(t, got["access_token"].(string))
 		assert.Equal(t, []any{exchangeOnlyResource}, claims["aud"])
 		assert.Equal(t, testProjectID, claims["project_id"])
+		// An assertion for a third party's federation, not an access token.
+		assert.Equal(t, "JWT", decodeJWTHeader(t, got["access_token"].(string))["typ"])
 	})
 
 	t.Run("another service's on-behalf exchange is refused", func(t *testing.T) {
@@ -113,6 +115,7 @@ func TestExchangeOnlyResources(t *testing.T) {
 		code, got := postStatus(t, "/oauth2/token", gw.auth(t, onBehalf(subject, under)), nil)
 		require.Equal(t, http.StatusOK, code, "%v", got)
 		assert.Equal(t, []any{under}, decodeJWTPayload(t, got["access_token"].(string))["aud"])
+		assert.Equal(t, "JWT", decodeJWTHeader(t, got["access_token"].(string))["typ"])
 		code, got = postStatus(t, "/oauth2/token", jb.auth(t, onBehalf(subject, under)), nil)
 		requireSvcRefused(t, http.StatusBadRequest, "invalid_target", got, code)
 	})
@@ -132,6 +135,8 @@ func TestExchangeOnlyResources(t *testing.T) {
 	t.Run("an unlisted resource is unaffected", func(t *testing.T) {
 		code, got := postStatus(t, "/oauth2/token", jb.auth(t, onBehalf(subject, receiverResource)), nil)
 		require.Equal(t, http.StatusOK, code, "%v", got)
+		assert.Equal(t, "at+jwt", decodeJWTHeader(t, got["access_token"].(string))["typ"],
+			"a token with no exchange-only audience keeps the access-token type")
 		nearMiss := "https://gateway.example.test/federated-x"
 		code, got = postStatus(t, "/oauth2/token", jb.auth(t, onBehalf(subject, nearMiss)), nil)
 		require.Equal(t, http.StatusOK, code, "a value that only shares the namespace's text is not under it: %v", got)

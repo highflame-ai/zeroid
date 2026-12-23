@@ -20,6 +20,10 @@ import (
 // This is the registry oauth_resource.go's header asks for before a resource
 // may widen anything. Every other resource still only narrows.
 //
+// Such a token is an assertion to a third party, not an access token, so it is
+// signed with typ "JWT" instead of the at+jwt access-token type (RFC 9068
+// §2.1), whatever the identity policy's jwt_typ says.
+//
 // The check runs on the aud IssueCredential is about to sign, not where
 // `resource` is parsed, so it also covers audiences that arrive without a
 // resource parameter: the admin issue route, refresh carry-over, ID-JAG,
@@ -51,6 +55,27 @@ func (s *CredentialService) setExchangeOnlyResources(byClient map[string][]strin
 		return
 	}
 	s.exchangeOnly.Store(&entries)
+}
+
+// coversExchangeOnly reports whether any value in audiences is covered by an
+// exchange-only entry. Called after checkExchangeOnly has passed, so a true
+// result means the token is the on-behalf exchange's, for the listed client.
+func (s *CredentialService) coversExchangeOnly(audiences []string) bool {
+	if s == nil {
+		return false
+	}
+	entries := s.exchangeOnly.Load()
+	if entries == nil {
+		return false
+	}
+	for _, aud := range audiences {
+		for _, e := range *entries {
+			if ResourceCovers(e.resource, aud) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // checkExchangeOnly refuses any value in audiences that an exchange-only
