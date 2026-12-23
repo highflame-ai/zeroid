@@ -2,7 +2,7 @@
 # ZeroID's module) and the demo agent, resource and setup (this module). The
 # build context is the repository root: this module replaces ZeroID with
 # ../.. and needs it present.
-FROM golang:1.27.4-alpine3.24 AS build
+FROM golang:1.27.5-alpine3.24 AS build
 ENV CGO_ENABLED=0 GOWORK=off
 WORKDIR /src
 COPY . .

@@ -7,7 +7,7 @@ module github.com/highflame-ai/zeroid/examples/aauth
 
 go 1.27.0
 
-toolchain go1.27.4
+toolchain go1.27.5
 
 require (
 	github.com/aauth-dev/aauth-go v0.3.1-0.20261026233316-ae3796e3d778

@@ -2,7 +2,7 @@ module github.com/highflame-ai/zeroid/pkg/dpop
 
 go 1.27.0
 
-toolchain go1.27.4
+toolchain go1.27.5
 
 require (
 	github.com/lestrrat-go/jwx/v4 v4.7.0

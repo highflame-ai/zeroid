@@ -2,7 +2,7 @@ module github.com/highflame-ai/zeroid
 
 go 1.27.0
 
-toolchain go1.27.4
+toolchain go1.27.5
 
 // Released without their nested modules: they need a pkg/jwks function that the
 // version they require (v1.49.0) does not have, so importers cannot build them.
