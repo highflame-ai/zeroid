@@ -374,6 +374,42 @@ func TestVerifyRejectsHS256(t *testing.T) {
 	}
 }
 
+// TestVerifyRejectsNonAccessTokenType covers token-kind confusion. A WIMSE
+// proof token is signed with the same key, issuer and claims shape as an
+// access token, so the header typ is the only thing that distinguishes them.
+// A proof token typed wpt+jwt must not verify as a bearer token.
+func TestVerifyRejectsNonAccessTokenType(t *testing.T) {
+	ks := newTestKeySet(t)
+	v := newVerifier(t, ks, "")
+
+	sign := func(typ string) string {
+		t.Helper()
+		token := jwt.New()
+		for k, val := range baseClaims("") {
+			_ = token.Set(k, val)
+		}
+		h := makeHeaders("ec-key-1")
+		if typ != "" {
+			_ = h.Set(jws.TypeKey, typ)
+		}
+		signed, err := jwt.Sign(token, jwt.WithKey(jwa.ES256(), ks.ecPriv, jws.WithProtectedHeaders(h)))
+		if err != nil {
+			t.Fatalf("sign with typ %q: %v", typ, err)
+		}
+		return string(signed)
+	}
+
+	if _, err := v.Verify(context.Background(), sign("wpt+jwt")); !errors.Is(err, authjwt.ErrUnsupportedType) {
+		t.Fatalf("a proof token presented as a bearer token must be refused, got: %v", err)
+	}
+
+	for _, typ := range []string{"JWT", "at+jwt", ""} {
+		if _, err := v.Verify(context.Background(), sign(typ)); err != nil {
+			t.Errorf("typ %q must be accepted as an access token, got: %v", typ, err)
+		}
+	}
+}
+
 func TestMiddleware(t *testing.T) {
 	ks := newTestKeySet(t)
 	issuer := "https://auth.test.com"
