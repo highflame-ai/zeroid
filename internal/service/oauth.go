@@ -2,14 +2,10 @@ package service
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/sha256"
-	"crypto/x509"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"net/url"
@@ -19,7 +15,6 @@ import (
 	"time"
 
 	chimiddleware "github.com/go-chi/chi/v5/middleware"
-	"github.com/lestrrat-go/jwx/v4/jwa"
 	"github.com/lestrrat-go/jwx/v4/jwt"
 	"github.com/rs/zerolog/log"
 
@@ -126,6 +121,14 @@ type OAuthService struct {
 	// so a test can flip it on a shared server without racing concurrent
 	// introspect/revoke reads under -race.
 	requireTokenInspectionAuth atomic.Bool
+	// legacyPublicClientInspection restores the earlier handling of public
+	// callers on introspection and revocation. Off (the zero value) by
+	// default; see SetLegacyPublicClientInspection.
+	legacyPublicClientInspection atomic.Bool
+	// inspectionTrustedServices names the services, as the deployer's
+	// TrustedServiceValidator reports them, that may introspect without
+	// client credentials. Empty (the default) admits none.
+	inspectionTrustedServices atomic.Pointer[map[string]bool]
 	// allowUnverifiedExternalPrincipalSubject restores the external-principal
 	// exchange's old handling of a presented subject_token: accepted without
 	// verification. Off by default; see SetAllowUnverifiedExternalPrincipalSubject.
@@ -218,6 +221,8 @@ var reservedClaims = map[string]bool{
 	"user_email": true, "user_name": true,
 	// ZeroID internal claims
 	"act": true, "token_exchange": true, "trusted_by": true, "user_id_iss": true,
+	// Set at issuance on an assertion for a third party, and refused here.
+	domain.ClaimExchangeOnly: true,
 	// grant_profile names the authorization grant profile a token was minted
 	// from (a Workload Authorization Grant); only that grant writes it.
 	GrantProfileClaim: true,
@@ -859,7 +864,7 @@ type TokenRequest struct {
 
 // Token handles the /oauth2/token endpoint dispatch.
 func (s *OAuthService) Token(ctx context.Context, req TokenRequest) (tok *domain.AccessToken, err error) {
-	ctx = withPolicyMemo(ctx)
+	ctx = WithPolicyMemo(ctx)
 	// With token.scope_rules=shadow, record what the stricter scope rules
 	// would change about this request once its outcome is known. The trace
 	// only observes: the token and the error returned are untouched. With
@@ -895,7 +900,7 @@ func (s *OAuthService) Token(ctx context.Context, req TokenRequest) (tok *domain
 	// covers the on-behalf exchange skipped here and audiences that do not
 	// come from this parameter.
 	if !s.isOnBehalfCandidate(req) {
-		if err := s.credentialSvc.checkExchangeOnly("", req.Resource); err != nil {
+		if _, err := s.credentialSvc.checkExchangeOnly("", req.Resource); err != nil {
 			return nil, err
 		}
 	}
@@ -910,9 +915,11 @@ func (s *OAuthService) Token(ctx context.Context, req TokenRequest) (tok *domain
 		// token-exchange response. Stamped here, at the one dispatch point,
 		// so all three exchange modes (NHI delegation, the trusted-broker
 		// principal exchange, OIDC ID-token federation) carry it and a new
-		// mode cannot forget to. Every mode issues a ZeroID access token.
+		// mode cannot forget to. Every mode issues a ZeroID access token,
+		// except a token with an exchange-only audience, which
+		// IssueCredential already labels as a JWT assertion.
 		tok, err = s.tokenExchange(ctx, req)
-		if tok != nil {
+		if tok != nil && tok.IssuedTokenType == "" {
 			tok.IssuedTokenType = TokenTypeAccessToken
 		}
 		return tok, err
@@ -1270,14 +1277,14 @@ func (s *OAuthService) jwtBearer(ctx context.Context, req TokenRequest) (*domain
 		return nil, oauthBadRequest(oautherror.InvalidGrant, fmt.Sprintf("no public key registered for identity %s — register a key before using jwt_bearer", identity.ID))
 	}
 
-	agentPubKey, err := parseECPublicKeyPEM(identity.PublicKeyPEM)
+	agentPubKey, keyAlg, err := parseAgentPublicKeyPEM(identity.PublicKeyPEM)
 	if err != nil {
 		return nil, oauthBadRequestCause(oautherror.InvalidGrant, "registered public key is invalid", err)
 	}
 
 	// Fully validate the assertion JWT against the agent's registered public key.
 	assertionToken, err := jwt.Parse([]byte(req.Assertion),
-		jwt.WithKey(jwa.ES256(), agentPubKey),
+		jwt.WithKey(keyAlg, agentPubKey),
 		jwt.WithValidate(true),
 		jwt.WithAudience(s.issuer),
 	)
@@ -1465,13 +1472,13 @@ func (s *OAuthService) tokenExchange(ctx context.Context, req TokenRequest) (*do
 	}
 
 	// Fully validate the actor_token against the sub-agent's registered public key.
-	actorPubKey, err := parseECPublicKeyPEM(actorIdentity.PublicKeyPEM)
+	actorPubKey, keyAlg, err := parseAgentPublicKeyPEM(actorIdentity.PublicKeyPEM)
 	if err != nil {
 		return nil, oauthBadRequestCause(oautherror.InvalidGrant, "actor's registered public key is invalid", err)
 	}
 
 	validatedActorToken, err := jwt.Parse([]byte(req.ActorToken),
-		jwt.WithKey(jwa.ES256(), actorPubKey),
+		jwt.WithKey(keyAlg, actorPubKey),
 		jwt.WithValidate(true),
 		jwt.WithAudience(s.issuer),
 	)
@@ -1821,9 +1828,9 @@ func (s *OAuthService) parentPrincipal(subjectParsed jwt.Token, subjectCred *dom
 // ZeroID trusts the caller (verified by TrustedServiceValidator), refuses a
 // workload URI as user_id, verifies a presented subject_token
 // (verifyExternalPrincipalSubject) unless the deployment opted out, and issues
-// a ZeroID-signed RS256 token with the external principal's claims embedded. A
+// a ZeroID-signed token with the external principal's claims embedded. A
 // deployer's own grant calling this in-process presents no subject_token.
-// ExternalPrincipalExchange issues an RS256 token for an externally-authenticated principal.
+// ExternalPrincipalExchange issues a token for an externally-authenticated principal.
 // Exported so deployers can call it from custom grant handlers.
 func (s *OAuthService) ExternalPrincipalExchange(ctx context.Context, req TokenRequest) (*domain.AccessToken, error) {
 	trace := scopeTraceFrom(ctx)
@@ -2003,8 +2010,7 @@ func (s *OAuthService) ExternalPrincipalExchange(ctx context.Context, req TokenR
 		customClaims["privilege_scope"] = req.PrivilegeScope
 	}
 
-	// Step 5: Issue an RS256 token. RS256 is used for human/SDK tokens to distinguish
-	// them from ES256 NHI tokens in downstream verification.
+	// Step 5: Issue the token.
 	scopes := parseScopeString(req.Scope)
 
 	// Audience profile (e.g. "codeoid"): the audience NAME maps to a fixed,
@@ -2047,7 +2053,6 @@ func (s *OAuthService) ExternalPrincipalExchange(ctx context.Context, req TokenR
 		GrantType:          domain.GrantTypeTokenExchange,
 		Scopes:             scopes,
 		Audience:           audience,
-		UseRS256:           true,
 		SubjectOverride:    req.UserID,
 		UserEmail:          req.UserEmail,
 		UserName:           req.UserName,
@@ -2395,7 +2400,7 @@ func (s *OAuthService) resolveAPIKeyContext(ctx context.Context, apiKey string) 
 	}, nil
 }
 
-// apiKeyGrant validates a zid_sk_* API key and issues an RS256 JWT.
+// apiKeyGrant validates a zid_sk_* API key and issues a JWT.
 // Tenant is derived from the API key record — no caller-supplied headers needed.
 func (s *OAuthService) apiKeyGrant(ctx context.Context, req TokenRequest) (*domain.AccessToken, error) {
 	if req.APIKey == "" {
@@ -2476,7 +2481,6 @@ func (s *OAuthService) apiKeyGrant(ctx context.Context, req TokenRequest) (*doma
 		CredentialPolicyID: sk.CredentialPolicyID,
 		Scopes:             scopes,
 		GrantType:          domain.GrantTypeAPIKey,
-		UseRS256:           true,
 		// sub = WIMSE URI (the identity), not the creator.
 		// The creator is the acting user (the developer using the SDK right now).
 		ActingUserID:        sk.CreatedBy,
@@ -3380,7 +3384,6 @@ func (s *OAuthService) authorizationCode(ctx context.Context, req TokenRequest) 
 		// linked identity's user-grant ceiling applies, not its own (D10).
 		UserGrantBounded: true,
 		GrantType:        domain.GrantTypeAuthorizationCode,
-		UseRS256:         true,
 		SubjectOverride:  authCode.UserID,
 		// Display attributes the resolver vouched for at authorize time,
 		// carried in the signed code. Empty on codes minted without them.
@@ -3929,7 +3932,6 @@ func (s *OAuthService) refreshToken(ctx context.Context, req TokenRequest) (*dom
 		// audience-profile family is bounded only by the broker's request, so
 		// it keeps allowed_scopes, as its root did.
 		UserGrantBounded: oldToken.Audience == "",
-		UseRS256:         true,
 		SubjectOverride:  oldToken.UserID,
 		ApplicationID:    applicationID,
 		// oldToken.ClientID, not req.ClientID — the same source `applicationID`
@@ -4023,27 +4025,6 @@ func (s *OAuthService) refreshToken(ctx context.Context, req TokenRequest) (*dom
 	return accessToken, nil
 }
 
-// parseECPublicKeyPEM parses a PEM-encoded EC public key and validates it is P-256.
-// Only P-256 keys are accepted because ZeroID exclusively uses ES256 (RFC 7518 section 3.4).
-func parseECPublicKeyPEM(pemStr string) (*ecdsa.PublicKey, error) {
-	block, _ := pem.Decode([]byte(pemStr))
-	if block == nil {
-		return nil, fmt.Errorf("failed to decode PEM block")
-	}
-	pub, err := x509.ParsePKIXPublicKey(block.Bytes)
-	if err != nil {
-		return nil, err
-	}
-	ecKey, ok := pub.(*ecdsa.PublicKey)
-	if !ok {
-		return nil, fmt.Errorf("key is not an ECDSA public key")
-	}
-	if ecKey.Curve != elliptic.P256() {
-		return nil, fmt.Errorf("key must use P-256 curve (got %s)", ecKey.Curve.Params().Name)
-	}
-	return ecKey, nil
-}
-
 // Introspect implements RFC 7662 token introspection.
 // Returns {active:false} for any invalid/expired/revoked/unknown token — never an error.
 func (s *OAuthService) Introspect(ctx context.Context, tokenStr string) (map[string]any, error) {
@@ -4102,7 +4083,7 @@ func (s *OAuthService) Introspect(ctx context.Context, tokenStr string) (map[str
 	// declared owner_user_id and user_id fields that were always undefined.
 	for _, claim := range []string{
 		"agent_id", "trust_level", "identity_type", "external_id", "delegation_depth", "act", "cnf", "authorization_details",
-		"client_id", "mission_id", "owner_user_id", "user_id",
+		"client_id", "mission_id", "owner_user_id", "user_id", domain.ClaimExchangeOnly,
 		// RFC 9068 §2.2.3.1 groups: what a resource server decides by group on.
 		"groups",
 	} {
@@ -4152,7 +4133,7 @@ func (s *OAuthService) Revoke(ctx context.Context, tokenStr string) error {
 // whether the token was issued to the client making the revocation request").
 // When it is empty, possession of the token is the authorization — the same
 // rule this endpoint has always applied to access tokens. Access tokens are
-// not checked against clientID here; a CIMD client's revocation, which must
+// not checked against clientID here; a public client's revocation, which must
 // confine access tokens too, goes through RevokeForClient instead.
 //
 // Revoking a refresh token revokes its whole family — the grant — together
@@ -4181,16 +4162,28 @@ func (s *OAuthService) RevokeToken(ctx context.Context, tokenStr, tokenTypeHint,
 //   - ownAccessTokensOnly: an access token is revoked only if its verified
 //     `client_id` claim names clientID, too. Off, possession of an access
 //     token authorizes its revocation. RevokeForClient turns this on for a
-//     CIMD client, whose identity is self-published and so may only ever
-//     reach tokens that client already holds. With clientID empty, nothing
+//     public client, whose client_id anyone can send, and for every CIMD
+//     client, whose identity is self-published. With clientID empty, nothing
 //     matches and no access token is revoked (fail closed).
+//   - allowNoClient: with ownAccessTokensOnly, an access token that has no
+//     `client_id` claim may be revoked too. Set for a registered public client.
+//     An exchanged token that has the claim stays out of reach, although it
+//     names an actor and not a client (tokenIssuedToClient).
+//   - requireDPoP: a DPoP-bound token needs proofThumbprint to return its key
+//     (checkProof). Set for a public and an anonymous caller, unless the legacy
+//     setting is on. Kept apart from proofThumbprint so that a missing func
+//     refuses instead of skipping the check.
 type revocationScope struct {
 	clientID            string
 	ownAccessTokensOnly bool
+	allowNoClient       bool
+	requireDPoP         bool
+	proofThumbprint     func(context.Context) (string, error)
 }
 
 // revokeToken is RevokeToken with an explicit revocationScope. See RevokeToken
-// for the lookup order and the error contract.
+// for the lookup order and the error contract; checkProof's refusal is an error
+// here too.
 func (s *OAuthService) revokeToken(ctx context.Context, tokenStr, tokenTypeHint string, scope revocationScope) error {
 	if tokenStr == "" {
 		return nil
@@ -4235,27 +4228,29 @@ func revocationLookupOrder(tokenTypeHint string) []revocationKind {
 // Unless scope.ownAccessTokensOnly is set, the client is not checked here:
 // access-token revocation keeps the rule this endpoint has always had
 // (possession of the token authorizes its revocation). When it is set, a
-// token whose verified `client_id` claim does not name scope.clientID is left
-// alone and reported as found, so the response is the same 200 as for the
-// caller's own token.
+// token whose verified `client_id` claim does not name scope.clientID (and is
+// not one allowNoClient admits) is left alone and reported as found, so the
+// response is the same 200 as for the caller's own token.
 func (s *OAuthService) revokeAccessToken(ctx context.Context, tokenStr string, scope revocationScope) (bool, error) {
 	// Parse without full validation — token may already be expired but still revocable.
 	parsed, err := s.parseToken(tokenStr, false)
 	if err != nil {
 		return false, nil // not a JWT this server signed — maybe a refresh token
 	}
-	if scope.ownAccessTokensOnly && !tokenIssuedToClient(parsed, scope.clientID) {
+	noClient := scope.allowNoClient && !parsed.Has("client_id")
+	if scope.ownAccessTokensOnly && !noClient && !tokenIssuedToClient(parsed, scope.clientID) {
 		log.Debug().Str("client_id", scope.clientID).
 			Msg("oauth2 revocation: access token not issued to the requesting client; nothing revoked")
 		return true, nil
 	}
-	return true, s.revokeParsed(ctx, parsed)
+	return true, s.revokeParsed(ctx, parsed, scope)
 }
 
 // revokeParsed revokes the credential behind an already signature-verified
 // access token. Unknown, already-revoked and expired tokens are success (RFC
-// 7009 §2.2); an error means the lookup or the revocation failed server-side.
-func (s *OAuthService) revokeParsed(ctx context.Context, parsed jwt.Token) error {
+// 7009 §2.2); an error means checkProof refused, or the lookup or the
+// revocation failed server-side.
+func (s *OAuthService) revokeParsed(ctx context.Context, parsed jwt.Token, scope revocationScope) error {
 	jti, _ := parsed.JwtID()
 	if jti == "" {
 		return nil // signed by us but not a revocable credential
@@ -4274,6 +4269,10 @@ func (s *OAuthService) revokeParsed(ctx context.Context, parsed jwt.Token) error
 		return nil
 	}
 
+	if err := scope.checkProof(ctx, tokenThumbprint(parsed)); err != nil {
+		return err
+	}
+
 	// Tenant is taken from the credential record — not caller-supplied headers.
 	err = s.credentialSvc.RevokeCredential(ctx, cred.ID, cred.AccountID, cred.ProjectID, "oauth2_revocation")
 	if err != nil && !errors.Is(err, ErrCredentialNotFound) { // not found ⇒ revoked concurrently
@@ -4290,9 +4289,9 @@ func (s *OAuthService) revokeParsed(ctx context.Context, parsed jwt.Token) error
 // left alone and reported as found, so the response is the same 200 as for a
 // token the caller owns.
 //
-// The family is revoked whatever state the presented row is in. A rotated-out
-// or already-revoked token still names the grant the client asked to end, and
-// revoking an already-revoked family is a no-op.
+// Once checkProof passes, the family is revoked whatever state the presented
+// row is in. A rotated-out or already-revoked token still names the grant the
+// client asked to end, and revoking an already-revoked family is a no-op.
 func (s *OAuthService) revokeRefreshToken(ctx context.Context, tokenStr string, scope revocationScope) (bool, error) {
 	if s.refreshTokenSvc == nil {
 		return false, nil
@@ -4309,6 +4308,19 @@ func (s *OAuthService) revokeRefreshToken(ctx context.Context, tokenStr string, 
 			Msg("oauth2 revocation: refresh token not issued to the requesting client; nothing revoked")
 		return true, nil
 	}
+	// Liveness only softens a refusal. With the proof, always go on to revoke:
+	// RevokeFamily waits for a refresh in flight, whose new token
+	// refreshFamilyLive cannot see yet.
+	if proofErr := scope.checkProof(ctx, row.DPoPKeyThumbprint); proofErr != nil {
+		live, err := s.refreshFamilyLive(ctx, row.FamilyID)
+		if err != nil {
+			return true, fmt.Errorf("revocation: check refresh token family: %w", err)
+		}
+		if live {
+			return true, proofErr
+		}
+		return true, nil // nothing left to revoke — success per RFC 7009 §2.2
+	}
 
 	if _, err := s.refreshTokenSvc.RevokeFamily(ctx, row.FamilyID, "oauth2_revocation"); err != nil {
 		return true, fmt.Errorf("revocation: revoke refresh token family: %w", err)
@@ -4319,6 +4331,19 @@ func (s *OAuthService) revokeRefreshToken(ctx context.Context, tokenStr string, 
 		}
 	}
 	return true, nil
+}
+
+// refreshFamilyLive reports whether revoking the family would still end
+// anything: a refresh token that can be used, or an access token issued from
+// it. Both count, so a revocation that failed between the two is not taken for
+// a finished one.
+func (s *OAuthService) refreshFamilyLive(ctx context.Context, familyID string) (bool, error) {
+	usable, err := s.refreshTokenSvc.repo.FamilyHasUsableToken(ctx, familyID)
+	if err != nil || usable || s.credentialSvc == nil {
+		return usable, err
+	}
+	access, err := s.credentialSvc.repo.ListActiveByRefreshFamily(ctx, familyID)
+	return len(access) > 0, err
 }
 
 // parseToken verifies a JWT against the JWKS keyset. The library matches
@@ -4487,7 +4512,20 @@ func (s *OAuthService) verifyConfidentialClientAuth(ctx context.Context, client 
 // 401) when a presented secret does not verify, when only a client_secret is
 // supplied without a client_id, or when a client_id without a secret does not
 // resolve to a public client. Operational failures surface as 500.
-func (s *OAuthService) VerifyPresentedClientAuth(ctx context.Context, clientID, clientSecret, assertion, assertionType string) error {
+//
+// On success it also reports which kind of caller authenticated
+// (ClientAuthResult), so each endpoint can decide what that caller may do:
+// a public client's client_id is a name, not a proof, and the two endpoints
+// treat it differently (see IntrospectForCaller and RevokeForClient).
+func (s *OAuthService) VerifyPresentedClientAuth(ctx context.Context, clientID, clientSecret, assertion, assertionType string) (ClientAuthResult, error) {
+	if err := s.verifyPresentedClientAuth(ctx, clientID, clientSecret, assertion, assertionType); err != nil {
+		return ClientAuthResult{}, err
+	}
+	return classifyVerifiedClient(clientID, clientSecret, assertion, assertionType), nil
+}
+
+// verifyPresentedClientAuth is VerifyPresentedClientAuth's verification step.
+func (s *OAuthService) verifyPresentedClientAuth(ctx context.Context, clientID, clientSecret, assertion, assertionType string) error {
 	// An RFC 7523 §2.2 client assertion, when presented, IS the authentication —
 	// handled before the secret-shaped branches below so a key-based client is
 	// never asked for a secret it does not have.

@@ -682,41 +682,15 @@ func TestIdentityTree_RegistrationRacingDeactivation(t *testing.T) {
 	ctx := context.Background()
 	repo := postgres.NewIdentityRepository(testDB)
 
-	hold := func(t *testing.T) (bun.Tx, int) {
-		t.Helper()
-		tx, err := testDB.BeginTx(ctx, nil)
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = tx.Rollback() })
-		var pid int
-		require.NoError(t, tx.NewRaw("SELECT pg_backend_pid()").Scan(ctx, &pid))
-		return tx, pid
-	}
-	await := func(t *testing.T, done <-chan error) error {
-		t.Helper()
-		select {
-		case err := <-done:
-			return err
-		case <-time.After(10 * time.Second):
-			t.Fatal("the waiting write did not finish after the lock was released")
-			return nil
-		}
-	}
-
 	t.Run("a registration waiting on a deactivation is refused", func(t *testing.T) {
 		tn := newTreeTenant()
 		parent := mustTreeIdentity(t, tn.headers(), map[string]any{})
 
-		tx, pid := hold(t)
-		_, err := tx.NewUpdate().TableExpr("identities").
-			Set("status = ?", "deactivated").Where("id = ?", parent.ID).Exec(ctx)
-		require.NoError(t, err)
-
-		done := make(chan error, 1)
-		go func() { done <- repo.CreateUnderParent(ctx, treeChildRow(tn, parent.ID), postgres.TreeLimits{}) }()
-		waitBlockedBy(t, pid)
-		require.NoError(t, tx.Commit())
-
-		require.ErrorIs(t, await(t, done), postgres.ErrParentNotActive)
+		deactivate := holdSQL(t, "UPDATE identities SET status = 'deactivated' WHERE id = ?", parent.ID)
+		err := whileHeld(t, deactivate, func() error {
+			return repo.CreateUnderParent(ctx, treeChildRow(tn, parent.ID), postgres.TreeLimits{})
+		})
+		require.ErrorIs(t, err, postgres.ErrParentNotActive)
 		children, err := repo.ListChildren(ctx, []string{parent.ID}, tn.account, tn.project)
 		require.NoError(t, err)
 		assert.Empty(t, children)
@@ -726,20 +700,15 @@ func TestIdentityTree_RegistrationRacingDeactivation(t *testing.T) {
 		tn := newTreeTenant()
 		parent := mustTreeIdentity(t, tn.headers(), map[string]any{})
 
-		tx, pid := hold(t)
 		child := treeChildRow(tn, parent.ID)
-		require.NoError(t, repo.CreateUnderParent(postgres.WithTx(ctx, tx), child, postgres.TreeLimits{}))
-
-		done := make(chan error, 1)
-		go func() {
+		register := holdRowWrite(t, func(ctx context.Context, tx bun.Tx) error {
+			return repo.CreateUnderParent(postgres.WithTx(ctx, tx), child, postgres.TreeLimits{})
+		})
+		require.NoError(t, whileHeld(t, register, func() error {
 			_, err := testDB.NewUpdate().TableExpr("identities").
 				Set("status = ?", "deactivated").Where("id = ?", parent.ID).Exec(ctx)
-			done <- err
-		}()
-		waitBlockedBy(t, pid)
-		require.NoError(t, tx.Commit())
-
-		require.NoError(t, await(t, done))
+			return err
+		}))
 		children, err := repo.ListChildren(ctx, []string{parent.ID}, tn.account, tn.project)
 		require.NoError(t, err)
 		require.Len(t, children, 1)

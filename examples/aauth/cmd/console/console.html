@@ -1,0 +1,478 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AAuth with ZeroID</title>
+<style>
+:root {
+  --bg: #f6f7f9; --panel: #ffffff; --ink: #14181f; --muted: #5b6473; --line: #e3e6eb;
+  --accent: #3355ff; --ok: #0f8a4f; --fail: #c62f2f; --wait: #b36b00;
+  --planner: #3355ff; --helper: #8a3ffc; --thief: #c62f2f; --alice: #0f8a4f; --zeroid: #0b6e85; --console: #5b6473;
+  --chip: #eef1f6;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0e1116; --panel: #161a21; --ink: #e8ebf0; --muted: #98a1ae; --line: #262c36;
+    --accent: #7b93ff; --ok: #3fc483; --fail: #ff6b6b; --wait: #f0a83a;
+    --planner: #7b93ff; --helper: #b48cff; --thief: #ff6b6b; --alice: #3fc483; --zeroid: #38c0db; --console: #98a1ae;
+    --chip: #1f2530;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+header { display: flex; align-items: baseline; gap: 16px; padding: 18px 24px 10px; flex-wrap: wrap; }
+header h1 { font-size: 20px; margin: 0; letter-spacing: -0.01em; }
+header p { margin: 0; color: var(--muted); flex: 1 1 360px; }
+button { font: inherit; border: 1px solid var(--line); background: var(--panel); color: var(--ink); border-radius: 8px; padding: 7px 12px; cursor: pointer; }
+button:hover:not(:disabled) { border-color: var(--accent); }
+button:disabled { opacity: .45; cursor: default; }
+button.primary { background: var(--ok); border-color: var(--ok); color: #fff; }
+button.danger { color: var(--fail); }
+main { display: grid; grid-template-columns: minmax(300px, 400px) 1fr; gap: 16px; padding: 8px 24px 24px; }
+@media (max-width: 860px) { main { grid-template-columns: 1fr; padding: 8px 16px 16px; } header { padding: 16px 16px 8px; } }
+section { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; min-width: 0; }
+section h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin: 0 0 10px; font-weight: 600; }
+.col { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.empty { color: var(--muted); font-style: italic; }
+.card { border: 1px solid var(--line); border-left: 4px solid var(--wait); border-radius: 10px; padding: 12px 14px; margin-bottom: 10px; animation: pop .25s ease-out; }
+@keyframes pop { from { transform: translateY(-4px); opacity: 0; } to { transform: none; opacity: 1; } }
+.card .who { font-weight: 600; }
+.card .row { display: grid; grid-template-columns: 92px 1fr; gap: 6px; margin: 4px 0; }
+.card .row span:first-child { color: var(--muted); }
+.card .scope { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--chip); padding: 1px 6px; border-radius: 6px; }
+.card .says { border-left: 2px solid var(--line); padding: 2px 0 2px 10px; margin: 8px 0; color: var(--muted); }
+.card .says b { color: var(--ink); font-weight: 500; }
+.card .actions { display: flex; gap: 8px; margin-top: 10px; }
+.tag { font-size: 11px; color: var(--muted); }
+.group { margin: 4px 0 12px; }
+.group:last-child { margin-bottom: 0; }
+.group h3 { font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); margin: 0 0 6px; font-weight: 600; }
+.group h3 span { text-transform: none; letter-spacing: 0; font-weight: 500; }
+.uc { display: grid; grid-template-columns: 24px 1fr auto; gap: 4px 10px; align-items: start; padding: 9px 10px; border: 1px solid transparent; border-radius: 10px; cursor: pointer; }
+.uc:hover { background: var(--chip); }
+.uc.sel { border-color: var(--accent); background: var(--chip); }
+.uc .n { width: 22px; height: 22px; border-radius: 50%; border: 1px solid var(--line); display: grid; place-items: center; font-size: 12px; background: var(--panel); }
+.uc.done .n { background: var(--ok); border-color: var(--ok); color: #fff; }
+.uc .t { font-weight: 600; }
+.uc .v { grid-column: 2; color: var(--muted); font-size: 13px; }
+.uc .r { grid-row: 1 / span 2; grid-column: 3; align-self: center; }
+.uc .hint { grid-column: 2 / span 2; font-size: 12px; color: var(--wait); }
+#explain { border-left: 4px solid var(--accent); }
+#explain .kicker { font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); font-weight: 600; }
+#explain h2.title { font-size: 18px; text-transform: none; letter-spacing: -0.01em; color: var(--ink); margin: 2px 0 4px; }
+#explain .value { font-size: 15px; margin: 0 0 12px; }
+#explain .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+@media (max-width: 1100px) { #explain .cols { grid-template-columns: 1fr; } }
+#explain h4 { margin: 0 0 4px; font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
+#explain ul, #explain ol { margin: 0; padding-left: 18px; }
+#explain li { margin: 3px 0; }
+#explain .yourpart { margin-top: 12px; padding: 8px 12px; border-radius: 8px; background: var(--chip); }
+#explain .yourpart b { color: var(--ink); }
+#explain .actions { display: flex; gap: 10px; align-items: center; margin-top: 12px; }
+#trace { font-size: 13px; max-height: 62vh; overflow: auto; }
+.tabs { display: flex; align-items: center; gap: 4px; margin: -4px 0 10px; }
+.tabs h2 { margin: 0 auto 0 0; }
+.tabs button { padding: 4px 12px; border-radius: 999px; font-size: 13px; }
+.tabs button[aria-selected="true"] { background: var(--ink); color: var(--panel); border-color: var(--ink); }
+#ladder:not([hidden]) { max-height: 62vh; display: flex; flex-direction: column; }
+#ladder .lad-head { flex: none; border-bottom: 1px solid var(--line); }
+#ladder .lad-body { overflow: auto; min-height: 0; }
+#ladder svg { display: block; font: 12px ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+#ladder .lane-head { font-weight: 600; fill: currentColor; }
+#ladder .lane-sub { fill: var(--muted); font-size: 11px; }
+#ladder .life { stroke: var(--line); stroke-dasharray: 3 4; }
+#ladder .lbl { fill: var(--ink); }
+#ladder .lbl.bad { fill: var(--fail); }
+#ladder .band rect { fill: var(--chip); }
+#ladder .band text { font-weight: 700; fill: var(--ink); }
+#ladder .note rect { fill: var(--panel); stroke: var(--line); }
+#ladder .note.ok rect { stroke: var(--ok); } #ladder .note.ok text { fill: var(--ok); }
+#ladder .note.fail rect { stroke: var(--fail); } #ladder .note.fail text { fill: var(--fail); }
+#ladder .note.info text { fill: var(--muted); }
+.ev { display: grid; grid-template-columns: 64px 70px 1fr; gap: 10px; padding: 6px 0; border-top: 1px dashed var(--line); }
+.ev:first-child { border-top: 0; }
+.ev time { color: var(--muted); font-variant-numeric: tabular-nums; font-size: 12px; }
+.ev .who { font-weight: 600; font-size: 12px; }
+.ev .title { overflow-wrap: anywhere; }
+.ev .kv { display: flex; flex-wrap: wrap; gap: 4px 6px; margin-top: 4px; }
+.ev .kv span { background: var(--chip); border-radius: 6px; padding: 1px 6px; font-size: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; }
+.ev .kv span b { font-weight: 500; color: var(--muted); font-family: ui-sans-serif, system-ui, sans-serif; }
+.ev.k-call .title { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; }
+.ev.k-ok .title { color: var(--ok); font-weight: 500; }
+.ev.k-fail .title { color: var(--fail); font-weight: 500; }
+.ev.k-wait .title { color: var(--wait); font-weight: 500; }
+.ev.k-card .title, .ev.k-closed .title { color: var(--alice); font-weight: 500; }
+.ev.k-token .title { font-weight: 500; }
+.ev.k-act { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
+.ev.k-act .title { font-weight: 700; font-size: 14px; }
+.ev.k-session .title { color: var(--muted); font-style: italic; }
+.w-planner { color: var(--planner); } .w-helper { color: var(--helper); } .w-thief { color: var(--thief); }
+.w-alice { color: var(--alice); } .w-zeroid { color: var(--zeroid); } .w-console { color: var(--console); }
+.legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
+.legend b { font-weight: 600; }
+</style>
+</head>
+<body>
+<header>
+  <h1>AAuth with ZeroID</h1>
+  <p>ZeroID gives agents an identity with no secret (Agent Provider) and asks alice before they act for her (Person Server). You are alice, and the product she uses.</p>
+  <button id="session" title="Fresh agents; nothing remembered">New session</button>
+</header>
+<main>
+  <div class="col">
+    <section>
+      <h2>alice's approvals</h2>
+      <div id="cards"><p class="empty">Nothing waiting. When an agent needs alice, ZeroID asks here.</p></div>
+    </section>
+    <section>
+      <h2>Use cases</h2>
+      <div id="usecases"></div>
+    </section>
+    <section>
+      <h2>Who's who</h2>
+      <div class="legend">
+        <span><b class="w-planner">planner</b> an agent in alice's cluster</span>
+        <span><b class="w-helper">helper</b> a partner's agent</span>
+        <span><b class="w-zeroid">zeroid</b> Agent Provider + Person Server</span>
+        <span><b class="w-alice">alice</b> the person</span>
+        <span><b class="w-thief">thief</b> an attacker</span>
+      </div>
+    </section>
+  </div>
+  <div class="col">
+  <section id="explain"></section>
+  <section>
+    <div class="tabs" role="tablist">
+      <h2>What's happening</h2>
+      <button role="tab" id="tab-trace" aria-selected="true">Trace</button>
+      <button role="tab" id="tab-ladder" aria-selected="false">Ladder</button>
+    </div>
+    <div id="trace"></div>
+    <div id="ladder" hidden></div>
+  </section>
+  </div>
+</main>
+<script>
+// ── the use cases ────────────────────────────────────────────────────────
+const groups = [
+  { name: "Who the agent is", role: "ZeroID as Agent Provider", ucs: [1] },
+  { name: "Who it acts for", role: "ZeroID as Person Server", ucs: [2, 3, 4] },
+  { name: "Security", role: "when something goes wrong", ucs: [5, 6] },
+  { name: "Ecosystem", role: "agents ZeroID didn't issue", ucs: [7] },
+];
+const ucs = {
+  1: { title: "Secretless agent identity", value: "An agent proves who it is with what its platform already gives it: no API key, no client secret.",
+       see: ["planner starts with only its Kubernetes service-account token.",
+             "ZeroID's Agent Provider turns it into an AAuth agent token, bound to a key that never leaves the pod.",
+             "An AAuth API verifies the agent itself, with no call to ZeroID.",
+             "An OAuth-only MCP server gets a DPoP-bound access token through ZeroID's bridge."],
+       why: ["Nothing to store, rotate or leak.", "One identity across AAuth APIs and OAuth/MCP servers.", "Every call traces back to a named agent."],
+       part: "just watch." },
+  2: { title: "Acting for alice, with her consent", value: "An agent acts for alice only after she says yes, and only at that API.",
+       needs: [1], see: ["The API asks whom the agent acts for: it wants a person token.",
+             "ZeroID's Person Server asks alice, showing what the API asked apart from the agent's own words.",
+             "Once she approves, the agent gets a person token for that one API.",
+             "The API sees alice by an identifier only it gets."],
+       why: ["A human in the loop, by design.", "APIs can't correlate alice across services.", "Her approval is remembered: she isn't asked every call."],
+       part: "<b>Approve</b> the request when it appears." },
+  3: { title: "Least privilege, enforced", value: "alice grants crm:read, and crm:read is all the agent gets.",
+       needs: [2], see: ["The CRM asks for an auth token for crm:read, in a request it signs.",
+             "alice approves that scope alone; the agent reads her contacts.",
+             "The agent tries to write with its read-only token: blocked.",
+             "It edits its own token to claim crm:write: blocked, since ZeroID's signature no longer matches."],
+       why: ["The scope comes from the API, not from the agent.", "Tokens are narrow and short-lived, not standing access.", "An agent can't widen what it was granted."],
+       part: "<b>Approve</b> crm:read." },
+  4: { title: "alice stays in control", value: "When alice says no, the agent is refused, and it can't keep asking.",
+       needs: [2], see: ["The agent asks alice for crm:write.", "She denies it: the agent is refused.",
+             "It asks again: refused at once, without bothering alice."],
+       why: ["A person's decision is enforced centrally, not left to the agent's good behavior.", "No consent fatigue: a no is remembered."],
+       part: "<b>Deny</b> crm:write." },
+  5: { title: "Stolen tokens are useless", value: "A token copied off the wire can't be used without the agent's key.",
+       needs: [2], see: ["An attacker copies planner's token and replays it, signed with their own key.", "The API refuses it."],
+       why: ["Every token ZeroID issues is bound to the agent's key (proof of possession).", "A leaked token is not a breach."],
+       part: "just watch." },
+  6: { title: "One switch to cut an agent off", value: "Revoking an agent revokes everything it was issued.",
+       needs: [1], see: ["The deployer revokes planner's agent token.", "Its OAuth, person and auth tokens are revoked with it.",
+             "The MCP server refuses it at once; ZeroID issues it nothing more."],
+       why: ["Incident response in one step, with no credentials to hunt down across services."],
+       part: "just watch. Afterwards, start a <b>New session</b> to use planner again." },
+  7: { title: "Agents from other providers", value: "Agents from any trusted AAuth provider get the same consent flow.",
+       see: ["helper comes from a partner's Agent Provider (aauth-go's), which alice's organization trusts.",
+             "ZeroID verifies it and adopts it on its first call, as alice's: the partner row names her as its agents' owner.",
+             "It asks alice like any agent, and she approves.",
+             "The API sees the same alice as before."],
+       why: ["Open standard: bring third-party agents under your people's consent.", "No per-vendor integration."],
+       part: "<b>Approve</b> helper's request." },
+};
+const done = new Set();
+let selected = 1, revoked = false;
+const ucEl = document.getElementById("usecases");
+const explainEl = document.getElementById("explain");
+function blockedBy(n) {
+  if (revoked && [2, 3, 4, 5, 6].includes(n)) return "planner is revoked: start a New session";
+  const missing = (ucs[n].needs || []).filter(k => !done.has(k));
+  return missing.length ? `Run ${missing.map(k => "use case " + k).join(" and ")} first` : "";
+}
+function runUC(n) {
+  selected = n; renderUCs();
+  fetch(`/api/act/${n}`, { method: "POST" }).then(r => { if (!r.ok) r.text().then(t => alertLine(t)); });
+}
+function renderUCs() {
+  ucEl.replaceChildren();
+  for (const g of groups) {
+    const gEl = document.createElement("div");
+    gEl.className = "group";
+    gEl.innerHTML = `<h3>${g.name} <span>· ${g.role}</span></h3>`;
+    for (const n of g.ucs) {
+      const u = ucs[n], block = blockedBy(n);
+      const el = document.createElement("div");
+      el.className = "uc" + (n === selected ? " sel" : "") + (done.has(n) ? " done" : "");
+      el.innerHTML = `<span class="n">${done.has(n) ? "✓" : n}</span><span class="t">${u.title}</span><span class="v">${u.value}</span>${block ? `<span class="hint">${block}</span>` : ""}`;
+      const b = document.createElement("button");
+      b.className = "r"; b.textContent = done.has(n) ? "Again" : "Run";
+      b.disabled = running || !!block;
+      b.onclick = ev => { ev.stopPropagation(); runUC(n); };
+      el.append(b);
+      el.onclick = () => { selected = n; renderUCs(); };
+      gEl.append(el);
+    }
+    ucEl.append(gEl);
+  }
+  renderExplain();
+}
+function renderExplain() {
+  const u = ucs[selected], g = groups.find(g => g.ucs.includes(selected)), block = blockedBy(selected);
+  explainEl.innerHTML = `
+    <div class="kicker">Use case ${selected} · ${g.name} · ${g.role}</div>
+    <h2 class="title">${u.title}</h2>
+    <p class="value">${u.value}</p>
+    <div class="cols">
+      <div><h4>What you'll see</h4><ol>${u.see.map(x => `<li>${x}</li>`).join("")}</ol></div>
+      <div><h4>Why it matters</h4><ul>${u.why.map(x => `<li>${x}</li>`).join("")}</ul></div>
+    </div>
+    <div class="yourpart">Your part: ${u.part}</div>`;
+  const actions = document.createElement("div");
+  actions.className = "actions";
+  const b = document.createElement("button");
+  b.className = "primary"; b.textContent = done.has(selected) ? "Run again" : `Run use case ${selected}`;
+  b.disabled = running || !!block;
+  b.onclick = () => runUC(selected);
+  actions.append(b);
+  if (block) { const h = document.createElement("span"); h.className = "tag"; h.textContent = block; actions.append(h); }
+  explainEl.append(actions);
+}
+document.getElementById("session").onclick = () => fetch("/api/session", { method: "POST" }).then(r => { if (!r.ok) r.text().then(t => alertLine(t)); });
+
+const trace = document.getElementById("trace");
+const cardsEl = document.getElementById("cards");
+const open = new Map();
+let running = false;
+
+function esc(s) { return String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
+function setRunning(v) { if (running === v) return; running = v; document.getElementById("session").disabled = v; renderUCs(); }
+function alertLine(t) { addEvent({ at: new Date().toISOString(), who: "console", kind: "fail", title: t }); }
+
+function addEvent(e) {
+  if (e.kind === "done") return;
+  const d = document.createElement("div");
+  d.className = `ev k-${e.kind}`;
+  const t = new Date(e.at).toLocaleTimeString([], { hour12: false });
+  const kv = (e.detail || []).map(p => `<span><b>${esc(p.k)}</b> ${esc(p.v)}</span>`).join("");
+  d.innerHTML = `<time>${t}</time><span class="who w-${esc(e.who)}">${esc(e.who)}</span><div><div class="title">${esc(e.title)}</div>${kv ? `<div class="kv">${kv}</div>` : ""}</div>`;
+  trace.append(d);
+  trace.scrollTop = trace.scrollHeight;
+}
+
+function renderCards() {
+  if (!open.size) { cardsEl.innerHTML = `<p class="empty">Nothing waiting. When an agent needs alice, ZeroID asks here.</p>`; return; }
+  cardsEl.innerHTML = "";
+  for (const c of open.values()) {
+    const el = document.createElement("div");
+    el.className = "card";
+    const what = c.kind === "auth"
+      ? `<div class="row"><span>to</span><span><span class="scope">${esc(c.scope)}</span> <span class="tag">asked by the API, signed</span></span></div>`
+      : `<div class="row"><span>to</span><span>act as alice <span class="tag">a person token</span></span></div>`;
+    el.innerHTML = `
+      <div><span class="who w-${esc(c.who)}">${esc(c.who)}</span> <span class="tag">${esc(c.agent)}</span></div>
+      <div class="row"><span>vouched by</span><span>${esc(c.provider)}</span></div>
+      <div class="row"><span>at</span><span>${esc(c.resource)}</span></div>
+      ${what}
+      ${c.account ? `<div class="row"><span>account</span><span>${esc(c.account)}</span></div>` : ""}
+      ${c.justification ? `<div class="says">The agent says: <b>“${esc(c.justification)}”</b><br><span class="tag">its own words, unverified</span></div>` : ""}
+      <div class="tag">expires ${esc(new Date(c.expires_at).toLocaleTimeString([], { hour12: false }))}</div>`;
+    const actions = document.createElement("div");
+    actions.className = "actions";
+    const decide = approve => fetch("/api/decide", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: c.id, approve }) })
+      .then(r => { if (!r.ok) r.text().then(t => alertLine(t)); }, e => alertLine(String(e)));
+    const yes = document.createElement("button"); yes.className = "primary"; yes.textContent = "Approve"; yes.onclick = () => decide(true);
+    const no = document.createElement("button"); no.className = "danger"; no.textContent = "Deny"; no.onclick = () => decide(false);
+    actions.append(yes, no);
+    el.append(actions);
+    cardsEl.append(el);
+  }
+}
+
+// ── the ladder: who talks to whom, in order ──────────────────────────────
+const evs = [];
+const lanes = [
+  { id: "partner", head: "Partner's", sub: "Agent Provider", who: "helper" },
+  { id: "planner", head: "planner", sub: "agent", who: "planner" },
+  { id: "helper", head: "helper", sub: "partner's agent", who: "helper" },
+  { id: "thief", head: "thief", sub: "attacker", who: "thief" },
+  { id: "api", head: "APIs", sub: "resource.zeroid.test", who: "console" },
+  { id: "ap", head: "ZeroID", sub: "Agent Provider", who: "zeroid" },
+  { id: "ps", head: "ZeroID", sub: "Person Server", who: "zeroid" },
+  { id: "alice", head: "alice", sub: "via the product", who: "alice" },
+];
+const ladderEl = document.getElementById("ladder");
+const tabs = { trace: document.getElementById("tab-trace"), ladder: document.getElementById("tab-ladder") };
+function showTab(name) {
+  for (const [k, b] of Object.entries(tabs)) b.setAttribute("aria-selected", String(k === name));
+  trace.hidden = name !== "trace";
+  ladderEl.hidden = name !== "ladder";
+  try { localStorage.setItem("console-tab", name); } catch (_) {}
+  drawLadder();
+}
+tabs.trace.onclick = () => showTab("trace");
+tabs.ladder.onclick = () => showTab("ladder");
+
+function clip(s, n) { s = String(s); return s.length > n ? s.slice(0, n - 1) + "…" : s; }
+function kv(e, k) { const p = (e.detail || []).find(d => d.k === k); return p ? p.v : ""; }
+
+// ladderItems turns the event stream into arrows, notes and act bands.
+function ladderItems() {
+  const items = [];
+  for (let i = 0; i < evs.length; i++) {
+    const e = evs[i];
+    if (e.kind === "act") { items.push({ t: "band", text: e.title }); continue; }
+    if (e.kind === "call") {
+      const m = e.title.match(/^(\S+) ([^/\s]+)(\S*) → (\d+)$/);
+      if (!m) continue;
+      const [, method, host, path, status] = m;
+      const to = host.startsWith("resource") ? "api" : path.startsWith("/ps/") ? "ps" : "ap";
+      const p = path.replace(/\/ps\/pending\/.+/, "/ps/pending/…");
+      const presents = kv(e, "presents");
+      items.push({ t: "arrow", from: e.who, to, who: e.who, text: `${method} ${p}` + (presents ? ` · ${presents}` : "") });
+      let back = status;
+      if (kv(e, "requires")) back += ` · needs ${kv(e, "requires")}`;
+      if (kv(e, "error")) back += ` · ${kv(e, "error")}`;
+      if (kv(e, "signature error")) back += " · signature refused";
+      while (evs[i + 1] && evs[i + 1].kind === "token" && evs[i + 1].who === "zeroid") {
+        back += " · " + evs[++i].title.replace(/^ZeroID issues \S+ an? /, "");
+      }
+      items.push({ t: "arrow", from: to, to: e.who, who: e.who, text: back, dashed: true, bad: +status >= 400 });
+      continue;
+    }
+    if (e.kind === "token" && e.who === "helper") {
+      items.push({ t: "arrow", from: "partner", to: "helper", who: "helper", text: `agent token · ${kv(e, "signed with")}`, dashed: true });
+      continue;
+    }
+    if (e.kind === "card") {
+      const c = e.card;
+      items.push({ t: "arrow", from: "ps", to: "alice", who: "zeroid", text: "asks: " + (c.kind === "auth" ? c.scope : "act as alice") + ` for ${c.who}` });
+      continue;
+    }
+    if (e.kind === "closed") {
+      const yes = e.title.includes(" approves ");
+      items.push({ t: "arrow", from: "alice", to: "ps", who: "alice", text: yes ? "approves" : "denies", bad: !yes });
+      continue;
+    }
+    if (e.kind === "ok" || e.kind === "fail" || e.kind === "info") {
+      const lane = e.who === "zeroid" ? "ap" : lanes.some(l => l.id === e.who) ? e.who : null;
+      if (lane) items.push({ t: "note", lane, kind: e.kind, text: e.title });
+    }
+  }
+  return items;
+}
+
+function drawLadder() {
+  if (ladderEl.hidden) return;
+  const NS = "http://www.w3.org/2000/svg";
+  const items = ladderItems();
+  // The core lanes always; the partner, helper and thief once they act.
+  const used = new Set(["planner", "api", "ap", "ps", "alice"]);
+  for (const it of items) for (const k of [it.from, it.to, it.lane]) if (k) used.add(k);
+  const shown = lanes.filter(l => used.has(l.id));
+  const W = Math.max(ladderEl.clientWidth - 2, 640), pad = 64;
+  const x = id => pad + shown.findIndex(l => l.id === id) * (W - 2 * pad) / (shown.length - 1);
+  const el = (name, attrs, text) => {
+    const n = document.createElementNS(NS, name);
+    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+    if (text !== undefined) n.textContent = text;
+    return n;
+  };
+  const svgOf = (h) => { const v = el("svg", { width: W, height: h, viewBox: `0 0 ${W} ${h}` }); return v; };
+
+  const head = svgOf(44);
+  for (const l of shown) {
+    head.append(el("text", { x: x(l.id), y: 17, "text-anchor": "middle", class: `lane-head w-${l.who}` }, l.head));
+    head.append(el("text", { x: x(l.id), y: 33, "text-anchor": "middle", class: "lane-sub" }, l.sub));
+  }
+
+  const body = el("g", {});
+  const defs = el("defs", {});
+  for (const w of ["planner", "helper", "thief", "zeroid", "alice", "console"]) {
+    const mk = el("marker", { id: `ah-${w}`, viewBox: "0 0 10 10", refX: "9", refY: "5", markerWidth: "7", markerHeight: "7", orient: "auto-start-reverse" });
+    mk.append(el("path", { d: "M0,0 L10,5 L0,10 z", style: `fill: var(--${w})` }));
+    defs.append(mk);
+  }
+  let y = 6;
+  if (!items.length) body.append(el("text", { x: pad, y: y + 24, class: "lane-sub" }, "Run an act to see who talks to whom."));
+  for (const it of items) {
+    if (it.t === "band") {
+      y += 8;
+      const g = el("g", { class: "band" });
+      g.append(el("rect", { x: 6, y, width: W - 12, height: 24, rx: 6 }), el("text", { x: 16, y: y + 16 }, it.text));
+      body.append(g);
+      y += 34;
+    } else if (it.t === "arrow") {
+      const x1 = x(it.from), x2 = x(it.to), mid = (x1 + x2) / 2, span = Math.abs(x2 - x1);
+      body.append(el("line", { x1, y1: y + 16, x2: x2 + (x2 > x1 ? -2 : 2), y2: y + 16, style: `stroke: var(--${it.who})`, "stroke-width": 1.6,
+        "stroke-dasharray": it.dashed ? "5 4" : "none", "marker-end": `url(#ah-${it.who})` }));
+      body.append(el("text", { x: mid, y: y + 11, "text-anchor": "middle", class: "lbl" + (it.bad ? " bad" : "") }, clip(it.text, Math.max(14, Math.floor((span + 40) / 6.2)))));
+      y += 26;
+    } else if (it.t === "note") {
+      const lx = x(it.lane), text = clip(it.text, Math.floor((W - 40) / 6.4)), w = text.length * 6.4 + 16;
+      const left = Math.min(Math.max(lx - 8, 6), W - w - 6);
+      const g = el("g", { class: `note ${it.kind}` });
+      g.append(el("rect", { x: left, y: y + 2, width: w, height: 22, rx: 5 }), el("text", { x: left + 8, y: y + 17 }, text));
+      body.append(g);
+      y += 28;
+    }
+  }
+  const H = y + 12;
+  const bodySvg = svgOf(H);
+  bodySvg.append(defs);
+  for (const l of shown) bodySvg.append(el("line", { x1: x(l.id), y1: 0, x2: x(l.id), y2: H, class: "life" }));
+  bodySvg.append(body);
+
+  const headDiv = document.createElement("div"); headDiv.className = "lad-head"; headDiv.append(head);
+  const bodyDiv = document.createElement("div"); bodyDiv.className = "lad-body"; bodyDiv.append(bodySvg);
+  ladderEl.replaceChildren(headDiv, bodyDiv);
+  bodyDiv.scrollTop = bodyDiv.scrollHeight;
+}
+window.addEventListener("resize", drawLadder);
+try { if (localStorage.getItem("console-tab") === "ladder") showTab("ladder"); } catch (_) {}
+
+renderUCs();
+const es = new EventSource("/api/events");
+let resetting = false;
+es.onopen = () => { if (resetting) { trace.innerHTML = ""; evs.length = 0; open.clear(); renderCards(); drawLadder(); } resetting = true; };
+es.onmessage = m => {
+  const e = JSON.parse(m.data);
+  if (e.kind === "session") { trace.innerHTML = ""; evs.length = 0; open.clear(); renderCards(); done.clear(); revoked = false; renderUCs(); }
+  if (e.kind === "act") { selected = e.act; renderUCs(); }
+  if (e.kind === "done") { done.add(e.act); if (e.act === 6) revoked = true; renderUCs(); }
+  evs.push(e);
+  drawLadder();
+  if (e.kind === "card") { open.set(e.card.id, e.card); renderCards(); }
+  if (e.kind === "closed") { open.delete(e.card.id); renderCards(); }
+  if (e.kind === "act") setRunning(true);
+  addEvent(e);
+};
+// An act ends when the server says so: poll its busy state cheaply.
+setInterval(() => fetch("/api/busy").then(r => r.json()).then(b => setRunning(b.busy)).catch(() => {}), 700);
+</script>
+</body>
+</html>

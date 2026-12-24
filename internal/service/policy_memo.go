@@ -26,9 +26,10 @@ type policyMemo struct {
 	m  map[string]domain.CredentialPolicy
 }
 
-// withPolicyMemo returns ctx carrying a fresh per-request policy memo, or ctx
-// unchanged if it already has one.
-func withPolicyMemo(ctx context.Context) context.Context {
+// WithPolicyMemo returns ctx carrying a fresh per-request policy memo, or ctx
+// unchanged if it already has one. A caller that resolves an identity's
+// policy and then issues on the same context reads the policy once.
+func WithPolicyMemo(ctx context.Context) context.Context {
 	if _, ok := ctx.Value(policyMemoKey{}).(*policyMemo); ok {
 		return ctx
 	}
@@ -93,6 +94,8 @@ func clonePolicy(p *domain.CredentialPolicy) *domain.CredentialPolicy {
 	c.AllowedScopes = slices.Clone(p.AllowedScopes)
 	c.UserGrantScopes = slices.Clone(p.UserGrantScopes)
 	c.AllowedResources = slices.Clone(p.AllowedResources)
+	c.AAuthAllowedResources = slices.Clone(p.AAuthAllowedResources)
+	c.AAuthPreapprovedScopes = slices.Clone(p.AAuthPreapprovedScopes)
 	if p.ExpiresAt != nil {
 		t := *p.ExpiresAt
 		c.ExpiresAt = &t

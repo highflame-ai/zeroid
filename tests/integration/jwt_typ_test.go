@@ -12,16 +12,15 @@ import (
 )
 
 // TestIssuedTokenHasTypHeader locks in the typ header on issued access tokens:
-// RFC 9068 §2.1's at+jwt by default, on a tenant with no settings. api_key hits
-// the RS256 branch, client_credentials hits ES256 — both have to set it. A
+// RFC 9068 §2.1's at+jwt by default, on a tenant with no settings. A
 // policy can choose JWT-SVID's JWT instead (TestAccessTokenTyp_PolicyToggle).
 func TestIssuedTokenHasTypHeader(t *testing.T) {
-	t.Run("api_key_RS256", func(t *testing.T) {
+	t.Run("api_key", func(t *testing.T) {
 		token := issueAPIKeyToken(t, uid("typ-rs"))
 		assertAccessTokenTyp(t, token)
 	})
 
-	t.Run("client_credentials_ES256", func(t *testing.T) {
+	t.Run("client_credentials", func(t *testing.T) {
 		agentID := uid("typ-es")
 		registerIdentity(t, agentID, []string{"data:read"})
 		client := registerOAuthClient(t, agentID, []string{"data:read"})

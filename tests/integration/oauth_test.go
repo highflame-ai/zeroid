@@ -373,7 +373,7 @@ func TestTokenExchangeWithRS256SubjectToken(t *testing.T) {
 	// Sub-agent builds actor assertion.
 	actorAssertion := buildAssertion(t, subKey, subIdentity.WIMSEURI)
 
-	// Token exchange: RS256 subject_token + ES256 actor_token → delegated ES256 token.
+	// Token exchange: RS256 subject_token + ES256 actor_token → delegated token.
 	resp = post(t, "/oauth2/token", map[string]any{
 		"grant_type":    "urn:ietf:params:oauth:grant-type:token-exchange",
 		"subject_token": orchToken,
@@ -403,10 +403,10 @@ func TestTokenExchangeWithRS256SubjectToken(t *testing.T) {
 	assert.EqualValues(t, 1, depth)
 }
 
-// TestTokenExchangeES256SubjectTokenStillWorks verifies that the standard ES256 delegation
-// flow (client_credentials → token_exchange) continues to work after the alg-detection change.
+// TestTokenExchangeES256SubjectTokenStillWorks verifies that an ES256 token issued
+// before the RSA key took over can still be exchanged (client_credentials → token_exchange).
 func TestTokenExchangeES256SubjectTokenStillWorks(t *testing.T) {
-	// Orchestrator: client_credentials (ES256).
+	// Orchestrator: client_credentials, re-signed ES256.
 	orchID := uid("es256-orch")
 	registerIdentity(t, orchID, []string{"data:read"})
 	orchClient := registerOAuthClient(t, orchID, []string{"data:read"})
@@ -420,7 +420,7 @@ func TestTokenExchangeES256SubjectTokenStillWorks(t *testing.T) {
 		"scope":         "data:read",
 	}, nil)
 	require.Equal(t, http.StatusOK, resp.StatusCode)
-	orchToken := decode(t, resp)["access_token"].(string)
+	orchToken := resignES256(t, decode(t, resp)["access_token"].(string))
 
 	// Sub-agent with jwt_bearer key pair.
 	subKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)

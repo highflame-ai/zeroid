@@ -36,7 +36,7 @@ const (
 	// GrantTypeTokenExchange is used for workload token delegation (RFC 8693).
 	GrantTypeTokenExchange GrantType = "token_exchange"
 	// GrantTypeAPIKey is used for SDK/CLI authentication via zid_sk_* API keys.
-	// Issues RS256 tokens when RSA keys are configured.
+	// Requires RSA keys to be configured.
 	GrantTypeAPIKey GrantType = "api_key"
 	// GrantTypeAuthorizationCode is the standard PKCE authorization code grant (RFC 6749 §4.1).
 	// Used by CLI and MCP clients. MCP clients also receive a refresh token.
@@ -52,9 +52,9 @@ const (
 	GrantTypeAssertedTenant GrantType = "asserted_tenant"
 	// GrantTypeAAuthAgent is the stored form of an AAuth agent token
 	// (aa-agent+jwt) minted at the Agent Provider endpoint, POST /ap/token
-	// (internal/aauth). It is issued only there, never by an admin issue or a
-	// rotation. A tenant opts in by listing it in a credential policy's
-	// allowed_grant_types; the default policy does not.
+	// (internal/aauth/agentprovider). It is issued only there, never by an
+	// admin issue or a rotation. A tenant opts in by listing it in a
+	// credential policy's allowed_grant_types; the default policy does not.
 	GrantTypeAAuthAgent GrantType = "aauth_agent"
 	// GrantTypeAAuthBridge is the stored form of an OAuth access token
 	// exchanged for an AAuth agent token at the token endpoint
@@ -68,6 +68,22 @@ const (
 	// (parent_jti), so revoking the parent revokes it. A tenant opts in
 	// separately, by listing it beside aauth_agent.
 	GrantTypeAAuthSubagent GrantType = "aauth_subagent"
+	// GrantTypeAAuthPerson is the stored form of an AAuth person token
+	// (aa-person+jwt) issued at the Person Server's POST /ps/person
+	// (internal/aauth/personserver) once the agent's person has consented.
+	// For an agent of this deployment's Agent Provider it is the child of the
+	// agent token that asked for it (parent_jti), so revoking that agent
+	// token revokes it; a remote agent's token has no row here. A tenant opts
+	// in separately, by listing it beside aauth_agent.
+	GrantTypeAAuthPerson GrantType = "aauth_person"
+	// GrantTypeAAuthAuth is the stored form of an AAuth auth token
+	// (aa-auth+jwt) issued at the Person Server's POST /ps/token for a
+	// resource's resource token. It is always the child of the person token
+	// behind it (parent_jti): the one the agent presented, or the one the
+	// auth token it presented was issued on. Revoking that person token, or
+	// the agent token above it, revokes it. A tenant
+	// opts in separately, by listing it beside aauth_person.
+	GrantTypeAAuthAuth GrantType = "aauth_auth"
 	// GrantTypeAAuthRefresh is a credential policy opt-in, never a stored
 	// grant: listed beside aauth_agent, it lets an enrolled agent key refresh
 	// its agent token at POST /ap/refresh without a fresh platform token
@@ -84,7 +100,8 @@ const GrantTypeAAuthBridgeURN = "urn:highflame:params:oauth:grant-type:aauth-age
 // AAuth endpoints.
 func (g GrantType) IsAAuth() bool {
 	n := NormalizeGrantType(string(g))
-	return n == GrantTypeAAuthAgent || n == GrantTypeAAuthBridge || n == GrantTypeAAuthSubagent || n == GrantTypeAAuthRefresh
+	return n == GrantTypeAAuthAgent || n == GrantTypeAAuthBridge || n == GrantTypeAAuthSubagent || n == GrantTypeAAuthPerson ||
+		n == GrantTypeAAuthAuth || n == GrantTypeAAuthRefresh
 }
 
 // IsAAuthAgentToken reports whether g is stored for an aa-agent+jwt: an
@@ -92,6 +109,23 @@ func (g GrantType) IsAAuth() bool {
 func (g GrantType) IsAAuthAgentToken() bool {
 	n := NormalizeGrantType(string(g))
 	return n == GrantTypeAAuthAgent || n == GrantTypeAAuthSubagent
+}
+
+// RequiresParent reports whether g is always issued under a parent token
+// (parent_jti): a bridge or sub-agent token under an agent token, an auth
+// token under the person token behind the token its agent presented. A
+// person token has one when
+// its agent's token is this deployment's, none for a remote agent's.
+func (g GrantType) RequiresParent() bool {
+	n := NormalizeGrantType(string(g))
+	return n == GrantTypeAAuthBridge || n == GrantTypeAAuthSubagent || n == GrantTypeAAuthAuth
+}
+
+// IsAAuthSigned reports whether g is stored for a token an AAuth role signs
+// with its own key: an agent, sub-agent, person or auth token.
+func (g GrantType) IsAAuthSigned() bool {
+	n := NormalizeGrantType(string(g))
+	return g.IsAAuthAgentToken() || n == GrantTypeAAuthPerson || n == GrantTypeAAuthAuth
 }
 
 // GrantTypeAssertedTenantURN is the grant_type a client sends for the
@@ -117,6 +151,8 @@ var allValidGrantTypes = map[GrantType]bool{
 	GrantTypeAAuthAgent:        true,
 	GrantTypeAAuthBridge:       true,
 	GrantTypeAAuthSubagent:     true,
+	GrantTypeAAuthPerson:       true,
+	GrantTypeAAuthAuth:         true,
 	GrantTypeAAuthRefresh:      true,
 }
 
@@ -177,6 +213,19 @@ type IssuedCredential struct {
 	// Bearer tokens. When non-empty, the access token carries a cnf.jkt claim
 	// and must be presented with a valid DPoP proof at the protected resource.
 	DPoPKeyThumbprint string `bun:"dpop_key_thumbprint,type:text" json:"dpop_key_thumbprint,omitempty"`
+	// Audience is the token's aud: the issuer when none was asked for. AAuth
+	// 1.0 requires a Person Server to record it for each person token ("Person
+	// Token", Retention), and rotation refuses a credential bound to one.
+	// Empty on AAuth tokens without one and on rows from before it was
+	// recorded.
+	Audience []string `bun:"audience,array" json:"audience,omitempty"`
+	// ClientID is the token's client_id claim, FederatedClientAuth says it has a
+	// client_auth claim, and ResourceBound a resource claim. Rotation carries
+	// the first two over and refuses the third. Unset on rows from before they
+	// were recorded.
+	ClientID            string `bun:"client_id,nullzero" json:"client_id,omitempty"`
+	FederatedClientAuth bool   `bun:"federated_client_auth" json:"-"`
+	ResourceBound       bool   `bun:"resource_bound" json:"-"`
 	// AuditRetentionUntil is the evidence clock, decoupled from ExpiresAt
 	// (the operational clock): how long the row remains queryable so the
 	// delegation graph (parent_jti walks, mission_id aggregates) survives

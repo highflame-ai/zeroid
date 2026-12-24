@@ -57,7 +57,7 @@ type AccessToken struct {
 	// issued token. REQUIRED on a token-exchange response and absent from
 	// every other grant's response, where RFC 6749 §5.1 does not define it.
 	IssuedTokenType string `json:"issued_token_type,omitempty"`
-	TokenType       string `json:"token_type"` // "Bearer"
+	TokenType       string `json:"token_type"` // "Bearer", "DPoP", or "N_A" (RFC 8693 §2.2.1)
 	ExpiresIn       int    `json:"expires_in"` // seconds
 	Scope           string `json:"scope,omitempty"`
 	JTI             string `json:"jti"`

@@ -98,10 +98,10 @@ func TestAgentAuthMiddleware_SchemeHandling(t *testing.T) {
 		{"mixed case BeArEr", "BeArEr " + token, "", http.StatusOK},
 		{"extra space after scheme", "Bearer  " + token, "", http.StatusOK},
 
-		// RFC 9449 §7.1 — the DPoP scheme is accepted, but only together
-		// with a proof header.
-		{"DPoP scheme with proof", "DPoP " + token, "proof-jwt", http.StatusOK},
-		{"lowercase dpop with proof", "dpop " + token, "proof-jwt", http.StatusOK},
+		// RFC 9449 §7.1 — the DPoP scheme carries a DPoP-bound token and its
+		// proof, and this token is not bound. TestBoundToken_AgentAuth covers
+		// bound ones.
+		{"DPoP scheme with an unbound token", "DPoP " + token, "proof-jwt", http.StatusUnauthorized},
 		{"DPoP scheme without proof", "DPoP " + token, "", http.StatusUnauthorized},
 
 		{"unknown scheme", "Token " + token, "", http.StatusUnauthorized},

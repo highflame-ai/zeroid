@@ -191,17 +191,17 @@ func TestApprovalChannelCredentialsRequireTrustedContext(t *testing.T) {
 			service.NewCredentialPolicyService(postgres.NewCredentialPolicyRepository(testDB)), nil, nil, nil, "")
 		ctx := context.Background()
 
-		ch := registerChannel(t)
+		channel := storedIdentity(t, registerChannel(t).ID)
 		pub := ecPublicKeyPEM(t, generateKey(t))
-		_, err := svc.SetPublicKey(ctx, ch.ID, testAccountID, testProjectID, pub)
+		_, err := svc.SetPublicKey(ctx, channel, pub)
 		require.ErrorIs(t, err, service.ErrApprovalChannelWriteNotTrusted)
 
-		updated, err := svc.SetPublicKey(service.WithTrustedApprovalChannelWrite(ctx), ch.ID, testAccountID, testProjectID, pub)
+		updated, err := svc.SetPublicKey(service.WithTrustedApprovalChannelWrite(ctx), channel, pub)
 		require.NoError(t, err)
 		require.True(t, updated.PublicKeyChannelTrusted)
 
-		plain := registerPlainServiceIdentity(t)
-		updated, err = svc.SetPublicKey(ctx, plain.ID, testAccountID, testProjectID, pub)
+		plain := storedIdentity(t, registerPlainServiceIdentity(t).ID)
+		updated, err = svc.SetPublicKey(ctx, plain, pub)
 		require.NoError(t, err)
 		require.False(t, updated.PublicKeyChannelTrusted)
 	})

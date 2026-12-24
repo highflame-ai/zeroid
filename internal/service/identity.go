@@ -2,8 +2,10 @@ package service
 
 import (
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rsa"
 	"crypto/x509"
 	"database/sql"
@@ -16,6 +18,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lestrrat-go/jwx/v4/jwa"
 	"github.com/rs/zerolog/log"
 
 	"github.com/highflame-ai/zeroid/domain"
@@ -75,13 +78,14 @@ func (s *IdentityService) SetIdentityKeyCopies(c identityKeyCopies) {
 	s.keyCopies = c
 }
 
-// updateWithKey writes identity, whose public key the caller set, and in the
-// same transaction rewrites the copy of that key held by the OAuth clients
-// that authenticate with it, so no client row is left holding a key the
-// identity no longer has. A ctx that carries a transaction is joined.
-func (s *IdentityService) updateWithKey(ctx context.Context, identity *domain.Identity, upd postgres.IdentityUpdate) error {
+// updateWithKey runs write, which stores identity's public key as the caller
+// set it, and in the same transaction rewrites the copy of that key held by
+// the OAuth clients that authenticate with it, so no client row is left
+// holding a key the identity no longer has. A ctx that carries a transaction
+// is joined.
+func (s *IdentityService) updateWithKey(ctx context.Context, identity *domain.Identity, write func(ctx context.Context) error) error {
 	if s.keyCopies == nil {
-		return s.repo.Update(ctx, identity, upd)
+		return write(ctx)
 	}
 	jwks, err := identityJWKS(identity)
 	if err != nil {
@@ -89,7 +93,7 @@ func (s *IdentityService) updateWithKey(ctx context.Context, identity *domain.Id
 		return fmt.Errorf("render the identity's public key as a JWK Set: %w", err)
 	}
 	return s.repo.RunInTx(ctx, func(ctx context.Context) error {
-		if err := s.repo.Update(ctx, identity, upd); err != nil {
+		if err := write(ctx); err != nil {
 			return err
 		}
 		if _, err := s.keyCopies.SyncIdentityKeyCopies(ctx, identity.ID, jwks); err != nil {
@@ -130,47 +134,63 @@ func NewIdentityService(
 
 // invalidPublicKeyPEM is the caller-facing prefix for every public_key_pem
 // rejection; the specific reason follows it.
-const invalidPublicKeyPEM = "invalid public_key_pem: must be a PEM-encoded P-256 (ES256) public key"
+const invalidPublicKeyPEM = "invalid public_key_pem: must be a PEM-encoded P-256, P-384 or RSA (3072 bits or more) public key"
 
-// validateECPublicKeyPEM ensures the provided PEM string is a valid EC P-256 public key.
-// Returns nil if keyPEM is empty (the field is optional). Every rejection wraps
-// ErrInvalidIdentityField so handlers answer 400, not 500.
-func validateECPublicKeyPEM(keyPEM string) error {
+// parseAgentPublicKeyPEM parses the public key an identity signs its
+// assertions and key proofs with, and returns the one algorithm that key
+// verifies. The algorithm follows from the key, never from a token's header.
+func parseAgentPublicKeyPEM(keyPEM string) (crypto.PublicKey, jwa.SignatureAlgorithm, error) {
+	var none jwa.SignatureAlgorithm
+	block, _ := pem.Decode([]byte(keyPEM))
+	if block == nil {
+		return nil, none, errors.New("no PEM block found")
+	}
+	parsed, err := x509.ParsePKIXPublicKey(block.Bytes)
+	if err != nil {
+		// The asn1 detail is noise to a caller; the shape that failed is not.
+		return nil, none, errors.New("PEM body is not a DER-encoded SPKI public key")
+	}
+	switch pub := parsed.(type) {
+	case *ecdsa.PublicKey:
+		switch pub.Curve {
+		case elliptic.P256():
+			return pub, jwa.ES256(), nil
+		case elliptic.P384():
+			return pub, jwa.ES384(), nil
+		}
+		return nil, none, fmt.Errorf("curve is %s, want P-256 or P-384", pub.Curve.Params().Name)
+	case *rsa.PublicKey:
+		if !domain.AgentRSAKeySizeOK(pub) {
+			return nil, none, fmt.Errorf("RSA key is %d bits, want %d to %d", pub.N.BitLen(), domain.MinAgentRSAKeyBits, domain.MaxAgentRSAKeyBits)
+		}
+		return pub, jwa.RS256(), nil
+	}
+	return nil, none, fmt.Errorf("key type is %s, want ECDSA or RSA", publicKeyKind(parsed))
+}
+
+// validateAgentPublicKeyPEM checks a public_key_pem a caller submits. Empty is
+// valid (the field is optional). Every rejection wraps ErrInvalidIdentityField
+// so handlers answer 400, not 500.
+func validateAgentPublicKeyPEM(keyPEM string) error {
 	if keyPEM == "" {
 		return nil
 	}
-	block, _ := pem.Decode([]byte(keyPEM))
-	if block == nil {
-		return fmt.Errorf("%w: %s: no PEM block found", ErrInvalidIdentityField, invalidPublicKeyPEM)
-	}
-	if block.Type != "PUBLIC KEY" {
+	if block, _ := pem.Decode([]byte(keyPEM)); block != nil && block.Type != "PUBLIC KEY" {
 		return fmt.Errorf("%w: %s: PEM block type is %q, want \"PUBLIC KEY\"", ErrInvalidIdentityField, invalidPublicKeyPEM, block.Type)
 	}
-	pub, err := x509.ParsePKIXPublicKey(block.Bytes)
-	if err != nil {
-		// The asn1 detail is noise to a caller; the shape that failed is not.
-		return fmt.Errorf("%w: %s: PEM body is not a DER-encoded SPKI public key", ErrInvalidIdentityField, invalidPublicKeyPEM)
-	}
-	ecKey, ok := pub.(*ecdsa.PublicKey)
-	if !ok {
-		return fmt.Errorf("%w: %s: key type is %s, want ECDSA", ErrInvalidIdentityField, invalidPublicKeyPEM, publicKeyKind(pub))
-	}
-	if ecKey.Curve.Params().Name != "P-256" {
-		return fmt.Errorf("%w: %s: curve is %s, want P-256", ErrInvalidIdentityField, invalidPublicKeyPEM, ecKey.Curve.Params().Name)
+	if _, _, err := parseAgentPublicKeyPEM(keyPEM); err != nil {
+		return fmt.Errorf("%w: %s: %v", ErrInvalidIdentityField, invalidPublicKeyPEM, err)
 	}
 	return nil
 }
 
-// publicKeyKind names a parsed non-ECDSA public key for an error message.
+// publicKeyKind names a parsed public key of an unsupported type for an error
+// message.
 func publicKeyKind(pub any) string {
-	switch pub.(type) {
-	case *rsa.PublicKey:
-		return "RSA"
-	case ed25519.PublicKey:
+	if _, ok := pub.(ed25519.PublicKey); ok {
 		return "Ed25519"
-	default:
-		return fmt.Sprintf("%T", pub)
 	}
+	return fmt.Sprintf("%T", pub)
 }
 
 // RegisterIdentityRequest holds parameters for identity registration.
@@ -391,7 +411,7 @@ func (s *IdentityService) RegisterIdentity(ctx context.Context, req RegisterIden
 	if req.Metadata == nil {
 		req.Metadata = json.RawMessage("{}")
 	}
-	if err := validateECPublicKeyPEM(req.PublicKeyPEM); err != nil {
+	if err := validateAgentPublicKeyPEM(req.PublicKeyPEM); err != nil {
 		return nil, err
 	}
 	if !domain.ValidCapabilityTier(req.CapabilityTier) {
@@ -810,6 +830,10 @@ func (s *IdentityService) reconcileDiscovered(ctx context.Context, identity *dom
 	// channel (the sub_type read here): a concurrent trusted write that made
 	// it one wins, and the ingest retries and then skips it.
 	priorSubType := identity.SubType
+	// The write sends only the columns this sync changes, so an operator's
+	// concurrent edit of any other field, or a release of the row's source,
+	// is kept (IdentityUpdate.Prior).
+	prior := postgres.SnapshotIdentity(identity)
 	applyDiscoveredOwnerAttribution(identity, req)
 	// Adopt a source_id only when the row doesn't already have one (e.g. it was
 	// ingested manually first, then a connector picked it up). Never overwrite a
@@ -869,7 +893,7 @@ func (s *IdentityService) reconcileDiscovered(ctx context.Context, identity *dom
 		identity.WIMSEURI = newURI
 	}
 	identity.UpdatedAt = time.Now()
-	if err := s.repo.Update(ctx, identity, postgres.IdentityUpdate{PriorStatus: identity.Status, PriorSubType: priorSubType}); err != nil {
+	if err := s.repo.Update(ctx, identity, postgres.IdentityUpdate{PriorStatus: identity.Status, PriorSubType: priorSubType, Prior: prior}); err != nil {
 		return nil, false, treeStoreError(discoveredRowConflict(err))
 	}
 	return identity, false, nil
@@ -1084,33 +1108,31 @@ func (s *IdentityService) GetIdentitiesByIDs(ctx context.Context, ids []string, 
 	return s.repo.GetByIDs(ctx, ids, accountID, projectID)
 }
 
-// SetPublicKey replaces the identity's EC actor-assertion public key (the key
-// used to verify its self-signed assertion on the jwt_bearer and token_exchange
-// grants). The PEM is validated as an SPKI EC P-256 key. Persisted via
-// repo.Update so the AFTER UPDATE audit trigger records the change with the
-// caller as modified_by. Authorization — proof-of-possession for a self-service
-// rotation, or admin authority for a force-set — is the caller's
-// responsibility; this method only validates and persists. Returns the updated
-// identity.
-func (s *IdentityService) SetPublicKey(ctx context.Context, id, accountID, projectID, publicKeyPEM string) (*domain.Identity, error) {
-	if err := validateECPublicKeyPEM(publicKeyPEM); err != nil {
-		return nil, err
-	}
-	identity, err := s.repo.GetByID(ctx, id, accountID, projectID)
-	if err != nil {
+// SetPublicKey replaces the EC actor-assertion public key (the key that
+// verifies the identity's self-signed assertion on the jwt_bearer and
+// token_exchange grants) of identity, as the caller read it, with
+// publicKeyPEM, validated by validateAgentPublicKeyPEM. The write is the store's
+// ReplacePublicKey against the key identity holds, so a key written since the
+// caller's read makes it ErrIdentityChanged. The AFTER UPDATE audit trigger
+// records the caller as modified_by. Authorization, such as proof of
+// possession of the current key, is the caller's; this method validates and
+// persists. Returns the updated identity; identity itself is not changed.
+func (s *IdentityService) SetPublicKey(ctx context.Context, identity *domain.Identity, publicKeyPEM string) (*domain.Identity, error) {
+	if err := validateAgentPublicKeyPEM(publicKeyPEM); err != nil {
 		return nil, err
 	}
 	if err := s.RequireTrustedCredentialWrite(ctx, identity); err != nil {
 		return nil, err
 	}
-	identity.PublicKeyPEM = publicKeyPEM
-	identity.PublicKeyChannelTrusted = TrustedApprovalChannelWrite(ctx)
-	// Written only if the row is still what the trust check above read: a
-	// concurrent trusted write that made it an approval channel wins.
-	if err := s.updateWithKey(ctx, identity, postgres.IdentityUpdate{PriorStatus: identity.Status, PriorSubType: identity.SubType}); err != nil {
+	updated := *identity
+	updated.PublicKeyPEM = publicKeyPEM
+	updated.PublicKeyChannelTrusted = TrustedApprovalChannelWrite(ctx)
+	if err := s.updateWithKey(ctx, &updated, func(ctx context.Context) error {
+		return s.repo.ReplacePublicKey(ctx, &updated, identity.PublicKeyPEM)
+	}); err != nil {
 		return nil, treeStoreError(err)
 	}
-	return identity, nil
+	return &updated, nil
 }
 
 // GetIdentityByExternalID retrieves an identity by its external_id within a tenant.
@@ -1225,7 +1247,7 @@ func (s *IdentityService) UpdateIdentity(ctx context.Context, id, accountID, pro
 	}
 	// Input-only check, so it runs before the row is read. Empty means "leave
 	// the key unchanged" — this path cannot clear an enrolled key.
-	if err := validateECPublicKeyPEM(req.PublicKeyPEM); err != nil {
+	if err := validateAgentPublicKeyPEM(req.PublicKeyPEM); err != nil {
 		return nil, err
 	}
 	identity, err := s.repo.GetByID(ctx, id, accountID, projectID)
@@ -1250,8 +1272,9 @@ func (s *IdentityService) UpdateIdentity(ctx context.Context, id, accountID, pro
 		}
 	}
 	// stored keeps the row as read, for the checks that compare a write with
-	// what it replaces.
-	stored := *identity
+	// what it replaces, and for the write itself, which sends only the
+	// columns this update changes (IdentityUpdate.Prior).
+	stored := *postgres.SnapshotIdentity(identity)
 	// An approval channel stops being one only through a trusted write, as
 	// it becomes one: its sub_type is the only thing that makes it one, and
 	// every guard that protects it (the inbox moves and merges, the
@@ -1471,7 +1494,7 @@ func (s *IdentityService) UpdateIdentity(ctx context.Context, id, accountID, pro
 	}
 
 	// Written only if the sub_type is still the one the checks above read.
-	upd := postgres.IdentityUpdate{PriorStatus: priorStatus, PriorSubType: stored.SubType}
+	upd := postgres.IdentityUpdate{PriorStatus: priorStatus, PriorSubType: stored.SubType, Prior: &stored}
 	if identity.Status != priorStatus {
 		if identity.Status == domain.IdentityStatusActive {
 			// Not while the identities below it are still being retired, and,
@@ -1495,11 +1518,16 @@ func (s *IdentityService) UpdateIdentity(ctx context.Context, id, accountID, pro
 		upd.MarkCascadePending = retiredStatus(identity.Status) && !retiredStatus(priorStatus)
 	}
 	identity.UpdatedAt = time.Now()
-	write := s.repo.Update
-	if req.PublicKeyPEM != "" {
-		write = s.updateWithKey
+	// The key columns are written only when this request sets the key; any
+	// other update leaves the key as stored, whatever this call read.
+	upd.WriteKey = req.PublicKeyPEM != ""
+	write := func(ctx context.Context) error { return s.repo.Update(ctx, identity, upd) }
+	if upd.WriteKey {
+		err = s.updateWithKey(ctx, identity, write)
+	} else {
+		err = write(ctx)
 	}
-	if err := write(ctx, identity, upd); err != nil {
+	if err != nil {
 		return nil, treeStoreError(discoveredRowConflict(err))
 	}
 

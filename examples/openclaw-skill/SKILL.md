@@ -311,8 +311,8 @@ curl -s "$ZEROID_BASE_URL/ready"
 | GET | `/.well-known/jwks.json` | JWKS public keys for local verification |
 | GET | `/.well-known/oauth-authorization-server` | OAuth2 server metadata |
 | POST | `/attestations` | Submit attestation evidence |
-| POST | `/proofs/generate` | Generate WIMSE proof token |
-| POST | `/proofs/verify` | Verify WIMSE proof token |
+| POST | `/proof/generate` | Generate WIMSE proof token |
+| POST | `/proof/verify` | Verify WIMSE proof token |
 | POST | `/signals/ingest` | Ingest CAE signal for continuous access evaluation |
 
 ## Resources

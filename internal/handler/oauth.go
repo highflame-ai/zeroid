@@ -323,7 +323,11 @@ type OAuthRevokeInput struct {
 	// Authorization — same optional client_secret_basic support as
 	// IntrospectInput (RFC 7009 §2.1 client authorization).
 	Authorization string `header:"Authorization" doc:"Optional HTTP Basic client authentication (client_secret_basic)"`
-	Body          struct {
+	// DPoPProof is an optional RFC 9449 proof for the key a DPoP-bound token
+	// is bound to. A public client needs it to revoke such a token
+	// (OAuthService.RevokeForClient).
+	DPoPProof string `header:"DPoP" doc:"Optional DPoP proof (RFC 9449) for the key the token is bound to"`
+	Body      struct {
 		Token string `json:"token" required:"true" minLength:"1" doc:"Access token (JWT) or refresh token to revoke"`
 		// TokenTypeHint is RFC 7009 §2.1's optional hint. It only orders the
 		// lookups; both token types are always tried, and an unknown value is
@@ -348,8 +352,10 @@ type OAuthRevokeOutput struct {
 	Body            struct {
 		Revoked bool `json:"revoked"`
 		// Error / ErrorDescription are populated only when presented client
-		// credentials fail verification (invalid_client) or the server failed
-		// to carry out the revocation (server_error). Unknown, invalid or
+		// credentials fail verification (invalid_client), a public client's
+		// DPoP-bound token came without a valid proof for its key
+		// (invalid_dpop_proof), or the server failed to carry out the
+		// revocation (server_error). Unknown, invalid or
 		// already-revoked tokens — and tokens issued to another client — get
 		// the RFC 7009 §2.2 200, all with the same body.
 		Error            string `json:"error,omitempty"`
@@ -537,7 +543,8 @@ func (a *API) registerOAuthRoutes(api huma.API) {
 			"**DPoP (RFC 9449):** Clients may attach a `DPoP` header carrying a proof JWT to bind the issued token to a key. " +
 			"When the proof validates, the response sets `token_type: \"DPoP\"` (instead of `\"Bearer\"`) and the issued JWT carries " +
 			"a `cnf.jkt` claim equal to the proof key's JWK thumbprint. Resource servers retrieve `cnf` via introspection and " +
-			"validate the caller's per-request DPoP proof themselves. Proof JTIs are single-use within a 60s freshness window.",
+			"validate the caller's per-request DPoP proof themselves. Proof JTIs are single-use within a 60s freshness window. " +
+			"A token for an exchange-only resource is an assertion, not an access token: it is never bound, and its `token_type` is `N_A`.",
 		Tags: []string{"OAuth"},
 	}, a.tokenOp)
 
@@ -659,13 +666,15 @@ func (a *API) tokenOp(ctx context.Context, input *TokenInput) (*TokenOutput, err
 	// the proof key via cnf.jkt and token_type is returned as "DPoP"
 	// (RFC 9449). Under token.require_dpop the fallback is closed: issuance
 	// without a proof is refused outright, so every credential this AS mints
-	// is proof-of-possession-bound (the ODIS-L1-09 holder-of-key posture).
+	// is proof-of-possession-bound (the ODIS-L1-09 holder-of-key posture),
+	// except a token for an exchange-only audience: it is an assertion for a
+	// third party, which has no use for the caller's key.
 	if a.dpopRequired.Load() && input.DPoPProof == "" {
 		return &TokenOutput{
 			Status: http.StatusBadRequest,
 			Body: oauthErrorBody{
 				Error:            oautherror.InvalidDPoPProof,
-				ErrorDescription: "DPoP proof required: this authorization server issues only DPoP-bound tokens (RFC 9449 §5)",
+				ErrorDescription: "DPoP proof required: this authorization server requires one on every token request (RFC 9449 §5)",
 			},
 		}, nil
 	}
@@ -856,8 +865,15 @@ func (a *API) introspectOp(ctx context.Context, input *IntrospectInput) (*Intros
 	clientID, clientSecret, viaBasic, err := resolveBasicClientAuth(
 		input.Authorization, input.Body.ClientID, input.Body.ClientSecret,
 		input.Body.ClientAssertion, input.Body.ClientAssertionType)
+	var result map[string]any
 	if err == nil {
-		err = a.oauthSvc.VerifyPresentedClientAuth(ctx, clientID, clientSecret, input.Body.ClientAssertion, input.Body.ClientAssertionType)
+		result, err = a.oauthSvc.IntrospectForCaller(ctx, service.IntrospectionRequest{
+			Token:               input.Body.Token,
+			ClientID:            clientID,
+			ClientSecret:        clientSecret,
+			ClientAssertion:     input.Body.ClientAssertion,
+			ClientAssertionType: input.Body.ClientAssertionType,
+		})
 	}
 	if err != nil {
 		code, desc, status := extractOAuthError(err)
@@ -868,19 +884,37 @@ func (a *API) introspectOp(ctx context.Context, input *IntrospectInput) (*Intros
 		return out, nil
 	}
 
-	result, err := a.oauthSvc.Introspect(ctx, input.Body.Token)
-	if err != nil {
-		return &IntrospectOutput{Status: http.StatusOK, Body: map[string]any{"active": false}}, nil
-	}
-
 	return &IntrospectOutput{Status: http.StatusOK, Body: result}, nil
+}
+
+// revocationProofThumbprint validates a revocation's DPoP proof and returns its
+// key's thumbprint; "" when there is none or DPoP is off. A bad proof is
+// invalid_dpop_proof (400).
+func (a *API) revocationProofThumbprint(ctx context.Context, proof string) (string, error) {
+	if proof == "" || a.dpopVerifier == nil {
+		return "", nil
+	}
+	htu := internalMiddleware.EffectiveRequestURL(ctx)
+	if htu == "" {
+		htu = a.issuer + "/oauth2/token/revoke"
+	}
+	res, err := a.dpopVerifier.Validate(ctx, dpop.ValidateRequest{ProofJWT: proof, Method: http.MethodPost, URL: htu})
+	if err != nil {
+		if !dpop.IsClientFault(err) {
+			log.Error().Err(err).Msg("DPoP JTI store unavailable")
+			return "", service.NewOAuthError(oautherror.ServerError, "failed to validate DPoP proof", http.StatusInternalServerError)
+		}
+		return "", service.NewOAuthError(oautherror.InvalidDPoPProof, err.Error(), http.StatusBadRequest)
+	}
+	return res.Thumbprint, nil
 }
 
 func (a *API) revokeOp(ctx context.Context, input *OAuthRevokeInput) (*OAuthRevokeOutput, error) {
 	// Accept-and-verify client auth (RFC 7009 §2.1) via client_secret_basic
 	// (Authorization header), client_secret_post (body), private_key_jwt, or a
 	// public client's client_id alone. A presented-but-refused credential is
-	// rejected with invalid_client; a server-side failure to revoke is a
+	// rejected with invalid_client; a public client's DPoP-bound token without
+	// its proof is invalid_dpop_proof; a server-side failure to revoke is a
 	// server_error; otherwise the RFC 7009 §2.2 "always 200" contract holds
 	// (including for unknown/already-revoked tokens, tokens issued to another
 	// client, and anonymous internal-path callers).
@@ -895,6 +929,9 @@ func (a *API) revokeOp(ctx context.Context, input *OAuthRevokeInput) (*OAuthRevo
 	// constraint. See OAuthService.RevokeForClient.
 	if err == nil {
 		err = a.oauthSvc.RevokeForClient(ctx, service.RevocationRequest{
+			ProofThumbprint: func(ctx context.Context) (string, error) {
+				return a.revocationProofThumbprint(ctx, input.DPoPProof)
+			},
 			Token:               input.Body.Token,
 			TokenTypeHint:       input.Body.TokenTypeHint,
 			ClientID:            clientID,

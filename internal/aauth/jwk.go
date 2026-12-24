@@ -1,13 +1,7 @@
-// Package aauth is ZeroID's AAuth Agent Provider: it turns a workload's
-// platform identity token into an AAuth agent token (aa-agent+jwt) bound to
-// the agent's own key, and lets that agent token be exchanged for a
-// DPoP-bound OAuth access token at the token endpoint (bridge.go).
-//
-// Everything AAuth lives here. It reuses ZeroID rather than running beside
-// it: the workload checks are the federated grant's (service.VerifyWorkload-
-// Assertion), and agent tokens are issued through IssueCredential, so they
-// are ordinary issued_credentials rows that policy, listing, revocation and
-// audit already cover.
+// Package aauth is the AAuth core shared by ZeroID's AAuth roles: HTTP
+// message signatures under the AAuth profile, JWKs and the algorithm table,
+// and the protocol's problem+json error responses. The roles live in
+// subpackages (agentprovider) and reach no further into each other than this.
 //
 // Spec baseline: the AAuth protocol and bootstrap editor's drafts linked from
 // aauth.dev, and draft-hardt-httpbis-signature-key-09.
@@ -18,26 +12,31 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
-	"encoding/json"
+	"crypto/rsa"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 
 	"github.com/lestrrat-go/jwx/v4/jwk"
 
+	"github.com/highflame-ai/zeroid/domain"
 	"github.com/highflame-ai/zeroid/pkg/dpop"
 )
 
 // Algorithm identifiers (fully specified, per the AAuth signature profile).
-// Every party must support Ed25519; ES256 is a SHOULD. The polymorphic EdDSA
-// identifier is refused.
+// Every party must support Ed25519; ES256 is a SHOULD; the profile allows any
+// other fully specified asymmetric one, so a party that uses ES384 or RS256
+// must know its peers accept it. The polymorphic EdDSA identifier is refused.
 const (
 	AlgEd25519 = "Ed25519"
 	AlgES256   = "ES256"
+	AlgES384   = "ES384"
+	AlgRS256   = "RS256"
 )
 
 // SupportedAlgs is the exact set this server verifies, in the order it
 // advertises them in Accept-Signature-Alg. Each has an entry in algKeys.
-var SupportedAlgs = []string{AlgEd25519, AlgES256}
+var SupportedAlgs = []string{AlgEd25519, AlgES256, AlgES384, AlgRS256}
 
 // algKeys is AAuth's algorithm rule, the one thing this file decides: the
 // algs a request may use, and the key type each needs. Parsing keys and
@@ -45,10 +44,19 @@ var SupportedAlgs = []string{AlgEd25519, AlgES256}
 // algorithm is an entry here and in SupportedAlgs, once jwx implements it.
 var algKeys = map[string]func(crypto.PublicKey) bool{
 	AlgEd25519: func(k crypto.PublicKey) bool { _, ok := k.(ed25519.PublicKey); return ok },
-	AlgES256: func(k crypto.PublicKey) bool {
-		ec, ok := k.(*ecdsa.PublicKey)
-		return ok && ec.Curve == elliptic.P256()
+	AlgES256:   onCurve(elliptic.P256()),
+	AlgES384:   onCurve(elliptic.P384()),
+	AlgRS256: func(k crypto.PublicKey) bool {
+		pub, ok := k.(*rsa.PublicKey)
+		return ok && domain.AgentRSAKeySizeOK(pub)
 	},
+}
+
+func onCurve(c elliptic.Curve) func(crypto.PublicKey) bool {
+	return func(k crypto.PublicKey) bool {
+		ec, ok := k.(*ecdsa.PublicKey)
+		return ok && ec.Curve == c
+	}
 }
 
 // errUnsupportedAlg marks an alg the profile does not support, answered
@@ -70,8 +78,8 @@ type JWK struct {
 	alg, kid, use string
 }
 
-// absent reports a JWK with nothing in it (no cnf.jwk, for one).
-func (k JWK) absent() bool { return k.key == nil && k.err == nil }
+// Absent reports a JWK with nothing in it (no cnf.jwk, for one).
+func (k JWK) Absent() bool { return k.key == nil && k.err == nil }
 
 // Alg is the key's alg member.
 func (k JWK) Alg() string { return k.alg }
@@ -150,7 +158,8 @@ func (k JWK) MarshalJSON() ([]byte, error) {
 			m[name] = v
 		}
 	}
-	return json.Marshal(m)
+	// Sorted, as v1 wrote it: one key, one spelling.
+	return json.Marshal(m, json.Deterministic(true))
 }
 
 // publicMembers rebuilds key from its raw public key, so the result has the
@@ -187,6 +196,22 @@ func (k JWK) PublicKey() (crypto.PublicKey, error) {
 	return pub, nil
 }
 
+// JWKSPublicKey is the public key of a JWK a party publishes in its key set
+// (a resource's, a remote Agent Provider's), read as PublicKey reads any
+// AAuth key: its alg must be present, supported, and agree with its kty and
+// crv (signature profile, "Signature Algorithms").
+func JWKSPublicKey(key jwk.Key) (crypto.PublicKey, error) {
+	raw, err := json.Marshal(key)
+	if err != nil {
+		return nil, err
+	}
+	var k JWK
+	if err := json.Unmarshal(raw, &k); err != nil {
+		return nil, err
+	}
+	return k.PublicKey()
+}
+
 // Thumbprint is the RFC 7638 SHA-256 thumbprint, base64url without padding.
 // Only the key members take part, so alg, kid and use never change it: the
 // same key has the same thumbprint in cnf.jwk, in a DPoP proof and in an hwk
@@ -206,11 +231,22 @@ func (k JWK) Thumbprint() (string, error) {
 // cnf.jwk: the key and its alg.
 func (k JWK) PublicJWK() JWK { return JWK{key: k.key, err: k.err, alg: k.alg} }
 
-// withID is k published under kid for use.
-func (k JWK) withID(kid, use string) JWK { k.kid, k.use = kid, use; return k }
+// WithID is k published under kid for use.
+func (k JWK) WithID(kid, use string) JWK { k.kid, k.use = kid, use; return k }
 
-// Ed25519JWK returns the JWK of an Ed25519 public key.
-func Ed25519JWK(pub ed25519.PublicKey) JWK {
+// NewJWK returns the JWK of public key pub for alg; PublicKey checks that
+// the two fit.
+func NewJWK(pub crypto.PublicKey, alg string) JWK {
 	key, err := jwk.Import[jwk.Key](pub)
-	return JWK{key: key, err: err, alg: AlgEd25519}
+	return JWK{key: key, err: err, alg: alg}
+}
+
+// AlgFor is the supported algorithm for pub's key type, or "".
+func AlgFor(pub crypto.PublicKey) string {
+	for _, alg := range SupportedAlgs {
+		if algKeys[alg](pub) {
+			return alg
+		}
+	}
+	return ""
 }

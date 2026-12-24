@@ -49,10 +49,18 @@ type Client struct {
 	loadInFlight *fetchResult
 
 	// onDemandMu makes RefreshIfMissing single-flight; lastOnDemand and
-	// onDemandInterval rate-limit it.
+	// onDemandInterval rate-limit it. lastOnDemandErr is the latest
+	// on-demand fetch's error, nil once one succeeds.
 	onDemandMu       sync.Mutex
 	lastOnDemand     time.Time
+	lastOnDemandErr  error
 	onDemandInterval time.Duration
+	// minFetchInterval, when set, spaces every fetch from the last one;
+	// a fetch it blocks returns that one's error. See WithMinFetchInterval.
+	minFetchInterval time.Duration
+	fetchMu          sync.Mutex
+	lastFetchAt      time.Time
+	lastFetchErr     error
 
 	// validate, when set, inspects the raw fetched document before it is
 	// parsed. See WithKeySetValidator.
@@ -94,6 +102,18 @@ func WithRefreshInterval(d time.Duration) Option {
 func WithOnDemandRefreshInterval(d time.Duration) Option {
 	return func(c *Client) {
 		c.onDemandInterval = d
+	}
+}
+
+// WithMinFetchInterval spaces every fetch of the set at least d after the
+// last one, whatever asked for it: the first load and its retries, a
+// background refresh, or an unknown kid. A fetch it blocks returns the last
+// fetch's error, so an outage still reads as one. WithOnDemandRefreshInterval
+// spaces on-demand fetches only from each other. For protocols that bound
+// how often an issuer's set is fetched at all (AAuth: once per minute).
+func WithMinFetchInterval(d time.Duration) Option {
+	return func(c *Client) {
+		c.minFetchInterval = d
 	}
 }
 
@@ -282,26 +302,41 @@ func (c *Client) populated() bool {
 // interval apart: the kid comes from an unverified token, so without the
 // limit anyone could make ZeroID fetch the issuer's keys once per request.
 func (c *Client) RefreshIfMissing(ctx context.Context, kid string) bool {
+	changed, _ := c.RefreshIfMissingErr(ctx, kid)
+	return changed
+}
+
+// RefreshIfMissingErr is RefreshIfMissing that also says why kid may still
+// be missing: the error of the latest on-demand fetch when it failed, by this
+// call or, inside the interval, by an earlier one. So a caller can tell a key
+// set that lacks kid (nil) from one it could not fetch, and answer an outage
+// as one rather than as an unknown key.
+func (c *Client) RefreshIfMissingErr(ctx context.Context, kid string) (bool, error) {
 	if c.HasKID(kid) {
-		return false
+		return false, nil
 	}
 	c.onDemandMu.Lock()
 	defer c.onDemandMu.Unlock()
 	// Another caller may have fetched it while this one waited.
 	if c.HasKID(kid) {
-		return true
+		return true, nil
 	}
 	if c.onDemandInterval > 0 && time.Since(c.lastOnDemand) < c.onDemandInterval {
-		return false
+		return false, c.lastOnDemandErr
 	}
 	c.lastOnDemand = time.Now()
 
 	c.logger.Info().Str("kid", kid).Msg("unknown kid, refreshing JWKS")
-	if err := c.refresh(ctx); err != nil {
+	// Detached from the caller, as EnsureLoaded's fetch is: the result, a
+	// failure included, answers other callers until the interval passes, so
+	// one that hangs up must not decide it. The request timeout bounds it.
+	if err := c.refresh(context.WithoutCancel(ctx)); err != nil {
 		c.logger.Error().Err(err).Msg("on-demand JWKS refresh failed")
-		return false
+		c.lastOnDemandErr = err
+		return false, err
 	}
-	return c.HasKID(kid)
+	c.lastOnDemandErr = nil
+	return c.HasKID(kid), nil
 }
 
 // Close stops the background refresh goroutine and releases resources.
@@ -310,7 +345,28 @@ func (c *Client) Close() {
 	<-c.done
 }
 
+// refresh fetches the set, unless WithMinFetchInterval's floor since the
+// last fetch has not passed: then it fetches nothing and returns that
+// fetch's error.
 func (c *Client) refresh(ctx context.Context) error {
+	if c.minFetchInterval <= 0 {
+		return c.fetch(ctx)
+	}
+	// Held across the fetch, so a call made while one is in flight gets its
+	// result, not the one before it.
+	// ponytail: one lock per key set; fetches are a minute apart, and each
+	// is bounded by the request timeout.
+	c.fetchMu.Lock()
+	defer c.fetchMu.Unlock()
+	if !c.lastFetchAt.IsZero() && time.Since(c.lastFetchAt) < c.minFetchInterval {
+		return c.lastFetchErr
+	}
+	c.lastFetchErr = c.fetch(ctx)
+	c.lastFetchAt = time.Now()
+	return c.lastFetchErr
+}
+
+func (c *Client) fetch(ctx context.Context) error {
 	fetchCtx, cancel := context.WithTimeout(ctx, c.requestTimeout)
 	defer cancel()
 

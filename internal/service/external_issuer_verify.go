@@ -57,7 +57,7 @@ func (s *ExternalIssuerService) discoveryForRow(ctx context.Context, row *domain
 	if row.Kind != domain.IssuerKindPerson {
 		return nil, errIssuerWrongKind
 	}
-	doc, err := s.discover(ctx, row.Issuer)
+	doc, err := s.discover(ctx, row.Issuer, row.Kind)
 	if err != nil {
 		return nil, err
 	}

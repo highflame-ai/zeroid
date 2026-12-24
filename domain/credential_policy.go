@@ -2,6 +2,7 @@ package domain
 
 import (
 	"errors"
+	"fmt"
 	"net/url"
 	"strings"
 	"time"
@@ -116,9 +117,23 @@ type CredentialPolicy struct {
 	// ZeroID revokes those tokens (protocol draft, "Token Revocation"). An
 	// AAuth server identifier (https, host only), or empty for agents with
 	// no person server.
-	AAuthPersonServer string    `bun:"aauth_person_server,type:text,nullzero" json:"aauth_person_server,omitempty"`
-	CreatedAt         time.Time `bun:"created_at,nullzero,notnull,default:current_timestamp" json:"created_at"`
-	UpdatedAt         time.Time `bun:"updated_at,nullzero,notnull,default:current_timestamp" json:"updated_at"`
+	AAuthPersonServer string `bun:"aauth_person_server,type:text,nullzero" json:"aauth_person_server,omitempty"`
+	// AAuthConsentTTLSeconds is how long the ZeroID Person Server remembers
+	// a person's approval of an agent this policy governs, for a resource.
+	// Zero means the Person Server's default (aauth.person_server).
+	AAuthConsentTTLSeconds int `bun:"aauth_consent_ttl_seconds,nullzero" json:"aauth_consent_ttl_seconds,omitempty"`
+	// AAuthPreapprovedScopes are the resource scopes the ZeroID Person
+	// Server issues the agents this policy governs an auth token for with
+	// no prompt, at a resource their person has approved them for (the
+	// person token they present proves it). Empty means every scope asks.
+	AAuthPreapprovedScopes []string `bun:"aauth_preapproved_scopes,array" json:"aauth_preapproved_scopes,omitempty"`
+	// AAuthAllowedResources are the resources (AAuth server identifiers)
+	// the ZeroID Person Server may ask a person about for the agents this
+	// policy governs. A request for any other is refused before anyone is
+	// asked. Empty means any resource.
+	AAuthAllowedResources []string  `bun:"aauth_allowed_resources,array" json:"aauth_allowed_resources,omitempty"`
+	CreatedAt             time.Time `bun:"created_at,nullzero,notnull,default:current_timestamp" json:"created_at"`
+	UpdatedAt             time.Time `bun:"updated_at,nullzero,notnull,default:current_timestamp" json:"updated_at"`
 }
 
 // Access token `typ` header values a credential policy may choose.
@@ -130,6 +145,12 @@ const (
 	// what the legacy profile always issues.
 	JWTTypJWT = "JWT"
 )
+
+// ClaimExchangeOnly is the claim, always true, that marks a token as an
+// assertion for a third party (service_tokens.exchange_only_resources). It is
+// signed into the token so ZeroID keeps refusing it as an access token after
+// the resource leaves the configuration.
+const ClaimExchangeOnly = "exchange_only"
 
 // ValidJWTTyp reports whether v is a typ a policy may choose; empty means the
 // profile default.
@@ -144,6 +165,17 @@ func (p *CredentialPolicy) IsExpired() bool {
 		return false
 	}
 	return !time.Now().Before(*p.ExpiresAt)
+}
+
+// ValidateEndpointURL checks raw against AAuth 1.0's rules for an endpoint
+// URL ("Endpoint and Other URLs"): https, with a host, and no userinfo,
+// query or fragment.
+func ValidateEndpointURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return fmt.Errorf("must be an https URL without userinfo, query or fragment, got %q", raw)
+	}
+	return nil
 }
 
 // ValidateServerIdentifier checks s against the AAuth server identifier rules
@@ -163,5 +195,19 @@ func ValidateServerIdentifier(s string) (string, error) {
 	case s != strings.ToLower(s):
 		return "", errors.New("not lower case")
 	}
+	// An internationalized name in its ASCII form (A-labels, RFC 5890).
+	for _, c := range u.Host {
+		if c > 0x7f {
+			return "", errors.New("not ASCII: use the A-label (xn--) form")
+		}
+	}
 	return u.Host, nil
+}
+
+// GetID is the policy's id, or "" for no policy.
+func (p *CredentialPolicy) GetID() string {
+	if p == nil {
+		return ""
+	}
+	return p.ID
 }

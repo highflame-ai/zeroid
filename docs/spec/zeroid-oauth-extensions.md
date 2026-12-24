@@ -216,10 +216,11 @@ reversible.
 
 ## 4. JWT Claim Extensions
 
-ZeroID-issued access tokens are JWS-signed JWTs. NHI flows
-(`client_credentials`, `jwt_bearer`, `token_exchange`) sign with **ES256**;
-human / SDK flows (`api_key`, `authorization_code`, external-principal exchange,
-CIBA) sign with **RS256**. The claims below are emitted for the relevant NHI;
+ZeroID-issued access tokens are JWS-signed JWTs. Every flow signs with
+**RS256** when the deployment has an RSA key, and with **ES256** when it has
+none. Tokens of both kinds can be live at once after an upgrade, so a verifier
+**SHOULD** accept both and **MUST NOT** infer the kind of principal from `alg`;
+use `identity_type` and `grant_type`. The claims below are emitted for the relevant NHI;
 the ones flagged *agent-shaped* characterise an Agent Identity
 (`identity_type = agent`, Section 3.2) and are normally absent on a plain
 service, application, or MCP-server NHI. The `kid` header selects the verifying key
@@ -227,7 +228,8 @@ from the JWKS. `typ` is `at+jwt` (RFC 9068 §2.1),
 unless the identity's credential policy sets `jwt_typ = JWT` so the token stays
 a conformant JWT-SVID (JWT-SVID
 §2.3 permits only `JWT` or `JOSE`, so a token can satisfy one of the two specs,
-not both). Beyond the RFC 7519 registered claims, ZeroID emits the following.
+not both). A token for an exchange-only resource is always `JWT`
+(Section 5.8). Beyond the RFC 7519 registered claims, ZeroID emits the following.
 
 Tokens are issued in one **token profile** (Section 4.4), `rfc8693`, which
 adopts the RFC 8693 delegation semantics. The earlier `legacy` profile is
@@ -360,7 +362,9 @@ issued token to the proof key by setting:
 "cnf": { "jkt": "<RFC 7638 JWK SHA-256 thumbprint, base64url, no padding>" }
 ```
 
-and the token **response** `token_type` becomes `DPoP` instead of `Bearer`.
+and the token **response** `token_type` becomes `DPoP` instead of `Bearer`. A
+token for an exchange-only resource (Section 5.8) is the exception: it is never
+bound.
 `cnf` is set **only** from a server-validated proof; it can never be supplied by
 a caller (Section 8).
 
@@ -446,7 +450,8 @@ keep `allowed_scopes`.
 
 The response carries `issued_token_type`
 (`urn:ietf:params:oauth:token-type:access_token`, RFC 8693 §2.2.1) on every
-exchange mode.
+exchange mode, except that a token for an exchange-only resource reports
+`urn:ietf:params:oauth:token-type:jwt` (Section 5.8).
 
 A delegated credential can therefore never hold a scope its delegator lacked,
 nor one the sub-agent's policy forbids. Requesting a scope outside the
@@ -550,7 +555,7 @@ private key matching its registered public key) are **REQUIRED**. The
   these claims when present but does not require them.
 
 ZeroID validates the assertion signature against the actor identity's registered
-ES256 public key before issuing. The issued token's `act.sub` is set to the
+public key before issuing. The issued token's `act.sub` is set to the
 orchestrator's WIMSE URI (Section 4.4 case 1).
 
 The `actor_token` is **NOT** replay-tracked. A `jti` is honoured if present but
@@ -576,21 +581,28 @@ this section is built on. Tracked in zeroid#282.
 The registered key itself is enrolled and rotated self-service via
 `POST /agents/self/public-key` (caller authenticated by its access token; an
 identity can only manage its own key). First enrollment is trust-on-first-use:
-the request carries the new SPKI EC P-256 key (PEM) plus a `new_key_proof` —
-a short-lived, replay-guarded ES256 JWS signed by the *new* key proving
+the request carries the new SPKI public key (PEM) plus a `new_key_proof` —
+a short-lived, replay-guarded JWS signed by the *new* key proving
 control. Rotation of an already-enrolled key additionally **REQUIRES** a
 `current_key_proof` signed by the *incumbent* key, carrying an `nkt` claim
 (base64url SHA-256 thumbprint of the new key's SPKI DER) binding old key to
 new — so possession of a stolen access token alone cannot swap an enrolled
-key.
+key. Either change is applied only while the identity still has the key the
+request was checked against (no key, for a first enrollment). If another key
+was written after the request read the identity, by an administrator for
+instance, the request is refused with `409`, writes nothing, and the other key
+stays.
 
 An administrator can also supply the key as `public_key_pem` on
 `POST /agents/register`, `POST /identities`, `PATCH /agents/registry/{id}`
 (admin recovery, no proof-of-possession) and `PATCH /identities/{id}`. On every
-path the value **MUST** be a PEM `PUBLIC KEY` block holding an SPKI EC P-256
-key; anything else (an RSA or P-384 key, a private-key block, non-PEM text) is
-rejected with `400` and a detail of the form `invalid public_key_pem: must be a
-PEM-encoded P-256 (ES256) public key: <reason>`. On the two `PATCH` paths an
+path the value **MUST** be a PEM `PUBLIC KEY` block holding an SPKI key of one
+of three kinds, and the key fixes the algorithm of every assertion, actor token
+and key proof it verifies: EC P-256 (`ES256`), EC P-384 (`ES384`), or RSA of
+3072 to 8192 bits (`RS256`). Anything else (another curve, a smaller RSA key, a
+private-key block, non-PEM text) is rejected with `400` and a detail of the form
+`invalid public_key_pem: must be a PEM-encoded P-256, P-384 or RSA (3072 bits or
+more) public key: <reason>`. On the two `PATCH` paths an
 empty or omitted value leaves the enrolled key unchanged; no admin path clears
 one.
 
@@ -875,7 +887,15 @@ custom claims, and proof tokens (`400`). No entry may overlap another
 client's, and each client id must be covered by `reserved_client_ids`. This is
 for a third party that trusts ZeroID tokens by `iss`, `aud` and a subject
 claim, such as a cloud platform's workload federation policy, and must only
-see tokens the service obtained for a verified caller.
+see tokens the service obtained for a verified caller. Such a token is an
+assertion to that third party, not an access token. Its `typ` is `JWT`,
+whatever the credential policy's `jwt_typ` says, and the response carries
+`issued_token_type` `urn:ietf:params:oauth:token-type:jwt` and `token_type`
+`N_A` (RFC 8693 §2.2.1). It is never DPoP-bound: a proof sent with the
+request is still verified, but the token carries no `cnf`. Its
+`exchange_only` claim is `true`: ZeroID refuses such a token as an access
+token (forward-auth and the agent endpoints), also after its resource is
+removed from the configuration.
 
 ### 5.8.1 What a resource server checks
 
@@ -1320,7 +1340,7 @@ either side — only ZeroID's standard issuer surface:
 
 - **Verifiable tokens.** Every issued token carries `iss` (the ZeroID issuer
   URL), `sub` (the workload's WIMSE URI, Section 3.1), `aud`, `exp`, and a `kid`
-  header, signed ES256 (NHI flows) or RS256.
+  header, signed RS256 or ES256 (Section 4).
 - **JWKS at `/.well-known/jwks.json`.** Keys are published with `use="sig"`
   (RFC 7517 §4.2) **specifically so external WIF validators accept them** — the
   Anthropic, Azure, GCP, and AWS WIF validators reject keys whose `use` is
@@ -1380,7 +1400,7 @@ baseline:
 
 | Field | Value (reference deployment) | Source spec |
 |---|---|---|
-| `dpop_signing_alg_values_supported` | `["ES256","RS256"]` | RFC 9449 §5.1 |
+| `dpop_signing_alg_values_supported` | `["ES256","ES384","RS256"]` | RFC 9449 §5.1 |
 | `backchannel_authentication_endpoint` | `<issuer>/oauth2/bc-authorize` | CIBA Core |
 | `backchannel_token_delivery_modes_supported` | `["poll","ping","push"]` | CIBA Core |
 | `backchannel_user_code_parameter_supported` | `false` | CIBA Core |
@@ -1442,7 +1462,7 @@ does not define:
 | Field | Value | Source spec |
 |---|---|---|
 | `subject_types_supported` | `["public"]` | OIDC Discovery §3 |
-| `id_token_signing_alg_values_supported` | derived from the live keyset (`["ES256","RS256"]` in the reference deployment) | OIDC Discovery §3 |
+| `id_token_signing_alg_values_supported` | derived from the live keyset (`["ES256","ES384","RS256"]` in the reference deployment) | OIDC Discovery §3 |
 
 The document exists for **federation trust establishment**, not for OIDC login.
 It is the discovery path the cloud relying parties in Section 10 fetch to locate
@@ -1623,9 +1643,9 @@ overrides the document.
 - Outer-shape validation only, by default. Per-type schema validation is opt-in
   through the `RegisterAuthorizationDetailValidator`-style hook pattern.
 
-A CIMD `client_id` is **not** accepted as an authenticated client at the
-introspection or revocation endpoints; the `none` advertised in those metadata
-arrays (Section 11.1) applies to *registered* public clients only.
+A CIMD client is **not** accepted at the introspection endpoint. The revocation
+endpoint accepts one, authenticated as its document declares, and revokes only
+tokens issued to that `client_id`.
 
 ### 12.5 Error reporting and redirects for CIMD clients
 

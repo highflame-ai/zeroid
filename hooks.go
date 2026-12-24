@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/highflame-ai/zeroid/domain"
+	"github.com/highflame-ai/zeroid/internal/aauth/personserver"
 	"github.com/highflame-ai/zeroid/internal/service"
 )
 
@@ -338,6 +339,18 @@ type BackchannelNotification struct {
 	RequesterActor string
 }
 
+// AAuthConsentPrompt is what an AAuthConsentNotifier is told when a request
+// to the AAuth Person Server waits on a person. The product prompts
+// PersonUserID, shows the request (Justification is the agent's own words,
+// unverified), and posts the decision to
+// POST /aauth/person-server/pending/{PendingID}/decision.
+type AAuthConsentPrompt = personserver.Prompt
+
+// AAuthConsentNotifier prompts a person out of band (email, chat, push, the
+// product) to decide a request waiting on them. It runs off the request,
+// under a 30-second timeout; an error is logged and the request still waits.
+type AAuthConsentNotifier = personserver.Notifier
+
 // BackchannelNotifier delivers a CIBA approval prompt to the end user via an
 // out-of-band channel selected by the deployer (push, email, SMS, etc.).
 //
@@ -537,8 +550,11 @@ func ApproverIdentityFromContext(ctx context.Context) (ApproverIdentity, bool) {
 // identity whose sub_type is approval_channel): API keys, key rotation,
 // public keys, OAuth clients bound to or named after it, and secret rotation
 // for a client registered with the mark, admin credential issue and rotate,
-// and deleting or revoking a client or API key registered with the mark. No
-// scope makes an identity an approval channel, and no scope needs the mark.
+// and deleting or revoking a client or API key registered with the mark. It
+// is also required to change or delete a credential policy that a live
+// approval channel depends on (the one it names, one its active API key
+// names, or the tenant default when it names none). No scope makes an
+// identity an approval channel, and no scope needs the mark.
 // Set it in the AdminAuth layer for the most trusted caller class only.
 func WithTrustedApprovalChannelWrite(ctx context.Context) context.Context {
 	return service.WithTrustedApprovalChannelWrite(ctx)

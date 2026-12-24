@@ -30,7 +30,8 @@ import (
 	"github.com/highflame-ai/zeroid/domain"
 	"github.com/highflame-ai/zeroid/pkg/dpop"
 
-	"github.com/highflame-ai/zeroid/internal/aauth"
+	"github.com/highflame-ai/zeroid/internal/aauth/agentprovider"
+	"github.com/highflame-ai/zeroid/internal/aauth/personserver"
 	"github.com/highflame-ai/zeroid/internal/attestation"
 	"github.com/highflame-ai/zeroid/internal/database"
 	"github.com/highflame-ai/zeroid/internal/handler"
@@ -165,7 +166,8 @@ type Server struct {
 	workerCancel  context.CancelFunc
 	// aauthProvider is the AAuth Agent Provider when aauth.agent_provider.enabled; Start
 	// runs its person-server revocation worker.
-	aauthProvider *aauth.Provider
+	aauthProvider *agentprovider.Server
+	personServer  *personserver.Server
 
 	// Extensibility
 	mu                 sync.RWMutex
@@ -206,6 +208,7 @@ type serverOptions struct {
 	externalIssuerJWKSOpts   []jwks.Option
 	externalIssuerHTTPClient *http.Client
 	aauthRevocationClient    *http.Client
+	aauthKeySetRefetch       time.Duration
 	cimdHTTPClient           *http.Client
 }
 
@@ -239,6 +242,16 @@ func WithExternalIssuerHTTPClient(c *http.Client) ServerOption {
 func WithAAuthRevocationHTTPClient(c *http.Client) ServerOption {
 	return func(o *serverOptions) {
 		o.aauthRevocationClient = c
+	}
+}
+
+// WithAAuthKeySetRefetchInterval lowers the least time between two fetches
+// of one resource's key set at the AAuth Person Server (a minute, as AAuth
+// 1.0 requires). For tests that rotate a resource's keys within seconds;
+// production deployers should not need this.
+func WithAAuthKeySetRefetchInterval(d time.Duration) ServerOption {
+	return func(o *serverOptions) {
+		o.aauthKeySetRefetch = d
 	}
 }
 
@@ -301,19 +314,9 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 		log.Info().Msg("Auto-migrate disabled — deployer manages schema migrations")
 	}
 
-	// Initialize JWKS service (loads ECDSA P-256 key pair).
-	jwksSvc, err := signing.NewJWKSService(cfg.Keys.PrivateKeyPath, cfg.Keys.PublicKeyPath, cfg.Keys.KeyID)
+	jwksSvc, err := newJWKSService(cfg.Keys)
 	if err != nil {
-		return nil, fmt.Errorf("failed to initialize JWKS service — run 'make setup-keys': %w", err)
-	}
-
-	// Load RSA keys for RS256 signing (optional — required for api_key grant).
-	if cfg.Keys.RSAPrivateKeyPath != "" && cfg.Keys.RSAPublicKeyPath != "" {
-		if err := jwksSvc.LoadRSAKeys(cfg.Keys.RSAPrivateKeyPath, cfg.Keys.RSAPublicKeyPath, cfg.Keys.RSAKeyID); err != nil {
-			return nil, fmt.Errorf("failed to load RSA keys for RS256 signing: %w", err)
-		}
-	} else {
-		log.Info().Msg("RSA keys not configured — api_key grant type will be unavailable")
+		return nil, err
 	}
 
 	// Initialize repositories.
@@ -442,6 +445,12 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	// forces allow_unauthenticated_token_inspection=false in production, so
 	// production is strict by default.
 	oauthSvc.SetRequireTokenInspectionAuth(!cfg.Token.AllowUnauthenticatedTokenInspection)
+	oauthSvc.SetLegacyPublicClientInspection(cfg.Token.LegacyPublicClientInspection)
+	oauthSvc.SetInspectionTrustedServices(cfg.Token.InspectionTrustedServices)
+	if cfg.Token.LegacyPublicClientInspection {
+		log.Warn().Msg("token.legacy_public_client_inspection=true: public clients may introspect, and revoke any access token, " +
+			"with their client_id alone. Move the callers that rely on it to client authentication and turn it off.")
+	}
 	oauthSvc.SetAllowUnverifiedExternalPrincipalSubject(cfg.Token.AllowUnverifiedExternalPrincipalSubject)
 	if cfg.Token.AllowUnverifiedExternalPrincipalSubject {
 		log.Warn().Msg("token.allow_unverified_external_principal_subject=true: the external-principal exchange accepts " +
@@ -741,25 +750,23 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	humaPublic := handler.NewHumaAPI(r)
 	apiHandler.RegisterPublic(humaPublic, r)
 
-	// AAuth Agent Provider (internal/aauth), on the public router behind
-	// RequestURLMiddleware, which records the authority a signature covers.
-	var aauthProvider *aauth.Provider
+	// AAuth Agent Provider (internal/aauth/agentprovider), on the public
+	// router behind RequestURLMiddleware, which records the authority a
+	// signature covers.
+	var aauthProvider *agentprovider.Server
 	if cfg.AAuth.AgentProvider.Enabled {
-		provider, err := aauth.New(aauth.Config{
+		provider, err := agentprovider.New(agentprovider.Config{
 			Issuer:                 cfg.AAuthAgentProviderIssuer(),
 			SigningKeyPath:         cfg.AAuth.AgentProvider.SigningKeyPath,
 			SigningKeyID:           cfg.AAuth.AgentProvider.SigningKeyID,
 			RetiredSigningKeyPaths: cfg.AAuth.AgentProvider.RetiredSigningKeyPaths,
-			RetiredSigningKeyIDs:   cfg.AAuth.AgentProvider.RetiredSigningKeyIDs,
 			AgentTokenTTL:          time.Duration(cfg.AAuth.AgentProvider.AgentTokenTTLSeconds) * time.Second,
 			MaxLiveSubagents:       cfg.AAuth.AgentProvider.MaxLiveSubagents,
 			RequestsPerMinute:      cfg.AAuth.AgentProvider.RequestsPerMinute,
 			EnrollmentTTL:          time.Duration(cfg.AAuth.AgentProvider.EnrollmentTTLSeconds) * time.Second,
-			Display: aauth.DisplayMetadata{
-				Name: cfg.AAuth.AgentProvider.Name, Description: cfg.AAuth.AgentProvider.Description, LogoURI: cfg.AAuth.AgentProvider.LogoURI, LogoDarkURI: cfg.AAuth.AgentProvider.LogoDarkURI,
-				DocumentationURI: cfg.AAuth.AgentProvider.DocumentationURI, TOSURI: cfg.AAuth.AgentProvider.TOSURI, PolicyURI: cfg.AAuth.AgentProvider.PolicyURI,
-			},
-		}, aauth.Deps{OAuth: oauthSvc, Credentials: credentialSvc, Identities: identitySvc, DB: db,
+			PersonServer:           coHostedPersonServer(cfg),
+			Display:                cfg.AAuth.AgentProvider.display(),
+		}, agentprovider.Deps{OAuth: oauthSvc, Credentials: credentialSvc, Identities: identitySvc, DB: db,
 			// Person servers are tenant-configured URLs: SSRF-guarded unless
 			// the embedder supplies its own client for them.
 			RevocationClient: revocationClient(options.aauthRevocationClient, cfg.Federation.AllowPrivateEndpoints)})
@@ -771,19 +778,53 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 		log.Info().Str("issuer", cfg.AAuthAgentProviderIssuer()).Msg("AAuth Agent Provider enabled")
 	}
 
-	// AgentAuthMiddleware config — verifies an agent's own ZeroID-issued ES256
+	// AAuth Person Server (internal/aauth/personserver), beside the Agent
+	// Provider on the public router. It trusts that Agent Provider and the
+	// remote ones a tenant trusts (issuer rows of kind aauth_agent_provider).
+	// Its decision API joins the admin routes below.
+	var personSrv *personserver.Server
+	if cfg.AAuth.PersonServer.Enabled {
+		var ap personserver.AgentProvider // a nil *Provider must stay a nil interface
+		if aauthProvider != nil {
+			ap = aauthProvider
+		}
+		ps, err := personserver.New(personserver.Config{
+			Issuer:                 cfg.AAuthPersonServerIssuer(),
+			SigningKeyPath:         cfg.AAuth.PersonServer.SigningKeyPath,
+			SigningKeyID:           cfg.AAuth.PersonServer.SigningKeyID,
+			RetiredSigningKeyPaths: cfg.AAuth.PersonServer.RetiredSigningKeyPaths,
+			SubjectSecret:          cfg.AAuth.PersonServer.SubjectSecret,
+			ConsentTTL:             time.Duration(cfg.AAuth.PersonServer.ConsentTTLSeconds) * time.Second,
+			InteractionURL:         cfg.AAuth.PersonServer.InteractionURL,
+			RequestsPerMinute:      cfg.AAuth.PersonServer.RequestsPerMinute,
+			Display:                cfg.AAuth.PersonServer.display(),
+		}, ap, personserver.Deps{Credentials: credentialSvc, Identities: identitySvc, DB: db,
+			Issuers: externalIssuerRegistry, OAuth: oauthSvc,
+			// Resources are reached from tokens agents present: SSRF-guarded
+			// unless the embedder supplies its own client for them.
+			HTTPClient:         revocationClient(options.aauthRevocationClient, cfg.Federation.AllowPrivateEndpoints),
+			AllowHTTPResources: cfg.Federation.AllowPrivateEndpoints,
+			ResourceKeyRefetch: options.aauthKeySetRefetch})
+		if err != nil {
+			return nil, err
+		}
+		ps.Mount(r)
+		apiHandler.SetPersonServer(ps)
+		personSrv = ps
+		log.Info().Str("issuer", cfg.AAuthPersonServerIssuer()).Msg("AAuth Person Server enabled")
+	}
+
+	// AgentAuthMiddleware config — verifies an agent's own ZeroID-issued
 	// access token and sets tenant/identity from the validated claims. Shared by
 	// the self-service group below (public) and the proof-generation group on the
 	// admin router further down.
 	agentAuthCfg := internalMiddleware.AgentAuthConfig{
-		// The whole JWKS, not jwksSvc.PublicKey(): the grants sign RS256
-		// whenever RSA keys are loaded, so a single EC key verified none of
-		// the tokens this server issues (#357).
 		KeySet: jwksSvc.KeySet(),
 		Issuer: cfg.Token.Issuer,
 		// RFC 9728 §5.1 breadcrumb on 401s — points cold-start clients at the PRM
 		// document so they can chain resource → PRM → AS metadata.
 		ResourceMetadataURL: cfg.Token.Issuer + "/.well-known/oauth-protected-resource",
+		DPoPVerifier:        dpopVerifier,
 	}
 
 	// Agent self-service group — authenticated by the agent's OWN access token
@@ -851,6 +892,7 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 
 	srv := &Server{
 		aauthProvider:          aauthProvider,
+		personServer:           personSrv,
 		cfg:                    cfg,
 		db:                     db,
 		router:                 r,
@@ -1014,6 +1056,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if s.clientJWKSCache != nil {
 		s.clientJWKSCache.Close()
 	}
+	if s.personServer != nil {
+		s.personServer.Close()
+	}
 	// Once no request can start a revocation: the delayed revocation sweeps
 	// must not run against a closed database.
 	if s.credentialSvc != nil {
@@ -1119,7 +1164,7 @@ func (s *Server) ResolveAPIKey(ctx context.Context, apiKey string) (*APIKeyResol
 	return s.oauthSvc.ResolveAPIKey(ctx, apiKey)
 }
 
-// ExternalPrincipalExchange issues an RS256 token for an externally-authenticated user.
+// ExternalPrincipalExchange issues a token for an externally-authenticated user.
 // The caller (a trusted internal service) has already verified the user's identity and
 // resolved tenant context. ZeroID trusts the caller and issues a token with the provided claims.
 // This is the building block for custom grant types like "user_session".
@@ -1609,6 +1654,27 @@ func (s *Server) SetBackchannelNotifier(fn BackchannelNotifier) {
 	})
 }
 
+// SetAAuthConsentNotifier sets the notifier the AAuth Person Server calls
+// when a request waits on a person, to prompt them out of band. ZeroID ships
+// none. Without one (and without aauth.person_server.interaction_url), an
+// agent whose request needs its person is told user_unreachable. A no-op
+// when the Person Server is off. Safe to call at any time; nil clears it.
+func (s *Server) SetAAuthConsentNotifier(fn AAuthConsentNotifier) {
+	if s.personServer == nil {
+		return
+	}
+	s.personServer.SetNotifier(fn)
+}
+
+// coHostedPersonServer is the Person Server's issuer when it is on: the ps
+// of agents that name none.
+func coHostedPersonServer(cfg Config) string {
+	if !cfg.AAuth.PersonServer.Enabled {
+		return ""
+	}
+	return cfg.AAuthPersonServerIssuer()
+}
+
 // SetRevocationNotifier wires the RevocationNotifier called after every
 // token/credential revocation commits. ZeroID ships
 // no built-in notifier and owns no fan-out (no Redis, no bus); pass a
@@ -1886,6 +1952,19 @@ func (s *Server) SetRegistrationEndpoint(endpoint string) error {
 // server without restarting it.
 func (s *Server) SetRequireTokenInspectionAuth(require bool) {
 	s.oauthSvc.SetRequireTokenInspectionAuth(require)
+}
+
+// SetLegacyPublicClientInspection mirrors token.legacy_public_client_inspection;
+// exposed so an embedder can set it in code and a test can flip it.
+func (s *Server) SetLegacyPublicClientInspection(legacy bool) {
+	s.oauthSvc.SetLegacyPublicClientInspection(legacy)
+}
+
+// SetInspectionTrustedServices mirrors token.inspection_trusted_services: the
+// services, as the TrustedServiceValidator names them, that may introspect
+// without client credentials.
+func (s *Server) SetInspectionTrustedServices(names []string) {
+	s.oauthSvc.SetInspectionTrustedServices(names)
 }
 
 // SetAllowUnverifiedExternalPrincipalSubject mirrors the
@@ -2811,4 +2890,24 @@ func structuredLoggingMiddleware(next http.Handler) http.Handler {
 			Dur("duration", duration).
 			Msg("request.complete")
 	})
+}
+
+// newJWKSService loads the issuer's signing keys as cfg asks.
+func newJWKSService(cfg KeysConfig) (*signing.JWKSService, error) {
+	svc := signing.NewJWKSService()
+	if !cfg.RetireECKey {
+		if err := svc.LoadECKeys(cfg.PrivateKeyPath, cfg.PublicKeyPath, cfg.KeyID); err != nil {
+			return nil, fmt.Errorf("failed to initialize JWKS service — run 'make setup-keys': %w", err)
+		}
+	}
+	// RSA keys are optional — required for the api_key grant, and once loaded
+	// they sign every new token.
+	if cfg.hasRSA() {
+		if err := svc.LoadRSAKeys(cfg.RSAPrivateKeyPath, cfg.RSAPublicKeyPath, cfg.RSAKeyID); err != nil {
+			return nil, fmt.Errorf("failed to load RSA keys for RS256 signing: %w", err)
+		}
+	} else {
+		log.Info().Msg("RSA keys not configured — api_key grant type will be unavailable")
+	}
+	return svc, nil
 }

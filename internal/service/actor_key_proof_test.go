@@ -74,7 +74,7 @@ func TestVerifyActorKeyProof_Valid(t *testing.T) {
 	key := newECKey(t)
 	now := time.Now()
 	proof := mintProof(t, key, testProofAud, testProofSub, "jti-1", now, now.Add(time.Minute), "")
-	err := verifyActorKeyProof(context.Background(), proof, &key.PublicKey, testProofAud, testProofSub, "", newFakeReplay())
+	err := verifyActorKeyProof(context.Background(), proof, &key.PublicKey, jwa.ES256(), testProofAud, testProofSub, "", newFakeReplay())
 	require.NoError(t, err)
 }
 
@@ -83,7 +83,7 @@ func TestVerifyActorKeyProof_WrongSigningKey(t *testing.T) {
 	now := time.Now()
 	proof := mintProof(t, signer, testProofAud, testProofSub, "jti-1", now, now.Add(time.Minute), "")
 	// Verify against a different key — must fail at signature validation.
-	err := verifyActorKeyProof(context.Background(), proof, &verifier.PublicKey, testProofAud, testProofSub, "", newFakeReplay())
+	err := verifyActorKeyProof(context.Background(), proof, &verifier.PublicKey, jwa.ES256(), testProofAud, testProofSub, "", newFakeReplay())
 	require.Error(t, err)
 }
 
@@ -91,7 +91,7 @@ func TestVerifyActorKeyProof_WrongAudience(t *testing.T) {
 	key := newECKey(t)
 	now := time.Now()
 	proof := mintProof(t, key, "https://evil.example.com/x", testProofSub, "jti-1", now, now.Add(time.Minute), "")
-	err := verifyActorKeyProof(context.Background(), proof, &key.PublicKey, testProofAud, testProofSub, "", newFakeReplay())
+	err := verifyActorKeyProof(context.Background(), proof, &key.PublicKey, jwa.ES256(), testProofAud, testProofSub, "", newFakeReplay())
 	require.Error(t, err)
 }
 
@@ -99,7 +99,7 @@ func TestVerifyActorKeyProof_WrongSubject(t *testing.T) {
 	key := newECKey(t)
 	now := time.Now()
 	proof := mintProof(t, key, testProofAud, "spiffe://example.com/acct-1/proj-1/agent/someone-else", "jti-1", now, now.Add(time.Minute), "")
-	err := verifyActorKeyProof(context.Background(), proof, &key.PublicKey, testProofAud, testProofSub, "", newFakeReplay())
+	err := verifyActorKeyProof(context.Background(), proof, &key.PublicKey, jwa.ES256(), testProofAud, testProofSub, "", newFakeReplay())
 	require.ErrorContains(t, err, "sub")
 }
 
@@ -107,7 +107,7 @@ func TestVerifyActorKeyProof_Expired(t *testing.T) {
 	key := newECKey(t)
 	now := time.Now()
 	proof := mintProof(t, key, testProofAud, testProofSub, "jti-1", now.Add(-90*time.Second), now.Add(-30*time.Second), "")
-	err := verifyActorKeyProof(context.Background(), proof, &key.PublicKey, testProofAud, testProofSub, "", newFakeReplay())
+	err := verifyActorKeyProof(context.Background(), proof, &key.PublicKey, jwa.ES256(), testProofAud, testProofSub, "", newFakeReplay())
 	require.Error(t, err)
 }
 
@@ -116,7 +116,7 @@ func TestVerifyActorKeyProof_LifetimeTooLong(t *testing.T) {
 	now := time.Now()
 	// exp is in the future (passes jwt validation) but the lifetime exceeds the cap.
 	proof := mintProof(t, key, testProofAud, testProofSub, "jti-1", now, now.Add(maxKeyProofLifetime+time.Minute), "")
-	err := verifyActorKeyProof(context.Background(), proof, &key.PublicKey, testProofAud, testProofSub, "", newFakeReplay())
+	err := verifyActorKeyProof(context.Background(), proof, &key.PublicKey, jwa.ES256(), testProofAud, testProofSub, "", newFakeReplay())
 	require.ErrorContains(t, err, "lifetime")
 }
 
@@ -127,7 +127,7 @@ func TestVerifyActorKeyProof_ExpBeforeIat(t *testing.T) {
 	// JWT expiry validation; only the explicit exp.Before(iat) guard rejects it,
 	// closing the "negative duration slips under the lifetime cap" bypass.
 	proof := mintProof(t, key, testProofAud, testProofSub, "jti-skew", now.Add(10*time.Minute), now.Add(5*time.Minute), "")
-	err := verifyActorKeyProof(context.Background(), proof, &key.PublicKey, testProofAud, testProofSub, "", newFakeReplay())
+	err := verifyActorKeyProof(context.Background(), proof, &key.PublicKey, jwa.ES256(), testProofAud, testProofSub, "", newFakeReplay())
 	require.Error(t, err)
 }
 
@@ -140,7 +140,7 @@ func TestVerifyActorKeyProof_MissingJTI(t *testing.T) {
 	require.NoError(t, err)
 	signed, err := jwt.Sign(tok, jwt.WithKey(jwa.ES256(), key))
 	require.NoError(t, err)
-	err = verifyActorKeyProof(context.Background(), string(signed), &key.PublicKey, testProofAud, testProofSub, "", newFakeReplay())
+	err = verifyActorKeyProof(context.Background(), string(signed), &key.PublicKey, jwa.ES256(), testProofAud, testProofSub, "", newFakeReplay())
 	require.ErrorContains(t, err, "jti")
 }
 
@@ -149,9 +149,9 @@ func TestVerifyActorKeyProof_Replay(t *testing.T) {
 	now := time.Now()
 	replay := newFakeReplay()
 	proof := mintProof(t, key, testProofAud, testProofSub, "jti-reused", now, now.Add(time.Minute), "")
-	require.NoError(t, verifyActorKeyProof(context.Background(), proof, &key.PublicKey, testProofAud, testProofSub, "", replay))
+	require.NoError(t, verifyActorKeyProof(context.Background(), proof, &key.PublicKey, jwa.ES256(), testProofAud, testProofSub, "", replay))
 	// Same jti again → replay.
-	err := verifyActorKeyProof(context.Background(), proof, &key.PublicKey, testProofAud, testProofSub, "", replay)
+	err := verifyActorKeyProof(context.Background(), proof, &key.PublicKey, jwa.ES256(), testProofAud, testProofSub, "", replay)
 	require.ErrorContains(t, err, "replay")
 }
 
@@ -164,15 +164,15 @@ func TestVerifyActorKeyProof_NKTBinding(t *testing.T) {
 
 	// Current-key proof bound to the correct new key → ok.
 	good := mintProof(t, currentKey, testProofAud, testProofSub, "jti-ok", now, now.Add(time.Minute), nkt)
-	require.NoError(t, verifyActorKeyProof(context.Background(), good, &currentKey.PublicKey, testProofAud, testProofSub, nkt, newFakeReplay()))
+	require.NoError(t, verifyActorKeyProof(context.Background(), good, &currentKey.PublicKey, jwa.ES256(), testProofAud, testProofSub, nkt, newFakeReplay()))
 
 	// Current-key proof with NO nkt, but a binding is expected → rejected.
 	missing := mintProof(t, currentKey, testProofAud, testProofSub, "jti-missing", now, now.Add(time.Minute), "")
-	require.ErrorContains(t, verifyActorKeyProof(context.Background(), missing, &currentKey.PublicKey, testProofAud, testProofSub, nkt, newFakeReplay()), "nkt")
+	require.ErrorContains(t, verifyActorKeyProof(context.Background(), missing, &currentKey.PublicKey, jwa.ES256(), testProofAud, testProofSub, nkt, newFakeReplay()), "nkt")
 
 	// Current-key proof bound to a DIFFERENT key → rejected (can't repurpose).
 	other := mintProof(t, currentKey, testProofAud, testProofSub, "jti-other", now, now.Add(time.Minute), "some-other-thumbprint")
-	require.ErrorContains(t, verifyActorKeyProof(context.Background(), other, &currentKey.PublicKey, testProofAud, testProofSub, nkt, newFakeReplay()), "nkt")
+	require.ErrorContains(t, verifyActorKeyProof(context.Background(), other, &currentKey.PublicKey, jwa.ES256(), testProofAud, testProofSub, nkt, newFakeReplay()), "nkt")
 }
 
 func TestNewKeyThumbprint(t *testing.T) {

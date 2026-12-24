@@ -1,0 +1,33 @@
+# The Person Server example: a console at http://localhost:8090 where you,
+# as alice, approve what agents ask to do for you, beside a live trace and
+# ladder diagram of every call and token. See README.md.
+#
+#   docker compose up --build -d console
+name: zeroid-aauth-person-server
+
+include:
+  - ../compose.infra.yml
+
+services:
+  # It drives ZeroID's admin API for alice, so it listens on this machine
+  # only.
+  console:
+    image: zeroid-aauth-demo:local
+    build:
+      context: ../../..
+      dockerfile: examples/aauth/Dockerfile
+    command: ["console"]
+    depends_on:
+      demo-setup: { condition: service_completed_successfully }
+      demo-resource: { condition: service_started }
+    ports:
+      - "127.0.0.1:8090:8090"
+    environment:
+      CA_FILE: /caddy/caddy/pki/authorities/local/root.crt
+      ZEROID_ADMIN_URL: http://zeroid:8899
+    volumes:
+      - caddy-data:/caddy:ro
+      - console:/console
+
+volumes:
+  console:

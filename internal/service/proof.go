@@ -7,8 +7,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/lestrrat-go/jwx/v4/jwa"
-	"github.com/lestrrat-go/jwx/v4/jws"
 	"github.com/lestrrat-go/jwx/v4/jwt"
 
 	"github.com/highflame-ai/zeroid/domain"
@@ -51,8 +49,8 @@ func NewProofService(jwksSvc *signing.JWKSService, proofRepo proofStore, issuer 
 
 // GenerateProofToken generates a per-request WIMSE Proof Token for a given identity and target audience.
 // WPTs are short-lived (5 minutes) and bound to a specific audience URI.
-// The nonce must be unique; duplicate nonces are rejected. The uniqueness guarantee is enforced
-// atomically by the database UNIQUE constraint on the nonce column — no pre-check is needed.
+// An empty nonce defaults to the token's jti. A used one is ErrNonceReplayed,
+// enforced by the UNIQUE constraint on the nonce column.
 func (s *ProofService) GenerateProofToken(ctx context.Context, identity *domain.Identity, audience, nonce string) (string, error) {
 	if identity == nil {
 		return "", fmt.Errorf("identity is required")
@@ -65,7 +63,7 @@ func (s *ProofService) GenerateProofToken(ctx context.Context, identity *domain.
 	}
 
 	if s.audiences != nil {
-		if err := s.audiences.checkExchangeOnly("", []string{audience}); err != nil {
+		if _, err := s.audiences.checkExchangeOnly("", []string{audience}); err != nil {
 			return "", err
 		}
 	}
@@ -73,6 +71,9 @@ func (s *ProofService) GenerateProofToken(ctx context.Context, identity *domain.
 	now := time.Now()
 	expiresAt := now.Add(5 * time.Minute)
 	jti := uuid.New().String()
+	if nonce == "" {
+		nonce = jti
+	}
 
 	token := jwt.New()
 	_ = token.Set(jwt.IssuerKey, s.issuer)
@@ -85,13 +86,10 @@ func (s *ProofService) GenerateProofToken(ctx context.Context, identity *domain.
 	_ = token.Set("account_id", identity.AccountID)
 	_ = token.Set("project_id", identity.ProjectID)
 
-	// kid lets verifiers pick the right key from the JWKS. typ is wpt+jwt: a
-	// proof token is not an access token, and typing it separately is what lets
-	// a verifier tell the two apart (see the WIMSE service-to-service draft).
-	hdrs := jws.NewHeaders()
-	_ = hdrs.Set(jws.KeyIDKey, s.jwksSvc.KeyID())
-	_ = hdrs.Set(jws.TypeKey, "wpt+jwt")
-	signed, err := jwt.Sign(token, jwt.WithKey(jwa.ES256(), s.jwksSvc.PrivateKey(), jws.WithProtectedHeaders(hdrs)))
+	// typ is wpt+jwt: a proof token is not an access token, and typing it
+	// separately is what lets a verifier tell the two apart (see the WIMSE
+	// service-to-service draft). SigningKey() picks the key, algorithm and kid.
+	signed, err := jwt.Sign(token, s.jwksSvc.SigningKey().Option("wpt+jwt"))
 	if err != nil {
 		return "", fmt.Errorf("failed to sign proof token: %w", err)
 	}
@@ -127,7 +125,9 @@ func (s *ProofService) VerifyProofToken(ctx context.Context, tokenStr, expectedA
 		return nil, fmt.Errorf("proof token validation failed: %w", err)
 	}
 	parsed, err := jwt.Parse([]byte(tokenStr),
-		jwt.WithKey(jwa.ES256(), s.jwksSvc.PublicKey()),
+		// The key set, not one key: the proof may predate a change of
+		// signing key.
+		jwt.WithKeySet(s.jwksSvc.KeySet()),
 		jwt.WithValidate(true),
 		jwt.WithAudience(expectedAudience),
 	)

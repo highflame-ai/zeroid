@@ -19,7 +19,7 @@ type GenerateProofInput struct {
 	Body struct {
 		IdentityID string `json:"identity_id" required:"true" minLength:"1" doc:"UUID of the agent identity"`
 		Audience   string `json:"audience" required:"true" minLength:"1" doc:"Intended audience for the proof token"`
-		Nonce      string `json:"nonce,omitempty" doc:"Optional nonce for replay prevention"`
+		Nonce      string `json:"nonce,omitempty" maxLength:"255" doc:"Optional nonce for replay prevention"`
 	}
 }
 
@@ -74,16 +74,28 @@ func (a *API) generateProofOp(ctx context.Context, input *GenerateProofInput) (*
 	if err != nil {
 		return nil, huma.Error401Unauthorized("missing tenant context")
 	}
+	// A token bound to another audience is held by that audience too, which
+	// must not get proofs in the agent's name.
+	c, ok := internalMiddleware.GetAgentClaims(ctx)
+	if !ok || !internalMiddleware.OnlyForIssuer(c.Audience, c.Issuer) {
+		return nil, huma.Error403Forbidden("proof generation needs a token whose audience is this issuer, not one bound to another audience")
+	}
+	if _, active, err := a.credSvc.IntrospectToken(ctx, c.JTI); err != nil || !active {
+		return nil, huma.Error401Unauthorized("missing or invalid agent token")
+	}
 
 	identity, err := a.identitySvc.GetIdentity(ctx, input.Body.IdentityID, tenant.AccountID, tenant.ProjectID)
 	if err != nil {
 		return nil, huma.Error404NotFound("identity not found")
 	}
+	if identity.WIMSEURI != c.Subject {
+		return nil, huma.Error403Forbidden("an agent can generate proofs for its own identity only")
+	}
 
 	proofToken, err := a.proofSvc.GenerateProofToken(ctx, identity, input.Body.Audience, input.Body.Nonce)
 	if err != nil {
 		if errors.Is(err, domain.ErrIdentityExpired) || errors.Is(err, domain.ErrIdentityNotUsable) ||
-			errors.Is(err, service.ErrExchangeOnlyResource) {
+			errors.Is(err, service.ErrExchangeOnlyResource) || errors.Is(err, service.ErrNonceReplayed) {
 			return nil, huma.Error400BadRequest(err.Error())
 		}
 		log.Error().Err(err).Str("identity_id", input.Body.IdentityID).Msg("failed to generate proof token")

@@ -16,7 +16,10 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/lestrrat-go/jwx/v4/jwa"
 	"github.com/lestrrat-go/jwx/v4/jwk"
+	"github.com/lestrrat-go/jwx/v4/jws"
+	"github.com/lestrrat-go/jwx/v4/jwt"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -120,6 +123,9 @@ func newJWKFixtures(t *testing.T) jwkFixtures {
 	}
 }
 
+// mldsaPub is a post-quantum public key: a type this server does not accept.
+var mldsaPub = map[string]any{"kty": "AKP", "alg": "ML-DSA-65", "pub": "AAAA"}
+
 func with(m map[string]any, k string, v any) map[string]any {
 	out := make(map[string]any, len(m)+1)
 	for kk, vv := range m {
@@ -200,12 +206,16 @@ func TestRefusePrivateJWKSMaterial(t *testing.T) {
 	f := newJWKFixtures(t)
 
 	// The narrow check, for sets this server did not vet at registration:
-	// private/symmetric material and non EC/RSA types are refused; key size,
-	// curve, alg and use are left alone.
+	// private/symmetric material is refused; key type, size, curve, alg and use
+	// are left alone.
 	for name, raw := range map[string]json.RawMessage{
-		"EC public":            setJSON(t, f.ecPub),
-		"RSA public":           setJSON(t, f.rsaPub),
-		"use=enc is tolerated": setJSON(t, with(f.ecPub, "use", "enc")),
+		"EC public":             setJSON(t, f.ecPub),
+		"RSA public":            setJSON(t, f.rsaPub),
+		"use=enc is tolerated":  setJSON(t, with(f.ecPub, "use", "enc")),
+		"OKP is ignored":        setJSON(t, f.okpPub),
+		"X25519 is ignored":     setJSON(t, with(f.okpPub, "crv", "X25519")),
+		"ML-DSA is ignored":     setJSON(t, f.ecPub, mldsaPub),
+		"a new type is ignored": setJSON(t, f.ecPub, map[string]any{"kty": "NEW", "pub": "AAAA"}),
 	} {
 		assert.NoError(t, refusePrivateJWKSMaterial(raw), name)
 	}
@@ -213,7 +223,10 @@ func TestRefusePrivateJWKSMaterial(t *testing.T) {
 		"EC private":             setJSON(t, f.ecPriv),
 		"RSA private":            setJSON(t, f.rsaPriv),
 		"oct":                    setJSON(t, f.oct),
-		"OKP":                    setJSON(t, f.okpPub),
+		"oct without k":          setJSON(t, map[string]any{"kty": "oct"}),
+		"Ed25519 private":        setJSON(t, with(f.okpPub, "d", "AAAA")),
+		"ML-DSA private":         setJSON(t, with(mldsaPub, "priv", "AAAA")),
+		"no kty":                 setJSON(t, map[string]any{"x": "AAAA"}),
 		"good key + private key": setJSON(t, f.rsaPub, f.ecPriv),
 		"not JSON":               json.RawMessage(`garbage`),
 	} {
@@ -290,8 +303,7 @@ func TestStoredInlineJWKSWithPrivateMaterialIsRefusedAtAuthentication(t *testing
 }
 
 // A key set fetched from a jwks_uri is checked on its raw bytes: one carrying
-// private or symmetric material, or a key type the verifier does not support,
-// is refused as a whole, and a set that turns bad drops the keys that were
+// private or symmetric material is refused as a whole, and a set that turns bad drops the keys that were
 // cached from that endpoint before.
 func TestFetchedClientJWKSWithPrivateMaterialIsRefused(t *testing.T) {
 	f := newJWKFixtures(t)
@@ -301,7 +313,6 @@ func TestFetchedClientJWKSWithPrivateMaterialIsRefused(t *testing.T) {
 	for name, bad := range map[string]json.RawMessage{
 		"private EC key":         setJSON(t, with(f.ecPriv, "kid", "test-key")),
 		"oct key next to a good": setJSON(t, with(f.ecPub, "kid", "test-key"), f.oct),
-		"OKP key next to a good": setJSON(t, with(f.ecPub, "kid", "test-key"), f.okpPub),
 		"bare private JWK":       mustJSON(t, with(f.ecPriv, "kid", "test-key")),
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -356,7 +367,7 @@ func TestFetchedClientJWKSWithPrivateMaterialIsRefused(t *testing.T) {
 
 		cache := NewClientJWKSCache(8, authjwt.WithHTTPClient(origin.Client()))
 		t.Cleanup(cache.Close)
-		jc, err := cache.get("rotating", origin.URL+"/jwks")
+		jc, err := cache.Get("rotating", origin.URL+"/jwks")
 		require.NoError(t, err)
 		require.NoError(t, jc.EnsureLoaded(ctx))
 		require.Equal(t, 1, jc.KeySet().Len())
@@ -366,6 +377,54 @@ func TestFetchedClientJWKSWithPrivateMaterialIsRefused(t *testing.T) {
 		assert.True(t, jc.KeySet() == nil || jc.KeySet().Len() == 0,
 			"keys from an endpoint that published private material must not keep authenticating")
 	})
+}
+
+// A client may publish keys this server does not verify with, such as Ed25519
+// or ML-DSA, beside the one it signs with. It keeps signing in, and an
+// unsupported key verifies nothing (RFC 7517 §5).
+func TestClientJWKSUnsupportedKeysAreIgnored(t *testing.T) {
+	f := newJWKFixtures(t)
+	ctx := context.Background()
+	edPub, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	set := setJSON(t, with(mldsaPub, "kid", "pq"), jwkJSON(t, edPub, map[string]any{"kid": "ed"}), with(f.ecPub, "kid", "test-key"))
+
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(set)
+	}))
+	t.Cleanup(origin.Close)
+
+	for name, client := range map[string]*domain.OAuthClient{
+		"jwks_uri":    {JWKSURI: origin.URL + "/jwks"},
+		"stored jwks": {JWKS: set},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client.ClientID, client.ClientType, client.IsActive = "mixed-keys", "confidential", true
+			client.TokenEndpointAuthMethod = clientAuthMethodPrivateKeyJWT
+			svc := clientAssertionSvc(dpop.NewMemoryStore())
+			svc.clientJWKS = NewClientJWKSCache(8, authjwt.WithHTTPClient(origin.Client()))
+			t.Cleanup(svc.clientJWKS.Close)
+			signIn := func(assertion string) error {
+				return svc.verifyConfidentialClientAuth(ctx, client, client.ClientID, "", assertion, clientAssertionTypeJWTBearer)
+			}
+
+			// Without a kid, so every key in the set is tried.
+			require.NoError(t, signIn(mintAssertion(t, f.ecPrivKey, client.ClientID, assertionOpts{jti: "no-kid"})))
+
+			tok, err := jwt.ParseInsecure([]byte(mintAssertion(t, f.ecPrivKey, client.ClientID, assertionOpts{jti: "kid"})))
+			require.NoError(t, err)
+			hdrs := jws.NewHeaders()
+			require.NoError(t, hdrs.Set(jws.KeyIDKey, "test-key"))
+			withKid, err := jwt.Sign(tok, jwt.WithKey(jwa.ES256(), f.ecPrivKey, jws.WithProtectedHeaders(hdrs)))
+			require.NoError(t, err)
+			require.NoError(t, signIn(string(withKid)))
+
+			ed, err := jwt.Sign(tok, jwt.WithKey(jwa.EdDSA(), edPriv))
+			require.NoError(t, err)
+			require.ErrorContains(t, signIn(string(ed)), "unsupported algorithm")
+		})
+	}
 }
 
 // A fetched body that is not a key set at all exposes no key material: it is
@@ -397,7 +456,7 @@ func TestFetchedClientJWKSThatIsNotAKeySetKeepsCachedKeys(t *testing.T) {
 
 			cache := NewClientJWKSCache(8, authjwt.WithHTTPClient(origin.Client()))
 			t.Cleanup(cache.Close)
-			jc, err := cache.get("flaky", origin.URL+"/jwks")
+			jc, err := cache.Get("flaky", origin.URL+"/jwks")
 			require.NoError(t, err)
 			require.NoError(t, jc.EnsureLoaded(ctx))
 

@@ -13,3 +13,8 @@ auth.zeroid.test {
 resource.zeroid.test {
 	reverse_proxy demo-resource:8080
 }
+
+# A partner's Agent Provider (aauth-go's), run by the demo console.
+partner.zeroid.test {
+	reverse_proxy console:8081
+}

@@ -282,13 +282,12 @@ func (a *API) buildASMetadata() map[string]any {
 		// RFC 8414 — client auth methods accepted by the introspection and
 		// revocation endpoints (client_secret_basic via Authorization header,
 		// client_secret_post via body fields). "none" is included because
-		// VerifyPresentedClientAuth accepts a no-secret REGISTERED public
-		// client_id on these endpoints (RFC 7009 §2.1 / RFC 7662 §2.1).
-		// Revocation additionally accepts CIMD clients (public by client_id,
-		// private_key_jwt by assertion), limited to tokens issued to that
-		// client (OAuthService.RevokeForClient); introspection does not — see
-		// VerifyPresentedClientAuth.
-		"introspection_endpoint_auth_methods_supported": []string{"client_secret_post", "client_secret_basic", "private_key_jwt", "none"},
+		// Revocation accepts a public client by its client_id alone ("none",
+		// RFC 7009 §2.1), registered or CIMD, limited to tokens issued to that
+		// client (OAuthService.RevokeForClient). Introspection does not: a
+		// public client is refused there (OAuthService.IntrospectForCaller),
+		// so "none" is listed for it only on the legacy posture.
+		"introspection_endpoint_auth_methods_supported": a.introspectionAuthMethods(),
 		"revocation_endpoint_auth_methods_supported":    []string{"client_secret_post", "client_secret_basic", "private_key_jwt", "none"},
 		// RFC 8414 §2 makes these two REQUIRED once the corresponding
 		// *_auth_methods_supported list contains private_key_jwt (or
@@ -338,7 +337,7 @@ func (a *API) buildASMetadata() map[string]any {
 		// RFC 9449 — Demonstrating Proof of Possession (DPoP). Algorithms the
 		// token endpoint will accept on the DPoP header. Symmetric algs are
 		// excluded by spec.
-		"dpop_signing_alg_values_supported": []string{"ES256", "RS256"},
+		"dpop_signing_alg_values_supported": []string{"ES256", "ES384", "RS256"},
 		// RFC 9449 §5.1 — true only under token.require_dpop, where the
 		// token endpoint refuses proof-less issuance.
 		"dpop_bound_access_tokens_required": a.dpopRequired.Load(),
@@ -477,8 +476,7 @@ func (a *API) openidConfigurationOp(_ context.Context, _ *struct{}) (*OpenIDConf
 }
 
 // signingAlgValues returns the distinct `alg` values of the published signing
-// keys, in keyset order (ES256 first — it is always loaded; RS256 only when the
-// deployer configured an RSA key). Keys with no `alg` are skipped rather than
+// keys, in keyset order. Keys with no `alg` are skipped rather than
 // emitted as "": an empty string is not a JWA algorithm name and would make the
 // discovery document invalid for every consumer, not just the one key.
 func (a *API) signingAlgValues() []string {
@@ -564,4 +562,14 @@ func (a *API) protectedResourceMetadataOp(_ context.Context, _ *struct{}) (*Prot
 		// metadata, not PRM — it's already advertised in oauthMetadataOp.
 		"dpop_bound_access_tokens_required": false,
 	})}, nil
+}
+
+// introspectionAuthMethods is introspection_endpoint_auth_methods_supported
+// (RFC 8414 §2): "none" only while public clients may still introspect.
+func (a *API) introspectionAuthMethods() []string {
+	methods := []string{"client_secret_post", "client_secret_basic", "private_key_jwt"}
+	if a.oauthSvc.LegacyPublicClientInspection() {
+		methods = append(methods, "none")
+	}
+	return methods
 }

@@ -580,6 +580,27 @@ func TestJWKSClientRefreshOnUnknownKID(t *testing.T) {
 	assertEqual(t, "AccountID", claims.AccountID, "acc-rotated")
 }
 
+// An assertion ZeroID issued for a third party is accepted only by a verifier
+// configured with that audience.
+func TestVerifyExchangeOnly(t *testing.T) {
+	ks := newTestKeySet(t)
+	const issuer, partner = "https://auth.test.com", "https://partner.test.com"
+	c := baseClaims(issuer)
+	c["aud"], c["exchange_only"] = []string{partner}, true
+	token := ks.signRS256(t, c)
+
+	for audience, want := range map[string]error{"": authjwt.ErrInvalidAudience, partner: nil} {
+		v, err := authjwt.NewVerifier(authjwt.VerifierConfig{JWKSURL: ks.server.URL, Issuer: issuer, Audience: audience})
+		if err != nil {
+			t.Fatalf("create verifier: %v", err)
+		}
+		defer v.Close()
+		if _, err := v.Verify(context.Background(), token); !errors.Is(err, want) {
+			t.Errorf("audience %q: got %v, want %v", audience, err, want)
+		}
+	}
+}
+
 func TestVerifyAudience(t *testing.T) {
 	ks := newTestKeySet(t)
 	issuer := "https://auth.test.com"

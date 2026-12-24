@@ -203,6 +203,13 @@ func (v *Verifier) verify(ctx context.Context, tokenString string) (*Claims, err
 		return nil, fmt.Errorf("%w: %v", ErrInvalidToken, err)
 	}
 
+	// An assertion ZeroID issued for a third party, which holds it, is not an
+	// access token. Only a verifier configured with its audience (checked
+	// above) may accept it.
+	if v.audience == "" && token.Has("exchange_only") {
+		return nil, fmt.Errorf("%w: the token is an assertion for another audience", ErrInvalidAudience)
+	}
+
 	// Verify the algorithm is in our allowlist.
 	if err := v.checkHeader(tokenString); err != nil {
 		return nil, err

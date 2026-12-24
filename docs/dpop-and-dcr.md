@@ -92,6 +92,8 @@ Implemented in [`internal/service/dpop.go`](../internal/service/dpop.go). Twelve
 - The HTTP response's `token_type` field is `"DPoP"` instead of `"Bearer"`.
 - Token introspection (`POST /oauth2/token/introspect`) surfaces the `cnf` claim alongside other claims.
 
+A token for a `service_tokens.exchange_only_resources` audience is the exception: the proof is validated, but the token is an assertion for a third party and is not bound to the key.
+
 When absent: standard Bearer behaviour. Existing callers see no change.
 
 #### Error mapping
@@ -143,7 +145,58 @@ CREATE TABLE dpop_jti (
 
 ### When the DPoP-bound token reaches a downstream resource server
 
-ZeroID does not gate its **own** endpoints on a downstream DPoP proof — `/oauth2/token/introspect` and `/oauth2/token/revoke` accept the access token under either auth scheme. The proof check is the resource server's job, and resource servers reach for `ValidateProofForToken` (passes `accessToken` so the `ath` check fires) rather than `ValidateProof`.
+ZeroID does not gate introspection on a downstream DPoP proof: `/oauth2/token/introspect` answers an authenticated caller for the token under either auth scheme, and returns `cnf` so the resource server can check the proof itself. The proof check is the resource server's job, and resource servers reach for `ValidateProofForToken` (passes `accessToken` so the `ath` check fires) rather than `ValidateProof`.
+
+Revocation is the exception. A public client (one that sends its `client_id` alone) may revoke a DPoP-bound token, access or refresh, only when it sends a `DPoP` header with a valid proof for the key the token is bound to (`htm` POST, `htu` the revocation endpoint). Without one the request is refused with `400 invalid_dpop_proof` and the token stays live. The header is not looked at for an unbound token, an access token that is already revoked or expired, or another client's token. For a refresh token with nothing live left in its family, a missing or bad proof is no error: the answer is `200`. So whoever holds a live bound token can learn from the `400` that it is live and which public client it was issued to, but cannot revoke it as that client. Confidential clients are not asked for a proof. An anonymous caller, where `token.allow_unauthenticated_token_inspection` allows one (off by default in production), needs the proof too. `token.legacy_public_client_inspection` turns this off.
+
+### Where ZeroID is the resource server
+
+ZeroID checks the proof itself in three places: the agent endpoints that take an agent's own token (`/agents/self/public-key`, proof generation), client registration (`POST /oauth2/register`, for the initial access token) and forward-auth. They apply the same rules:
+
+- A DPoP-bound token is accepted only under the `DPoP` scheme, with one valid proof by its key for that token (`ath`), method and URL. Sent as `Bearer` it is refused.
+- A token that isn't bound is a Bearer token, and is refused under the `DPoP` scheme.
+- A token bound to another resource or audience is refused, even when it names ZeroID too. For forward-auth, the proxy says which resource its upstream is (see below).
+- A revoked token is refused.
+- An assertion for a `service_tokens.exchange_only_resources` audience is refused. It was issued for a third party, which holds it. Its signed `exchange_only` claim marks it, so it stays refused after the audience is removed from the configuration. `pkg/authjwt` refuses it too, unless the verifier is configured with its audience.
+
+A refusal is `401`, with a `WWW-Authenticate` challenge unless an agent endpoint refuses a revoked token. The agent endpoints answer `403` for a token bound to another audience, and `/proof/generate` for an identity other than the token's own.
+
+`/credentials/{id}/rotate` refuses a credential that is DPoP-bound, delegated, bound to an audience, issued from an API key or with a refresh token, or acting for a person with `409`, and leaves it active: rotation could only replace it with a token without that tie. Any other credential keeps its `client_id`. A credential issued before ZeroID recorded audiences is refused too, because it may have been bound to one; request a new token.
+
+#### Forward-auth
+
+`GET /oauth2/token/verify` checks the proof against the client's original request, not the proxy's call to ZeroID, so the proxy has to say what that request was:
+
+| Part of the URL | Read from |
+|---|---|
+| Method | `X-Forwarded-Method` |
+| Path | `X-Forwarded-Uri` |
+| Scheme and host | as set by [`server.forwarded_headers`](#reverse-proxy-deployments); pass the original `Host` |
+
+Caddy and Traefik send the two headers themselves. nginx has to be told, in the location that calls ZeroID:
+
+```nginx
+proxy_set_header  Host                $http_host;
+proxy_set_header  X-Forwarded-Proto   $scheme;
+proxy_set_header  X-Forwarded-Method  $request_method;
+proxy_set_header  X-Forwarded-Uri     $request_uri;
+```
+
+The proxy must overwrite these headers, never pass on a client's own values: whoever sets them chooses the request a proof is checked against. When neither is sent, a DPoP-bound token is refused. Bearer tokens don't need them.
+
+In nginx, put `auth_request` in the location that proxies to the upstream, not at server level. After an internal redirect (`try_files … /index.php`, `rewrite … last`, `error_page`) nginx makes the call again, and a proof works only once, so the client gets `401`.
+
+A token bound to a resource (RFC 8707 `resource`) or another audience is refused unless the proxy names that resource in the URL it calls. Use the identifier clients request, exactly, and repeat the parameter for an upstream with more than one:
+
+| Proxy | Setting |
+|---|---|
+| nginx | `proxy_pass http://zeroid:8899/oauth2/token/verify?resource=https://orders.example.com/mcp;` |
+| Caddy | `uri /oauth2/token/verify?resource=https://orders.example.com/mcp` |
+| Traefik | `address: http://zeroid:8899/oauth2/token/verify?resource=https://orders.example.com/mcp` |
+
+Caddy passes the client's own query on when its `uri` has none. ZeroID ignores a query identical to the one in `X-Forwarded-Uri`, so a client can't name the resource itself.
+
+Percent-encode an identifier that contains `&`, `#`, `+` or `%`. Tokens bound to nothing, whose `aud` is the issuer, are accepted for any upstream. An upstream that must have a bound token checks the `resource` claim itself (`Claims.RequireResource` in `pkg/authjwt`).
 
 ### Refresh-token binding (RFC 9449 §5)
 
@@ -162,7 +215,7 @@ An **unbound** refresh token (issued without DPoP) is not retroactively bound �
 
 - **CIBA push mode**: the CIBA push delivery path mints a token server-side with no client proof available; those tokens come out as Bearer regardless. CIBA poll mode is fully DPoP-capable today (the poll's `/oauth2/token` call carries the proof normally).
 - **Resource-server SDKs**: the in-tree SDK helpers do not yet implement client-side proof generation. Tracking issue: future work.
-- **PS256 / EdDSA**: only ES256 and RS256 are advertised today via `dpop_signing_alg_values_supported`. Adding more is a one-line allow-list change.
+- **PS256 / EdDSA**: only ES256, ES384 and RS256 are advertised today via `dpop_signing_alg_values_supported`. Adding more is a one-line allow-list change.
 - **Unbound → bound upgrade on rotation**: today an unbound refresh token stays unbound across rotation even if the new request carries a proof. Upgrading on first proof is a small extension once we agree it's the desired UX.
 
 ---
@@ -381,7 +434,7 @@ A standards-conformant client walks two documents to find the registration endpo
 1. `/.well-known/oauth-protected-resource` (RFC 9728) — the *resource server's* metadata. Advertises `resource`, `authorization_servers` (pointers to the AS), `bearer_methods_supported: ["header"]`, `dpop_bound_access_tokens_required: false`. This is the document a 401 with `WWW-Authenticate: Bearer resource_metadata="…"` points the client at.
 2. `/.well-known/oauth-authorization-server` (RFC 8414) — the *authorization server's* metadata, fetched after PRM points the client here. Advertises the actual endpoints:
    - `registration_endpoint` — `{issuer}/oauth2/register` by default (the endpoint always exists in this build; every request 401s if the deployer doesn't mint `client:register`-scoped tokens). A deployer that hosts client registration elsewhere can advertise that URL instead with `token.registration_endpoint` — see [Advertising a registration endpoint hosted elsewhere](#advertising-a-registration-endpoint-hosted-elsewhere).
-   - `dpop_signing_alg_values_supported: ["ES256", "RS256"]`.
+   - `dpop_signing_alg_values_supported: ["ES256", "ES384", "RS256"]`.
 
 The two-hop PRM → AS chain is what an RFC 8414/9728-conformant client walks. Publishing both documents lets stock OAuth clients work without ZeroID-specific shimming.
 
