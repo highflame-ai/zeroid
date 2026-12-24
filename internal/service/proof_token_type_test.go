@@ -55,9 +55,9 @@ func TestGenerateProofTokenIsTypedAsProof(t *testing.T) {
 	if err := os.WriteFile(pubPath, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER}), 0o600); err != nil {
 		t.Fatalf("write public key: %v", err)
 	}
-	jwks, err := signing.NewJWKSService(privPath, pubPath, "proof-test-key")
-	if err != nil {
-		t.Fatalf("build jwks service: %v", err)
+	jwks := signing.NewJWKSService()
+	if err := jwks.LoadECKeys(privPath, pubPath, "proof-test-key"); err != nil {
+		t.Fatalf("load signing key: %v", err)
 	}
 
 	store := &stubProofStore{}
