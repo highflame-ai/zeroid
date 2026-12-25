@@ -1,11 +1,16 @@
 package integration_test
 
 import (
+	"context"
+	"io/fs"
 	"net/http"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/uptrace/bun"
+
+	zeroid "github.com/highflame-ai/zeroid"
 )
 
 // createCredentialPolicy is a test helper that creates a credential policy
@@ -263,4 +268,52 @@ func TestAPIKeyList_ReportsTheLimitItUsed(t *testing.T) {
 	assert.EqualValues(t, 20, body["limit"], "an out-of-range limit falls back to 20")
 	assert.EqualValues(t, 1, body["page"], "a page below 1 is page 1")
 	assert.LessOrEqual(t, len(body["keys"].([]any)), 20)
+}
+
+// TestAPIKeyRateLimitRPSRemoved pins migration 100 and the API surface it
+// backs: service_keys.rate_limit_rps was stored and returned but never read,
+// so the column is dropped and key responses no longer advertise it.
+func TestAPIKeyRateLimitRPSRemoved(t *testing.T) {
+	ctx := context.Background()
+	const migration = "100_drop_service_keys_rate_limit_rps"
+	up, err := fs.ReadFile(zeroid.MigrationFiles(), migration+".up.sql")
+	require.NoError(t, err)
+	down, err := fs.ReadFile(zeroid.MigrationFiles(), migration+".down.sql")
+	require.NoError(t, err)
+
+	hasColumn := func(tx bun.Tx) bool {
+		var n int
+		require.NoError(t, tx.QueryRowContext(ctx,
+			`SELECT count(*) FROM information_schema.columns
+			 WHERE table_name = 'service_keys' AND column_name = 'rate_limit_rps'`).Scan(&n))
+		return n > 0
+	}
+
+	tx, err := testDB.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	require.False(t, hasColumn(tx), "migration 100 must drop service_keys.rate_limit_rps")
+	_, err = tx.ExecContext(ctx, string(down))
+	require.NoError(t, err)
+	require.True(t, hasColumn(tx), "down must restore service_keys.rate_limit_rps")
+	_, err = tx.ExecContext(ctx, string(up))
+	require.NoError(t, err)
+	require.False(t, hasColumn(tx), "up must drop service_keys.rate_limit_rps again")
+	// Release the table lock before calling the API on another connection.
+	require.NoError(t, tx.Rollback())
+
+	// The API must not return the removed field on create or read.
+	headers := adminHeaders()
+	headers["X-User-ID"] = "test-user"
+	resp := post(t, adminPath("/api-keys"), map[string]any{
+		"name":    "no-rate-limit-key",
+		"product": uid("no-rate-limit"),
+	}, headers)
+	require.Equal(t, http.StatusCreated, resp.StatusCode)
+	created := decode(t, resp)
+	assert.NotContains(t, created, "rate_limit_rps", "create response must not expose rate_limit_rps")
+
+	keyID := created["id"].(string)
+	fetched := get(t, adminPath("/api-keys/"+keyID), headers)
+	require.Equal(t, http.StatusOK, fetched.StatusCode)
+	assert.NotContains(t, decode(t, fetched), "rate_limit_rps", "get response must not expose rate_limit_rps")
 }

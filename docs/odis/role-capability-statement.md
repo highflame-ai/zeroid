@@ -185,7 +185,7 @@ profile the spec could publish.
 |---|---|---|
 | ODIS-L3-01 Tool/Service Discovery | **Partial** — observed-resource registry learned from ID-JAG redemptions, deliberately evidence-not-assertion (`internal/handler/observed_resources.go`) |
 | ODIS-L3-02 Governance Checkpoint | **Gap** — belongs to a gateway/router component, not the AS |
-| ODIS-L3-03 Velocity Limits | **Gap** — a dormant `rate_limit_rps` column exists and is read nowhere; CIBA `slow_down` is protocol pacing, not rate limiting |
+| ODIS-L3-03 Velocity Limits | **Gap** — ZeroID exposes no per-key velocity limit (the dormant `service_keys.rate_limit_rps` column was removed in migration 100); CIBA `slow_down` is protocol pacing, not rate limiting |
 | ODIS-L3-04 Revocation Latency | **Partial** — the *mechanism* is synchronous cascade in-transaction + SSE push (`GET /signals/stream`) + `RevocationNotifier` hooks; a declared, measured maximum latency (what ODIS actually requires) is not published — see CC-03 |
 | ODIS-L3-05 Kill Switch | **Meets** — identity deactivation and offboard-by-owner cascade-revoke all credentials in one operation (`revoke_credentials_by_owner`, `TestCAESignalRevokesAllActiveCredentials`) |
 | ODIS-L3-06 Policy Engine Integration | **Gap** — no OPA/Cedar callout in ZeroID's request path; ID-JAG maps IdP claims into Cedar-shaped principal attributes for *downstream* engines (`oauth_id_jag.go`), which is claim shaping, not checkpoint integration. The §6.4 object itself is assemblable from existing APIs — see the inter-layer payload appendix |
@@ -313,5 +313,3 @@ Recorded here for honesty; tracked in the ZeroID issue tracker:
 - `attestation.allow_unsafe_dev_stub` currently defaults to **true**, wiring a
   stub verifier for the `image_hash`/`tpm` proof types (the OIDC verifier is
   never stubbed). The default should flip to false.
-- `service_keys.rate_limit_rps` exists in schema and domain but is read
-  nowhere (relates to L3-03).
