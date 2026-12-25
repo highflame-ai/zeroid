@@ -50,7 +50,6 @@ type APIKey struct {
 	Metadata           json.RawMessage `bun:"metadata,type:jsonb"      json:"metadata,omitempty"`
 	IPAllowlist        []string        `bun:"ip_allowlist,array"       json:"ip_allowlist,omitempty"`
 	CredentialPolicyID string          `bun:"credential_policy_id,type:uuid" json:"credential_policy_id"`
-	RateLimitRPS       int             `bun:"rate_limit_rps"           json:"rate_limit_rps,omitempty"`
 	ReplacedBy         string          `bun:"replaced_by,type:uuid,nullzero" json:"replaced_by,omitempty"`
 	// ChannelTrusted records that the key was created by a caller marked with
 	// WithTrustedApprovalChannelWrite. Such a key is revoked only by a caller
