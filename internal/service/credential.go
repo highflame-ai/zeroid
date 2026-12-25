@@ -49,6 +49,12 @@ type CredentialService struct {
 	// so the delegation graph survives token expiry. From
 	// token.audit_retention_days.
 	auditRetention time.Duration
+	// statusListIdx allocates a credential's bit position in the deployment's
+	// OAuth Token Status List, and statusListURI is the URL that list is
+	// published at. Both unset when the deployment publishes no list, and then
+	// no token carries the claim. See SetStatusList.
+	statusListIdx StatusListIndexer
+	statusListURI string
 	// revocationDispatcher fans out a RevocationEvent per revoked JTI to the
 	// deployer-supplied RevocationNotifier after each revocation commits.
 	// Shared with RefreshTokenService so one Server.SetRevocationNotifier call
@@ -1269,6 +1275,23 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 		_ = token.Set("cnf", map[string]string{"jkt": req.DPoPKeyThumbprint})
 	}
 
+	// The status list pointer (draft-ietf-oauth-status-list §5): the bit
+	// position this credential occupies, and the URL the list is published at.
+	// Allocated before signing because the index is inside the signature, and
+	// recorded on the row so the bit comes from the same is_revoked state every
+	// other revocation reader sees. An assertion for a third party is not an
+	// access token and carries no pointer.
+	var statusListIdx *int64
+	if s.statusListIdx != nil && req.AAuthTokenSigner == nil && !exchangeOnly {
+		idx, idxErr := s.statusListIdx.NextStatusListIndex(ctx)
+		if idxErr != nil {
+			return nil, nil, fmt.Errorf("failed to allocate a status list index: %w", idxErr)
+		}
+
+		statusListIdx = &idx
+		_ = token.Set(domain.ClaimStatusList, map[string]any{"idx": idx, "uri": s.statusListURI})
+	}
+
 	var signed []byte
 	var signErr error
 	if req.AAuthTokenSigner != nil {
@@ -1316,6 +1339,7 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 		DelegatedByWIMSEURI: req.DelegatedBy,
 		MissionID:           missionID,
 		RefreshFamilyID:     req.RefreshFamilyID,
+		StatusListIdx:       statusListIdx,
 		DPoPKeyThumbprint:   req.DPoPKeyThumbprint,
 		Audience:            recordedAud,
 		ClientID:            req.ClientID,
@@ -1392,6 +1416,23 @@ func (s *CredentialService) ListCredentials(ctx context.Context, identityID, acc
 // the recursive parent_jti walk.
 func (s *CredentialService) ListCredentialsByMission(ctx context.Context, missionID, accountID, projectID string) ([]*domain.IssuedCredential, error) {
 	return s.repo.ListByMissionID(ctx, missionID, accountID, projectID)
+}
+
+// StatusListIndexer allocates bit positions in the deployment's OAuth Token
+// Status List (draft-ietf-oauth-status-list). The postgres credential
+// repository implements it; a deployment that publishes no list leaves it
+// unset, and then issuance never calls it.
+type StatusListIndexer interface {
+	NextStatusListIndex(ctx context.Context) (int64, error)
+}
+
+// SetStatusList turns on the status_list claim: every access token minted
+// afterwards names its bit position in the list published at uri. Call it only
+// when the deployment actually publishes that list, or every token would point
+// a verifier at a URL that answers nothing.
+func (s *CredentialService) SetStatusList(idx StatusListIndexer, uri string) {
+	s.statusListIdx = idx
+	s.statusListURI = uri
 }
 
 // SetRevocationDispatcher attaches the shared revocation-event dispatcher.

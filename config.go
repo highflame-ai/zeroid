@@ -55,6 +55,12 @@ type Config struct {
 	CIMD        CIMDConfig        `koanf:"cimd"`
 	ClientAuth  ClientAuthConfig  `koanf:"client_auth"`
 
+	// StatusList publishes a signed OAuth Token Status List
+	// (draft-ietf-oauth-status-list) that a resource server can poll instead of
+	// calling introspection on every request. Off by default. See
+	// StatusListConfig.
+	StatusList StatusListConfig `koanf:"status_list"`
+
 	// ReservedClientIDs names OAuth client ids that only the operator may
 	// register, through Server.EnsureClient. See ReservedClientIDsConfig.
 	ReservedClientIDs ReservedClientIDsConfig `koanf:"reserved_client_ids"`
@@ -296,6 +302,84 @@ type FirstContactConfig struct {
 // relaxes the SSRF guard to serve CIMD documents from localhost in dev must not
 // thereby also open the client-JWKS fetcher to internal addresses. The two
 // fetchers trust different parties and are configured independently.
+// StatusListConfig configures the deployment's OAuth Token Status List
+// (draft-ietf-oauth-status-list): a signed bit array published at a stable URL,
+// which a resource server polls and caches instead of calling introspection on
+// every request. Each access token carries a status_list claim naming its bit.
+//
+// Off by default. Turning it on adds a public endpoint and a claim to every
+// token minted afterwards; tokens minted while it was off carry no claim, and a
+// verifier has nothing to read for them, so revocation for those still takes
+// the token's TTL or introspection.
+type StatusListConfig struct {
+	// Enabled publishes the list and puts the status_list claim on new access
+	// tokens.
+	Enabled bool `koanf:"enabled"`
+
+	// URI is the absolute URL the list is published at, and the value the
+	// claim's uri carries. Empty means {issuer}/oauth2/status-list. Set it when
+	// the address a verifier reaches is not the one this server sees, which
+	// behind a proxy or load balancer is the common case.
+	URI string `koanf:"uri"`
+
+	// TTLSeconds is how long a published list stays valid. It is also the
+	// worst case delay before a verifier that caches the list sees a
+	// revocation, so it trades propagation against how often the list is
+	// rebuilt. Empty selects DefaultStatusListTTL (300s).
+	TTLSeconds int `koanf:"ttl_seconds"`
+
+	// ReserveEntries is how many positions past the highest index handed out a
+	// published list covers. A verifier caches a list for its whole life, so a
+	// token minted after it fetched one needs a position inside the array that
+	// verifier is holding; the headroom is what makes that true. Empty selects
+	// service.DefaultStatusListReserve (10000). Raise it if the deployment can
+	// issue more than that many tokens inside one list lifetime.
+	ReserveEntries int `koanf:"reserve_entries"`
+}
+
+// ResolvedReserve is the headroom a published list carries past the highest
+// index handed out.
+func (c StatusListConfig) ResolvedReserve() int {
+	if c.ReserveEntries > 0 {
+		return c.ReserveEntries
+	}
+
+	return service.DefaultStatusListReserve
+}
+
+// ResolvedURI is the URL the list is published at: the configured override, or
+// {issuer}/oauth2/status-list.
+func (c StatusListConfig) ResolvedURI(issuer string) string {
+	if c.URI != "" {
+		return c.URI
+	}
+
+	return strings.TrimSuffix(issuer, "/") + "/oauth2/status-list"
+}
+
+func (c StatusListConfig) validate(issuer string) error {
+	if !c.Enabled {
+		return nil
+	}
+
+	if c.TTLSeconds != 0 && (c.TTLSeconds < 30 || c.TTLSeconds > 86400) {
+		return fmt.Errorf("status_list.ttl_seconds must be between 30 and 86400, got %d", c.TTLSeconds)
+	}
+
+	if c.ReserveEntries < 0 || c.ReserveEntries > 1_000_000 {
+		return fmt.Errorf("status_list.reserve_entries must be between 0 and 1000000, got %d", c.ReserveEntries)
+	}
+
+	uri := c.ResolvedURI(issuer)
+
+	u, err := url.Parse(uri)
+	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return fmt.Errorf("status_list.uri must be an absolute http(s) URL a verifier can reach, got %q", uri)
+	}
+
+	return nil
+}
+
 type ClientAuthConfig struct {
 	// AllowPrivateJWKSEndpoints relaxes the SSRF guard applied to a registered
 	// client's `jwks_uri` fetch. Default false (production-safe): a jwks_uri
@@ -1272,6 +1356,9 @@ func (c *Config) Validate() error {
 	if err := validateRegistrationEndpoint(c.Token.RegistrationEndpoint, c.Token.Issuer); err != nil {
 		return err
 	}
+	if err := c.StatusList.validate(c.Token.Issuer); err != nil {
+		return err
+	}
 
 	// Production-gated hardening. server.env had ZERO readers before this —
 	// it now governs the footgun defaults that are safe in dev but dangerous
@@ -1869,8 +1956,14 @@ var envMapping = map[string]string{
 	// Token
 	"ZEROID_ISSUER":                "token.issuer",
 	"ZEROID_REGISTRATION_ENDPOINT": "token.registration_endpoint",
-	"ZEROID_TOKEN_TTL_SECONDS":     "token.default_ttl",
-	"ZEROID_MAX_TOKEN_TTL_SECONDS": "token.max_ttl",
+
+	// OAuth Token Status List (draft-ietf-oauth-status-list)
+	"ZEROID_STATUS_LIST_ENABLED":         "status_list.enabled",
+	"ZEROID_STATUS_LIST_URI":             "status_list.uri",
+	"ZEROID_STATUS_LIST_TTL_SECONDS":     "status_list.ttl_seconds",
+	"ZEROID_STATUS_LIST_RESERVE_ENTRIES": "status_list.reserve_entries",
+	"ZEROID_TOKEN_TTL_SECONDS":           "token.default_ttl",
+	"ZEROID_MAX_TOKEN_TTL_SECONDS":       "token.max_ttl",
 	// Evidence clock for issued_credentials (delegation-graph retention).
 	"ZEROID_TOKEN_AUDIT_RETENTION_DAYS": "token.audit_retention_days",
 	// HMAC secret signs/verifies stateless authorization_code JWTs (HS256).
@@ -2014,6 +2107,8 @@ func loadEnvVars(k *koanf.Koanf) error {
 			strings.HasSuffix(configPath, ".audit_retention_days") ||
 			strings.HasSuffix(configPath, ".jwks_cache_size") ||
 			strings.HasSuffix(configPath, ".refresh_reuse_grace_seconds") ||
+			strings.HasSuffix(configPath, ".ttl_seconds") ||
+			strings.HasSuffix(configPath, ".reserve_entries") ||
 			strings.HasSuffix(configPath, ".shutdown_timeout_seconds"):
 			intVal, err := strconv.Atoi(value)
 			if err != nil {

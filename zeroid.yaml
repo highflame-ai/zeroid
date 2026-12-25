@@ -321,6 +321,32 @@ client_auth:
 # and validates the JSON metadata document published at that URL and treats it as
 # an ephemeral public PKCE client. This is the MCP Authorization 2025-11-25
 # preferred default for open agent ecosystems. See docs/cimd.md.
+status_list:
+  # Publishes an OAuth Token Status List (draft-ietf-oauth-status-list): a
+  # signed bit array at a stable URL that a resource server polls and caches,
+  # so a revocation reaches a verifier that checks tokens locally before the
+  # token expires. Off by default. When it is on, every access token minted
+  # afterwards carries a status_list claim naming its bit position, and
+  # GET /oauth2/status-list answers.
+  # Env: ZEROID_STATUS_LIST_ENABLED
+  enabled: false
+  # Absolute URL the list is published at, and the URL the claim names. Empty
+  # means {token.issuer}/oauth2/status-list. Set it when the address a verifier
+  # reaches is not the one this server sees, which behind a proxy or load
+  # balancer is the usual case.
+  # Env: ZEROID_STATUS_LIST_URI
+  uri: ""
+  # How long a published list stays valid, which is also the worst case delay
+  # before a verifier that caches the list sees a revocation. Default 300.
+  # Env: ZEROID_STATUS_LIST_TTL_SECONDS
+  ttl_seconds: 300
+  # Positions published past the highest index handed out, so a token minted
+  # while a verifier is holding a list still has a readable entry. Default
+  # 10000. Raise it if this deployment can issue more than that inside one list
+  # lifetime.
+  # Env: ZEROID_STATUS_LIST_RESERVE_ENTRIES
+  reserve_entries: 10000
+
 cimd:
   # On by default so agents can onboard against this AS without registration.
   # Env: ZEROID_CIMD_ENABLED

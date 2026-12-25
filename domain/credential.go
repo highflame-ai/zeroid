@@ -251,4 +251,11 @@ type IssuedCredential struct {
 	// authorization-code replay) revokes these access tokens with it. Empty
 	// for every other grant and for rows written before migration 055.
 	RefreshFamilyID string `bun:"refresh_family_id,type:uuid,nullzero" json:"refresh_family_id,omitempty"`
+	// StatusListIdx is this credential's bit position in the deployment's
+	// OAuth Token Status List (draft-ietf-oauth-status-list). It is allocated
+	// from a sequence at issuance and never reused, so the position the
+	// token's status_list claim names stays valid for the token's whole life.
+	// Nil on rows written while the deployment published no list: those tokens
+	// carry no claim, and a verifier has nothing to read for them.
+	StatusListIdx *int64 `bun:"status_list_idx,nullzero" json:"status_list_idx,omitempty"`
 }

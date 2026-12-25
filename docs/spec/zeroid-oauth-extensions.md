@@ -1236,6 +1236,49 @@ A signal carries `identity_id`, `signal_type`, `severity`, a `source` string,
 and an arbitrary JSON `payload`. Signals are tenant-scoped and may carry
 `mission_id` so subscribers can filter to one delegation tree.
 
+### 9.4 Token Status List
+
+A deployment may publish an OAuth Token Status List
+(`draft-ietf-oauth-status-list`) so a resource server that verifies the token
+locally can learn about a revocation without calling introspection on every
+request. It is off by default (`status_list.enabled`).
+
+When it is on, every access token minted afterwards carries:
+
+```json
+"status_list": { "idx": 42, "uri": "https://id.example.com/oauth2/status-list" }
+```
+
+`idx` is the token's bit position in the list, assigned at issuance; a position
+is never reused. `uri` is the URL the list is published at, and is the same for
+every token the deployment mints.
+
+The list is served at `GET {uri}` as `application/statuslist+jwt`: a JWT signed
+with the issuer key, `typ: statuslist+jwt`, carrying `iss`, `sub` (that same
+URL), `iat`, `exp`, and a `status_list` object with `bits` and `lst`, where
+`lst` is the bit array compressed with DEFLATE in the ZLIB format and
+base64url-encoded without padding. Entries are one bit wide: `0` valid, `1`
+invalid. A revoked credential's bit comes from the same `is_revoked` state
+introspection reads, so the two cannot disagree.
+
+A verifier that already validates ZeroID's signature can cache the list for its
+`exp` and read one bit per request instead of calling `/oauth2/introspect`.
+Revocation then reaches it within a bounded delay rather than within the token's
+own TTL: up to one list lifetime (`status_list.ttl_seconds`, default 300) plus
+however long the verifier itself holds the copy it fetched. That is a bound, not
+real-time; a verifier that must see a revocation within seconds still has to
+introspect (§13).
+
+A published list also covers positions that have not been handed out yet
+(`status_list.reserve_entries`, default 10000), so a token minted while a
+verifier is holding a list still has a readable entry instead of an index past
+the end of the array.
+
+The list is public and covers the whole deployment: it discloses how many
+positions exist and which of them are revoked, not which credential holds a
+position. A token minted while the list was off carries no claim, and a verifier
+has nothing to read for it.
+
 ## 10. Workload Identity Federation
 
 ZeroID participates in workload identity federation (WIF) in **both
@@ -1812,7 +1855,9 @@ in the request is chosen by the caller.
 - **Cascade revocation latency.** Revocation cascade and the `RevocationNotifier`
   fan-out are asynchronous; a resource server requiring hard real-time
   revocation **MUST** introspect rather than rely solely on local JWT
-  verification.
+  verification. Where the deployment publishes a status list (§9.4), reading the
+  token's entry narrows the window to the list's lifetime and the verifier's own
+  cache of it — a bounded delay, which is not the same thing as real-time.
 - **Metadata is non-confidential.** The discovery documents (Section 11) expose
   structural metadata; they are tenant-scoped but SHOULD be treated as readable
   by anyone holding a tenant credential.
@@ -1820,8 +1865,9 @@ in the request is chosen by the caller.
   federates ZeroID as an external issuer (Section 10.4), it inherits a
   dependency on ZeroID's key custody and issuer security, and — if it validates
   only signature + `exp` — it will **not** observe ZeroID-side revocation or CAE
-  cascade. Relying parties that need real-time revocation MUST introspect or
-  rely on short token TTLs; deployers SHOULD scope the `aud`/`sub`/claim
+  cascade. Relying parties that need revocation sooner than a token's TTL MUST
+  introspect, or check a published status list (§9.4) and accept its bounded
+  delay; deployers SHOULD scope the `aud`/`sub`/claim
   constraints a relying party accepts as tightly as the provider allows.
 
 ## 14. Claim / Parameter Registry (IANA-style)
@@ -1866,6 +1912,7 @@ deployments. "Std" marks an identifier defined by a baseline spec but
 | `tenant_source` | string | §5.8, §8 |
 | `subject_kind` | string | §5.8, §8 |
 | `resolved_user_id` `resolved_user_source` | string | §5.8, §8 |
+| `status_list` | object | §9.4 (Std: draft-ietf-oauth-status-list) |
 
 ### 14.2 Request parameters
 

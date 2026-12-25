@@ -390,3 +390,68 @@ func (r *CredentialRepository) liveInsertedBefore(ctx context.Context, t time.Ti
 	}
 	return refs, nil
 }
+
+// NextStatusListIndex allocates the next bit position in the deployment's OAuth
+// Token Status List (draft-ietf-oauth-status-list). A position is never reused:
+// the token names its own, and a verifier keeps reading that bit for as long as
+// the token lives.
+func (r *CredentialRepository) NextStatusListIndex(ctx context.Context) (int64, error) {
+	var idx int64
+	if err := dbOrTx(ctx, r.db).QueryRowContext(ctx,
+		"SELECT nextval('credential_status_list_idx_seq')",
+	).Scan(&idx); err != nil {
+		return 0, fmt.Errorf("failed to allocate a status list index: %w", err)
+	}
+
+	return idx, nil
+}
+
+// StatusListBits returns the number of entries the bit array needs and the
+// positions whose credential is revoked. The size comes from the highest
+// position handed out, not from a row count: a position only means something
+// relative to the end of the list, so gaps are expected and no scan of
+// issued_credentials is needed to build the list.
+func (r *CredentialRepository) StatusListBits(ctx context.Context) (int64, []int64, error) {
+	db := dbOrTx(ctx, r.db)
+
+	var maxIdx sql.NullInt64
+	if err := db.QueryRowContext(ctx,
+		"SELECT MAX(status_list_idx) FROM issued_credentials",
+	).Scan(&maxIdx); err != nil {
+		return 0, nil, fmt.Errorf("failed to read the status list size: %w", err)
+	}
+
+	if !maxIdx.Valid {
+		return 0, nil, nil
+	}
+
+	// The size and the revoked positions are two reads, so a credential issued
+	// and revoked between them would sit past the end of the array this build
+	// describes. Bounding the second read by the first one's maximum keeps the
+	// list consistent: that position is simply picked up by the next build.
+	rows, err := db.QueryContext(ctx,
+		"SELECT status_list_idx FROM issued_credentials WHERE is_revoked AND status_list_idx IS NOT NULL AND status_list_idx <= $1",
+		maxIdx.Int64,
+	)
+	if err != nil {
+		return 0, nil, fmt.Errorf("failed to read the revoked status list positions: %w", err)
+	}
+	defer rows.Close()
+
+	var revoked []int64
+
+	for rows.Next() {
+		var idx int64
+		if err := rows.Scan(&idx); err != nil {
+			return 0, nil, fmt.Errorf("failed to read a revoked status list position: %w", err)
+		}
+
+		revoked = append(revoked, idx)
+	}
+
+	if err := rows.Err(); err != nil {
+		return 0, nil, fmt.Errorf("failed to read the revoked status list positions: %w", err)
+	}
+
+	return maxIdx.Int64 + 1, revoked, nil
+}
