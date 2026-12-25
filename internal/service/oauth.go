@@ -223,6 +223,11 @@ var reservedClaims = map[string]bool{
 	"act": true, "token_exchange": true, "trusted_by": true, "user_id_iss": true,
 	// Set at issuance on an assertion for a third party, and refused here.
 	domain.ClaimExchangeOnly: true,
+	// The status list pointer (draft-ietf-oauth-status-list §5) names the bit a
+	// verifier must read and where to read it. Only issuance can know either:
+	// a caller-supplied one would point at a list the deployment does not
+	// publish, or at a position whose bit says VALID.
+	domain.ClaimStatusList: true,
 	// grant_profile names the authorization grant profile a token was minted
 	// from (a Workload Authorization Grant); only that grant writes it.
 	GrantProfileClaim: true,

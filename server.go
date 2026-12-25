@@ -370,6 +370,21 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	credentialPolicySvc := service.NewCredentialPolicyService(credentialPolicyRepo)
 	tenantSettingsSvc := service.NewTenantSettingsService(tenantSettingsRepo)
 	credentialSvc := service.NewCredentialService(credentialRepo, jwksSvc, credentialPolicySvc, attestationRepo, cfg.Token.Issuer, cfg.Token.DefaultTTL, cfg.Token.MaxTTL, cfg.Token.AuditRetentionDays)
+	// The OAuth Token Status List: a signed bit array a resource server polls
+	// instead of calling introspection on every request. Off unless configured.
+	// When it is on, every access token minted afterwards names its bit
+	// position in the list, and the list is published at status_list.uri.
+	statusListSvc := service.NewStatusListService(
+		credentialRepo,
+		jwksSvc,
+		cfg.Token.Issuer,
+		cfg.StatusList.ResolvedURI(cfg.Token.Issuer),
+		time.Duration(cfg.StatusList.TTLSeconds)*time.Second,
+		cfg.StatusList.ResolvedReserve(),
+	)
+	if cfg.StatusList.Enabled {
+		credentialSvc.SetStatusList(credentialRepo, statusListSvc.URI())
+	}
 	// Per-principal revocation must kill refresh families as well as access
 	// tokens. Without this, revoking everything acting for a person leaves the
 	// refresh families alive, the client refreshes, and the offboarding reports
@@ -670,6 +685,9 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	apiHandler.SetRegistrationEndpoint(cfg.Token.RegistrationEndpoint)
 	apiHandler.SetTenantSettingsService(tenantSettingsSvc)
 	apiHandler.SetSSFReceiver(ssfReceiver)
+	if cfg.StatusList.Enabled {
+		apiHandler.SetStatusListService(statusListSvc)
+	}
 	apiHandler.SetExternalIssuerService(service.NewExternalIssuerService(externalIssuerRepo, identityRepo.GetByIDInAccounts, oauthClientSvc,
 		service.ExternalIssuerServiceConfig{
 			Store:                 issuerStore,

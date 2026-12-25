@@ -56,6 +56,10 @@ type API struct {
 	// is registered only when it is non-nil, so a deployment that trusts no
 	// external person issuers exposes no receiver at all.
 	ssfReceiver *service.SSFReceiver
+	// statusListSvc backs the OAuth Token Status List. Set with
+	// SetStatusListService; the route is registered only when it is non-nil, so
+	// a deployment that publishes no list answers nothing at its URL.
+	statusListSvc *service.StatusListService
 	// externalIssuerSvc backs /external-issuers. Set with
 	// SetExternalIssuerService; the routes are registered only when non-nil.
 	externalIssuerSvc *service.ExternalIssuerService
@@ -301,6 +305,7 @@ func (a *API) RegisterPublic(api huma.API, router chi.Router) {
 	a.registerAuthVerifyRoute(router)
 	a.registerAuthorizeRoute(router)
 	a.registerSSFRoute(api)
+	a.registerStatusListRoute(router)
 }
 
 // registerSSFRoute registers the RFC 8935 push endpoint, and only when a
@@ -463,6 +468,12 @@ func (a *API) SetTenantSettingsService(svc *service.TenantSettingsService) {
 // route is not registered.
 func (a *API) SetSSFReceiver(r *service.SSFReceiver) {
 	a.ssfReceiver = r
+}
+
+// SetStatusListService installs the OAuth Token Status List. Without it, the
+// list route is not registered.
+func (a *API) SetStatusListService(svc *service.StatusListService) {
+	a.statusListSvc = svc
 }
 
 // RegisterAdmin registers admin/management endpoints:

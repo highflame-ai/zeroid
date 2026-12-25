@@ -1603,3 +1603,60 @@ func TestValidateSigningKeyOptions(t *testing.T) {
 		})
 	}
 }
+
+// The status_list knobs are documented in zeroid.yaml with `# Env:` lines, so
+// they must reach the typed fields. A bool landing as the string "false" is
+// truthy-shaped and would publish a list nobody asked for; an int landing as a
+// string mis-unmarshals the TTL.
+func TestLoadEnvVarsStatusList(t *testing.T) {
+	t.Setenv("ZEROID_STATUS_LIST_ENABLED", "true")
+	t.Setenv("ZEROID_STATUS_LIST_TTL_SECONDS", "60")
+	t.Setenv("ZEROID_STATUS_LIST_URI", "https://id.example.com/oauth2/status-list")
+
+	cfg, err := LoadConfig("")
+	if err != nil {
+		t.Fatalf("LoadConfig failed: %v", err)
+	}
+	if !cfg.StatusList.Enabled {
+		t.Error("ZEROID_STATUS_LIST_ENABLED=true did not reach status_list.enabled")
+	}
+	if cfg.StatusList.TTLSeconds != 60 {
+		t.Errorf("ZEROID_STATUS_LIST_TTL_SECONDS=60 did not reach status_list.ttl_seconds, got %d", cfg.StatusList.TTLSeconds)
+	}
+	if got, want := cfg.StatusList.URI, "https://id.example.com/oauth2/status-list"; got != want {
+		t.Errorf("ZEROID_STATUS_LIST_URI did not reach status_list.uri, got %q", got)
+	}
+}
+
+// The claim names a URL, so a deployment that publishes the list under a URI it
+// cannot serve is a misconfiguration worth refusing at load rather than
+// handing verifiers a dead pointer.
+func TestValidateStatusList(t *testing.T) {
+	cases := []struct {
+		name    string
+		cfg     StatusListConfig
+		wantErr bool
+	}{
+		{"off by default", StatusListConfig{}, false},
+		{"default uri", StatusListConfig{Enabled: true}, false},
+		{"explicit uri", StatusListConfig{Enabled: true, URI: "https://id.example.com/oauth2/status-list"}, false},
+		{"ttl too short", StatusListConfig{Enabled: true, TTLSeconds: 5}, true},
+		{"ttl too long", StatusListConfig{Enabled: true, TTLSeconds: 90000}, true},
+		{"relative uri", StatusListConfig{Enabled: true, URI: "/oauth2/status-list"}, true},
+		{"no scheme", StatusListConfig{Enabled: true, URI: "id.example.com/oauth2/status-list"}, true},
+		{"bad scheme", StatusListConfig{Enabled: true, URI: "ftp://id.example.com/status-list"}, true},
+		{"bad uri while off", StatusListConfig{URI: "/status-list"}, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.cfg.validate("https://id.example.com")
+			if tc.wantErr && err == nil {
+				t.Fatal("expected an error, got nil")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
