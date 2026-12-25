@@ -1,16 +1,11 @@
 package integration_test
 
 import (
-	"context"
-	"io/fs"
 	"net/http"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/uptrace/bun"
-
-	zeroid "github.com/highflame-ai/zeroid"
 )
 
 // createCredentialPolicy is a test helper that creates a credential policy
@@ -270,38 +265,11 @@ func TestAPIKeyList_ReportsTheLimitItUsed(t *testing.T) {
 	assert.LessOrEqual(t, len(body["keys"].([]any)), 20)
 }
 
-// TestAPIKeyRateLimitRPSRemoved pins migration 100 and the API surface it
-// backs: service_keys.rate_limit_rps was stored and returned but never read,
-// so the column is dropped and key responses no longer advertise it.
-func TestAPIKeyRateLimitRPSRemoved(t *testing.T) {
-	ctx := context.Background()
-	const migration = "100_drop_service_keys_rate_limit_rps"
-	up, err := fs.ReadFile(zeroid.MigrationFiles(), migration+".up.sql")
-	require.NoError(t, err)
-	down, err := fs.ReadFile(zeroid.MigrationFiles(), migration+".down.sql")
-	require.NoError(t, err)
-
-	hasColumn := func(tx bun.Tx) bool {
-		var n int
-		require.NoError(t, tx.QueryRowContext(ctx,
-			`SELECT count(*) FROM information_schema.columns
-			 WHERE table_name = 'service_keys' AND column_name = 'rate_limit_rps'`).Scan(&n))
-		return n > 0
-	}
-
-	tx, err := testDB.BeginTx(ctx, nil)
-	require.NoError(t, err)
-	require.False(t, hasColumn(tx), "migration 100 must drop service_keys.rate_limit_rps")
-	_, err = tx.ExecContext(ctx, string(down))
-	require.NoError(t, err)
-	require.True(t, hasColumn(tx), "down must restore service_keys.rate_limit_rps")
-	_, err = tx.ExecContext(ctx, string(up))
-	require.NoError(t, err)
-	require.False(t, hasColumn(tx), "up must drop service_keys.rate_limit_rps again")
-	// Release the table lock before calling the API on another connection.
-	require.NoError(t, tx.Rollback())
-
-	// The API must not return the removed field on create or read.
+// service_keys.rate_limit_rps was stored and returned but never read, so the
+// API key model no longer carries it and key responses must not advertise it.
+// The column itself is dropped in a later release once older pods that still
+// query it have been replaced.
+func TestAPIKeyRateLimitRPSNotExposed(t *testing.T) {
 	headers := adminHeaders()
 	headers["X-User-ID"] = "test-user"
 	resp := post(t, adminPath("/api-keys"), map[string]any{
