@@ -2,11 +2,13 @@ package service
 
 import (
 	"context"
+	"errors"
 
 	"github.com/lestrrat-go/jwx/v4/jwt"
 	"github.com/rs/zerolog/log"
 
 	"github.com/highflame-ai/zeroid/domain"
+	"github.com/highflame-ai/zeroid/internal/oautherror"
 )
 
 // RevocationRequest is an RFC 7009 §2.1 revocation request as received at
@@ -19,9 +21,10 @@ type RevocationRequest struct {
 	ClientSecret        string
 	ClientAssertion     string
 	ClientAssertionType string
-	// DPoPThumbprint is the JWK thumbprint of a DPoP proof the handler has
-	// already validated, or "". See RevokeForClient.
-	DPoPThumbprint string
+	// ProofThumbprint validates the request's DPoP proof and returns its key's
+	// JWK thumbprint, or "" when the request has none. It spends the proof's
+	// jti, so it is called only when the token needs one. Nil means no proof.
+	ProofThumbprint func(context.Context) (string, error)
 }
 
 // revocationFailedDescription is the error_description of the 500 answered
@@ -31,11 +34,14 @@ const revocationFailedDescription = "the token could not be revoked; retry the r
 // RevokeForClient authorizes and performs an RFC 7009 revocation of an access
 // token or a refresh token (see RevokeToken for both).
 //
-// It returns an error in two cases only, and the handler maps each through
+// It returns an error in three cases only, and the handler maps each through
 // extractOAuthError:
 //
 //   - the presented client authentication is refused: invalid_client / 401
 //     (or invalid_request / 400 for a malformed one);
+//   - a public client's own (or an anonymous caller's) live token is
+//     DPoP-bound and the request has no valid proof for its key:
+//     invalid_dpop_proof / 400;
 //   - the server failed to look up or revoke the token: server_error / 500.
 //     Answering 200 would tell the client its token is dead when it may not be
 //     (RFC 7009 §2.1: the client must not use the token after a 200).
@@ -67,11 +73,25 @@ const revocationFailedDescription = "the token could not be revoked; retry the r
 //   - Everything else: VerifyPresentedClientAuth, then RevokeToken with the
 //     client the request identified. Refresh tokens are confined to that
 //     client; access tokens too when it is a public client, whose client_id
-//     anyone can send (RFC 7009 §2.1).
+//     anyone can send (RFC 7009 §2.1). An access token that records no client
+//     (the api_key grant's, for one) belongs to no other client, so for a
+//     registered public client possession authorizes its revocation.
 //
 // A public client (registered or CIMD) also needs a valid proof for a
-// DPoP-bound token's key (RFC 9449); otherwise it is the same 200 no-op.
-// The legacy setting lifts both rules for registered public clients.
+// DPoP-bound token's key (RFC 9449). Without one the request is refused, not
+// answered 200: the token is the client's own and still live, and a client
+// told otherwise would discard it. The proof is not looked at for an unbound
+// token, a dead access token or another client's token, so a bad one neither
+// blocks a revocation that needs none nor says whether another client's token
+// is bound. For a refresh token whose family has nothing live left, a missing
+// or bad proof is no error.
+//
+// An anonymous caller, where the deployment allows one, needs the proof too, or
+// leaving out client_id would skip it. For an unbound token, possession is its
+// authorization.
+//
+// The legacy setting lifts the DPoP rule for every caller, and the
+// own-token rule for registered ones.
 func (s *OAuthService) RevokeForClient(ctx context.Context, req RevocationRequest) error {
 	legacy := s.legacyPublicClientInspection.Load()
 	cimdClient, err := s.authorizeCIMDRevoker(ctx, req)
@@ -79,11 +99,10 @@ func (s *OAuthService) RevokeForClient(ctx context.Context, req RevocationReques
 		return err
 	}
 	if cimdClient != nil {
-		scope := revocationScope{clientID: cimdClient.ClientID, ownAccessTokensOnly: true}
-		if !legacy && !authenticatedByAssertion(cimdClient) {
-			scope.requireDPoP, scope.dpopThumbprint = true, req.DPoPThumbprint
-		}
-		return revocationFailure(s.revokeToken(ctx, req.Token, req.TokenTypeHint, scope))
+		return revocationFailure(s.revokeToken(ctx, req.Token, req.TokenTypeHint, revocationScope{
+			clientID: cimdClient.ClientID, ownAccessTokensOnly: true,
+			requireDPoP: !legacy && !authenticatedByAssertion(cimdClient), proofThumbprint: req.ProofThumbprint,
+		}))
 	}
 
 	caller, err := s.VerifyPresentedClientAuth(ctx, req.ClientID, req.ClientSecret, req.ClientAssertion, req.ClientAssertionType)
@@ -100,19 +119,45 @@ func (s *OAuthService) RevokeForClient(ctx context.Context, req RevocationReques
 	if clientID == "" && req.ClientAssertion != "" {
 		clientID, _ = ClientIDFromAssertion(req.ClientAssertion)
 	}
-	scope := revocationScope{clientID: clientID}
-	if !legacy && caller.Class == CallerPublic {
-		scope.ownAccessTokensOnly = true
-		scope.requireDPoP, scope.dpopThumbprint = true, req.DPoPThumbprint
+	scope := revocationScope{clientID: clientID, proofThumbprint: req.ProofThumbprint}
+	if !legacy {
+		scope.requireDPoP = caller.Class != CallerConfidential
+		scope.ownAccessTokensOnly = caller.Class == CallerPublic
+		scope.allowNoClient = caller.Class == CallerPublic
 	}
 	return revocationFailure(s.revokeToken(ctx, req.Token, req.TokenTypeHint, scope))
 }
 
-// revocationFailure logs a server-side revocation failure and turns it into
-// the server_error the endpoint answers. nil stays nil.
+// checkProof refuses a token bound to jkt unless the caller proves that key.
+// See RevokeForClient.
+func (sc revocationScope) checkProof(ctx context.Context, jkt string) error {
+	if !sc.requireDPoP || jkt == "" {
+		return nil
+	}
+	var presented string
+	if sc.proofThumbprint != nil {
+		var err error
+		if presented, err = sc.proofThumbprint(ctx); err != nil {
+			return err
+		}
+	}
+	if presented != jkt {
+		return oauthBadRequest(oautherror.InvalidDPoPProof,
+			"the token is DPoP-bound and was not revoked; send a DPoP proof for the key it is bound to")
+	}
+	return nil
+}
+
+// revocationFailure turns a failed revocation into the error the endpoint
+// answers: an OAuth error (a refused proof) as it is, anything else logged and
+// answered as server_error. nil stays nil.
 func revocationFailure(err error) error {
 	if err == nil {
 		return nil
+	}
+	var oauthErr *OAuthError
+	if errors.As(err, &oauthErr) {
+		return err
 	}
 	log.Error().Err(err).Msg("oauth2 revocation failed")
 	return oauthServerError(revocationFailedDescription, err)

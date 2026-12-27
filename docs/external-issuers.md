@@ -133,8 +133,8 @@ Turn it on only for an issuer whose emails its users cannot set to someone else'
 ### Read live
 
 On every federated grant ZeroID reads the issuer's rows with one indexed query and caches no row, so a disable or delete applies at the next request on every replica.
-Only JWKS clients are cached: shared by every row with the same `(jwks_uri, jwks_cache_ttl_seconds)`; created on first use, with one fetch however many requests race for a cold key set; a use by an account is dropped after 30 idle minutes and a client with no users is closed; capped at 20 per account (evicting only that account's use of a shared client) and 1000 in total.
-A refresh triggered by an unknown `kid` is single-flight and at most one per 10 seconds per key set, since the kid comes from an unverified token.
+Only JWKS clients are cached: shared by every row with the same `(jwks_uri, jwks_cache_ttl_seconds, kind)`; created on first use, with one fetch however many requests race for a cold key set; a use by an account is dropped after 30 idle minutes and a client with no users is closed; capped at 20 per account (evicting only that account's use of a shared client) and 1000 in total.
+A refresh triggered by an unknown `kid` is single-flight and at most one per 10 seconds per key set, since the kid comes from an unverified token. An `aauth_agent_provider` key set is fetched at most once a minute, whatever asks for it.
 Tokens already issued under a deleted row live out their 15 minutes; bulk revocation on delete is an open question.
 
 ## Bindings

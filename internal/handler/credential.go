@@ -255,7 +255,7 @@ func (a *API) rotateCredentialOp(ctx context.Context, input *CredentialIDInput) 
 		return nil, huma.Error404NotFound("identity not found")
 	}
 
-	// Checked before RotateCredential revokes the old credential.
+	// Checked before RotateCredential issues or revokes anything.
 	if err := a.identitySvc.RequireTrustedCredentialWrite(ctx, identity); err != nil {
 		return nil, credentialWriteError(err, "failed to rotate credential")
 	}

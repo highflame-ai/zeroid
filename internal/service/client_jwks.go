@@ -11,6 +11,7 @@ import (
 
 	"github.com/lestrrat-go/jwx/v4/jwk"
 	"github.com/rs/zerolog/log"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/highflame-ai/zeroid/domain"
 	"github.com/highflame-ai/zeroid/pkg/jwks"
@@ -36,7 +37,7 @@ type ClientJWKSCache struct {
 	entries map[string]*list.Element // key -> element in lru
 	lru     *list.List               // front = most recently used; values are *clientJWKSEntry
 	opts    []jwks.Option
-	ed25519 bool // Ed25519 keys accepted too (NewAAuthJWKSCache)
+	builds  singleflight.Group // by key
 }
 
 type clientJWKSEntry struct {
@@ -60,15 +61,6 @@ func NewClientJWKSCache(maxSize int, opts ...jwks.Option) *ClientJWKSCache {
 	}
 }
 
-// NewAAuthJWKSCache is NewClientJWKSCache for AAuth parties' key sets, which
-// may also hold Ed25519 keys, AAuth's mandatory algorithm. Private material is
-// refused all the same.
-func NewAAuthJWKSCache(maxSize int, opts ...jwks.Option) *ClientJWKSCache {
-	c := NewClientJWKSCache(maxSize, opts...)
-	c.ed25519 = true
-	return c
-}
-
 // Get returns a JWKS client for the given client_id + jwks_uri, creating one on
 // a miss and evicting the least-recently-used entry when the cache is full.
 // The construction is deliberately performed OUTSIDE the lock.
@@ -81,29 +73,48 @@ func NewAAuthJWKSCache(maxSize int, opts ...jwks.Option) *ClientJWKSCache {
 // path needs. The JWKS fetch happens before any signature check, so no
 // credential is required to drive it.
 //
-// The cost of building outside the lock is that two concurrent misses on the
-// same key may both construct; the loser is closed immediately and the winner
-// is returned to both callers, so no goroutine leaks and callers still share one
-// client.
+// Concurrent misses on one key share one construction, so a cold key set is
+// fetched once however many requests race for it; misses on other keys do not
+// wait.
 func (c *ClientJWKSCache) Get(clientID, jwksURI string) (*jwks.Client, error) {
 	key := clientID + "\x00" + jwksURI
-
-	c.mu.Lock()
-	if el, ok := c.entries[key]; ok {
-		c.lru.MoveToFront(el)
-		client := el.Value.(*clientJWKSEntry).client
-		c.mu.Unlock()
+	if client := c.cached(key); client != nil {
 		return client, nil
 	}
-	c.mu.Unlock()
+	v, err, _ := c.builds.Do(key, func() (any, error) {
+		// A build may have finished between the miss and here.
+		if client := c.cached(key); client != nil {
+			return client, nil
+		}
+		return c.build(key, clientID, jwksURI)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return v.(*jwks.Client), nil
+}
 
+// cached returns key's client and marks it used, or nil.
+func (c *ClientJWKSCache) cached(key string) *jwks.Client {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	el, ok := c.entries[key]
+	if !ok {
+		return nil
+	}
+	c.lru.MoveToFront(el)
+	return el.Value.(*clientJWKSEntry).client
+}
+
+// build constructs key's client and caches it. Get runs at most one build per
+// key at a time.
+func (c *ClientJWKSCache) build(key, clientID, jwksURI string) (*jwks.Client, error) {
 	// Every set fetched for a client is checked on its raw bytes before it is
 	// parsed, so a jwks_uri (or a CIMD document's) that publishes private or
-	// symmetric key material, or a key type the verifier does not support, is
-	// refused as a whole. Appended last so no caller-supplied option can
-	// replace it.
+	// symmetric key material is refused as a whole. Appended last so no
+	// caller-supplied option can replace it.
 	opts := append(slices.Clone(c.opts), jwks.WithKeySetValidator(func(raw []byte) error {
-		err := refuseKeyMaterial(raw, c.ed25519)
+		err := refusePrivateJWKSMaterial(raw)
 		if errors.Is(err, errNotJWKSet) {
 			// A body that is not a key set at all (an HTML error page served
 			// as 200, a truncated read) exposes no key material. Left to the
@@ -115,7 +126,7 @@ func (c *ClientJWKSCache) Get(clientID, jwksURI string) (*jwks.Client, error) {
 			// Key material never reaches the log: the error names a member or
 			// a type, not a value.
 			log.Warn().Str("client_id", clientID).Str("jwks_uri", jwksURI).Str("reason", err.Error()).
-				Msg("refusing a fetched client JWKS that carries private, symmetric or unsupported key material")
+				Msg("refusing a fetched client JWKS that carries private or symmetric key material")
 			return err
 		}
 		return nil
@@ -127,15 +138,6 @@ func (c *ClientJWKSCache) Get(clientID, jwksURI string) (*jwks.Client, error) {
 	}
 
 	c.mu.Lock()
-	// Re-check: another caller may have inserted this key while we fetched.
-	if el, ok := c.entries[key]; ok {
-		winner := el.Value.(*clientJWKSEntry).client
-		c.lru.MoveToFront(el)
-		c.mu.Unlock()
-		client.Close() // we lost the race; don't leak our refresh goroutine
-		return winner, nil
-	}
-
 	// Evict before insert so the cache never exceeds maxSize. Collect the
 	// evicted clients and Close them AFTER releasing the lock — Close blocks on
 	// the refresh goroutine winding down, which can itself be inside a fetch.
@@ -228,7 +230,7 @@ func (s *OAuthService) clientVerificationKeys(ctx context.Context, client *domai
 		// authenticating with keys that may be known to someone else.
 		if err := refusePrivateJWKSMaterial(client.JWKS); err != nil {
 			log.Warn().Str("client_id", client.ClientID).Str("reason", err.Error()).
-				Msg("refusing a stored client jwks that carries private, symmetric or unsupported key material")
+				Msg("refusing a stored client jwks that carries private or symmetric key material")
 			return nil, oauthUnauthorized("client jwks carries key material this server does not accept", nil)
 		}
 		set, err := jwk.Parse(client.JWKS)

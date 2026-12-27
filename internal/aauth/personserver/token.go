@@ -31,6 +31,9 @@ const (
 	// pending requests and remembered decisions, and a Postgres index entry
 	// holds about 2.7 KB.
 	maxScopeBytes = 1024
+	// maxAccountBytes bounds a resource token's account, also part of
+	// those keys.
+	maxAccountBytes = 256
 )
 
 // The kinds of token a request asks for: a pending request's and a
@@ -206,6 +209,8 @@ func (s *Server) verifyAuthRequest(ctx context.Context, a *agent, req authReques
 		return tokenRequest{}, refuse("invalid_resource_token", "jti, sub, ps, presented_jti and agent_jkt are required")
 	case len(claim("scope")) > maxScopeBytes:
 		return tokenRequest{}, refuse("invalid_resource_token", "scope is over %d bytes", maxScopeBytes)
+	case len(claim("account")) > maxAccountBytes:
+		return tokenRequest{}, refuse("invalid_resource_token", "account is over %d bytes", maxAccountBytes)
 	case claim("ps") != s.cfg.Issuer:
 		return tokenRequest{}, refuse("invalid_resource_token", "ps names another Person Server")
 	case claim("agent_jkt") != jkt:
@@ -334,7 +339,9 @@ func (s *Server) authDecision(ctx context.Context, a *agent, person string, req 
 	}
 	if err := s.db.NewSelect().Table("aauth_ps_consents").Column("kind", "approved", "scope").
 		Where("identity_id = ? AND person_user_id = ? AND resource = ? AND expires_at > ?", a.identity.ID, person, req.resource, s.now()).
-		Where("kind = ? OR (kind = ? AND NOT approved)", kindAuth, kindPerson).
+		// An auth decision is for one account; the person's denial of the
+		// agent at the resource is for every account there.
+		Where("(kind = ? AND account = ?) OR (kind = ? AND NOT approved)", kindAuth, req.account(), kindPerson).
 		Scan(ctx, &decided); err != nil {
 		return 0, err
 	}

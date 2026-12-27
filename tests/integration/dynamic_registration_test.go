@@ -11,8 +11,12 @@ import (
 // issueClientRegisterToken provisions a confidential client whose only allowed
 // scope is `client:register`, then runs the client_credentials grant against it
 // to mint an initial access token suitable for POST /oauth2/register.
-func issueClientRegisterToken(t *testing.T) string {
+func issueClientRegisterToken(t *testing.T, dpopProof ...string) string {
 	t.Helper()
+	headers := map[string]string{}
+	if len(dpopProof) > 0 {
+		headers["DPoP"] = dpopProof[0]
+	}
 	agentID := uid("dcr-registrant")
 	registerIdentity(t, agentID, []string{"client:register"})
 	client := registerOAuthClient(t, agentID, []string{"client:register"})
@@ -24,7 +28,7 @@ func issueClientRegisterToken(t *testing.T) string {
 		"account_id":    testAccountID,
 		"project_id":    testProjectID,
 		"scope":         "client:register",
-	}, nil)
+	}, headers)
 	require.Equal(t, http.StatusOK, resp.StatusCode, "client_credentials for client:register must succeed")
 	body := decode(t, resp)
 	token, _ := body["access_token"].(string)

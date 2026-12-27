@@ -28,12 +28,18 @@ func TestClassifyVerifiedClient(t *testing.T) {
 	}
 }
 
-func TestDPoPBindingSatisfied(t *testing.T) {
-	assert.True(t, dpopBindingSatisfied("", ""), "an unbound token needs no proof")
-	assert.True(t, dpopBindingSatisfied("", "jkt-a"))
-	assert.True(t, dpopBindingSatisfied("jkt-a", "jkt-a"))
-	assert.False(t, dpopBindingSatisfied("jkt-a", ""), "a bound token needs a proof")
-	assert.False(t, dpopBindingSatisfied("jkt-a", "jkt-b"), "a proof for another key does not do")
+func TestRevocationScopeCheckProof(t *testing.T) {
+	ctx := context.Background()
+	unread := func(context.Context) (string, error) { t.Error("the proof must not be read"); return "", nil }
+	proofOf := func(jkt string) func(context.Context) (string, error) {
+		return func(context.Context) (string, error) { return jkt, nil }
+	}
+	assert.NoError(t, revocationScope{requireDPoP: true, proofThumbprint: unread}.checkProof(ctx, ""), "an unbound token needs no proof")
+	assert.NoError(t, revocationScope{proofThumbprint: unread}.checkProof(ctx, "jkt-a"), "the caller is not held to the rule")
+	assert.NoError(t, revocationScope{requireDPoP: true, proofThumbprint: proofOf("jkt-a")}.checkProof(ctx, "jkt-a"))
+	assert.Error(t, revocationScope{requireDPoP: true}.checkProof(ctx, "jkt-a"), "a bound token needs a proof")
+	assert.Error(t, revocationScope{requireDPoP: true, proofThumbprint: proofOf("")}.checkProof(ctx, "jkt-a"))
+	assert.Error(t, revocationScope{requireDPoP: true, proofThumbprint: proofOf("jkt-b")}.checkProof(ctx, "jkt-a"), "a proof for another key does not do")
 }
 
 func TestCnfThumbprint(t *testing.T) {

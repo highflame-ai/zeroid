@@ -2,6 +2,7 @@ package domain
 
 import (
 	"errors"
+	"fmt"
 	"net/url"
 	"strings"
 	"time"
@@ -145,6 +146,12 @@ const (
 	JWTTypJWT = "JWT"
 )
 
+// ClaimExchangeOnly is the claim, always true, that marks a token as an
+// assertion for a third party (service_tokens.exchange_only_resources). It is
+// signed into the token so ZeroID keeps refusing it as an access token after
+// the resource leaves the configuration.
+const ClaimExchangeOnly = "exchange_only"
+
 // ValidJWTTyp reports whether v is a typ a policy may choose; empty means the
 // profile default.
 func ValidJWTTyp(v string) bool {
@@ -158,6 +165,17 @@ func (p *CredentialPolicy) IsExpired() bool {
 		return false
 	}
 	return !time.Now().Before(*p.ExpiresAt)
+}
+
+// ValidateEndpointURL checks raw against AAuth 1.0's rules for an endpoint
+// URL ("Endpoint and Other URLs"): https, with a host, and no userinfo,
+// query or fragment.
+func ValidateEndpointURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return fmt.Errorf("must be an https URL without userinfo, query or fragment, got %q", raw)
+	}
+	return nil
 }
 
 // ValidateServerIdentifier checks s against the AAuth server identifier rules
@@ -176,6 +194,12 @@ func ValidateServerIdentifier(s string) (string, error) {
 		return "", errors.New("more than scheme and host")
 	case s != strings.ToLower(s):
 		return "", errors.New("not lower case")
+	}
+	// An internationalized name in its ASCII form (A-labels, RFC 5890).
+	for _, c := range u.Host {
+		if c > 0x7f {
+			return "", errors.New("not ASCII: use the A-label (xn--) form")
+		}
 	}
 	return u.Host, nil
 }

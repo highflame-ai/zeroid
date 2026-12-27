@@ -1,15 +1,21 @@
 package integration_test
 
 import (
+	"context"
 	"crypto/ecdsa"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"net/http"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/highflame-ai/zeroid/domain"
 )
 
 // Introspection (RFC 7662) and revocation (RFC 7009) by caller class: a public
@@ -81,6 +87,22 @@ func revokeAs(t *testing.T, body map[string]any, headers map[string]string) {
 	resp := post(t, "/oauth2/token/revoke", body, headers)
 	require.Equal(t, http.StatusOK, resp.StatusCode, "RFC 7009 §2.2: the revocation answers 200")
 	_ = resp.Body.Close()
+}
+
+// revokeProof is the DPoP header of a revocation at baseURL proving key.
+func revokeProof(t *testing.T, baseURL string, key *ecdsa.PrivateKey) map[string]string {
+	t.Helper()
+	return map[string]string{"DPoP": buildDPoPProof(t, key, http.MethodPost, baseURL+"/oauth2/token/revoke", uuid.NewString())}
+}
+
+// revokeRefusedForProof sends a revocation that must answer invalid_dpop_proof.
+func revokeRefusedForProof(t *testing.T, body map[string]any, headers map[string]string, msg string) {
+	t.Helper()
+	resp := post(t, "/oauth2/token/revoke", body, headers)
+	require.Equal(t, http.StatusBadRequest, resp.StatusCode, msg)
+	got := decode(t, resp)
+	assert.Equal(t, "invalid_dpop_proof", got["error"], msg)
+	assert.NotEqual(t, true, got["revoked"], msg)
 }
 
 func useLegacyPublicClientInspection(t *testing.T) {
@@ -242,9 +264,6 @@ func TestTokenInspectionCaller_ConfidentialRevokeUnchanged(t *testing.T) {
 func TestTokenInspectionCaller_PublicClientRevokeDPoPBound(t *testing.T) {
 	_, client := foreignToken(t)
 	key, other := generateKey(t), generateKey(t)
-	proof := func(k *ecdsa.PrivateKey) map[string]string {
-		return map[string]string{"DPoP": buildDPoPProof(t, k, http.MethodPost, testServer.URL+"/oauth2/token/revoke", uuid.NewString())}
-	}
 
 	for _, kind := range []string{"access_token", "refresh_token"} {
 		t.Run(kind, func(t *testing.T) {
@@ -255,27 +274,153 @@ func TestTokenInspectionCaller_PublicClientRevokeDPoPBound(t *testing.T) {
 			}
 			body := map[string]any{"token": tok, "token_type_hint": kind, "client_id": testMCPClientID}
 
-			revokeAs(t, body, nil)
+			revokeRefusedForProof(t, body, nil, "no proof")
 			assert.True(t, activeByConfidential(t, access, client), "no proof: nothing revoked")
 
-			revokeAs(t, body, proof(other))
+			revokeRefusedForProof(t, body, revokeProof(t, testServer.URL, other), "a proof for another key")
 			assert.True(t, activeByConfidential(t, access, client), "a proof for another key: nothing revoked")
 
-			revokeAs(t, body, proof(key))
+			revokeAs(t, body, revokeProof(t, testServer.URL, key))
 			assert.False(t, activeByConfidential(t, access, client), "a proof for the bound key revokes")
 		})
 	}
 
 	// A malformed proof is refused outright.
 	access, _ := publicClientTokens(t, key)
-	resp := post(t, "/oauth2/token/revoke", map[string]any{"token": access, "client_id": testMCPClientID},
-		map[string]string{"DPoP": "not-a-proof"})
-	require.Equal(t, http.StatusBadRequest, resp.StatusCode)
-	assert.Equal(t, "invalid_dpop_proof", decode(t, resp)["error"])
+	revokeRefusedForProof(t, map[string]any{"token": access, "client_id": testMCPClientID},
+		map[string]string{"DPoP": "not-a-proof"}, "a malformed proof")
 	assert.True(t, activeByConfidential(t, access, client))
 
 	// Legacy: no proof asked for, and the header is not read.
 	useLegacyPublicClientInspection(t)
 	revokeAs(t, map[string]any{"token": access, "client_id": testMCPClientID}, map[string]string{"DPoP": "not-a-proof"})
 	assert.False(t, activeByConfidential(t, access, client))
+}
+
+// The proof is read only when the token to revoke needs one: a bad DPoP header
+// does not stop an unbound token's revocation, say whether another client's
+// token is bound, hide a client authentication failure, or fail a revocation
+// that has nothing left to do.
+func TestTokenInspectionCaller_PublicClientProofReadOnlyWhenNeeded(t *testing.T) {
+	foreign, client := foreignToken(t)
+	badProof := map[string]string{"DPoP": "not-a-proof"}
+
+	access, _ := publicClientTokens(t, nil)
+	revokeAs(t, map[string]any{"token": access, "client_id": testMCPClientID}, badProof)
+	assert.False(t, activeByConfidential(t, access, client), "an unbound access token needs no proof")
+
+	access, refresh := publicClientTokens(t, nil)
+	revokeAs(t, map[string]any{"token": refresh, "token_type_hint": "refresh_token", "client_id": testMCPClientID}, badProof)
+	assert.False(t, activeByConfidential(t, access, client), "an unbound refresh token needs no proof")
+
+	revokeAs(t, map[string]any{"token": foreign, "client_id": testMCPClientID}, badProof)
+	assert.True(t, activeByConfidential(t, foreign, client))
+
+	resp := post(t, "/oauth2/token/revoke", map[string]any{"token": foreign, "client_id": "no-such-client"}, badProof)
+	require.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+	assert.Equal(t, "invalid_client", decode(t, resp)["error"])
+
+	key := generateKey(t)
+	bound, _ := publicClientTokens(t, key)
+	body := map[string]any{"token": bound, "client_id": testMCPClientID}
+	revokeAs(t, body, revokeProof(t, testServer.URL, key))
+	require.False(t, activeByConfidential(t, bound, client))
+	revokeAs(t, body, nil) // already revoked: RFC 7009 §2.2
+}
+
+// A bound refresh token needs a proof for as long as its family has anything
+// left to revoke, and none after that (RFC 7009 §2.2).
+func TestTokenInspectionCaller_PublicClientRevokesDeadBoundRefreshToken(t *testing.T) {
+	_, client := foreignToken(t)
+	key := generateKey(t)
+	refreshBody := func(tok string) map[string]any {
+		return map[string]any{"token": tok, "token_type_hint": "refresh_token", "client_id": testMCPClientID}
+	}
+	expire := func(tok string) {
+		sum := sha256.Sum256([]byte(tok))
+		res, err := testDB.ExecContext(context.Background(),
+			"UPDATE refresh_tokens SET expires_at = NOW() - interval '1 minute' WHERE token_hash = ?", hex.EncodeToString(sum[:]))
+		require.NoError(t, err)
+		n, err := res.RowsAffected()
+		require.NoError(t, err)
+		require.EqualValues(t, 1, n)
+	}
+
+	// Rotated out, but its successor is live.
+	_, rotated := publicClientTokens(t, key)
+	resp := post(t, "/oauth2/token", map[string]any{
+		"grant_type": "refresh_token", "client_id": testMCPClientID, "refresh_token": rotated,
+	}, map[string]string{"DPoP": buildDPoPProof(t, key, http.MethodPost, testServer.URL+"/oauth2/token", uuid.NewString())})
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	successor := decode(t, resp)["access_token"].(string)
+	revokeRefusedForProof(t, refreshBody(rotated), nil, "a rotated-out token of a live family")
+	assert.True(t, activeByConfidential(t, successor, client))
+
+	// Revoked with its proof: a retry, with none or the spent one, is a 200.
+	proof := revokeProof(t, testServer.URL, key)
+	revokeAs(t, refreshBody(rotated), proof)
+	assert.False(t, activeByConfidential(t, successor, client))
+	revokeAs(t, refreshBody(rotated), nil)
+	revokeAs(t, refreshBody(rotated), proof)
+
+	// Expired: the access token issued with it still needs the proof, and once
+	// that is gone nothing does.
+	access, expired := publicClientTokens(t, key)
+	expire(expired)
+	revokeRefusedForProof(t, refreshBody(expired), nil, "an expired refresh token with a live access token")
+	revokeAs(t, map[string]any{"token": access, "client_id": testMCPClientID}, revokeProof(t, testServer.URL, key))
+	revokeAs(t, refreshBody(expired), nil)
+}
+
+// A sign-out with the right proof ends the session even when a refresh is in
+// flight and the presented token expires before it commits: nothing committed
+// is live then, but the refresh is about to add a new token to the family.
+func TestTokenInspectionCaller_PublicClientRevocationWaitsForRefresh(t *testing.T) {
+	ctx := context.Background()
+	key := generateKey(t)
+	access, refresh := publicClientTokens(t, key)
+	revokeAs(t, map[string]any{"token": access, "client_id": testMCPClientID}, revokeProof(t, testServer.URL, key))
+	sum := sha256.Sum256([]byte(refresh))
+	var row domain.RefreshToken
+	require.NoError(t, testDB.NewSelect().Model(&row).Where("token_hash = ?", hex.EncodeToString(sum[:])).Scan(ctx))
+	_, err := testDB.NewUpdate().Model(&row).Set("expires_at = NOW() - interval '1 second'").WherePK().Exec(ctx)
+	require.NoError(t, err)
+
+	// The refresh: claimed before the expiry, not committed yet.
+	tx, err := testDB.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	_, err = tx.NewUpdate().Model(&row).Set("state = ?", domain.RefreshTokenStateRevoked).Set("revoked_at = NOW()").WherePK().Exec(ctx)
+	require.NoError(t, err)
+	successor := row
+	successor.ID, successor.TokenHash, successor.ExpiresAt = uuid.NewString(), uid("successor"), time.Now().Add(time.Hour)
+	_, err = tx.NewInsert().Model(&successor).Exec(ctx)
+	require.NoError(t, err)
+
+	proof := revokeProof(t, testServer.URL, key)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		revokeAs(t, map[string]any{"token": refresh, "token_type_hint": "refresh_token", "client_id": testMCPClientID}, proof)
+	}()
+	waitForLockWait(t) // on the refresh; without the wait it would answer at once
+	require.NoError(t, tx.Commit())
+	<-done
+	var state string
+	require.NoError(t, testDB.NewSelect().Model((*domain.RefreshToken)(nil)).Column("state").Where("id = ?", successor.ID).Scan(ctx, &state))
+	assert.EqualValues(t, domain.RefreshTokenStateRevoked, state, "the session survived a successful sign-out")
+}
+
+// A token that records no client (the api_key grant's) belongs to no other
+// client, so holding it is enough to revoke it, also where anonymous callers
+// are refused.
+func TestTokenInspectionCaller_PublicClientRevokesTokenWithNoClient(t *testing.T) {
+	_, client := foreignToken(t)
+	testZeroIDServer.SetRequireTokenInspectionAuth(true)
+	t.Cleanup(func() { testZeroIDServer.SetRequireTokenInspectionAuth(false) })
+
+	token := issueAPIKeyToken(t, uid("revoke-no-client"))
+	require.NotContains(t, decodeJWTPayload(t, token), "client_id")
+	revokeAs(t, map[string]any{"token": token, "client_id": testMCPClientID}, nil)
+	assert.False(t, activeByConfidential(t, token, client))
 }

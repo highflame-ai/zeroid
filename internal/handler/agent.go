@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"slices"
 	"strings"
 	"time"
 
@@ -478,7 +477,7 @@ func selfKeyTokenRefusal(c internalMiddleware.AgentClaims) string {
 	// A token bound to another audience (a gateway, an RFC 8707 resource) is
 	// held by that audience too. It must not become a durable key: whoever
 	// holds it could otherwise enroll one on an agent that has none.
-	if !slices.Contains(c.Audience, c.Issuer) {
+	if !internalMiddleware.OnlyForIssuer(c.Audience, c.Issuer) {
 		return "key enrollment needs a token whose audience is this issuer, not one bound to another audience"
 	}
 	return ""

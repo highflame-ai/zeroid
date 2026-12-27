@@ -1,4 +1,4 @@
--- 098_service_keys_inherit_identity_policy.up.sql
+-- 100_service_keys_inherit_identity_policy.up.sql
 -- An API key follows its identity's current credential policy.
 --
 -- Until now every key stored a credential policy, and a key created without

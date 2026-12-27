@@ -6,6 +6,7 @@ package agentprovider
 import (
 	"bytes"
 	"context"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/highflame-ai/zeroid/domain"
 	"github.com/highflame-ai/zeroid/internal/aauth"
 	"github.com/highflame-ai/zeroid/internal/attestation"
 )
@@ -107,6 +109,12 @@ func (p *Server) revokeAtPersonServer(ctx context.Context, endpoint string, r pe
 	_ = json.Unmarshal(raw, &problem)
 	switch {
 	case res.StatusCode == http.StatusOK:
+		// A non-empty body it cannot parse as a JSON object is read as
+		// revocation_unavailable (AAuth 1.0 "Revocation Response"); a
+		// repeat is idempotent, so it is retried.
+		if body := jsontext.Value(bytes.TrimSpace(raw)); len(body) > 0 && (!body.IsValid() || body.Kind() != '{') {
+			return "", &errPSRetry{err: errors.New("a 200 whose body is not a JSON object: revocation_unavailable")}
+		}
 		return psOutcomeRevoked, nil
 	case res.StatusCode == http.StatusForbidden && problem.Error == "unsupported_iss":
 		return psOutcomeUnsupported, fmt.Errorf("the person server does not take revocations from this Agent Provider: %s", problem.Detail)
@@ -153,9 +161,8 @@ func (p *Server) psRevocationEndpoint(ctx context.Context, ps string) (string, e
 	case md.RevocationEndpoint == "":
 		return "", nil
 	}
-	u, err := url.Parse(md.RevocationEndpoint)
-	if err != nil || u.Scheme != "https" || u.Host == "" {
-		return "", &errPSRetry{err: fmt.Errorf("person server revocation_endpoint %q is not an https URL", md.RevocationEndpoint)}
+	if err := domain.ValidateEndpointURL(md.RevocationEndpoint); err != nil {
+		return "", &errPSRetry{err: fmt.Errorf("person server revocation_endpoint: %w", err)}
 	}
 	return md.RevocationEndpoint, nil
 }

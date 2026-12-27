@@ -558,8 +558,10 @@ func grantSupportsResource(grantType string) bool {
 //
 // Setting Audience here means that on the ordinary grants (client_credentials,
 // api_key, token-exchange, authorization_code) the CALLER chooses `aud`. That is
-// deliberate and safe only because nothing on this platform treats `aud` as an
-// authorization input:
+// deliberate and safe only because nothing on this platform treats a matching
+// `aud` as proof that a token was minted for it. ZeroID's own endpoints
+// (forward-auth, proof generation, key enrollment, rotation) only refuse on a
+// mismatch:
 //
 //   - Every downstream consumer constructs
 //     authjwt.VerifierConfig with Issuer + JWKSURL and leave Audience unset.

@@ -9,6 +9,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	zdomain "github.com/highflame-ai/zeroid/domain"
 )
 
 // AgentTokenType is the agent token's JWT typ (protocol draft, "Agent Token").
@@ -81,9 +83,10 @@ func VerifyAgentToken(raw, issuer string, keyFor func(kid string) (crypto.Public
 	if jti == "" {
 		return nil, errors.New("no jti")
 	}
+	// Compared exactly: agent and server identifiers are case-sensitive.
 	u, _ := url.Parse(issuer)
-	local, domain, ok := strings.Cut(strings.TrimPrefix(sub, "aauth:"), "@")
-	if !strings.HasPrefix(sub, "aauth:") || !ok || local == "" || u == nil || !strings.EqualFold(domain, u.Hostname()) {
+	_, domain, _ := strings.Cut(sub, "@")
+	if !ValidAgentIdentifier(sub) || u == nil || domain != u.Hostname() {
 		return nil, fmt.Errorf("sub %q is not an agent identifier of %s", sub, issuer)
 	}
 	key, err := CnfJWK(tok)
@@ -91,17 +94,44 @@ func VerifyAgentToken(raw, issuer string, keyFor func(kid string) (crypto.Public
 		return nil, err
 	}
 	out := &AgentClaims{Subject: sub, JTI: jti, ExpiresAt: exp, Cnf: key}
+	// AAuth 1.0 "Agent Token Verification", steps 2 and 3.
 	if v, ok := tok.Field("ps"); ok {
 		if out.PS, ok = v.(string); !ok {
 			return nil, errors.New("ps is not a string")
 		}
+		if _, err := zdomain.ValidateServerIdentifier(out.PS); err != nil {
+			return nil, fmt.Errorf("ps is not a server identifier: %w", err)
+		}
 	}
 	if v, ok := tok.Field("parent_agent"); ok {
-		if out.ParentAgent, ok = v.(string); !ok || !strings.HasPrefix(out.ParentAgent, "aauth:") {
+		if out.ParentAgent, ok = v.(string); !ok || !ValidAgentIdentifier(out.ParentAgent) {
 			return nil, errors.New("parent_agent is not an agent identifier")
 		}
 	}
 	return out, nil
+}
+
+// ValidAgentIdentifier reports whether s is an agent identifier (AAuth 1.0
+// "Agent Identifiers"): aauth:local@domain, the local part 1 to 255 ASCII
+// letters, digits and "-_+.", the domain a server identifier's host.
+func ValidAgentIdentifier(s string) bool {
+	rest, ok := strings.CutPrefix(s, "aauth:")
+	if !ok {
+		return false
+	}
+	local, domain, ok := strings.Cut(rest, "@")
+	if !ok || local == "" || len(local) > 255 || domain == "" {
+		return false
+	}
+	for _, c := range local {
+		switch {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9', strings.ContainsRune("-_+.", c):
+		default:
+			return false
+		}
+	}
+	_, err := zdomain.ValidateServerIdentifier("https://" + domain)
+	return err == nil
 }
 
 // UnverifiedIssuerSubject is the iss and sub of a compact JWT, read without

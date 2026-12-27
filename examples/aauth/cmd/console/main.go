@@ -149,6 +149,7 @@ type card struct {
 	Kind          string `json:"kind"`
 	Resource      string `json:"resource"`
 	Scope         string `json:"scope,omitempty"`
+	Account       string `json:"account,omitempty"`
 	Justification string `json:"justification,omitempty"`
 	ExpiresAt     string `json:"expires_at"`
 }
@@ -818,6 +819,9 @@ func (c *console) openCard(a *agentState, code string) {
 		Kind: fmt.Sprint(view["kind"]), Resource: fmt.Sprint(view["resource"]), ExpiresAt: fmt.Sprint(view["expires_at"])}
 	if s, ok := view["scope"].(string); ok {
 		cd.Scope = s
+	}
+	if acct, ok := view["account"].(string); ok {
+		cd.Account = acct
 	}
 	if j, ok := view["justification"].(string); ok {
 		cd.Justification = j

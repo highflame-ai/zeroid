@@ -142,9 +142,13 @@ func (s *Server) askPerson(w http.ResponseWriter, r *http.Request, a *agent, per
 		aauth.WriteError(w, r, http.StatusForbidden, "user_unreachable", "this Person Server has no way to reach the agent's person")
 		return
 	}
-	id, code, err := s.openPending(r.Context(), a, person, req, interaction, notify)
+	id, code, interacting, err := s.openPending(r.Context(), a, person, req, interaction, notify)
 	if err != nil {
 		serverError(w, r, "opening a pending request", err)
+		return
+	}
+	if interacting {
+		writePending(w, id, true) // the answer a poll of the request gets
 		return
 	}
 	writeAccepted(w, id, s.cfg.InteractionURL, code)
@@ -192,6 +196,19 @@ func (s *Server) consent(ctx context.Context, identityID, person, resource strin
 type tokenRequest struct {
 	resource, scope, justification string
 	auth                           *authGrant
+	// polled is set when the token is issued on a poll of an approved
+	// request, whose failures take the polling error codes.
+	polled bool
+}
+
+// account is the resource's account the request is for: its resource
+// token's account claim, or "" (account binding, AAuth 1.0 "Account
+// Binding"). Different accounts are different grants.
+func (r tokenRequest) account() string {
+	if r.auth != nil {
+		return r.auth.Account
+	}
+	return ""
 }
 
 func (r tokenRequest) kind() string {
@@ -202,25 +219,26 @@ func (r tokenRequest) kind() string {
 }
 
 // openPending returns the agent's open request of the same kind for the
-// resource and scope, or opens one and prompts the person.
-func (s *Server) openPending(ctx context.Context, a *agent, person string, req tokenRequest, interaction bool, notify Notifier) (id, code string, err error) {
+// resource and scope, or opens one and prompts the person. interacting says
+// the person has already arrived with the open request's code.
+func (s *Server) openPending(ctx context.Context, a *agent, person string, req tokenRequest, interaction bool, notify Notifier) (id, code string, interacting bool, err error) {
 	now := s.now()
-	// One open request per agent, kind, resource and scope (a unique index);
+	// One open request per agent, kind, resource, scope and account (a unique index);
 	// one past its expiry is closed first, so it no longer holds the place.
 	if _, err = s.db.NewUpdate().Table("aauth_ps_pending").Set("status = ?", statusExpired).
-		Where("identity_id = ? AND kind = ? AND resource = ? AND scope = ? AND status = ? AND expires_at <= ?",
-			a.identity.ID, req.kind(), req.resource, req.scope, statusPending, now).
+		Where("identity_id = ? AND kind = ? AND resource = ? AND scope = ? AND account = ? AND status = ? AND expires_at <= ?",
+			a.identity.ID, req.kind(), req.resource, req.scope, req.account(), statusPending, now).
 		Exec(ctx); err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	b := make([]byte, 24)
 	if _, err := rand.Read(b); err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	p := Prompt{
 		PendingID: base64.RawURLEncoding.EncodeToString(b), AccountID: a.identity.AccountID, ProjectID: a.identity.ProjectID,
 		PersonUserID: person, Agent: a.claims.Subject, AgentIdentityID: a.identity.ID, Kind: req.kind(), Resource: req.resource,
-		Scope: req.scope, Justification: req.justification, ExpiresAt: now.Add(pendingTTL),
+		Scope: req.scope, Account: req.account(), Justification: req.justification, ExpiresAt: now.Add(pendingTTL),
 	}
 	var codeHash any // NULL without interaction
 	if interaction {
@@ -228,21 +246,22 @@ func (s *Server) openPending(ctx context.Context, a *agent, person string, req t
 	}
 	// A repeat request, or one racing it, gets the open one: no second
 	// prompt, and with interaction the same code, so the one its person
-	// may already hold keeps working (an agent retrying after a timeout). An
+	// may already hold keeps working (an agent retrying after a timeout). Once
+	// the person has used it there is no code to give: it works once. An
 	// auth request keeps the newest verified tokens it was asked with.
 	var inserted bool
 	if err := s.db.NewRaw(`INSERT INTO aauth_ps_pending
-		(id, account_id, project_id, identity_id, person_user_id, kind, resource, scope, auth_request, justification, code_hash, created_at, expires_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT (identity_id, kind, resource, scope) WHERE status = 'pending'
+		(id, account_id, project_id, identity_id, person_user_id, kind, resource, scope, account, auth_request, justification, code_hash, created_at, expires_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (identity_id, kind, resource, scope, account) WHERE status = 'pending'
 		DO UPDATE SET auth_request = COALESCE(EXCLUDED.auth_request, aauth_ps_pending.auth_request)
-		RETURNING id, (xmax = 0)`,
-		p.PendingID, p.AccountID, p.ProjectID, p.AgentIdentityID, person, p.Kind, p.Resource, p.Scope, req.auth,
+		RETURNING id, (xmax = 0), interacting_at IS NOT NULL`,
+		p.PendingID, p.AccountID, p.ProjectID, p.AgentIdentityID, person, p.Kind, p.Resource, p.Scope, p.Account, req.auth,
 		p.Justification, codeHash, now, p.ExpiresAt).
-		Scan(ctx, &id, &inserted); err != nil {
-		return "", "", err
+		Scan(ctx, &id, &inserted, &interacting); err != nil {
+		return "", "", false, err
 	}
-	if interaction {
+	if interaction && !interacting {
 		code = s.interactionCode(id)
 		// A repeat of a request made without interaction, or one whose code
 		// an earlier release drew at random, gets this code stored now (a
@@ -250,13 +269,13 @@ func (s *Server) openPending(ctx context.Context, a *agent, person string, req t
 		if !inserted {
 			h := hashCode(code)
 			if _, err := s.db.NewUpdate().Table("aauth_ps_pending").Set("code_hash = ?", h).
-				Where("id = ? AND status = ? AND code_hash IS DISTINCT FROM ?", id, statusPending, h).Exec(ctx); err != nil {
-				return "", "", err
+				Where("id = ? AND status = ? AND interacting_at IS NULL AND code_hash IS DISTINCT FROM ?", id, statusPending, h).Exec(ctx); err != nil {
+				return "", "", false, err
 			}
 		}
 	}
 	if !inserted {
-		return id, code, nil
+		return id, code, interacting, nil
 	}
 	if notify != nil {
 		// Off the request: a slow notifier must not hold the agent's answer.
@@ -268,7 +287,7 @@ func (s *Server) openPending(ctx context.Context, a *agent, person string, req t
 			}
 		}()
 	}
-	return id, code, nil
+	return id, code, interacting, nil
 }
 
 // writeAccepted answers 202 with the pending URL (protocol draft, "Deferred
@@ -288,20 +307,26 @@ func writeAccepted(w http.ResponseWriter, id, interactionURL, code string) {
 	if v, err := httpsfv.Marshal(req); err == nil {
 		w.Header().Set("AAuth-Requirement", v)
 	}
-	writePending(w, id)
+	writePending(w, id, false)
 }
 
 // pollSeconds is the Retry-After of a pending request: a person answers in
 // seconds or minutes, so a tighter poll only costs reads.
 const pollSeconds = "5"
 
-// writePending answers 202: still waiting, poll the pending URL.
-func writePending(w http.ResponseWriter, id string) {
+// writePending answers 202: still waiting, poll the pending URL. It says
+// "interacting" once the person has arrived with the code, so the agent
+// stops prompting them.
+func writePending(w http.ResponseWriter, id string, interacting bool) {
 	h := w.Header()
 	h.Set("Location", pathPending+id)
 	h.Set("Retry-After", pollSeconds)
 	h.Set("Cache-Control", "no-store")
-	aauth.WriteJSON(w, http.StatusAccepted, map[string]string{"status": "pending"})
+	status := "pending"
+	if interacting {
+		status = "interacting"
+	}
+	aauth.WriteJSON(w, http.StatusAccepted, map[string]string{"status": status})
 }
 
 // issue issues the agent the token req asks for, for person, and answers
@@ -348,13 +373,9 @@ func (s *Server) issue(w http.ResponseWriter, r *http.Request, a *agent, person 
 		}
 		if g.PresentedExp.Before(notAfter) {
 			notAfter = g.PresentedExp
-			expired = func() {
-				aauth.WriteError(w, r, http.StatusBadRequest, "expired_presented_token", "the presented token has expired")
-			}
+			expired = func() { presentedExpired(w, r, req.polled) }
 		}
-		revoked = func() {
-			aauth.WriteError(w, r, http.StatusBadRequest, "revoked_presented_token", "the presented token was revoked")
-		}
+		revoked = func() { presentedRevoked(w, r, req.polled) }
 	} else {
 		claims["sub"] = directedSubject([]byte(s.cfg.SubjectSecret), a.identity.AccountID+":"+person, req.resource)
 		if jkt, err = a.claims.Cnf.Thumbprint(); err != nil {
@@ -454,6 +475,28 @@ func (s *Server) issue(w http.ResponseWriter, r *http.Request, a *agent, person 
 	}
 	aauth.WriteJSON(w, http.StatusOK, map[string]any{field: issued.AccessToken, "expires_in": issued.ExpiresIn})
 	return true
+}
+
+// presentedExpired answers that the token an auth request presented has
+// expired: expired_presented_token on the request (AAuth 1.0 "Token
+// Endpoint Error Codes"), 408 expired on a poll ("Polling Error Codes"),
+// after which the agent starts over with fresh tokens.
+func presentedExpired(w http.ResponseWriter, r *http.Request, polled bool) {
+	if polled {
+		aauth.WriteError(w, r, http.StatusRequestTimeout, "expired", "the presented token has expired")
+		return
+	}
+	aauth.WriteError(w, r, http.StatusBadRequest, "expired_presented_token", "the presented token has expired")
+}
+
+// presentedRevoked answers that the token an auth request presented was
+// revoked: revoked_presented_token on the request, 403 revoked on a poll.
+func presentedRevoked(w http.ResponseWriter, r *http.Request, polled bool) {
+	if polled {
+		aauth.WriteError(w, r, http.StatusForbidden, "revoked", "the presented token was revoked")
+		return
+	}
+	aauth.WriteError(w, r, http.StatusBadRequest, "revoked_presented_token", "the presented token was revoked")
 }
 
 // directedSubject is a person's identifier at one resource (protocol draft,

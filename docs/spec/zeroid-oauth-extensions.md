@@ -228,7 +228,8 @@ from the JWKS. `typ` is `at+jwt` (RFC 9068 §2.1),
 unless the identity's credential policy sets `jwt_typ = JWT` so the token stays
 a conformant JWT-SVID (JWT-SVID
 §2.3 permits only `JWT` or `JOSE`, so a token can satisfy one of the two specs,
-not both). Beyond the RFC 7519 registered claims, ZeroID emits the following.
+not both). A token for an exchange-only resource is always `JWT`
+(Section 5.8). Beyond the RFC 7519 registered claims, ZeroID emits the following.
 
 Tokens are issued in one **token profile** (Section 4.4), `rfc8693`, which
 adopts the RFC 8693 delegation semantics. The earlier `legacy` profile is
@@ -361,7 +362,9 @@ issued token to the proof key by setting:
 "cnf": { "jkt": "<RFC 7638 JWK SHA-256 thumbprint, base64url, no padding>" }
 ```
 
-and the token **response** `token_type` becomes `DPoP` instead of `Bearer`.
+and the token **response** `token_type` becomes `DPoP` instead of `Bearer`. A
+token for an exchange-only resource (Section 5.8) is the exception: it is never
+bound.
 `cnf` is set **only** from a server-validated proof; it can never be supplied by
 a caller (Section 8).
 
@@ -447,7 +450,8 @@ keep `allowed_scopes`.
 
 The response carries `issued_token_type`
 (`urn:ietf:params:oauth:token-type:access_token`, RFC 8693 §2.2.1) on every
-exchange mode.
+exchange mode, except that a token for an exchange-only resource reports
+`urn:ietf:params:oauth:token-type:jwt` (Section 5.8).
 
 A delegated credential can therefore never hold a scope its delegator lacked,
 nor one the sub-agent's policy forbids. Requesting a scope outside the
@@ -883,7 +887,15 @@ custom claims, and proof tokens (`400`). No entry may overlap another
 client's, and each client id must be covered by `reserved_client_ids`. This is
 for a third party that trusts ZeroID tokens by `iss`, `aud` and a subject
 claim, such as a cloud platform's workload federation policy, and must only
-see tokens the service obtained for a verified caller.
+see tokens the service obtained for a verified caller. Such a token is an
+assertion to that third party, not an access token. Its `typ` is `JWT`,
+whatever the credential policy's `jwt_typ` says, and the response carries
+`issued_token_type` `urn:ietf:params:oauth:token-type:jwt` and `token_type`
+`N_A` (RFC 8693 §2.2.1). It is never DPoP-bound: a proof sent with the
+request is still verified, but the token carries no `cnf`. Its
+`exchange_only` claim is `true`: ZeroID refuses such a token as an access
+token (forward-auth and the agent endpoints), also after its resource is
+removed from the configuration.
 
 ### 5.8.1 What a resource server checks
 
@@ -1631,9 +1643,9 @@ overrides the document.
 - Outer-shape validation only, by default. Per-type schema validation is opt-in
   through the `RegisterAuthorizationDetailValidator`-style hook pattern.
 
-A CIMD `client_id` is **not** accepted as an authenticated client at the
-introspection or revocation endpoints; the `none` advertised in those metadata
-arrays (Section 11.1) applies to *registered* public clients only.
+A CIMD client is **not** accepted at the introspection endpoint. The revocation
+endpoint accepts one, authenticated as its document declares, and revokes only
+tokens issued to that `client_id`.
 
 ### 12.5 Error reporting and redirects for CIMD clients
 

@@ -68,6 +68,12 @@ func TestVerifyAgentToken(t *testing.T) {
 		"an agent of elsewhere": {edit: func(c map[string]any) { c["sub"] = "aauth:a@evil.example" }, want: "not an agent identifier"},
 		"not an identifier":     {edit: func(c map[string]any) { c["sub"] = "a@ap.example" }, want: "not an agent identifier"},
 		"no cnf":                {edit: func(c map[string]any) { delete(c, "cnf") }, want: "cnf"},
+		// AAuth 1.0: identifiers compare exactly; ps and parent_agent are
+		// checked ("Agent Token Verification", steps 2 and 3).
+		"the domain in another case":     {edit: func(c map[string]any) { c["sub"] = "aauth:a@AP.example" }, want: "not an agent identifier"},
+		"a space in the local part":      {edit: func(c map[string]any) { c["sub"] = "aauth:my agent@ap.example" }, want: "not an agent identifier"},
+		"ps not a server identifier":     {edit: func(c map[string]any) { c["ps"] = "https://ps.example/v1" }, want: "ps is not a server identifier"},
+		"parent_agent not an identifier": {edit: func(c map[string]any) { c["parent_agent"] = "aauth:@ap.example" }, want: "parent_agent"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			typ, issuer := AgentTokenType, iss
@@ -106,5 +112,26 @@ func TestVerifyAgentToken(t *testing.T) {
 	}
 	if _, err := VerifyAgentToken(esTok, iss, keyFor, now); err == nil {
 		t.Error("an ES256 token verified under an Ed25519 key")
+	}
+}
+
+func TestValidAgentIdentifier(t *testing.T) {
+	for id, want := range map[string]bool{
+		"aauth:assistant-v2@agent.example":           true,
+		"aauth:planner.7f3c@vendor.example":          true,
+		"aauth:planner.7f3c+search1@vendor.example":  true,
+		"aauth:a@xn--nxasmq6b.example":               true,
+		"My Agent@agent.example":                     false,
+		"aauth:@agent.example":                       false,
+		"aauth:agent@http://agent.example":           false,
+		"aauth:agent@Agent.Example":                  false,
+		"aauth:agent@agent.example:8443":             false,
+		"aauth:agent@bücher.example":                 false,
+		"aauth:" + strings.Repeat("a", 256) + "@a.b": false,
+		"aauth:" + strings.Repeat("a", 255) + "@a.b": true,
+	} {
+		if got := ValidAgentIdentifier(id); got != want {
+			t.Errorf("%.40q: %v, want %v", id, got, want)
+		}
 	}
 }

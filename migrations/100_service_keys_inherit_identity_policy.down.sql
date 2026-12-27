@@ -1,9 +1,9 @@
--- 098_service_keys_inherit_identity_policy.down.sql
--- Reverses 098 for the code before it, which stored a policy on every key:
+-- 100_service_keys_inherit_identity_policy.down.sql
+-- Reverses 100 for the code before it, which stored a policy on every key:
 -- each active key that stores no policy and is linked to an identity stores
 -- the policy that governs its identity today (the identity's own, or its
--- tenant's default). No key gains or loses anything now. Keys that 098
--- cleared and keys created since are treated alike. The audit rows 098 wrote
+-- tenant's default). No key gains or loses anything now. Keys that 100
+-- cleared and keys created since are treated alike. The audit rows 100 wrote
 -- are kept.
 SET LOCAL lock_timeout = '5s';
 

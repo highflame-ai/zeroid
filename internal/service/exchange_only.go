@@ -12,17 +12,21 @@ import (
 // on-behalf exchange. An entry ending in "/" covers every resource under it,
 // so a deployment can reserve a gateway namespace once and leave each
 // integration's own audience under it out of the config. A third party that
-// trusts ZeroID tokens for such an audience, such as a cloud platform's federation policy matching iss, aud and
-// one subject claim, then trusts only tokens that service obtained on a
-// caller's behalf: no agent can mint the audience itself and go around the
-// service.
+// trusts ZeroID tokens for such an audience, such as a cloud platform's
+// federation policy matching iss, aud and one subject claim, then trusts only
+// tokens that service obtained on a caller's behalf: no agent can mint the
+// audience itself and go around the service.
 //
 // This is the registry oauth_resource.go's header asks for before a resource
 // may widen anything. Every other resource still only narrows.
 //
 // Such a token is an assertion to a third party, not an access token, so it is
 // signed with typ "JWT" instead of the at+jwt access-token type (RFC 9068
-// §2.1), whatever the identity policy's jwt_typ says.
+// §2.1), whatever the identity policy's jwt_typ says. A federation endpoint
+// may refuse an at+jwt assertion, as an access token presented as an identity
+// assertion. It is never DPoP-bound (no cnf), because the third party receives
+// no proof with it. Its exchange_only claim keeps ZeroID from accepting it
+// back, also once its resource is no longer listed.
 //
 // The check runs on the aud IssueCredential is about to sign, not where
 // `resource` is parsed, so it also covers audiences that arrive without a
@@ -34,7 +38,7 @@ import (
 // value matches.
 
 // tokenTypeNotApplicable is the RFC 8693 §2.2.1 token_type of an issued token
-// that is not an access token: an exchange-only token is an assertion.
+// that is not an access token.
 const tokenTypeNotApplicable = "N_A"
 
 // ErrExchangeOnlyResource is the cause of a refusal to put an exchange-only
@@ -62,20 +66,13 @@ func (s *CredentialService) setExchangeOnlyResources(byClient map[string][]strin
 }
 
 // checkExchangeOnly refuses any value in audiences that an exchange-only
-// entry covers (resourceCovers), unless onBehalfClient is the client that
+// entry covers (ResourceCovers), unless onBehalfClient is the client that
 // entry is listed under. onBehalfClient is non-empty only on the on-behalf
-// exchange (see IssueRequest.onBehalfClientID).
-func (s *CredentialService) checkExchangeOnly(onBehalfClient string, audiences []string) error {
-	_, err := s.exchangeOnlyAudience(onBehalfClient, audiences)
-	return err
-}
-
-// exchangeOnlyAudience is checkExchangeOnly that also reports whether any
-// value in audiences is an exchange-only resource it allowed. The check and
-// the report read one snapshot of the entries, so a reload between them
-// cannot mark a token the check did not see as exchange-only. A true result
-// means the token is the listed client's on-behalf exchange token.
-func (s *CredentialService) exchangeOnlyAudience(onBehalfClient string, audiences []string) (bool, error) {
+// exchange (see IssueRequest.onBehalfClientID). It also reports whether any
+// value is an exchange-only resource it allowed, which means the token is the
+// listed client's on-behalf exchange token. Both answers come from one
+// snapshot of the entries, so a reload cannot make them disagree.
+func (s *CredentialService) checkExchangeOnly(onBehalfClient string, audiences []string) (bool, error) {
 	if s == nil {
 		return false, nil // no credential service, so nothing is issued and nothing is listed
 	}

@@ -53,12 +53,6 @@ func classifyVerifiedClient(clientID, clientSecret, assertion, assertionType str
 	}
 }
 
-// PresentsPublicClient reports whether these credentials identify a public
-// client: a client_id with no secret and no assertion.
-func PresentsPublicClient(clientID, clientSecret, assertion, assertionType string) bool {
-	return classifyVerifiedClient(clientID, clientSecret, assertion, assertionType).Class == CallerPublic
-}
-
 // SetLegacyPublicClientInspection restores the earlier handling of a public
 // client on introspection and revocation (no refusal, no own-token or DPoP
 // rule, "none" in metadata). Off by default; anonymous and confidential
@@ -142,13 +136,6 @@ func (s *OAuthService) IntrospectForCaller(ctx context.Context, req Introspectio
 		return inactive, nil
 	}
 	return result, nil
-}
-
-// dpopBindingSatisfied reports whether a token bound to jkt (RFC 9449 §6) may
-// be reached with a proof whose key has thumbprint presented. An unbound
-// token (jkt empty) always may.
-func dpopBindingSatisfied(jkt, presented string) bool {
-	return jkt == "" || jkt == presented
 }
 
 // cnfThumbprint returns the jkt member of a cnf claim value, or "".

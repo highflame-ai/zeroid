@@ -1,6 +1,7 @@
 package integration_test
 
 import (
+	"context"
 	"net/http"
 	"testing"
 
@@ -79,6 +80,10 @@ func TestPolicyCeiling_RotateEnforcesTightenedTTL(t *testing.T) {
 		"rotate must NOT re-mint a credential whose inherited TTL exceeds the since-tightened policy ceiling")
 	assert.GreaterOrEqual(t, resp.StatusCode, 400,
 		"rotate against a tightened TTL ceiling must fail, not silently re-issue the old TTL")
+	var revoked bool
+	require.NoError(t, testDB.NewSelect().Table("issued_credentials").Column("is_revoked").
+		Where("id = ?", credID).Scan(context.Background(), &revoked))
+	assert.False(t, revoked, "a refused rotation leaves the old credential working")
 }
 
 // TestPolicyCeiling_RotateEnforcesGrantType pins the grant-type axis on the

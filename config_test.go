@@ -1496,6 +1496,8 @@ func TestValidateAAuthPersonServer(t *testing.T) {
 		"http logo":            {func(c *Config) { c.AAuth.PersonServer.LogoURI = "http://acme.example/logo.svg" }, "aauth.person_server.logo_uri must be an https URL"},
 		"http interaction":     {func(c *Config) { c.AAuth.PersonServer.InteractionURL = "http://consent.example.com" }, "aauth.person_server.interaction_url must be an https URL"},
 		"interaction userinfo": {func(c *Config) { c.AAuth.PersonServer.InteractionURL = "https://u:p@consent.example.com" }, "aauth.person_server.interaction_url must be an https URL"},
+		"interaction no host":  {func(c *Config) { c.AAuth.PersonServer.InteractionURL = "https://:443/consent" }, "aauth.person_server.interaction_url must be an https URL"},
+		"interaction query":    {func(c *Config) { c.AAuth.PersonServer.InteractionURL = "https://consent.example.com/aauth?tenant=a" }, "aauth.person_server.interaction_url must be an https URL"},
 		"no usable issuer": {func(c *Config) {
 			c.AAuth.AgentProvider = AAuthAgentProviderConfig{}
 			c.Token.Issuer = "https://auth.example.com/zeroid"

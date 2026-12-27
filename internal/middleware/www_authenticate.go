@@ -2,6 +2,8 @@ package middleware
 
 import (
 	"strings"
+
+	"github.com/highflame-ai/zeroid/pkg/dpop"
 )
 
 // WWWAuthenticate builds a Bearer WWW-Authenticate challenge value combining
@@ -41,6 +43,22 @@ import (
 // without sanitizing first. Callers SHOULD still pre-validate; the strip
 // is defense-in-depth.
 func WWWAuthenticate(errorCode, errorDesc, resourceMetadataURL string) string {
+	params := challengeParams(errorCode, errorDesc, resourceMetadataURL)
+	if len(params) == 0 {
+		return SchemeBearer
+	}
+	return SchemeBearer + " " + strings.Join(params, ", ")
+}
+
+// DPoPChallenge is WWWAuthenticate under the DPoP scheme, naming the proof
+// algorithms accepted (RFC 9449 §7.1).
+func DPoPChallenge(errorCode, errorDesc, resourceMetadataURL string) string {
+	params := append(challengeParams(errorCode, errorDesc, resourceMetadataURL),
+		"algs="+httpQuotedString(strings.Join(dpop.AllowedAlgorithms(), " ")))
+	return SchemeDPoP + " " + strings.Join(params, ", ")
+}
+
+func challengeParams(errorCode, errorDesc, resourceMetadataURL string) []string {
 	var params []string
 	if errorCode != "" {
 		params = append(params, "error="+httpQuotedString(errorCode))
@@ -51,10 +69,7 @@ func WWWAuthenticate(errorCode, errorDesc, resourceMetadataURL string) string {
 	if resourceMetadataURL != "" {
 		params = append(params, "resource_metadata="+httpQuotedString(resourceMetadataURL))
 	}
-	if len(params) == 0 {
-		return "Bearer"
-	}
-	return "Bearer " + strings.Join(params, ", ")
+	return params
 }
 
 // httpQuotedString wraps s in double quotes and escapes only the two
