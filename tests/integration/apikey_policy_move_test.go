@@ -293,71 +293,181 @@ func TestAPIKeyGrant_UnloadableIdentityRefused(t *testing.T) {
 	assert.NotContains(t, body, "access_token")
 }
 
-// Migration 100 drops the stored policy from every key whose policy is its
-// identity's own (or, for an identity with none, its tenant default), and
-// keeps a key's policy that differs from its identity's, with an audit row
-// for each key it changes. The down script stores each linked key's identity
-// policy again.
+// migration100 runs migration 100 in a transaction that the test rolls back.
+// exec runs a statement in it, and keyPolicy reads the stored policy of an
+// identity's active key.
+type migration100 struct {
+	t  *testing.T
+	tx bun.Tx
+}
+
+func newMigration100(t *testing.T) *migration100 {
+	t.Helper()
+	tx, err := testDB.BeginTx(context.Background(), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tx.Rollback() })
+	return &migration100{t: t, tx: tx}
+}
+
+func (m *migration100) exec(q string, args ...any) {
+	m.t.Helper()
+	_, err := m.tx.ExecContext(context.Background(), q, args...)
+	require.NoError(m.t, err)
+}
+
+func (m *migration100) run(direction string) {
+	m.t.Helper()
+	b, err := fs.ReadFile(zeroid.MigrationFiles(), "100_service_keys_inherit_identity_policy."+direction+".sql")
+	require.NoError(m.t, err)
+	m.exec(string(b))
+}
+
+func (m *migration100) keyPolicy(identityID string) *string {
+	m.t.Helper()
+	var p *string
+	require.NoError(m.t, m.tx.QueryRowContext(context.Background(),
+		`SELECT credential_policy_id::text FROM service_keys WHERE identity_id = ? AND state = 'active'`,
+		identityID).Scan(&p))
+	return p
+}
+
+// storeKeyPolicy gives the identity's key policyID, as an earlier version
+// stored a policy on every key.
+func (m *migration100) storeKeyPolicy(identityID, policyID string) {
+	m.t.Helper()
+	m.exec(`UPDATE service_keys SET credential_policy_id = ? WHERE identity_id = ?`, policyID, identityID)
+}
+
+// namedNoPolicyLongAgo makes the identity name no policy, as if it had named
+// none since a day before its key was created: an earlier version wrote such
+// identities, which follow their tenant's default.
+func (m *migration100) namedNoPolicyLongAgo(identityID string) {
+	m.t.Helper()
+	m.exec(`UPDATE identities SET credential_policy_id = NULL WHERE id = ?`, identityID)
+	m.exec(`UPDATE identity_audit_logs SET created_at = created_at - INTERVAL '1 day'
+	        WHERE table_name = 'identities' AND action = 'UPDATE' AND identity_id = ?`, identityID)
+}
+
+// defaultPolicyKey registers, in a tenant of its own, an identity with a key,
+// and returns the identity and its tenant's default policy.
+func defaultPolicyKey(t *testing.T) (string, string) {
+	t.Helper()
+	acct, proj := uid("acct-mig100"), uid("proj-mig100")
+	headers := tenantHeaders(acct, proj)
+	identityID := registerIdentityWithPolicy(t, uid("mig100-default"), "", "", nil, headers)
+	createPolicyKey(t, "", identityID, headers)
+	var defaultPolicy string
+	require.NoError(t, testDB.NewSelect().Table("credential_policies").Column("id").
+		Where("account_id = ?", acct).Where("project_id = ?", proj).
+		Where("name = 'default'").Where("is_active").
+		Scan(context.Background(), &defaultPolicy))
+	require.NotEmpty(t, defaultPolicy)
+	return identityID, defaultPolicy
+}
+
+// Migration 100 drops the stored policy of a key only where the audit log
+// shows it is the policy that governed the key's identity when the key was
+// created, and that nothing has changed it since: the identity's own policy,
+// or, for an identity that names none, its tenant's default. It writes an
+// audit row for each key it changes. A key with a policy of its own keeps it,
+// and so do a key narrowed on purpose to a policy its identity moved to later
+// and a key created before the audit log was complete (migration 066). The
+// down script stores each linked key's identity policy again.
 func TestMigration100_KeysInheritIdentityPolicy(t *testing.T) {
-	ctx := context.Background()
-	read := func(name string) string {
-		b, err := fs.ReadFile(zeroid.MigrationFiles(), name)
-		require.NoError(t, err)
-		return string(b)
-	}
 	narrow := movePolicy(t, "mig-narrow", []string{"data:read"}, []string{"api_key"}, 900)
 	wide := movePolicy(t, "mig-wide", []string{"data:read", "data:write"}, []string{"api_key"}, 1800)
 	inherited := registerAgentUnderPolicy(t, wide, "")
 	own := registerAgentUnderPolicy(t, wide, narrow)
-	// Registered with no policy named, so it is governed by the default.
-	legacy := registerAgentUnderPolicy(t, "", "")
-	var defaultPolicy string
-	require.NoError(t, testDB.NewSelect().Table("identities").Column("credential_policy_id").
-		Where("id = ?", legacy.AgentID).Scan(ctx, &defaultPolicy))
-	require.NotEmpty(t, defaultPolicy)
+	narrowedThenMoved := registerAgentUnderPolicy(t, wide, narrow)
+	beforeLog := registerAgentUnderPolicy(t, wide, "")
+	legacy, defaultPolicy := defaultPolicyKey(t)
 
-	tx, err := testDB.BeginTx(ctx, nil)
-	require.NoError(t, err)
-	defer func() { _ = tx.Rollback() }()
-	exec := func(q string, args ...any) {
-		_, err := tx.ExecContext(ctx, q, args...)
-		require.NoError(t, err)
-	}
-	keyPolicy := func(identityID string) *string {
-		var p *string
-		require.NoError(t, tx.QueryRowContext(ctx,
-			`SELECT credential_policy_id::text FROM service_keys WHERE identity_id = ? AND state = 'active'`,
-			identityID).Scan(&p))
-		return p
+	m := newMigration100(t)
+	m.storeKeyPolicy(inherited.AgentID, wide)
+	m.storeKeyPolicy(beforeLog.AgentID, wide)
+	m.namedNoPolicyLongAgo(legacy)
+	m.storeKeyPolicy(legacy, defaultPolicy)
+	// The identity moves to the policy its key was narrowed to, so the two
+	// match: only the log shows the key's policy is its own.
+	m.exec(`UPDATE identities SET credential_policy_id = ? WHERE id = ?`, narrow, narrowedThenMoved.AgentID)
+	// As 067 marks the rows written before 066.
+	m.exec(`UPDATE identity_audit_logs SET txid = '0'
+	        WHERE table_name = 'service_keys' AND action = 'CREATE_KEY' AND identity_id = ?`, beforeLog.AgentID)
+	m.run("up")
+
+	assert.Nil(t, m.keyPolicy(inherited.AgentID), "a key holding a copy of its identity's policy follows the identity")
+	assert.Nil(t, m.keyPolicy(legacy), "a key holding the default of an identity with no policy follows the identity")
+	for name, c := range map[string]struct{ identityID, policy string }{
+		"a key with a policy of its own keeps it":                           {own.AgentID, narrow},
+		"a key narrowed to the policy its identity moved to later keeps it": {narrowedThenMoved.AgentID, narrow},
+		"a key created before the audit log was complete keeps its policy":  {beforeLog.AgentID, wide},
+	} {
+		if p := m.keyPolicy(c.identityID); assert.NotNil(t, p, name) {
+			assert.Equal(t, c.policy, *p, name)
+		}
 	}
 
-	// Rows as an earlier version wrote them: every key stores a policy.
-	exec(`UPDATE service_keys SET credential_policy_id = ? WHERE identity_id = ?`, wide, inherited.AgentID)
-	exec(`UPDATE identities SET credential_policy_id = NULL WHERE id = ?`, legacy.AgentID)
-	exec(`UPDATE service_keys SET credential_policy_id = ? WHERE identity_id = ?`, defaultPolicy, legacy.AgentID)
-	exec(read("100_service_keys_inherit_identity_policy.up.sql"))
-
-	assert.Nil(t, keyPolicy(inherited.AgentID), "a key holding its identity's policy follows the identity")
-	assert.Nil(t, keyPolicy(legacy.AgentID), "a key holding the default of an identity with no policy follows the identity")
-	if p := keyPolicy(own.AgentID); assert.NotNil(t, p) {
-		assert.Equal(t, narrow, *p, "a key with a policy of its own keeps it")
+	// The identity moves back to the wider policy. The key still stores the
+	// policy it was narrowed to, which issuance holds it to
+	// (TestAPIKeyPolicyMove_DeliberatelyNarrowerKeyStaysNarrower).
+	m.exec(`UPDATE identities SET credential_policy_id = ? WHERE id = ?`, wide, narrowedThenMoved.AgentID)
+	if p := m.keyPolicy(narrowedThenMoved.AgentID); assert.NotNil(t, p) {
+		assert.Equal(t, narrow, *p, "the key is still held to the policy it was narrowed to")
 	}
+
+	all := []string{inherited.AgentID, legacy, own.AgentID, narrowedThenMoved.AgentID, beforeLog.AgentID}
 	var audited []string
-	require.NoError(t, tx.NewSelect().TableExpr("identity_audit_logs").
+	require.NoError(t, m.tx.NewSelect().TableExpr("identity_audit_logs").
 		ColumnExpr("old_data->>'credential_policy_id'").
 		Where("action = 'UPDATE_KEY_POLICY'").
-		Where("identity_id IN (?)", bun.List([]string{inherited.AgentID, legacy.AgentID, own.AgentID})).
-		Scan(ctx, &audited))
+		Where("identity_id IN (?)", bun.List(all)).
+		Scan(context.Background(), &audited))
 	assert.ElementsMatch(t, []string{wide, defaultPolicy}, audited, "one audit row per cleared key, naming the policy it stored")
 
-	exec(read("100_service_keys_inherit_identity_policy.down.sql"))
-	if p := keyPolicy(inherited.AgentID); assert.NotNil(t, p) {
-		assert.Equal(t, wide, *p)
+	m.run("down")
+	for identityID, policy := range map[string]string{
+		inherited.AgentID:         wide,
+		legacy:                    defaultPolicy,
+		own.AgentID:               narrow,
+		narrowedThenMoved.AgentID: narrow,
+		beforeLog.AgentID:         wide,
+	} {
+		if p := m.keyPolicy(identityID); assert.NotNil(t, p) {
+			assert.Equal(t, policy, *p)
+		}
 	}
-	if p := keyPolicy(legacy.AgentID); assert.NotNil(t, p) {
-		assert.Equal(t, defaultPolicy, *p)
-	}
-	if p := keyPolicy(own.AgentID); assert.NotNil(t, p) {
-		assert.Equal(t, narrow, *p)
+}
+
+// A key of an identity that follows its tenant's default keeps the default
+// it stores when the log shows the tenant's default changed after the key
+// was created, or when the tenant has no single default.
+func TestMigration100_KeyKeepsPolicyWhenTheDefaultChanged(t *testing.T) {
+	for name, change := range map[string]func(m *migration100, defaultPolicy string){
+		"the default was renamed and named default again": func(m *migration100, defaultPolicy string) {
+			m.exec(`UPDATE credential_policies SET name = 'was-default' WHERE id = ?`, defaultPolicy)
+			m.exec(`UPDATE credential_policies SET name = 'default' WHERE id = ?`, defaultPolicy)
+		},
+		"the default was turned off and on again": func(m *migration100, defaultPolicy string) {
+			m.exec(`UPDATE credential_policies SET is_active = FALSE WHERE id = ?`, defaultPolicy)
+			m.exec(`UPDATE credential_policies SET is_active = TRUE WHERE id = ?`, defaultPolicy)
+		},
+		"the tenant has two active policies named default": func(m *migration100, defaultPolicy string) {
+			m.exec(`INSERT INTO credential_policies
+			        SELECT (jsonb_populate_record(NULL::credential_policies, to_jsonb(cp) || jsonb_build_object(
+			            'id', gen_random_uuid(), 'source', 'test', 'source_key', 'second-default'))).*
+			        FROM credential_policies AS cp WHERE cp.id = ?`, defaultPolicy)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			identityID, defaultPolicy := defaultPolicyKey(t)
+			m := newMigration100(t)
+			m.namedNoPolicyLongAgo(identityID)
+			m.storeKeyPolicy(identityID, defaultPolicy)
+			change(m, defaultPolicy)
+			m.run("up")
+			if p := m.keyPolicy(identityID); assert.NotNil(t, p) {
+				assert.Equal(t, defaultPolicy, *p)
+			}
+		})
 	}
 }

@@ -4,7 +4,8 @@
 -- the policy that governs its identity today (the identity's own, or its
 -- tenant's default). No key gains or loses anything now. Keys that 100
 -- cleared and keys created since are treated alike. The audit rows 100 wrote
--- are kept.
+-- are kept. A tenant with more than one active policy named default gets the
+-- oldest, so the script does not fail on it.
 SET LOCAL lock_timeout = '5s';
 
 UPDATE service_keys AS sk
@@ -14,6 +15,8 @@ SET credential_policy_id = COALESCE(i.credential_policy_id, (
           AND cp.project_id = i.project_id
           AND cp.name = 'default'
           AND cp.is_active
+        ORDER BY cp.created_at, cp.id
+        LIMIT 1
     )),
     updated_at = NOW()
 FROM identities AS i
