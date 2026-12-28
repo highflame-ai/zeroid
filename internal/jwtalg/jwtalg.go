@@ -23,28 +23,58 @@ var allowed = map[string]struct{}{
 	"PS256": {}, "PS384": {}, "PS512": {},
 }
 
+// postQuantum is what ValidateAssertion accepts beside allowed: ML-DSA
+// (FIPS 204, RFC 9964).
+var postQuantum = map[string]struct{}{
+	"ML-DSA-65": {}, "ML-DSA-87": {},
+}
+
 // Validate decodes only the protected header (everything before the first
 // ".") and checks alg against the allow-list. No signature work runs.
 func Validate(tokenStr string) error {
+	alg, err := headerAlg(tokenStr)
+	if err != nil {
+		return err
+	}
+	if _, ok := allowed[alg]; !ok {
+		return fmt.Errorf("%w: %q is not in the JWT-SVID allow-list", ErrUnsupportedAlg, alg)
+	}
+	return nil
+}
+
+// ValidateAssertion is Validate for a JWT that an agent or an OAuth client
+// signs with the key it registered here: an assertion, an actor token or a key
+// proof. Those keys may also be ML-DSA. Tokens this server or an external
+// issuer signs go through Validate.
+func ValidateAssertion(tokenStr string) error {
+	alg, err := headerAlg(tokenStr)
+	if err != nil {
+		return err
+	}
+	if _, ok := postQuantum[alg]; ok {
+		return nil
+	}
+	return Validate(tokenStr)
+}
+
+// headerAlg reads the alg member of a compact JWS's protected header.
+func headerAlg(tokenStr string) (string, error) {
 	header, _, found := strings.Cut(tokenStr, ".")
 	if !found || header == "" {
-		return fmt.Errorf("%w: token is not a compact JWS", ErrUnsupportedAlg)
+		return "", fmt.Errorf("%w: token is not a compact JWS", ErrUnsupportedAlg)
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(header)
 	if err != nil {
-		return fmt.Errorf("%w: header is not valid base64url: %v", ErrUnsupportedAlg, err)
+		return "", fmt.Errorf("%w: header is not valid base64url: %v", ErrUnsupportedAlg, err)
 	}
 	var hdr struct {
 		Alg string `json:"alg"`
 	}
 	if err := json.Unmarshal(raw, &hdr); err != nil {
-		return fmt.Errorf("%w: header is not valid JSON: %v", ErrUnsupportedAlg, err)
+		return "", fmt.Errorf("%w: header is not valid JSON: %v", ErrUnsupportedAlg, err)
 	}
 	if hdr.Alg == "" {
-		return fmt.Errorf("%w: alg header is missing", ErrUnsupportedAlg)
+		return "", fmt.Errorf("%w: alg header is missing", ErrUnsupportedAlg)
 	}
-	if _, ok := allowed[hdr.Alg]; !ok {
-		return fmt.Errorf("%w: %q is not in the JWT-SVID allow-list", ErrUnsupportedAlg, hdr.Alg)
-	}
-	return nil
+	return hdr.Alg, nil
 }

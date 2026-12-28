@@ -210,7 +210,7 @@ func (s *Server) rekeyableClient(c *domain.OAuthClient) error {
 const maxClientKeyIDLen = 128
 
 // checkClientKeySet applies the key checks every client key set gets
-// (service.ValidatePrivateKeyJWTSet: public EC or RSA signing keys only), then
+// (service.ValidatePrivateKeyJWTSet: public EC, RSA or ML-DSA signing keys only), then
 // SetIdentityClientKeys' own: a set of 1 to MaxIdentityClientKeys keys, each
 // with a distinct kid of at most maxClientKeyIDLen characters. It returns the
 // kids.

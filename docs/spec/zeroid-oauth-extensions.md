@@ -597,12 +597,13 @@ An administrator can also supply the key as `public_key_pem` on
 `POST /agents/register`, `POST /identities`, `PATCH /agents/registry/{id}`
 (admin recovery, no proof-of-possession) and `PATCH /identities/{id}`. On every
 path the value **MUST** be a PEM `PUBLIC KEY` block holding an SPKI key of one
-of three kinds, and the key fixes the algorithm of every assertion, actor token
-and key proof it verifies: EC P-256 (`ES256`), EC P-384 (`ES384`), or RSA of
-3072 to 8192 bits (`RS256`). Anything else (another curve, a smaller RSA key, a
+of four kinds, and the key fixes the algorithm of every assertion, actor token
+and key proof it verifies: EC P-256 (`ES256`), EC P-384 (`ES384`), RSA of
+3072 to 8192 bits (`RS256`), or ML-DSA (FIPS 204) as `ML-DSA-65` or `ML-DSA-87`
+(RFC 9964). Anything else (another curve, a smaller RSA key, ML-DSA-44, a
 private-key block, non-PEM text) is rejected with `400` and a detail of the form
-`invalid public_key_pem: must be a PEM-encoded P-256, P-384 or RSA (3072 bits or
-more) public key: <reason>`. On the two `PATCH` paths an
+`invalid public_key_pem: must be a PEM-encoded P-256, P-384, RSA (3072 bits or
+more), ML-DSA-65 or ML-DSA-87 public key: <reason>`. On the two `PATCH` paths an
 empty or omitted value leaves the enrolled key unchanged; no admin path clears
 one.
 

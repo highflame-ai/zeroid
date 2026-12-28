@@ -123,7 +123,7 @@ func newJWKFixtures(t *testing.T) jwkFixtures {
 	}
 }
 
-// mldsaPub is a post-quantum public key: a type this server does not accept.
+// mldsaPub is an ML-DSA public key that is not valid: pub is too short.
 var mldsaPub = map[string]any{"kty": "AKP", "alg": "ML-DSA-65", "pub": "AAAA"}
 
 func with(m map[string]any, k string, v any) map[string]any {
@@ -164,6 +164,10 @@ func refusedClientKeySets(t *testing.T, f jwkFixtures) map[string]struct {
 		"RSA key claiming an EC alg":         {setJSON(t, with(f.rsaPub, "alg", "ES256")), "not accepted"},
 		"use other than sig":                 {setJSON(t, with(f.ecPub, "use", "enc")), `use must be "sig"`},
 		"kty missing":                        {setJSON(t, map[string]any{"crv": "P-256", "x": f.ecPub["x"], "y": f.ecPub["y"]}), "no kty"},
+		"ML-DSA key with a malformed pub":    {setJSON(t, mldsaPub), "no valid pub"},
+		"ML-DSA key without alg":             {setJSON(t, map[string]any{"kty": "AKP", "pub": "AAAA"}), "use ML-DSA-65 or ML-DSA-87"},
+		"ML-DSA-44":                          {setJSON(t, with(mldsaPub, "alg", "ML-DSA-44")), "use ML-DSA-65 or ML-DSA-87"},
+		"ML-DSA private key (priv)":          {setJSON(t, with(mldsaPub, "priv", "AAAA")), `"priv"`},
 		"kty not a string":                   {setJSON(t, with(f.ecPub, "kty", 7)), "must be a string"},
 	}
 }

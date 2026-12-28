@@ -169,7 +169,7 @@ type UpdateAgentRequest struct {
 
 // SetPublicKeyRequest carries a self-service actor-key enrollment or rotation.
 type SetPublicKeyRequest struct {
-	// NewPublicKeyPEM is the SPKI public key to enroll (P-256, P-384 or RSA).
+	// NewPublicKeyPEM is the SPKI public key to enroll (P-256, P-384, RSA or ML-DSA).
 	NewPublicKeyPEM string
 	// NewKeyProof is a compact JWS signed by the NEW private key, proving
 	// the caller controls the key being registered. Required for both first-set

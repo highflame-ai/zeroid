@@ -6,6 +6,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rsa"
 	"crypto/x509"
 	"database/sql"
@@ -134,7 +135,14 @@ func NewIdentityService(
 
 // invalidPublicKeyPEM is the caller-facing prefix for every public_key_pem
 // rejection; the specific reason follows it.
-const invalidPublicKeyPEM = "invalid public_key_pem: must be a PEM-encoded P-256, P-384 or RSA (3072 bits or more) public key"
+const invalidPublicKeyPEM = "invalid public_key_pem: must be a PEM-encoded P-256, P-384, RSA (3072 bits or more), ML-DSA-65 or ML-DSA-87 public key"
+
+// mldsaAlgs maps each ML-DSA parameter set (FIPS 204) an agent or client key
+// may use to its JWS algorithm (RFC 9964).
+var mldsaAlgs = map[mldsa.Parameters]jwa.SignatureAlgorithm{
+	mldsa.MLDSA65(): jwa.MLDSA65(),
+	mldsa.MLDSA87(): jwa.MLDSA87(),
+}
 
 // parseAgentPublicKeyPEM parses the public key an identity signs its
 // assertions and key proofs with, and returns the one algorithm that key
@@ -164,8 +172,14 @@ func parseAgentPublicKeyPEM(keyPEM string) (crypto.PublicKey, jwa.SignatureAlgor
 			return nil, none, fmt.Errorf("RSA key is %d bits, want %d to %d", pub.N.BitLen(), domain.MinAgentRSAKeyBits, domain.MaxAgentRSAKeyBits)
 		}
 		return pub, jwa.RS256(), nil
+	case *mldsa.PublicKey:
+		alg, ok := mldsaAlgs[pub.Parameters()]
+		if !ok {
+			return nil, none, fmt.Errorf("key is %s, want ML-DSA-65 or ML-DSA-87", pub.Parameters())
+		}
+		return pub, alg, nil
 	}
-	return nil, none, fmt.Errorf("key type is %s, want ECDSA or RSA", publicKeyKind(parsed))
+	return nil, none, fmt.Errorf("key type is %s, want ECDSA, RSA or ML-DSA", publicKeyKind(parsed))
 }
 
 // validateAgentPublicKeyPEM checks a public_key_pem a caller submits. Empty is

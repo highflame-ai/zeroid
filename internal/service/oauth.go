@@ -1241,7 +1241,7 @@ func (s *OAuthService) jwtBearer(ctx context.Context, req TokenRequest) (*domain
 	}
 
 	// Reject alg=none / HS* before any further work — JWT-SVID §3.
-	if err := jwtalg.Validate(req.Assertion); err != nil {
+	if err := jwtalg.ValidateAssertion(req.Assertion); err != nil {
 		return nil, oauthBadRequestCause(oautherror.InvalidGrant, "assertion JWT uses an unsupported algorithm", err)
 	}
 
@@ -1432,7 +1432,7 @@ func (s *OAuthService) tokenExchange(ctx context.Context, req TokenRequest) (*do
 
 	// Step 2: Verify the actor_token (sub-agent's signed JWT assertion).
 	// Reject alg=none / HS* before any further work — JWT-SVID §3.
-	if err := jwtalg.Validate(req.ActorToken); err != nil {
+	if err := jwtalg.ValidateAssertion(req.ActorToken); err != nil {
 		return nil, oauthBadRequestCause(oautherror.InvalidGrant, "actor_token uses an unsupported algorithm", err)
 	}
 	actorPeeked, err := jwt.ParseInsecure([]byte(req.ActorToken))

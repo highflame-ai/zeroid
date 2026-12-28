@@ -55,7 +55,7 @@ type ProtectedResourceMetadataOutput struct {
 
 // clientAssertionSigningAlgs is the algorithm set a private_key_jwt client may
 // sign its client_assertion with, advertised on every endpoint that accepts one.
-// Kept deliberately in step with internal/jwtalg's allow-list, which is what
+// Kept deliberately in step with jwtalg.ValidateAssertion's allow-list, which is what
 // actually gates the JWS header at verification time — this member is the
 // advertised view of that same set, and the two drifting apart would recreate
 // the advertised-but-unusable gap this whole change exists to close.
@@ -63,6 +63,7 @@ var clientAssertionSigningAlgs = []string{
 	"ES256", "ES384", "ES512",
 	"RS256", "RS384", "RS512",
 	"PS256", "PS384", "PS512",
+	"ML-DSA-65", "ML-DSA-87",
 }
 
 func (a *API) registerWellKnownRoutes(api huma.API) {

@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -36,6 +37,8 @@ func badPublicKeyPEMs(t *testing.T) map[string]struct{ pem, reason string } {
 	require.NoError(t, err)
 	edPub, _, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
+	mldsa44, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	require.NoError(t, err)
 	p256 := newECKey(t)
 	privDER, err := x509.MarshalECPrivateKey(p256)
 	require.NoError(t, err)
@@ -43,7 +46,8 @@ func badPublicKeyPEMs(t *testing.T) map[string]struct{ pem, reason string } {
 	return map[string]struct{ pem, reason string }{
 		"rsa2048":   {pkixPEM(t, &rsaKey.PublicKey), "RSA key is 2048 bits, want 3072 to 8192"},
 		"p521":      {pkixPEM(t, &p521.PublicKey), "curve is P-521, want P-256 or P-384"},
-		"ed25519":   {pkixPEM(t, edPub), "key type is Ed25519, want ECDSA or RSA"},
+		"ed25519":   {pkixPEM(t, edPub), "key type is Ed25519, want ECDSA, RSA or ML-DSA"},
+		"mldsa44":   {pkixPEM(t, mldsa44.PublicKey()), "key is ML-DSA-44, want ML-DSA-65 or ML-DSA-87"},
 		"garbage":   {"not a pem at all", "no PEM block found"},
 		"private":   {string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: privDER})), `PEM block type is "EC PRIVATE KEY"`},
 		"bad-bytes": {string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: []byte("junk")})), "not a DER-encoded SPKI public key"},
@@ -69,10 +73,17 @@ func TestParseAgentPublicKeyPEM_AlgorithmFollowsTheKey(t *testing.T) {
 	rsaKey, err := rsa.GenerateKey(rand.Reader, domain.MinAgentRSAKeyBits)
 	require.NoError(t, err)
 
+	mldsa65, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	require.NoError(t, err)
+	mldsa87, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	require.NoError(t, err)
+
 	for keyPEM, want := range map[string]jwa.SignatureAlgorithm{
-		spkiPEM(t, newECKey(t)):       jwa.ES256(),
-		pkixPEM(t, &p384.PublicKey):   jwa.ES384(),
-		pkixPEM(t, &rsaKey.PublicKey): jwa.RS256(),
+		spkiPEM(t, newECKey(t)):         jwa.ES256(),
+		pkixPEM(t, &p384.PublicKey):     jwa.ES384(),
+		pkixPEM(t, &rsaKey.PublicKey):   jwa.RS256(),
+		pkixPEM(t, mldsa65.PublicKey()): jwa.MLDSA65(),
+		pkixPEM(t, mldsa87.PublicKey()): jwa.MLDSA87(),
 	} {
 		require.NoError(t, validateAgentPublicKeyPEM(keyPEM))
 		_, alg, err := parseAgentPublicKeyPEM(keyPEM)

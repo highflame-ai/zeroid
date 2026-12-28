@@ -1,0 +1,34 @@
+package jwtalg
+
+import (
+	"encoding/base64"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+// ML-DSA passes only for what an agent or client signs; none and HS* never do.
+func TestMLDSAOnlyInAssertions(t *testing.T) {
+	for alg, want := range map[string]struct{ validate, assertion bool }{
+		"ES256":     {true, true},
+		"RS256":     {true, true},
+		"ML-DSA-65": {false, true},
+		"ML-DSA-87": {false, true},
+		"ML-DSA-44": {false, false},
+		"none":      {false, false},
+		"HS256":     {false, false},
+		"":          {false, false},
+	} {
+		tok := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"`+alg+`"}`)) + ".e30."
+		for name, got := range map[string]struct {
+			err error
+			ok  bool
+		}{"Validate": {Validate(tok), want.validate}, "ValidateAssertion": {ValidateAssertion(tok), want.assertion}} {
+			if got.ok {
+				require.NoError(t, got.err, "%s %q", name, alg)
+			} else {
+				require.ErrorIs(t, got.err, ErrUnsupportedAlg, "%s %q", name, alg)
+			}
+		}
+	}
+}
