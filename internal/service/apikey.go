@@ -67,7 +67,7 @@ type CreateAPIKeyRequest struct {
 	Name               string
 	Description        string
 	IdentityID         string
-	CredentialPolicyID string // Optional — if empty, the tenant's default policy is assigned.
+	CredentialPolicyID string // Optional: a policy of the key's own, within its identity's (keyOwnPolicyID).
 	Product            string
 	Scopes             []string
 	Environment        string
@@ -95,13 +95,13 @@ type CreateAPIKeyResponse struct {
 }
 
 // CreateKey generates a new API key, hashes it, stores the hash, and returns the full key once.
-// Every key is linked to an identity and assigned a credential policy.
+// Every key is linked to an identity, and is governed by that identity's
+// credential policy (the tenant default when the identity names none).
 // If IdentityID is empty and Product is set, a service identity is auto-provisioned
 // (or reused if one already exists for this account+project+product).
 // If both are empty the request is rejected with ErrIdentityLinkRequired.
-// If CredentialPolicyID is empty, the key inherits the identity's credential
-// policy; the tenant's default policy is auto-created and assigned only when the
-// identity has no policy of its own.
+// A key stores a policy of its own only when CredentialPolicyID names one
+// other than its identity's; see keyOwnPolicyID.
 func (s *APIKeyService) CreateKey(ctx context.Context, req CreateAPIKeyRequest) (*CreateAPIKeyResponse, error) {
 	for _, sc := range req.Scopes {
 		if strings.ContainsFunc(sc, unicode.IsSpace) {
@@ -156,69 +156,27 @@ func (s *APIKeyService) CreateKey(ctx context.Context, req CreateAPIKeyRequest) 
 		}
 	}
 
-	// Ensure the key has a credential policy.
-	// Two layers of validation run here:
+	// The identity's policy governs every key of the identity. A key stores
+	// a policy only when it is given one of its own, narrower than its
+	// identity's; a key that would store its identity's policy stores none,
+	// so it follows the identity to whatever policy governs it later.
+	// Issuance holds a key with a policy of its own to that policy and to its
+	// identity's current one, so it never gets more than its identity.
 	//
-	//   1. Tenant-scope IDOR guard (always): GetPolicy is scoped by
-	//      (accountID, projectID) and returns ErrPolicyNotFound if the
-	//      policy doesn't exist or belongs to a different tenant. This
-	//      blocks a user in tenant B from attaching tenant A's policy to
-	//      their key.
-	//
-	//   2. Subset invariant (when the key policy differs from the
-	//      identity policy): the key policy must be no broader than the
-	//      identity policy on every axis (scopes, TTL, grant types,
-	//      delegation depth, trust level, attestation). Failing here
-	//      gives a precise client-facing error at creation time.
-	//      Runtime dual-enforcement in IssueCredential is still the
-	//      authoritative security boundary (see the policy-drift note
-	//      there), but catching violations up front avoids a later
-	//      opaque invalid_scope at token issuance.
-	var keyPolicy *domain.CredentialPolicy
-	policyID := req.CredentialPolicyID
-
-	switch {
-	case policyID != "":
-		p, err := s.credentialPolicySvc.GetPolicy(ctx, policyID, req.AccountID, req.ProjectID)
+	// A named policy is loaded scoped to the caller's tenant, so a policy of
+	// another tenant is not found (IDOR guard), and must be within the
+	// identity's policy on every axis (scopes, TTL, grant types, delegation
+	// depth, trust level, attestation), which gives a precise error here
+	// rather than an opaque refusal at token issuance.
+	identityPolicy, err := s.identitySvc.ResolveCredentialPolicy(ctx, identity)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve identity policy: %w", err)
+	}
+	policyID := keyOwnPolicyID(req.CredentialPolicyID, identityPolicy.ID)
+	if policyID != "" {
+		keyPolicy, err := s.credentialPolicySvc.GetPolicy(ctx, policyID, req.AccountID, req.ProjectID)
 		if err != nil {
 			return nil, fmt.Errorf("credential policy %s: %w", policyID, err)
-		}
-		keyPolicy = p
-
-	case identity.CredentialPolicyID != "":
-		// Inherit the identity's own policy. Using the tenant default here
-		// instead would hand the key a policy broader than the ceiling it is
-		// about to be checked against, so every identity with a policy
-		// stricter than default could never be issued a second key — its
-		// first one works only because registration assigns the identity
-		// policy directly (#362).
-		p, err := s.credentialPolicySvc.GetPolicy(ctx, identity.CredentialPolicyID, identity.AccountID, identity.ProjectID)
-		if err != nil {
-			return nil, fmt.Errorf("failed to load identity policy %s: %w", identity.CredentialPolicyID, err)
-		}
-		policyID = p.ID
-		keyPolicy = p
-
-	default:
-		// The identity has no policy of its own, so the tenant default is the
-		// only ceiling there is.
-		defaultPolicy, err := s.credentialPolicySvc.EnsureDefaultPolicy(ctx, req.AccountID, req.ProjectID)
-		if err != nil {
-			return nil, fmt.Errorf("failed to ensure default credential policy: %w", err)
-		}
-		policyID = defaultPolicy.ID
-		keyPolicy = defaultPolicy
-	}
-
-	// Enforce the subset invariant against the identity that will own this
-	// key. Skipped when the key inherits the identity policy verbatim (the
-	// common case — EnsureServiceIdentity-provisioned keys, or callers who
-	// don't override CredentialPolicyID), because a policy is trivially a
-	// subset of itself.
-	if identity.CredentialPolicyID != "" && identity.CredentialPolicyID != policyID {
-		identityPolicy, err := s.credentialPolicySvc.GetPolicy(ctx, identity.CredentialPolicyID, identity.AccountID, identity.ProjectID)
-		if err != nil {
-			return nil, fmt.Errorf("failed to load identity policy %s for subset check: %w", identity.CredentialPolicyID, err)
 		}
 		if err := s.credentialPolicySvc.EnforceSubset(keyPolicy, identityPolicy); err != nil {
 			return nil, err
@@ -362,6 +320,19 @@ func revocationActor(ctx context.Context, fallback string) string {
 		return caller
 	}
 	return middleware.SystemCallerPrefix + fallback
+}
+
+// keyOwnPolicyID is the credential policy a new key stores as its own, given
+// the policy its creator named and the policy that governs its identity. A key
+// that names no policy, or its identity's, stores none: it is governed by its
+// identity's policy at each issuance, so it follows the identity when the
+// identity moves to another policy. A copy would hold the key to the old
+// policy after such a move.
+func keyOwnPolicyID(requested, identityPolicyID string) string {
+	if requested == "" || sameUUID(requested, identityPolicyID) {
+		return ""
+	}
+	return requested
 }
 
 // generateAPIKey creates a cryptographically random API key with the given prefix.

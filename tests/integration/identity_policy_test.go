@@ -439,14 +439,15 @@ func TestAPIKeyCreate_InheritsIdentityPolicyPasses(t *testing.T) {
 		"omitting credential_policy_id must inherit the identity's policy, not the broader tenant default")
 
 	// The create response doesn't echo the policy, so read the stored key back:
-	// inheriting is only the fix if the key is actually bound to the identity's
-	// policy, not merely allowed through the subset check.
+	// the key stores no policy of its own, so its identity's policy alone
+	// governs it — not the tenant default, and not a copy that would outlive
+	// a move of the identity to another policy.
 	createdID, ok := decode(t, respDefault)["id"].(string)
 	require.True(t, ok, "create response missing id")
 
 	stored := decode(t, get(t, adminPath("/api-keys/"+createdID), headers))
-	assert.Equal(t, identityPolicyID, stored["credential_policy_id"],
-		"the inherited key must be bound to the identity's policy, not the tenant default")
+	assert.Equal(t, "", stored["credential_policy_id"],
+		"the inherited key must store no policy of its own")
 
 	// Path 2: explicitly pass the identity's policy ID → trivially a
 	// subset of itself → must pass.
@@ -510,10 +511,9 @@ func TestPolicyDriftSelfHeals(t *testing.T) {
 		"baseline: permissive policy must allow data:write before tightening")
 
 	// Admin tightens the identity policy — removes data:write.
-	// The API key row is untouched. Its own credential_policy_id still
-	// points at the same policy (which was just tightened, so the
-	// identity and key layers remain identical in this test — the
-	// salient point is that the runtime read sees the NEW state).
+	// The API key row is untouched. It stores no policy of its own (it
+	// named its identity's), so the identity policy alone governs it — the
+	// salient point is that the runtime read sees the NEW state.
 	patchCredentialPolicy(t, identityPolicyID, map[string]any{
 		"allowed_scopes": []string{"data:read"},
 	}, adminHeaders())
