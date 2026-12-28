@@ -6,10 +6,11 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
-	"slices"
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/lestrrat-go/jwx/v4/jwk"
+
+	"github.com/highflame-ai/zeroid/internal/jwtalg"
 )
 
 // ── Well-known types ─────────────────────────────────────────────────────────
@@ -53,19 +54,6 @@ type ProtectedResourceMetadataOutput struct {
 }
 
 // ── Well-known routes ────────────────────────────────────────────────────────
-
-// clientAssertionSigningAlgs is the algorithm set a private_key_jwt client may
-// sign its client_assertion with, advertised on every endpoint that accepts one.
-// Kept deliberately in step with jwtalg.ValidateWithMLDSA's allow-list, which is what
-// actually gates the JWS header at verification time — this member is the
-// advertised view of that same set, and the two drifting apart would recreate
-// the advertised-but-unusable gap this whole change exists to close.
-var clientAssertionSigningAlgs = []string{
-	"ES256", "ES384", "ES512",
-	"RS256", "RS384", "RS512",
-	"PS256", "PS384", "PS512",
-	"ML-DSA-65", "ML-DSA-87",
-}
 
 // postQuantumJWKSPath serves every key an access token may be signed with,
 // the ML-DSA key included. The standard JWKS leaves that key out.
@@ -151,17 +139,16 @@ func (a *API) spiffeTrustBundleOp(_ context.Context, _ *struct{}) (*SPIFFETrustB
 		return nil, fmt.Errorf("unmarshal jwks: %w", err)
 	}
 	if keys, ok := body["keys"].([]any); ok {
-		// JWT-SVID §3 has no ML-DSA, so such a key is not a bundle key.
-		keys = slices.DeleteFunc(keys, func(k any) bool {
-			km, ok := k.(map[string]any)
-			return ok && km["kty"] == "AKP"
-		})
-		body["keys"] = keys
+		bundle := []any{} // [] rather than null when no key qualifies
 		for _, k := range keys {
-			if km, ok := k.(map[string]any); ok {
-				km["use"] = "JWT-SVID"
+			km, ok := k.(map[string]any)
+			if !ok || km["kty"] == "AKP" { // JWT-SVID §3 has no ML-DSA
+				continue
 			}
+			km["use"] = "JWT-SVID"
+			bundle = append(bundle, km)
 		}
+		body["keys"] = bundle
 	}
 	body["spiffe_sequence"] = 1
 	body["spiffe_refresh_hint"] = spiffeRefreshHintSeconds
@@ -254,10 +241,8 @@ func (a *API) oauthMetadataOp(_ context.Context, _ *struct{}) (*OAuthMetadataOut
 // and the OIDC document adds members to what it gets back. A shared or cached
 // map would let the OIDC-only members leak into the RFC 8414 document.
 func (a *API) buildASMetadata() map[string]any {
-	assertionAlgs := clientAssertionSigningAlgs
-	if a.jwksSvc.PostQuantumOnly() {
-		assertionAlgs = []string{"ML-DSA-65", "ML-DSA-87"}
-	}
+	// The same list gates a client_assertion on every endpoint that takes one.
+	assertionAlgs := jwtalg.AssertionAlgs(a.jwksSvc.PostQuantumOnly())
 
 	// Evaluate the gate ONCE per request. The predicate is deliberately
 	// dynamic — a deployer may register resolvers after NewServer — so calling

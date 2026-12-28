@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -15,56 +16,53 @@ import (
 // header. Maps to 400/401 — caller-fixable, not a server fault.
 var ErrUnsupportedAlg = errors.New("unsupported JWT algorithm")
 
-// allowed is the literal set from JWT-SVID §3. Note the absence of "none"
+// classical is the literal set from JWT-SVID §3. Note the absence of "none"
 // and HS* — those are the things this whole file exists to reject.
-var allowed = map[string]struct{}{
-	"ES256": {}, "ES384": {}, "ES512": {},
-	"RS256": {}, "RS384": {}, "RS512": {},
-	"PS256": {}, "PS384": {}, "PS512": {},
+var classical = []string{
+	"ES256", "ES384", "ES512",
+	"RS256", "RS384", "RS512",
+	"PS256", "PS384", "PS512",
 }
 
-// postQuantum is what ValidateWithMLDSA accepts beside allowed: ML-DSA
-// (FIPS 204, RFC 9964).
-var postQuantum = map[string]struct{}{
-	"ML-DSA-65": {}, "ML-DSA-87": {},
+// postQuantum is ML-DSA (FIPS 204, RFC 9964).
+var postQuantum = []string{"ML-DSA-65", "ML-DSA-87"}
+
+// AssertionAlgs lists what an agent or an OAuth client may sign with the key it
+// registered here: every accepted algorithm, or ML-DSA alone. Discovery
+// publishes the same list.
+func AssertionAlgs(postQuantumOnly bool) []string {
+	if postQuantumOnly {
+		return postQuantum
+	}
+	return slices.Concat(classical, postQuantum)
 }
 
 // Validate decodes only the protected header (everything before the first
-// ".") and checks alg against the allow-list. No signature work runs.
+// ".") and checks alg against the JWT-SVID allow-list. No signature work runs.
 func Validate(tokenStr string) error {
-	alg, err := headerAlg(tokenStr)
-	if err != nil {
-		return err
-	}
-	if _, ok := allowed[alg]; !ok {
-		return fmt.Errorf("%w: %q is not in the JWT-SVID allow-list", ErrUnsupportedAlg, alg)
-	}
-	return nil
+	return check(tokenStr, classical)
 }
 
-// ValidateWithMLDSA is Validate for a JWT whose key may also be ML-DSA: one an
-// agent or an OAuth client signs with the key it registered here (an
-// assertion, an actor token, a key proof), and an access token this server
-// signed. Tokens of external issuers go through Validate.
+// ValidateWithMLDSA is Validate for a JWT whose key may also be ML-DSA, such as
+// an access token this server signed. Tokens of external issuers go through
+// Validate.
 func ValidateWithMLDSA(tokenStr string) error {
-	alg, err := headerAlg(tokenStr)
-	if err != nil {
-		return err
-	}
-	if _, ok := postQuantum[alg]; ok {
-		return nil
-	}
-	return Validate(tokenStr)
+	return check(tokenStr, AssertionAlgs(false))
 }
 
-// ValidateMLDSAOnly accepts ML-DSA and nothing else.
-func ValidateMLDSAOnly(tokenStr string) error {
+// ValidateAssertion is Validate for a JWT that an agent or an OAuth client
+// signed with its registered key: an assertion, an actor token or a key proof.
+func ValidateAssertion(tokenStr string, postQuantumOnly bool) error {
+	return check(tokenStr, AssertionAlgs(postQuantumOnly))
+}
+
+func check(tokenStr string, algs []string) error {
 	alg, err := headerAlg(tokenStr)
 	if err != nil {
 		return err
 	}
-	if _, ok := postQuantum[alg]; !ok {
-		return fmt.Errorf("%w: %q is not post-quantum, which this server requires", ErrUnsupportedAlg, alg)
+	if !slices.Contains(algs, alg) {
+		return fmt.Errorf("%w: %q is not accepted here", ErrUnsupportedAlg, alg)
 	}
 	return nil
 }

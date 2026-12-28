@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/lestrrat-go/jwx/v4/jwa"
-	"github.com/lestrrat-go/jwx/v4/jws"
 	"github.com/lestrrat-go/jwx/v4/jwt"
 	"github.com/stretchr/testify/require"
 
@@ -22,20 +21,10 @@ import (
 	"github.com/highflame-ai/zeroid/pkg/authjwt"
 )
 
-func tokenAlg(t *testing.T, token string) string {
-	t.Helper()
-	msg, err := jws.Parse([]byte(token))
-	require.NoError(t, err)
-	alg, ok := msg.Signatures()[0].ProtectedHeaders().Algorithm()
-	require.True(t, ok)
-	return alg.String()
-}
-
 // useMLDSAServer points the test helpers at a server on the same database that
 // also has an ML-DSA key, or, with only, no other.
 func useMLDSAServer(t *testing.T, only bool) {
 	t.Helper()
-	require.NoError(t, initFederationKeyMaterial())
 	key, err := mldsa.GenerateKey(mldsa.MLDSA65())
 	require.NoError(t, err)
 	der, err := x509.MarshalPKCS8PrivateKey(key)
@@ -43,22 +32,11 @@ func useMLDSAServer(t *testing.T, only bool) {
 	path := filepath.Join(t.TempDir(), "mldsa.pem")
 	require.NoError(t, os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600))
 
-	srv, err := zeroid.NewServer(zeroid.Config{
-		Server:   zeroid.ServerConfig{Port: "0", Env: "test", ShutdownTimeoutSeconds: 5},
-		Database: zeroid.DatabaseConfig{URL: sharedDBURL, MaxOpenConns: 5, MaxIdleConns: 2},
-		Keys: zeroid.KeysConfig{
-			PrivateKeyPath: fedKeyPaths.privPath, PublicKeyPath: fedKeyPaths.pubPath, KeyID: "pq-test-ec",
-			RSAPrivateKeyPath: fedKeyPaths.rsaPriv, RSAPublicKeyPath: fedKeyPaths.rsaPub, RSAKeyID: "pq-test-rsa",
-			MLDSAPrivateKeyPath: path, RequirePostQuantum: only,
-		},
-		Token: zeroid.TokenConfig{
-			Issuer: testIssuer, DefaultTTL: 3600, MaxTTL: 90 * 24 * 3600,
-			HMACSecret: testHMACSecret, AuthCodeIssuer: testIssuer,
-			AllowUnauthenticatedTokenInspection: true,
-		},
-		Logging:     zeroid.LoggingConfig{Level: "warn"},
-		WIMSEDomain: testWIMSE,
-	})
+	cfg := newRegistrationEndpointConfig(t, "")
+	cfg.Keys.MLDSAPrivateKeyPath, cfg.Keys.RequirePostQuantum = path, only
+	cfg.Token.HMACSecret, cfg.Token.AuthCodeIssuer = testHMACSecret, testIssuer
+	cfg.Token.AllowUnauthenticatedTokenInspection = true
+	srv, err := zeroid.NewServer(cfg)
 	require.NoError(t, err)
 	httpSrv := httptest.NewServer(srv.Router())
 	classical := testServer
@@ -101,10 +79,10 @@ func TestPostQuantumAccessToken(t *testing.T) {
 	}
 
 	classical := mint("")
-	require.Equal(t, "RS256", tokenAlg(t, classical), "the default does not change")
-	require.Equal(t, "RS256", tokenAlg(t, mint("RS256")))
+	require.Equal(t, "RS256", headerAlgOf(t, classical), "the default does not change")
+	require.Equal(t, "RS256", headerAlgOf(t, mint("RS256")))
 	token := mint("ML-DSA-65")
-	require.Equal(t, "ML-DSA-65", tokenAlg(t, token))
+	require.Equal(t, "ML-DSA-65", headerAlgOf(t, token))
 	for _, alg := range []string{"ES256", "ML-DSA-44", "ML-DSA-87", "none", "HS256"} {
 		resp, body := ask(alg)
 		require.Equal(t, http.StatusBadRequest, resp.StatusCode, "%s: %v", alg, body)
@@ -161,9 +139,8 @@ func TestPostQuantumAccessToken(t *testing.T) {
 		body := decode(t, resp)
 		require.Equal(t, http.StatusOK, resp.StatusCode, "exchange: %v", body)
 		delegated := body["access_token"].(string)
-		require.Equal(t, want, tokenAlg(t, delegated))
+		require.Equal(t, want, headerAlgOf(t, delegated))
 		require.Equal(t, true, introspect(t, delegated)["active"])
-		t.Logf("delegated %s token: %d bytes", want, len(delegated))
 	}
 
 	require.Equal(t, true, introspect(t, token)["active"])
@@ -223,11 +200,11 @@ func TestPostQuantumOnly(t *testing.T) {
 	body = decode(t, resp)
 	require.Equal(t, http.StatusOK, resp.StatusCode, "%v", body)
 	token := body["access_token"].(string)
-	require.Equal(t, "ML-DSA-65", tokenAlg(t, token), "without asking")
+	require.Equal(t, "ML-DSA-65", headerAlgOf(t, token), "without asking")
 	require.Equal(t, true, introspect(t, token)["active"])
 
 	// The api_key grant needs no RSA key here.
-	require.Equal(t, "ML-DSA-65", tokenAlg(t, issueAPIKeyToken(t, uid("pqo-key"))))
+	require.Equal(t, "ML-DSA-65", headerAlgOf(t, issueAPIKeyToken(t, uid("pqo-key"))))
 
 	// Classical: an agent's assertion, an actor token, an earlier token, a
 	// request for the old algorithm, and a self-service key.
@@ -254,9 +231,9 @@ func TestPostQuantumOnly(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, resp.StatusCode)
 	require.Contains(t, fmt.Sprint(body), "ML-DSA keys only")
 
-	keys := decode(t, get(t, "/.well-known/jwks.json", nil))["keys"].([]any)
+	keys := fetchJWKSKeys(t)
 	require.Len(t, keys, 1)
-	require.Equal(t, "AKP", keys[0].(map[string]any)["kty"])
+	require.Equal(t, "AKP", keys[0]["kty"])
 	require.Empty(t, decode(t, get(t, "/.well-known/spiffe-trust-bundle.json", nil))["keys"])
 	meta := decode(t, get(t, "/.well-known/oauth-authorization-server", nil))
 	require.Equal(t, []any{"ML-DSA-65"}, meta["access_token_signing_alg_values_supported"])

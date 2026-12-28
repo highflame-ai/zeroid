@@ -2899,10 +2899,12 @@ func structuredLoggingMiddleware(next http.Handler) http.Handler {
 // newJWKSService loads the issuer's signing keys as cfg asks.
 func newJWKSService(cfg KeysConfig) (*signing.JWKSService, error) {
 	svc := signing.NewJWKSService()
-	if cfg.RequirePostQuantum {
+	if cfg.MLDSAPrivateKeyPath != "" {
 		if err := svc.LoadMLDSAKey(cfg.MLDSAPrivateKeyPath); err != nil {
 			return nil, fmt.Errorf("failed to load the ML-DSA key: %w", err)
 		}
+	}
+	if cfg.RequirePostQuantum {
 		svc.SignOnlyWithMLDSA()
 		return svc, nil
 	}
@@ -2919,11 +2921,6 @@ func newJWKSService(cfg KeysConfig) (*signing.JWKSService, error) {
 		}
 	} else {
 		log.Info().Msg("RSA keys not configured — api_key grant type will be unavailable")
-	}
-	if cfg.MLDSAPrivateKeyPath != "" {
-		if err := svc.LoadMLDSAKey(cfg.MLDSAPrivateKeyPath); err != nil {
-			return nil, fmt.Errorf("failed to load the ML-DSA key: %w", err)
-		}
 	}
 	return svc, nil
 }

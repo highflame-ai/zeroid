@@ -6,7 +6,6 @@ import (
 	"crypto/mldsa"
 	"crypto/rsa"
 	"crypto/x509"
-	"encoding/base64"
 	"encoding/pem"
 	"fmt"
 	"os"
@@ -16,6 +15,8 @@ import (
 	"github.com/lestrrat-go/jwx/v4/jws"
 	"github.com/lestrrat-go/jwx/v4/jwt"
 	"github.com/rs/zerolog/log"
+
+	"github.com/highflame-ai/zeroid/pkg/dpop"
 )
 
 // JWKSService holds the key new tokens are signed with and the JWKS that verifies
@@ -116,11 +117,10 @@ func (s *JWKSService) LoadMLDSAKey(privateKeyPath string) error {
 	if err != nil {
 		return fmt.Errorf("failed to create JWK from ML-DSA key: %w", err)
 	}
-	sum, err := pub.Thumbprint(crypto.SHA256)
+	keyID, err := dpop.JKT(pub)
 	if err != nil {
 		return fmt.Errorf("failed to compute ML-DSA key thumbprint: %w", err)
 	}
-	keyID := base64.RawURLEncoding.EncodeToString(sum)
 	if err := addToKeySet(s.allKeys, priv.PublicKey(), keyID, jwa.MLDSA65(), "sig"); err != nil {
 		return fmt.Errorf("failed to add ML-DSA key to JWKS: %w", err)
 	}
@@ -253,7 +253,7 @@ func (s *JWKSService) VerificationKeySet() jwk.Set {
 
 // HasMLDSAKey returns true if an ML-DSA key has been loaded.
 func (s *JWKSService) HasMLDSAKey() bool {
-	return s != nil && s.mldsaKey.Key != nil
+	return s.mldsaKey.Key != nil
 }
 
 // publish adds a classical key to both sets.

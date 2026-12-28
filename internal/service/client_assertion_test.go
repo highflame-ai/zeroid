@@ -15,6 +15,7 @@ import (
 
 	"github.com/highflame-ai/zeroid/domain"
 	"github.com/highflame-ai/zeroid/internal/oautherror"
+	"github.com/highflame-ai/zeroid/internal/signing"
 	"github.com/highflame-ai/zeroid/pkg/dpop"
 )
 
@@ -34,7 +35,7 @@ const testAssertionIssuer = "https://auth.example.com"
 // client-assertion verification: the issuer (which decides the acceptable aud)
 // and a replay ledger.
 func clientAssertionSvc(replay clientAssertionReplayGuard) *OAuthService {
-	return &OAuthService{issuer: testAssertionIssuer, clientAssertionReplay: replay}
+	return &OAuthService{issuer: testAssertionIssuer, clientAssertionReplay: replay, jwksSvc: signing.NewJWKSService()}
 }
 
 // inlineJWKS renders key's PUBLIC half as a one-key JWK Set, the shape a client

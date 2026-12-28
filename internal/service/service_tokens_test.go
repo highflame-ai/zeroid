@@ -11,6 +11,7 @@ import (
 
 	"github.com/highflame-ai/zeroid/domain"
 	"github.com/highflame-ai/zeroid/internal/oautherror"
+	"github.com/highflame-ai/zeroid/internal/signing"
 )
 
 const stIssuer = "https://issuer.test"
@@ -18,7 +19,7 @@ const stIssuer = "https://issuer.test"
 func stService() *OAuthService {
 	clients := &OAuthClientService{}
 	clients.SetReservedClientIDs(nil, []string{"svc-"})
-	s := &OAuthService{issuer: stIssuer, wimseDomain: "zeroid.dev", oauthClientSvc: clients}
+	s := &OAuthService{issuer: stIssuer, wimseDomain: "zeroid.dev", oauthClientSvc: clients, jwksSvc: signing.NewJWKSService()}
 	s.SetServiceTokens(ServiceTokenSettings{
 		AccountID:             "platform",
 		ProjectID:             "services",

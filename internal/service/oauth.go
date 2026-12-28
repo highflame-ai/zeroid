@@ -892,11 +892,12 @@ func (s *OAuthService) Token(ctx context.Context, req TokenRequest) (tok *domain
 	}
 	// Refused here, before any grant spends a single-use code or assertion.
 	if req.AccessTokenAlg != "" {
-		if _, ok := s.jwksSvc.SigningKeyFor(req.AccessTokenAlg); !ok {
+		key, ok := s.jwksSvc.SigningKeyFor(req.AccessTokenAlg)
+		if !ok {
 			return nil, oauthBadRequest(oautherror.InvalidRequest,
 				fmt.Sprintf("access_token_signed_response_alg %.16q is not supported by this server", req.AccessTokenAlg))
 		}
-		ctx = withAccessTokenAlg(ctx, req.AccessTokenAlg)
+		ctx = withAccessTokenKey(ctx, key)
 	}
 	validatedResources, err := validateResourceIndicators(req.Resource)
 	if err != nil {

@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/lestrrat-go/jwx/v4/jwa"
 	"github.com/lestrrat-go/jwx/v4/jwt"
 	"github.com/rs/zerolog/log"
 
@@ -1272,16 +1271,6 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 		_ = token.Set("cnf", map[string]string{"jkt": req.DPoPKeyThumbprint})
 	}
 
-	signingKey, ok := s.jwksSvc.SigningKeyFor(accessTokenAlgFrom(ctx))
-	if !ok {
-		return nil, nil, fmt.Errorf("no signing key for the requested algorithm %q", accessTokenAlgFrom(ctx))
-	}
-	// The third party an exchange-only token is for does not know ML-DSA.
-	if exchangeOnly && signingKey.Alg == jwa.MLDSA65() {
-		return nil, nil, oauthBadRequest(oautherror.InvalidRequest,
-			"a post-quantum token cannot be issued for this audience")
-	}
-
 	var signed []byte
 	var signErr error
 	if req.AAuthTokenSigner != nil {
@@ -1294,7 +1283,13 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 		}
 		signed = []byte(aauthToken)
 	} else {
-		signed, signErr = jwt.Sign(token, signingKey.Option(typ))
+		key := s.accessTokenKey(ctx)
+		// The third party an exchange-only token is for does not know ML-DSA.
+		if exchangeOnly && isMLDSA(key.Alg) {
+			return nil, nil, oauthBadRequest(oautherror.InvalidRequest,
+				"a post-quantum token cannot be issued for this audience")
+		}
+		signed, signErr = jwt.Sign(token, key.Option(typ))
 	}
 	if signErr != nil {
 		return nil, nil, fmt.Errorf("failed to sign JWT: %w", signErr)

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/highflame-ai/zeroid/internal/oautherror"
+	"github.com/highflame-ai/zeroid/internal/signing"
 )
 
 // These exercise the Token() gate and the jwt-bearer split without a DB. Every
@@ -15,7 +16,7 @@ import (
 // machinery, and proving that needs no fixtures.
 
 func TestTokenGate_ResourceOnUnsupportedGrant(t *testing.T) {
-	svc := &OAuthService{}
+	svc := &OAuthService{jwksSvc: signing.NewJWKSService()}
 
 	for _, grant := range []string{
 		// CIBA redeems through BackchannelService, which takes no resource —
@@ -40,7 +41,7 @@ func TestTokenGate_ResourceOnUnsupportedGrant(t *testing.T) {
 // the resource gate. Without this the suite would still pass if a grant were
 // accidentally left out of resourceSupportedGrants.
 func TestTokenGate_SupportedGrantsPassTheGate(t *testing.T) {
-	svc := &OAuthService{}
+	svc := &OAuthService{jwksSvc: signing.NewJWKSService()}
 
 	for _, grant := range []string{
 		"client_credentials",
@@ -76,7 +77,7 @@ func TestTokenGate_SupportedGrantsPassTheGate(t *testing.T) {
 }
 
 func TestTokenGate_AudienceAndResourceRejectedBeforeAnythingElse(t *testing.T) {
-	svc := &OAuthService{}
+	svc := &OAuthService{jwksSvc: signing.NewJWKSService()}
 
 	// Both parameters AND an unsupported grant AND a malformed resource. The
 	// structural conflict is reported first, so a caller that made several
@@ -90,7 +91,7 @@ func TestTokenGate_AudienceAndResourceRejectedBeforeAnythingElse(t *testing.T) {
 }
 
 func TestTokenGate_MalformedResourceRejectedBeforeGrantDispatch(t *testing.T) {
-	svc := &OAuthService{}
+	svc := &OAuthService{jwksSvc: signing.NewJWKSService()}
 
 	// client_credentials would normally fail with invalid_client for a missing
 	// client_id. Getting invalid_target instead proves validation ran before
@@ -103,7 +104,7 @@ func TestTokenGate_MalformedResourceRejectedBeforeGrantDispatch(t *testing.T) {
 }
 
 func TestTokenGate_NoResourceLeavesGrantsUntouched(t *testing.T) {
-	svc := &OAuthService{}
+	svc := &OAuthService{jwksSvc: signing.NewJWKSService()}
 
 	// Without `resource`, client_credentials must reach its own validation and
 	// fail on the missing client authentication — proving the gate is inert
@@ -113,7 +114,7 @@ func TestTokenGate_NoResourceLeavesGrantsUntouched(t *testing.T) {
 }
 
 func TestTokenGate_UnknownGrantStillUnsupportedGrantType(t *testing.T) {
-	svc := &OAuthService{}
+	svc := &OAuthService{jwksSvc: signing.NewJWKSService()}
 
 	// No resource: the normal unsupported_grant_type path is unchanged.
 	_, err := svc.Token(context.Background(), TokenRequest{GrantType: "no_such_grant"})
@@ -134,7 +135,7 @@ func TestTokenGate_UnknownGrantStillUnsupportedGrantType(t *testing.T) {
 // parameter would be silently dropped — the exact accepted-and-ignored outcome
 // the design forbids.
 func TestJWTBearer_SelfSignedRejectsResource(t *testing.T) {
-	svc := &OAuthService{}
+	svc := &OAuthService{jwksSvc: signing.NewJWKSService()}
 
 	// Not an ID-JAG (no oauth-id-jag+jwt typ header), so this takes the NHI
 	// branch. The rejection lands before any algorithm or signature work.
@@ -154,7 +155,7 @@ func TestJWTBearer_SelfSignedRejectsResource(t *testing.T) {
 }
 
 func TestJWTBearer_SelfSignedUnaffectedWithoutResource(t *testing.T) {
-	svc := &OAuthService{}
+	svc := &OAuthService{jwksSvc: signing.NewJWKSService()}
 
 	// Same assertion, no resource: must fail on the assertion itself
 	// (invalid_grant), not on the resource gate.
@@ -166,7 +167,7 @@ func TestJWTBearer_SelfSignedUnaffectedWithoutResource(t *testing.T) {
 }
 
 func TestJWTBearer_MissingSubjectStillInvalidRequest(t *testing.T) {
-	svc := &OAuthService{}
+	svc := &OAuthService{jwksSvc: signing.NewJWKSService()}
 
 	_, err := svc.Token(context.Background(), TokenRequest{
 		GrantType: "urn:ietf:params:oauth:grant-type:jwt-bearer",
