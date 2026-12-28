@@ -79,6 +79,16 @@ func TestWithAlgorithms(t *testing.T) {
 			t.Errorf("WithAlgorithms(%q) must be refused", algs)
 		}
 	}
+	algs := []string{"ML-DSA-65"}
+	narrow, err := NewVerifier(Config{Store: NewMemoryStore()}, WithAlgorithms(algs...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	algs[0] = "ES256"
+	if got := narrow.Algorithms(); !slices.Equal(got, []string{"ML-DSA-65"}) {
+		t.Errorf("the caller's slice changed the verifier: %v", got)
+	}
+
 	v, err := NewVerifier(Config{Store: NewMemoryStore()})
 	if err != nil {
 		t.Fatal(err)

@@ -1,6 +1,7 @@
 package dpop
 
 import (
+	"slices"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -50,6 +51,7 @@ func RequireBodyHash() Option {
 // ML-DSA alone. Each must be one AllowedAlgorithms lists: the option cannot
 // widen the policy, and NewVerifier refuses anything else.
 func WithAlgorithms(algs ...string) Option {
+	algs = slices.Clone(algs)
 	return func(v *Verifier) { v.algs = algs }
 }
 
