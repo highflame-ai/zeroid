@@ -50,7 +50,7 @@ Each step works on its own. Follow this order when agents and services are alrea
    openssl genpkey -algorithm ML-DSA-65 -provparam ml-dsa.output_formats=seed-only -out mldsa_private.pem
    ```
 
-   The file can also be a private JWK (`kty` `AKP`). Its `kid`, when it has one, is the key ID in tokens.
+   The file can also be a private JWK (`kty` `AKP`). Its `kid`, when it has one, is the key ID in tokens, and must differ from the other keys' IDs.
 
    For another size, change the name here and in the next step. The `cnsa-2.0` profile needs `ML-DSA-87`. An `ML-DSA-44` key needs `post-quantum-compact`, or the default profile.
 
@@ -95,7 +95,7 @@ The certificate is for the module, not for ZeroID, and it applies on the operati
 
 ## Cryptographic inventory (CBOM)
 
-[`cbom.cdx.json`](cbom.cdx.json) lists every algorithm and signing key ZeroID uses, where in the code, and whether a quantum computer threatens it. It is a [CycloneDX 1.6](https://cyclonedx.org/capabilities/cbom/) document that inventory tools can import. A test fails when the server accepts a signature algorithm that the file does not list.
+[`cbom.cdx.json`](cbom.cdx.json) lists every algorithm and signing key ZeroID uses, where in the code, and whether a quantum computer threatens it. It is a [CycloneDX 1.6](https://cyclonedx.org/capabilities/cbom/) document that inventory tools can import. A test fails when the server accepts a signature algorithm, or a source file uses a hash, that the file does not list.
 
 To list what is still vulnerable:
 

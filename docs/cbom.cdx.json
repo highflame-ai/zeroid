@@ -184,6 +184,14 @@
           {
             "location": "pkg/authjwt/alg.go",
             "additionalContext": "Accepted by the verifier library for resource servers"
+          },
+          {
+            "location": "internal/attestation/oidc.go",
+            "additionalContext": "Accepted on OIDC attestation tokens, by the issuer's published key"
+          },
+          {
+            "location": "internal/service/ssf_receiver.go",
+            "additionalContext": "Accepted on security event tokens of registered external issuers"
           }
         ]
       },
@@ -225,6 +233,14 @@
           {
             "location": "pkg/dpop/alg.go",
             "additionalContext": "Accepted on DPoP proofs"
+          },
+          {
+            "location": "internal/attestation/oidc.go",
+            "additionalContext": "Accepted on OIDC attestation tokens, by the issuer's published key"
+          },
+          {
+            "location": "internal/service/ssf_receiver.go",
+            "additionalContext": "Accepted on security event tokens of registered external issuers"
           }
         ]
       },
@@ -265,6 +281,14 @@
           {
             "location": "pkg/dpop/alg.go",
             "additionalContext": "Accepted on DPoP proofs"
+          },
+          {
+            "location": "internal/attestation/oidc.go",
+            "additionalContext": "Accepted on OIDC attestation tokens, by the issuer's published key"
+          },
+          {
+            "location": "internal/service/ssf_receiver.go",
+            "additionalContext": "Accepted on security event tokens of registered external issuers"
           }
         ]
       },
@@ -305,6 +329,14 @@
           {
             "location": "pkg/dpop/alg.go",
             "additionalContext": "Accepted on DPoP proofs"
+          },
+          {
+            "location": "internal/attestation/oidc.go",
+            "additionalContext": "Accepted on OIDC attestation tokens, by the issuer's published key"
+          },
+          {
+            "location": "internal/service/ssf_receiver.go",
+            "additionalContext": "Accepted on security event tokens of registered external issuers"
           }
         ]
       },
@@ -345,6 +377,14 @@
           {
             "location": "pkg/dpop/alg.go",
             "additionalContext": "Accepted on DPoP proofs"
+          },
+          {
+            "location": "internal/attestation/oidc.go",
+            "additionalContext": "Accepted on OIDC attestation tokens, by the issuer's published key"
+          },
+          {
+            "location": "internal/service/ssf_receiver.go",
+            "additionalContext": "Accepted on security event tokens of registered external issuers"
           }
         ]
       },
@@ -385,6 +425,14 @@
           {
             "location": "pkg/dpop/alg.go",
             "additionalContext": "Accepted on DPoP proofs"
+          },
+          {
+            "location": "internal/attestation/oidc.go",
+            "additionalContext": "Accepted on OIDC attestation tokens, by the issuer's published key"
+          },
+          {
+            "location": "internal/service/ssf_receiver.go",
+            "additionalContext": "Accepted on security event tokens of registered external issuers"
           }
         ]
       },
@@ -437,6 +485,14 @@
           {
             "location": "pkg/authjwt/alg.go",
             "additionalContext": "Accepted by the verifier library for resource servers"
+          },
+          {
+            "location": "internal/attestation/oidc.go",
+            "additionalContext": "Accepted on OIDC attestation tokens, by the issuer's published key"
+          },
+          {
+            "location": "internal/service/ssf_receiver.go",
+            "additionalContext": "Accepted on security event tokens of registered external issuers"
           }
         ]
       },
@@ -482,6 +538,14 @@
           {
             "location": "internal/aauth/jwk.go",
             "additionalContext": "AAuth agent, resource and Person Server signatures"
+          },
+          {
+            "location": "internal/attestation/oidc.go",
+            "additionalContext": "Accepted on OIDC attestation tokens, by the issuer's published key"
+          },
+          {
+            "location": "internal/service/ssf_receiver.go",
+            "additionalContext": "Accepted on security event tokens of registered external issuers"
           }
         ]
       },
@@ -523,6 +587,14 @@
           {
             "location": "pkg/dpop/alg.go",
             "additionalContext": "Accepted on DPoP proofs"
+          },
+          {
+            "location": "internal/attestation/oidc.go",
+            "additionalContext": "Accepted on OIDC attestation tokens, by the issuer's published key"
+          },
+          {
+            "location": "internal/service/ssf_receiver.go",
+            "additionalContext": "Accepted on security event tokens of registered external issuers"
           }
         ]
       },
@@ -658,6 +730,42 @@
           {
             "location": "internal/aauth/httpsig.go",
             "additionalContext": "HTTP Content-Digest"
+          },
+          {
+            "location": "internal/aauth/agentprovider/sign.go",
+            "additionalContext": "HTTP Content-Digest"
+          },
+          {
+            "location": "internal/aauth/personserver/person.go",
+            "additionalContext": "Stored form of interaction codes"
+          },
+          {
+            "location": "internal/service/actor_key_proof.go",
+            "additionalContext": "Thumbprint of the new key in a key rotation proof"
+          },
+          {
+            "location": "internal/service/client_assertion.go",
+            "additionalContext": "Single-use identifiers of client assertions"
+          },
+          {
+            "location": "internal/service/workload_assertion.go",
+            "additionalContext": "Single-use identifiers of workload assertions that carry none"
+          },
+          {
+            "location": "internal/service/external_issuer_verify.go",
+            "additionalContext": "Constant-time comparison of nonces"
+          },
+          {
+            "location": "internal/service/first_contact.go",
+            "additionalContext": "Names of identities registered at first contact"
+          },
+          {
+            "location": "domain/external_issuer_row.go",
+            "additionalContext": "Derived identifiers of external issuer registrations"
+          },
+          {
+            "location": "internal/service/oauth.go",
+            "additionalContext": "Lookup of API keys by their stored form"
           }
         ]
       },
@@ -722,6 +830,10 @@
           {
             "location": "internal/service/secret_hash.go",
             "additionalContext": "Client secrets and dynamic registration access tokens stored by earlier versions, or when SHA-256 storage is turned off"
+          },
+          {
+            "location": "internal/service/oauth_client.go",
+            "additionalContext": "Checks and, when configured, writes client secrets"
           }
         ]
       },
@@ -839,6 +951,31 @@
     },
     {
       "type": "cryptographic-asset",
+      "bom-ref": "key:aauth",
+      "name": "AAuth signing keys",
+      "description": "aauth.agent_provider.signing_key_path and aauth.person_server.signing_key_path: Ed25519, P-256, P-384 or RSA. Not set by default. AAuth has no post-quantum algorithm, so they cannot be used with a post-quantum profile.",
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "internal/aauth/key.go"
+          }
+        ]
+      },
+      "cryptoProperties": {
+        "assetType": "related-crypto-material",
+        "relatedCryptoMaterialProperties": {
+          "type": "private-key"
+        }
+      },
+      "properties": [
+        {
+          "name": "zeroid:quantum-status",
+          "value": "quantum-vulnerable"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
       "bom-ref": "key:authcode-hmac",
       "name": "Authorization code secret",
       "description": "token.hmac_secret: a plain secret, or a JWK or JWK Set of symmetric keys.",
@@ -846,6 +983,32 @@
         "occurrences": [
           {
             "location": "internal/service/authcode.go"
+          }
+        ]
+      },
+      "cryptoProperties": {
+        "assetType": "related-crypto-material",
+        "relatedCryptoMaterialProperties": {
+          "type": "shared-secret",
+          "algorithmRef": "alg:hmac-sha-256"
+        }
+      },
+      "properties": [
+        {
+          "name": "zeroid:quantum-status",
+          "value": "not-materially-affected"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "key:aauth-subject",
+      "name": "AAuth Person Server subject secret",
+      "description": "aauth.person_server.subject_secret, at least 32 bytes. Derives the identifier each resource sees for a person.",
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "internal/aauth/personserver/person.go"
           }
         ]
       },

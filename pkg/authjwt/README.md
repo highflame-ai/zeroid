@@ -145,10 +145,10 @@ claims, err := verifier.VerifyRealTime(ctx, token)
 
 | Option | Description | Default |
 |--------|-------------|---------|
-| `JWKSURL` | JWKS endpoint URL (required) | — |
+| `JWKSURL` | JWKS endpoint URL (required). `/.well-known/jwks-pq.json` lists the ML-DSA key too | — |
 | `Issuer` | Expected `iss` claim | — (skip check) |
 | `Audience` | Expected `aud` claim | — (skip check) |
-| `AccountID`, `ProjectID` | The one tenant this service serves (`account_id`, `project_id` claims) | — (any tenant passes) |
+| `AccountID`, `ProjectID` | The one tenant this service serves (`account_id`, `project_id` claims). `ProjectID` needs `AccountID`: two accounts may use the same project ID | — (any tenant passes) |
 | `IntrospectURL` | RFC 7662 introspection endpoint | — (disable real-time) |
 | `JWKSOptions` | JWKS client options (refresh interval, timeout, HTTP client) | 5min refresh, 10s timeout |
 

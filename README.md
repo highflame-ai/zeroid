@@ -906,6 +906,7 @@ graph TD
 | GET | `/health` | Health check |
 | GET | `/ready` | Readiness check |
 | GET | `/.well-known/jwks.json` | JWKS public keys |
+| GET | `/.well-known/jwks-pq.json` | JWKS public keys, with the ML-DSA key when one is configured ([post-quantum readiness](docs/post-quantum.md)) |
 | GET | `/.well-known/oauth-authorization-server` | OAuth2 server metadata (RFC 8414) |
 | GET | `/.well-known/oauth-protected-resource` | Protected Resource Metadata (RFC 9728) — discovery entry point clients hit before AS metadata |
 | GET | `/.well-known/openid-configuration` | OIDC Discovery 1.0 metadata — the path AWS / Azure / GCP fetch to federate to ZeroID as an external issuer. AS metadata plus `subject_types_supported` and `id_token_signing_alg_values_supported`. ZeroID issues no `id_token`; this document exists for trust establishment, not OIDC login |
