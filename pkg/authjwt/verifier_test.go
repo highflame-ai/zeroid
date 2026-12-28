@@ -648,6 +648,12 @@ func TestVerifyTenant(t *testing.T) {
 	}
 }
 
+func TestProjectNeedsAccount(t *testing.T) {
+	if _, err := authjwt.NewVerifier(authjwt.VerifierConfig{JWKSURL: "https://auth.example.com/jwks", ProjectID: "p"}); err == nil {
+		t.Fatal("a project ID alone does not name a tenant")
+	}
+}
+
 func TestScopeEnforcement(t *testing.T) {
 	ks := newTestKeySet(t)
 	issuer := "https://auth.test.com"

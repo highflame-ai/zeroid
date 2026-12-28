@@ -88,6 +88,7 @@ type VerifierConfig struct {
 	// keys, so set these on a single-tenant service: without them a token of
 	// any tenant passes. A service that serves many tenants leaves them empty
 	// and must scope each request by Claims.AccountID and Claims.ProjectID.
+	// ProjectID needs AccountID.
 	AccountID string
 	ProjectID string
 
@@ -105,7 +106,8 @@ type VerifierConfig struct {
 
 // NewVerifier creates a Verifier that validates tokens against a remote JWKS.
 //
-// Returns an error only for config-level problems (empty JWKSURL). The initial
+// Returns an error only for config-level problems (empty JWKSURL, ProjectID
+// without AccountID). The initial
 // JWKS fetch is best-effort — if the issuer is briefly unreachable at startup
 // (cross-service race during cluster bootstrap), the verifier still returns
 // successfully and the JWKS will be fetched lazily on the first Verify() call.
@@ -113,6 +115,9 @@ type VerifierConfig struct {
 func NewVerifier(cfg VerifierConfig) (*Verifier, error) {
 	if cfg.JWKSURL == "" {
 		return nil, fmt.Errorf("authjwt: JWKSURL is required")
+	}
+	if cfg.ProjectID != "" && cfg.AccountID == "" {
+		return nil, errors.New("authjwt: ProjectID needs AccountID: two accounts may use the same project ID")
 	}
 
 	opts := append(cfg.JWKSOptions, WithLogger(cfg.Logger))
