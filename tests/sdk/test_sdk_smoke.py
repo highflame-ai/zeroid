@@ -53,7 +53,7 @@ def zeroid_url():
     from testcontainers.postgres import PostgresContainer
 
     # 1. Start Postgres
-    pg = PostgresContainer("postgres:17-alpine", dbname="zeroid", username="zeroid", password="zeroid")
+    pg = PostgresContainer("postgres:18-alpine", dbname="zeroid", username="zeroid", password="zeroid")
     pg.start()
     db_url = pg.get_connection_url().replace("+psycopg2", "")  # Go driver needs plain postgres://
     if "sslmode" not in db_url:

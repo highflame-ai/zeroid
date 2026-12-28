@@ -82,7 +82,7 @@ beforeAll(async () => {
   ZeroIDError = sdk.ZeroIDError;
 
   // 1. Start Postgres
-  pgContainer = await new PostgreSqlContainer("postgres:17-alpine")
+  pgContainer = await new PostgreSqlContainer("postgres:18-alpine")
     .withDatabase("zeroid")
     .withUsername("zeroid")
     .withPassword("zeroid")

@@ -492,7 +492,7 @@ func newEnv(t *testing.T) *env {
 	ctx := context.Background()
 	dir := t.TempDir()
 
-	pg, err := tcpostgres.Run(ctx, "postgres:14-alpine",
+	pg, err := tcpostgres.Run(ctx, "postgres:18-alpine",
 		tcpostgres.WithDatabase("zeroid"), tcpostgres.WithUsername("zeroid"), tcpostgres.WithPassword("zeroid"),
 		testcontainers.WithWaitStrategy(wait.ForLog("database system is ready to accept connections").
 			WithOccurrence(2).WithStartupTimeout(60*time.Second)))

@@ -196,7 +196,7 @@ func runTests(m *testing.M) int {
 
 	// Start a real PostgreSQL container.
 	pgContainer, err := tcpostgres.Run(ctx,
-		"postgres:14-alpine",
+		"postgres:18-alpine",
 		tcpostgres.WithDatabase("zeroid_test"),
 		tcpostgres.WithUsername("zeroid"),
 		tcpostgres.WithPassword("zeroid"),
