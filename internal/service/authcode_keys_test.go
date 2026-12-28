@@ -74,6 +74,7 @@ func TestAuthCodeKeys(t *testing.T) {
 		"asymmetric key":  `{"kty":"OKP","crv":"Ed25519","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}`,
 		"empty set":       `{"keys":[]}`,
 		"one bad of two":  set(newKey, `{"kty":"oct"}`),
+		"trailing comma":  `{"keys":[` + newKey + `,]}`,
 		"JSON, not a JWK": `{"secret":"` + newSecret + `"}`,
 	} {
 		_, err := AuthCodeKeys(bad)

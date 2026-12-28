@@ -104,7 +104,9 @@ func ReadKey(path string) (jwk.Key, error) {
 
 // LoadKey loads a private key, a JWK or PEM, that signs with one of algs, and
 // publishes its public half. publicKeyPath, when set, must hold the same key.
-// keyID defaults to the JWK's kid, else the RFC 7638 thumbprint. A classical key
+// A JWK's own kid is the key ID, else keyID, else the RFC 7638 thumbprint: a file
+// that names its key must not sign under the ID of the key it replaced. No two
+// keys may share an ID, since verifiers find a key by it. A classical key
 // signs every new token from then on; for an ML-DSA key see SigningKeyFor.
 func (s *JWKSService) LoadKey(privateKeyPath, publicKeyPath, keyID string, algs ...jwa.SignatureAlgorithm) error {
 	key, err := ReadKey(privateKeyPath)
@@ -132,8 +134,8 @@ func (s *JWKSService) LoadKey(privateKeyPath, publicKeyPath, keyID string, algs 
 		}
 	}
 
-	if keyID == "" {
-		keyID, _ = key.KeyID()
+	if own, _ := key.KeyID(); own != "" {
+		keyID = own
 	}
 	if keyID == "" {
 		if keyID, err = dpop.JKT(key); err != nil {
@@ -147,6 +149,9 @@ func (s *JWKSService) LoadKey(privateKeyPath, publicKeyPath, keyID string, algs 
 			Msg("RSA signing key is smaller than recommended")
 	}
 
+	if _, taken := s.allKeys.LookupKeyID(keyID); taken {
+		return fmt.Errorf("%s: another signing key already has the key ID %q", privateKeyPath, keyID)
+	}
 	pub, err := publicJWK(priv.Public(), keyID, alg)
 	if err != nil {
 		return err

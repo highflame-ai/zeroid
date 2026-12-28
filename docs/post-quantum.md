@@ -58,6 +58,8 @@ Each step works on its own. Follow this order when agents and services are alrea
 5. **Move agents** to ML-DSA keys by [rotating their key](identity-lifecycle.md). An agent keeps its identity when its key changes.
 6. **Require it.** Once every agent, client and verifier is ready, set `keys.crypto_profile` to `post-quantum`, `post-quantum-compact` or `cnsa-2.0`. ZeroID then signs every token with ML-DSA. It refuses classical signatures from agents and clients, on DPoP proofs, and on tokens it issued earlier. It also refuses to register a key that could never sign in under the profile: an agent key, or the inline key set of a `private_key_jwt` client. A client that signs in with a secret can keep any key set it has.
 
+   Revoke what must not outlive the switch before you make it. Afterwards ZeroID no longer reads the older tokens, so `/oauth2/token/revoke` answers 200 for one, as it does for any unknown token, and revokes nothing. An ML-DSA token that was exchanged for an older one also stays valid until it expires. The admin route `POST /credentials/{id}/revoke` still works, and covers the tokens derived from it.
+
 Versions of ZeroID without ML-DSA support refuse agents that have moved to ML-DSA keys, so plan for that before you roll back. To be able to go back past the release that stores registration access tokens as SHA-256, set `client_auth.bcrypt_client_secrets` before you upgrade.
 
 ## Sizes

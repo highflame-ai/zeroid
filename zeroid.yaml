@@ -37,7 +37,7 @@ database:
 
 keys:
   # Each key file is a PEM or a JWK. A public key file must match its private key;
-  # a private JWK can serve as both.
+  # a private JWK can serve as both, and its own kid replaces the key ID set here.
   private_key_path: "./keys/private.pem"
   public_key_path: "./keys/public.pem"
   key_id: "zeroid-key-1"

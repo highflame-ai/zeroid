@@ -948,7 +948,8 @@ type DatabaseConfig struct {
 // own keys and are not affected.
 type KeysConfig struct {
 	// Every key file is a PEM or a JWK. A public key file must hold the
-	// public half of its private key; a private JWK can serve as both.
+	// public half of its private key; a private JWK can serve as both. A JWK's
+	// own kid takes the place of the key ID configured here.
 	PrivateKeyPath string `koanf:"private_key_path"`
 	PublicKeyPath  string `koanf:"public_key_path"`
 	KeyID          string `koanf:"key_id"`

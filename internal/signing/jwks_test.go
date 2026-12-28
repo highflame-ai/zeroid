@@ -222,14 +222,16 @@ func TestLoadKeyFormats(t *testing.T) {
 		})
 	}
 
-	// The configured key ID wins over the JWK's own. A JWK file may serve as
-	// both files, and another key's public file is refused.
+	// A JWK's own key ID wins over the configured one, which a PEM uses. A JWK
+	// file may serve as both files, and another key's public file is refused.
 	withKid := jwkFile(ecKey, map[string]any{"kid": "own"})
-	for configured, want := range map[string]string{"": "own", "set": "set"} {
-		s := NewJWKSService("")
-		require.NoError(t, s.LoadKey(withKid, withKid, configured, es256...))
-		require.Equal(t, want, s.SigningKey().KeyID)
-	}
+	s := NewJWKSService("")
+	require.NoError(t, s.LoadKey(withKid, withKid, "set", es256...))
+	require.Equal(t, "own", s.SigningKey().KeyID)
+	require.ErrorContains(t, s.LoadKey(pkcs8(rsaKey), "", "own", rs256...), "already has the key ID")
+	require.Equal(t, "ES256", s.SigningKey().Alg.String(), "a refused key does not sign")
+	require.NoError(t, s.LoadKey(pkcs8(rsaKey), "", "set", rs256...))
+	require.Equal(t, "set", s.SigningKey().KeyID)
 	_, otherPub := ecFiles(t)
 	require.ErrorContains(t, NewJWKSService("").LoadKey(withKid, otherPub, "", es256...), "is not the public key of")
 }

@@ -62,6 +62,9 @@ type AuthCodeClaims struct {
 // error never quotes the value.
 func AuthCodeKeys(secret string) ([]jwk.Key, error) {
 	if !strings.HasPrefix(strings.TrimSpace(secret), "{") || !json.Valid([]byte(secret)) {
+		if strings.Contains(secret, `"kty"`) {
+			return nil, errors.New("the value looks like a JWK but is not valid JSON")
+		}
 		key, err := jwk.Import[jwk.Key]([]byte(secret))
 		if err != nil {
 			return nil, errors.New("the secret is not usable as a key")
