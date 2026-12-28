@@ -601,6 +601,53 @@ func TestVerifyAudience(t *testing.T) {
 	})
 }
 
+// A verifier that names its tenant refuses every other tenant's token, and one
+// that names none accepts them all, as before.
+func TestVerifyTenant(t *testing.T) {
+	ks := newTestKeySet(t)
+	issuer := "https://auth.example.com"
+	noTenant := baseClaims(issuer)
+	delete(noTenant, "account_id")
+	delete(noTenant, "project_id")
+	token, bare := ks.signRS256(t, baseClaims(issuer)), ks.signRS256(t, noTenant)
+
+	for name, tc := range map[string]struct {
+		account, project, token string
+		wantErr                 error
+	}{
+		"not configured":              {"", "", token, nil},
+		"not configured, no claims":   {"", "", bare, nil},
+		"same account":                {"acc-001", "", token, nil},
+		"same account and project":    {"acc-001", "proj-001", token, nil},
+		"another account":             {"acc-002", "", token, authjwt.ErrInvalidTenant},
+		"another project":             {"acc-001", "proj-002", token, authjwt.ErrInvalidTenant},
+		"another account's project":   {"acc-002", "proj-001", token, authjwt.ErrInvalidTenant},
+		"token without tenant claims": {"acc-001", "", bare, authjwt.ErrInvalidTenant},
+	} {
+		t.Run(name, func(t *testing.T) {
+			v, err := authjwt.NewVerifier(authjwt.VerifierConfig{
+				JWKSURL: ks.server.URL, Issuer: issuer, AccountID: tc.account, ProjectID: tc.project,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer v.Close()
+			if _, err := v.Verify(context.Background(), tc.token); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("Verify: got %v, want %v", err, tc.wantErr)
+			}
+			want := http.StatusOK
+			if tc.wantErr != nil {
+				want = http.StatusUnauthorized
+			}
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.Header.Set("Authorization", "Bearer "+tc.token)
+			rec := httptest.NewRecorder()
+			authjwt.Middleware(authjwt.MiddlewareConfig{Verifier: v})(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})).ServeHTTP(rec, req)
+			assertStatus(t, rec, want)
+		})
+	}
+}
+
 func TestScopeEnforcement(t *testing.T) {
 	ks := newTestKeySet(t)
 	issuer := "https://auth.test.com"

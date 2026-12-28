@@ -86,6 +86,8 @@ func Middleware(cfg MiddlewareConfig) func(http.Handler) http.Handler {
 					msg = `{"error":"invalid issuer"}`
 				case isInvalidAudience(err):
 					msg = `{"error":"invalid audience"}`
+				case errors.Is(err, ErrInvalidTenant):
+					msg = `{"error":"invalid tenant"}`
 				case isUnsupportedAlg(err):
 					msg = `{"error":"unsupported signing algorithm"}`
 				case isTokenRevoked(err):
