@@ -87,10 +87,10 @@ func TestPostQuantumOnlyKeys(t *testing.T) {
 	require.NoError(t, err)
 	path := filepath.Join(t.TempDir(), "key.pem")
 	require.NoError(t, os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600))
-	keys := signing.NewJWKSService()
+	require.Error(t, signing.NewJWKSService(jwtalg.CNSA2).LoadKey(path, "", "", jwa.MLDSA65()),
+		"an ML-DSA-65 key cannot sign for CNSA 2.0")
+	keys := signing.NewJWKSService(jwtalg.PostQuantum)
 	require.NoError(t, keys.LoadKey(path, "", "", jwa.MLDSA65()))
-	require.Error(t, keys.UseProfile(jwtalg.CNSA2), "an ML-DSA-65 key cannot sign for CNSA 2.0")
-	require.NoError(t, keys.UseProfile(jwtalg.PostQuantum))
 	ecPEM, mldsaPEM := pemOf(t, &newECKey(t).PublicKey), pemOf(t, mldsaKey.PublicKey())
 	_, _, err = parseAcceptedKey(keys.Profile(), ecPEM)
 	require.ErrorIs(t, err, errKeyNotInProfile)

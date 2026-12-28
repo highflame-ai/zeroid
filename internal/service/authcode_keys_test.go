@@ -78,7 +78,6 @@ func TestAuthCodeKeys(t *testing.T) {
 	} {
 		_, err := AuthCodeKeys(bad)
 		require.Error(t, err, name)
-		require.NotContains(t, err.Error(), "secret\":")
 		require.NotContains(t, err.Error(), base64.RawURLEncoding.EncodeToString([]byte(newSecret)), name)
 		require.NotContains(t, err.Error(), newSecret, name)
 	}

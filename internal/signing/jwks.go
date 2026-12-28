@@ -37,9 +37,11 @@ type JWKSService struct {
 	profile jwtalg.Profile
 }
 
-// NewJWKSService returns a service with no keys. Load at least one.
-func NewJWKSService() *JWKSService {
-	return &JWKSService{keySet: jwk.NewSet(), allKeys: jwk.NewSet()}
+// NewJWKSService returns a service with no keys. Load at least one. Under a
+// post-quantum-only profile its ML-DSA key signs every token and is what every
+// key set publishes, and a classical key is refused.
+func NewJWKSService(p jwtalg.Profile) *JWKSService {
+	return &JWKSService{keySet: jwk.NewSet(), allKeys: jwk.NewSet(), profile: p}
 }
 
 // SigningKey is an issuer key with the alg and kid its tokens carry.
@@ -74,21 +76,6 @@ func (s *JWKSService) SigningKeyFor(alg string) (SigningKey, bool) {
 		return s.mldsaKey, true
 	}
 	return SigningKey{}, false
-}
-
-// UseProfile applies the server's crypto profile. Under a post-quantum-only one
-// the loaded ML-DSA key, which the profile must accept, signs every token and
-// is what every key set publishes: a classical key is refused from then on.
-func (s *JWKSService) UseProfile(p jwtalg.Profile) error {
-	if p.PostQuantumOnly() {
-		if !s.HasMLDSAKey() || !p.Accepts(s.mldsaKey.Alg.String()) {
-			return fmt.Errorf("crypto profile %q needs a signing key of %s", p, strings.Join(p.Algs(), " or "))
-		}
-		s.signingKey = s.mldsaKey
-		s.keySet = s.allKeys
-	}
-	s.profile = p
-	return nil
 }
 
 // Profile is the crypto profile in use.
@@ -128,23 +115,19 @@ func (s *JWKSService) LoadKey(privateKeyPath, publicKeyPath, keyID string, algs 
 	if err != nil {
 		return fmt.Errorf("%s holds no private signing key: %w", privateKeyPath, err)
 	}
-	pub, err := jwk.PublicKeyOf(key)
-	if err != nil {
-		return fmt.Errorf("failed to derive the public key: %w", err)
-	}
 	alg := algOf(priv.Public())
 	if own, named := key.Algorithm(); !slices.Contains(algs, alg) || named && own.String() != alg.String() {
 		return fmt.Errorf("%s: the key does not sign with %v", privateKeyPath, algs)
 	}
+	if !s.profile.Accepts(alg.String()) {
+		return fmt.Errorf("crypto profile %q does not allow a signing key of %s: use %s", s.profile, alg, strings.Join(s.profile.Algs(), " or "))
+	}
 	if publicKeyPath != "" {
 		configured, err := ReadKey(publicKeyPath)
-		if err == nil {
-			configured, err = jwk.PublicKeyOf(configured)
-		}
 		if err != nil {
 			return fmt.Errorf("failed to read the public key: %w", err)
 		}
-		if !jwk.Equal(configured, pub) {
+		if !jwk.Equal(configured, key) {
 			return fmt.Errorf("%s is not the public key of %s", publicKeyPath, privateKeyPath)
 		}
 	}
@@ -153,7 +136,7 @@ func (s *JWKSService) LoadKey(privateKeyPath, publicKeyPath, keyID string, algs 
 		keyID, _ = key.KeyID()
 	}
 	if keyID == "" {
-		if keyID, err = dpop.JKT(pub); err != nil {
+		if keyID, err = dpop.JKT(key); err != nil {
 			return fmt.Errorf("failed to compute the key thumbprint: %w", err)
 		}
 	}
@@ -164,15 +147,20 @@ func (s *JWKSService) LoadKey(privateKeyPath, publicKeyPath, keyID string, algs 
 			Msg("RSA signing key is smaller than recommended")
 	}
 
-	loaded := SigningKey{Alg: alg, Key: priv, KeyID: keyID}
-	if jwtalg.IsMLDSA(alg.String()) {
-		if err := addToKeySet(s.allKeys, priv.Public(), keyID, alg, "sig"); err != nil {
-			return err
-		}
+	pub, err := publicJWK(priv.Public(), keyID, alg)
+	if err != nil {
+		return err
+	}
+	if err := s.allKeys.AddKey(pub); err != nil {
+		return fmt.Errorf("failed to add key to set: %w", err)
+	}
+	loaded, isMLDSA := SigningKey{Alg: alg, Key: priv, KeyID: keyID}, jwtalg.IsMLDSA(alg.String())
+	if isMLDSA {
 		s.mldsaKey = loaded
-	} else {
-		if err := s.publish(priv.Public(), keyID, alg); err != nil {
-			return err
+	}
+	if !isMLDSA || s.profile.PostQuantumOnly() {
+		if err := s.keySet.AddKey(pub); err != nil {
+			return fmt.Errorf("failed to add key to set: %w", err)
 		}
 		s.signingKey = loaded
 	}
@@ -214,50 +202,21 @@ func (s *JWKSService) HasMLDSAKey() bool {
 	return s.mldsaKey.Key != nil
 }
 
-// publish adds a classical key to both sets, if the profile allows one.
-func (s *JWKSService) publish(pubKey crypto.PublicKey, keyID string, alg jwa.SignatureAlgorithm) error {
-	if !s.profile.Accepts(alg.String()) {
-		return fmt.Errorf("crypto profile %q does not allow a signing key of %s", s.profile, alg)
-	}
-	if err := addToKeySet(s.keySet, pubKey, keyID, alg, "sig"); err != nil {
-		return err
-	}
-	return addToKeySet(s.allKeys, pubKey, keyID, alg, "sig")
-}
-
-// addToKeySet creates a JWK from a public key and adds it to the set. The
-// use parameter is set verbatim. All current callers pass "sig" because
-// lestrrat-go/jwx's keySetProvider.selectKey (jws/key_provider.go:115-121
-// in v4) hardcodes a check that rejects keys whose use is anything other
-// than "" or "sig". The SPIFFE JWT-SVID §6 value "JWT-SVID" remains
-// unreachable until either jwx relaxes the check upstream or we switch
-// our verifier off WithKeySet to manual per-kid key lookup. Tracked as
-// the jwx-compatibility blocker on issue #43.
-func addToKeySet(set jwk.Set, pubKey crypto.PublicKey, keyID string, alg jwa.SignatureAlgorithm, use string) error {
-	// jwx v4: Import[T Key] replaces the v2 FromRaw constructor. Using the
-	// Key interface as T yields a generic jwk.Key whose concrete type is
-	// chosen by the import dispatcher based on the raw key's Go type.
-	jwkKey, err := jwk.Import[jwk.Key](pubKey)
+// publicJWK is pub as the key sets publish it.
+//
+// use is "sig" because jwx's key set verifier skips a key whose use is anything
+// else. /.well-known/jwks.json publishes it unchanged (RFC 7517 §4.2);
+// /.well-known/spiffe-trust-bundle.json rewrites it to "JWT-SVID", which
+// JWT-SVID §4 requires.
+func publicJWK(pub crypto.PublicKey, keyID string, alg jwa.SignatureAlgorithm) (jwk.Key, error) {
+	key, err := jwk.Import[jwk.Key](pub)
 	if err != nil {
-		return fmt.Errorf("failed to create JWK from public key: %w", err)
+		return nil, fmt.Errorf("failed to create JWK from public key: %w", err)
 	}
-	if err := jwkKey.Set(jwk.KeyIDKey, keyID); err != nil {
-		return fmt.Errorf("failed to set key ID: %w", err)
+	for name, value := range map[string]any{jwk.KeyIDKey: keyID, jwk.AlgorithmKey: alg, jwk.KeyUsageKey: "sig"} {
+		if err := key.Set(name, value); err != nil {
+			return nil, fmt.Errorf("failed to set %s: %w", name, err)
+		}
 	}
-	if err := jwkKey.Set(jwk.AlgorithmKey, alg); err != nil {
-		return fmt.Errorf("failed to set algorithm: %w", err)
-	}
-	// In-memory keys keep use=sig because lestrrat-go/jwx's verifier skips
-	// any key whose use is set to anything other than "sig". The standard
-	// /.well-known/jwks.json publishes them unchanged (RFC 7517 §4.2, the
-	// value stock OIDC / JWT libraries accept); the separate
-	// /.well-known/spiffe-trust-bundle.json handler rewrites use to
-	// "JWT-SVID" so SPIFFE-strict consumers see the value JWT-SVID §4 requires.
-	if err := jwkKey.Set(jwk.KeyUsageKey, use); err != nil {
-		return fmt.Errorf("failed to set key usage: %w", err)
-	}
-	if err := set.AddKey(jwkKey); err != nil {
-		return fmt.Errorf("failed to add key to set: %w", err)
-	}
-	return nil
+	return key, nil
 }

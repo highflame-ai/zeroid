@@ -67,7 +67,7 @@ func TestSigningKeyMigration(t *testing.T) {
 	rsaPriv, rsaPub := rsaFiles(t)
 
 	// No RSA key: ES256.
-	s := NewJWKSService()
+	s := NewJWKSService("")
 	require.NoError(t, s.LoadKey(ecPriv, ecPub, "ec", jwa.ES256()))
 	oldToken, alg, kid := sign(t, s)
 	require.Equal(t, "ES256", alg)
@@ -85,7 +85,7 @@ func TestSigningKeyMigration(t *testing.T) {
 	}
 
 	// retire_ec_key: the EC key is neither published nor trusted.
-	retired := NewJWKSService()
+	retired := NewJWKSService("")
 	require.NoError(t, retired.LoadKey(rsaPriv, rsaPub, "rsa", jwa.RS256()))
 	require.Equal(t, 1, retired.KeySet().Len())
 	_, alg, _ = sign(t, retired)
@@ -100,18 +100,16 @@ func TestSigningKeyMigration(t *testing.T) {
 // is never in the standard set.
 func TestMLDSAKeyIsSeparate(t *testing.T) {
 	rsaPriv, rsaPub := rsaFiles(t)
-	key := func(p mldsa.Parameters) string {
-		k, err := mldsa.GenerateKey(p)
-		require.NoError(t, err)
-		der, err := x509.MarshalPKCS8PrivateKey(k)
-		return writePEM(t, "mldsa.pem", "PRIVATE KEY", der, err)
-	}
+	mldsaKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	require.NoError(t, err)
+	der, err := x509.MarshalPKCS8PrivateKey(mldsaKey)
+	mldsaPath := writePEM(t, "mldsa.pem", "PRIVATE KEY", der, err)
 
-	s := NewJWKSService()
+	s := NewJWKSService("")
 	require.NoError(t, s.LoadKey(rsaPriv, rsaPub, "rsa", jwa.RS256()))
 	_, ok := s.SigningKeyFor("ML-DSA-65")
 	require.False(t, ok)
-	require.NoError(t, s.LoadKey(key(mldsa.MLDSA65()), "", "", jwa.MLDSA65()))
+	require.NoError(t, s.LoadKey(mldsaPath, "", "", jwa.MLDSA65()))
 
 	require.Equal(t, "RS256", s.SigningKey().Alg.String())
 	require.Equal(t, 1, s.KeySet().Len())
@@ -127,11 +125,14 @@ func TestMLDSAKeyIsSeparate(t *testing.T) {
 	_, err = jwt.Parse(raw, jwt.WithKeySet(s.KeySet()))
 	require.Error(t, err)
 
-	require.NoError(t, s.UseProfile(jwtalg.PostQuantum))
-	require.ErrorContains(t, s.LoadKey(rsaPriv, rsaPub, "rsa-2", jwa.RS256()), "does not allow")
+	// Under a post-quantum-only profile it is the only signer, and is in both.
+	s = NewJWKSService(jwtalg.PostQuantum)
+	require.ErrorContains(t, s.LoadKey(rsaPriv, rsaPub, "rsa", jwa.RS256()), "does not allow")
+	require.NoError(t, s.LoadKey(mldsaPath, "", "", jwa.MLDSA65()))
+	require.ErrorContains(t, s.LoadKey(rsaPriv, rsaPub, "rsa", jwa.RS256()), "does not allow")
 	require.Equal(t, "ML-DSA-65", s.SigningKey().Alg.String(), "a classical key cannot take over")
-
-	require.NoError(t, NewJWKSService().LoadKey(key(mldsa.MLDSA44()), "", "", jwa.MLDSA44()))
+	require.Equal(t, 1, s.KeySet().Len())
+	require.Equal(t, 1, s.VerificationKeySet().Len())
 }
 
 // One loader reads every key type, from each file format deployments have, and
@@ -142,6 +143,8 @@ func TestLoadKeyFormats(t *testing.T) {
 	p384, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	require.NoError(t, err)
 	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	mldsa44, err := mldsa.GenerateKey(mldsa.MLDSA44())
 	require.NoError(t, err)
 	mldsaKey, err := mldsa.GenerateKey(mldsa.MLDSA87())
 	require.NoError(t, err)
@@ -181,10 +184,11 @@ func TestLoadKeyFormats(t *testing.T) {
 		"RSA PKCS#8":   {pkcs8(rsaKey), rs256, "RS256"},
 		"RSA JWK":      {jwkFile(rsaKey, map[string]any{"alg": "RS256"}), rs256, "RS256"},
 		"ML-DSA PKCS8": {pkcs8(mldsaKey), mldsaAlgs, "ML-DSA-87"},
+		"ML-DSA-44":    {pkcs8(mldsa44), mldsaAlgs, "ML-DSA-44"},
 		"ML-DSA JWK":   {jwkFile(mldsaKey, nil), mldsaAlgs, "ML-DSA-87"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			s := NewJWKSService()
+			s := NewJWKSService("")
 			require.NoError(t, s.LoadKey(tc.path, "", "", tc.algs...))
 			k, ok := s.SigningKeyFor(tc.want)
 			require.True(t, ok)
@@ -212,7 +216,7 @@ func TestLoadKeyFormats(t *testing.T) {
 		"symmetric JWK":                 {jwkFile([]byte("0123456789abcdef0123456789abcdef"), nil), es256},
 	} {
 		t.Run(name, func(t *testing.T) {
-			s := NewJWKSService()
+			s := NewJWKSService("")
 			require.Error(t, s.LoadKey(tc.path, "", "", tc.algs...))
 			require.Zero(t, s.VerificationKeySet().Len())
 		})
@@ -222,10 +226,10 @@ func TestLoadKeyFormats(t *testing.T) {
 	// both files, and another key's public file is refused.
 	withKid := jwkFile(ecKey, map[string]any{"kid": "own"})
 	for configured, want := range map[string]string{"": "own", "set": "set"} {
-		s := NewJWKSService()
+		s := NewJWKSService("")
 		require.NoError(t, s.LoadKey(withKid, withKid, configured, es256...))
 		require.Equal(t, want, s.SigningKey().KeyID)
 	}
 	_, otherPub := ecFiles(t)
-	require.ErrorContains(t, NewJWKSService().LoadKey(withKid, otherPub, "", es256...), "is not the public key of")
+	require.ErrorContains(t, NewJWKSService("").LoadKey(withKid, otherPub, "", es256...), "is not the public key of")
 }

@@ -1358,11 +1358,11 @@ func (c *Config) Validate() error {
 	// (HS256). The authorization_code grant is optional, so the secret is not
 	// globally required — but a weak secret is forgeable, so when one IS set
 	// we enforce a floor. 32 bytes matches the HS256 output size.
-	if c.Token.HMACSecret != "" && len(c.Token.HMACSecret) < 32 {
-		return fmt.Errorf("token.hmac_secret must be at least 32 bytes when set, got %d: it signs stateless auth-code JWTs (HS256) and a short secret is forgeable", len(c.Token.HMACSecret))
-	}
-	if c.Token.HMACSecret != "" {
-		if _, err := service.AuthCodeKeys(c.Token.HMACSecret); err != nil {
+	if secret := c.Token.HMACSecret; secret != "" {
+		if len(secret) < 32 {
+			return fmt.Errorf("token.hmac_secret must be at least 32 bytes when set, got %d: it signs stateless auth-code JWTs (HS256) and a short secret is forgeable", len(secret))
+		}
+		if _, err := service.AuthCodeKeys(secret); err != nil {
 			return fmt.Errorf("token.hmac_secret: %w", err)
 		}
 	}

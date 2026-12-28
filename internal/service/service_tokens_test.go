@@ -19,7 +19,7 @@ const stIssuer = "https://issuer.test"
 func stService() *OAuthService {
 	clients := &OAuthClientService{}
 	clients.SetReservedClientIDs(nil, []string{"svc-"})
-	s := &OAuthService{issuer: stIssuer, wimseDomain: "zeroid.dev", oauthClientSvc: clients, jwksSvc: signing.NewJWKSService()}
+	s := &OAuthService{issuer: stIssuer, wimseDomain: "zeroid.dev", oauthClientSvc: clients, jwksSvc: signing.NewJWKSService("")}
 	s.SetServiceTokens(ServiceTokenSettings{
 		AccountID:             "platform",
 		ProjectID:             "services",

@@ -2907,18 +2907,15 @@ func structuredLoggingMiddleware(next http.Handler) http.Handler {
 
 // newJWKSService loads the issuer's signing keys as cfg asks.
 func newJWKSService(cfg KeysConfig) (*signing.JWKSService, error) {
-	svc := signing.NewJWKSService()
-	if cfg.MLDSAPrivateKeyPath != "" {
-		if err := svc.LoadKey(cfg.MLDSAPrivateKeyPath, "", "", jwa.MLDSA44(), jwa.MLDSA65(), jwa.MLDSA87()); err != nil {
-			return nil, fmt.Errorf("failed to load the ML-DSA key: %w", err)
-		}
-	}
 	profile, err := jwtalg.ParseProfile(cfg.CryptoProfile)
 	if err != nil {
 		return nil, err
 	}
-	if err := svc.UseProfile(profile); err != nil {
-		return nil, err
+	svc := signing.NewJWKSService(profile)
+	if cfg.MLDSAPrivateKeyPath != "" {
+		if err := svc.LoadKey(cfg.MLDSAPrivateKeyPath, "", "", jwa.MLDSA44(), jwa.MLDSA65(), jwa.MLDSA87()); err != nil {
+			return nil, fmt.Errorf("failed to load the ML-DSA key: %w", err)
+		}
 	}
 	if profile.PostQuantumOnly() {
 		return svc, nil // the EC and RSA keys are not loaded

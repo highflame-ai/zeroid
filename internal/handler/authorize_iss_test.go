@@ -57,7 +57,7 @@ func TestFailAuthorize_CarriesIss(t *testing.T) {
 // document and on buildASMetadata, the base the OIDC document is built from
 // (serving that one needs a keyset; the integration suite fetches both).
 func TestOAuthMetadata_RegistrationEndpointOverride(t *testing.T) {
-	api := &API{issuer: "https://as.example.test", jwksSvc: signing.NewJWKSService(), dpopVerifier: &dpop.Verifier{}}
+	api := &API{issuer: "https://as.example.test", jwksSvc: signing.NewJWKSService(""), dpopVerifier: &dpop.Verifier{}}
 
 	docs := func() []map[string]any {
 		as, err := api.oauthMetadataOp(context.Background(), nil)

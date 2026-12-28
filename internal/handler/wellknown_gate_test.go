@@ -23,7 +23,7 @@ func TestOAuthMetadata_GateEvaluatedOncePerRequest(t *testing.T) {
 	api := &API{
 		issuer:       "https://as.example.test",
 		cimdEnabled:  true,
-		jwksSvc:      signing.NewJWKSService(),
+		jwksSvc:      signing.NewJWKSService(""),
 		dpopVerifier: &dpop.Verifier{},
 		authorizationCodeAvailable: func() bool {
 			calls++

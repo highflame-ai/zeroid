@@ -20,7 +20,7 @@ import (
 
 const testKeySetIssuer = "https://issuer.test"
 
-// addTestKey mirrors signing.addToKeySet: a public key with its kid, alg and
+// addTestKey mirrors signing.publicJWK: a public key with its kid, alg and
 // use=sig, which is what jwx needs to resolve a token by kid.
 func addTestKey(t *testing.T, set jwk.Set, pub any, kid string, alg jwa.SignatureAlgorithm) {
 	t.Helper()
