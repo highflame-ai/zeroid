@@ -34,3 +34,19 @@ func TestMLDSAOnlyInAssertions(t *testing.T) {
 		}
 	}
 }
+
+// jwx verifies with the member spelled exactly "alg". A header that spells
+// another one like it must not be judged by that one.
+func TestHeaderAlgIsTheOneVerified(t *testing.T) {
+	token := func(header string) string { return base64.RawURLEncoding.EncodeToString([]byte(header)) + ".e30." }
+	for _, header := range []string{
+		`{"alg":"ES256","ALG":"ML-DSA-65"}`,
+		`{"ALG":"ML-DSA-65","alg":"ES256"}`,
+		`{"Alg":"ML-DSA-65"}`,
+		`{"alg":"ES256","alg":"ML-DSA-65"}`,
+		`{"alg":"ML-DSA-65","alg":"ES256"}`,
+	} {
+		require.ErrorIs(t, ValidateAssertion(token(header), true), ErrUnsupportedAlg, header)
+	}
+	require.ErrorIs(t, Validate(token(`{"alg":"none","ALG":"ES256"}`)), ErrUnsupportedAlg)
+}

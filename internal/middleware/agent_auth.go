@@ -168,7 +168,7 @@ func AgentAuthMiddleware(cfg AgentAuthConfig) func(http.Handler) http.Handler {
 			}
 			if refused != nil {
 				log.Warn().Str("reason", refused.Description).Str("path", r.URL.Path).Msg("Agent JWT rejected: key binding")
-				writeAgentAuthChallenge(w, DPoPChallenge(refused.Code, refused.Description, cfg.ResourceMetadataURL), refused.Description)
+				writeAgentAuthChallenge(w, DPoPChallenge(cfg.DPoPVerifier)(refused.Code, refused.Description, cfg.ResourceMetadataURL), refused.Description)
 				return
 			}
 

@@ -430,7 +430,7 @@ func (s *AgentService) SetPublicKey(ctx context.Context, identityID, accountID, 
 		return nil, fmt.Errorf("%w: new_public_key_pem: %v", ErrInvalidIdentityField, err)
 	}
 	if s.jwksSvc.PostQuantumOnly() && !isMLDSA(newAlg) {
-		return nil, fmt.Errorf("%w: new_public_key_pem: this server accepts ML-DSA keys only", ErrInvalidIdentityField)
+		return nil, fmt.Errorf("%w: new_public_key_pem: %w", ErrInvalidIdentityField, errMLDSAKeysOnly)
 	}
 	if req.NewKeyProof == "" {
 		return nil, fmt.Errorf("%w: new_key_proof is required", ErrKeyProofInvalid)

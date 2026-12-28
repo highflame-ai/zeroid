@@ -2,14 +2,19 @@ package integration_test
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"crypto/mldsa"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/pem"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -23,7 +28,7 @@ import (
 
 // useMLDSAServer points the test helpers at a server on the same database that
 // also has an ML-DSA key, or, with only, no other.
-func useMLDSAServer(t *testing.T, only bool) {
+func useMLDSAServer(t *testing.T, only bool, configure ...func(*zeroid.Config)) {
 	t.Helper()
 	key, err := mldsa.GenerateKey(mldsa.MLDSA65())
 	require.NoError(t, err)
@@ -36,6 +41,9 @@ func useMLDSAServer(t *testing.T, only bool) {
 	cfg.Keys.MLDSAPrivateKeyPath, cfg.Keys.RequirePostQuantum = path, only
 	cfg.Token.HMACSecret, cfg.Token.AuthCodeIssuer = testHMACSecret, testIssuer
 	cfg.Token.AllowUnauthenticatedTokenInspection = true
+	for _, f := range configure {
+		f(&cfg)
+	}
 	srv, err := zeroid.NewServer(cfg)
 	require.NoError(t, err)
 	httpSrv := httptest.NewServer(srv.Router())
@@ -143,6 +151,21 @@ func TestPostQuantumAccessToken(t *testing.T) {
 		require.Equal(t, true, introspect(t, delegated)["active"])
 	}
 
+	// Rotation keeps the algorithm the token was asked for with.
+	for alg, want := range map[string]string{"": "RS256", "ML-DSA-65": "ML-DSA-65"} {
+		jti := decodeJWTPayload(t, mint(alg))["jti"].(string)
+		var id string
+		require.NoError(t, testDB.NewSelect().Table("issued_credentials").Column("id").Where("jti = ?", jti).Scan(t.Context(), &id))
+		resp := post(t, adminPath("/credentials/"+id+"/rotate"), nil, adminHeaders())
+		body := decode(t, resp)
+		require.Less(t, resp.StatusCode, 300, "rotate: %v", body)
+		tok, _ := body["access_token"].(string)
+		if tok == "" {
+			tok, _ = body["token"].(map[string]any)["access_token"].(string)
+		}
+		require.Equal(t, want, headerAlgOf(t, tok))
+	}
+
 	require.Equal(t, true, introspect(t, token)["active"])
 	resp = post(t, "/oauth2/token/revoke", map[string]string{"token": token}, adminHeaders())
 	_ = resp.Body.Close()
@@ -210,6 +233,16 @@ func TestPostQuantumOnly(t *testing.T) {
 	// request for the old algorithm, and a self-service key.
 	resp = jwtBearerScope(t, buildAssertion(t, classicalKey, classicalAgent.WIMSEURI), "data:read")
 	require.Equal(t, http.StatusBadRequest, resp.StatusCode, "%v", decode(t, resp))
+	// The same, with a second member that names an accepted algorithm.
+	forged := strings.SplitN(buildAssertion(t, classicalKey, classicalAgent.WIMSEURI), ".", 3)
+	head := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"ES256","ALG":"ML-DSA-65"}`))
+	digest := sha256.Sum256([]byte(head + "." + forged[1]))
+	r, sig, err := ecdsa.Sign(rand.Reader, classicalKey, digest[:])
+	require.NoError(t, err)
+	raw := append(r.FillBytes(make([]byte, 32)), sig.FillBytes(make([]byte, 32))...)
+	forgedAssertion := head + "." + forged[1] + "." + base64.RawURLEncoding.EncodeToString(raw)
+	resp = jwtBearerScope(t, forgedAssertion, "data:read")
+	require.Equal(t, http.StatusBadRequest, resp.StatusCode, "%v", decode(t, resp))
 	exchange := func(subject, actor string) int {
 		resp := post(t, "/oauth2/token", map[string]any{
 			"grant_type":    "urn:ietf:params:oauth:grant-type:token-exchange",
@@ -219,6 +252,7 @@ func TestPostQuantumOnly(t *testing.T) {
 		return resp.StatusCode
 	}
 	require.Equal(t, http.StatusOK, exchange(token, assertion()))
+	require.Equal(t, http.StatusBadRequest, exchange(token, forgedAssertion))
 	require.Equal(t, http.StatusBadRequest, exchange(token, buildAssertion(t, classicalKey, classicalAgent.WIMSEURI)))
 	require.Equal(t, http.StatusBadRequest, exchange(earlier, assertion()))
 	require.Equal(t, false, introspect(t, earlier)["active"])
@@ -231,6 +265,14 @@ func TestPostQuantumOnly(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, resp.StatusCode)
 	require.Contains(t, fmt.Sprint(body), "ML-DSA keys only")
 
+	resp = post(t, adminPath("/identities"), map[string]any{
+		"external_id": uid("pqo-reg"), "name": "x", "owner_user_id": "u", "trust_level": "unverified",
+		"identity_type": "agent", "public_key_pem": ecPublicKeyPEM(t, classicalKey),
+	}, adminHeaders())
+	body = decode(t, resp)
+	require.Equal(t, http.StatusBadRequest, resp.StatusCode, "%v", body)
+	require.Contains(t, fmt.Sprint(body), "ML-DSA keys only")
+
 	keys := fetchJWKSKeys(t)
 	require.Len(t, keys, 1)
 	require.Equal(t, "AKP", keys[0]["kty"])
@@ -238,4 +280,27 @@ func TestPostQuantumOnly(t *testing.T) {
 	meta := decode(t, get(t, "/.well-known/oauth-authorization-server", nil))
 	require.Equal(t, []any{"ML-DSA-65"}, meta["access_token_signing_alg_values_supported"])
 	require.Equal(t, []any{"ML-DSA-65", "ML-DSA-87"}, meta["token_endpoint_auth_signing_alg_values_supported"])
+}
+
+// The api_key grant is refused only for want of a key to sign with, so a server
+// with EC and ML-DSA keys serves it when asked for ML-DSA.
+func TestPostQuantumAPIKeyWithoutRSA(t *testing.T) {
+	apiKey := registerAgent(t, uid("pq-ec")).APIKey
+	useMLDSAServer(t, false, func(cfg *zeroid.Config) {
+		cfg.Keys.RSAPrivateKeyPath, cfg.Keys.RSAPublicKeyPath = "", ""
+	})
+	ask := func(alg string) *http.Response {
+		req := map[string]any{"grant_type": "api_key", "api_key": apiKey}
+		if alg != "" {
+			req[algParam] = alg
+		}
+		return post(t, "/oauth2/token", req, nil)
+	}
+	resp := ask("ML-DSA-65")
+	body := decode(t, resp)
+	require.Equal(t, http.StatusOK, resp.StatusCode, "%v", body)
+	require.Equal(t, "ML-DSA-65", headerAlgOf(t, body["access_token"].(string)))
+	resp = ask("")
+	_ = resp.Body.Close()
+	require.Equal(t, http.StatusInternalServerError, resp.StatusCode, "unchanged without the parameter")
 }

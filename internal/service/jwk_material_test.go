@@ -250,7 +250,7 @@ func TestPrivateJWKMaterialRefusedOnEveryRegistrationPath(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			// Admin RegisterClient / UpdateClient / EnsureClient.
 			for _, method := range []string{clientAuthMethodPrivateKeyJWT, "client_secret_basic", "none"} {
-				err := validateClientAuthMethod(method, tc.jwks, "", false)
+				err := validateClientAuthMethod(method, tc.jwks, "", keyMaterialRules{})
 				require.ErrorIs(t, err, ErrInvalidClientMetadata, "admin path, method %s", method)
 				assert.Contains(t, err.Error(), tc.want)
 			}
@@ -259,7 +259,7 @@ func TestPrivateJWKMaterialRefusedOnEveryRegistrationPath(t *testing.T) {
 			// omits token_endpoint_auth_method: the default used to return
 			// before any key-material check ran, while the jwks was stored.
 			for _, method := range []string{clientAuthMethodPrivateKeyJWT, "client_secret_post", ""} {
-				_, err := validateDCRSubmittedFields([]string{"client_credentials"}, method, tc.jwks, "", false)
+				_, err := validateDCRSubmittedFields([]string{"client_credentials"}, method, tc.jwks, "", keyMaterialRules{})
 				require.Error(t, err, "DCR path, method %q", method)
 				assert.Contains(t, err.Error(), tc.want)
 			}
@@ -274,8 +274,8 @@ func TestPrivateJWKMaterialRefusedOnEveryRegistrationPath(t *testing.T) {
 
 	t.Run("a valid public set still passes every path", func(t *testing.T) {
 		good := setJSON(t, f.ecPub)
-		require.NoError(t, validateClientAuthMethod(clientAuthMethodPrivateKeyJWT, good, "", false))
-		_, err := validateDCRSubmittedFields([]string{"client_credentials"}, "", good, "", false)
+		require.NoError(t, validateClientAuthMethod(clientAuthMethodPrivateKeyJWT, good, "", keyMaterialRules{}))
+		_, err := validateDCRSubmittedFields([]string{"client_credentials"}, "", good, "", keyMaterialRules{})
 		require.NoError(t, err)
 		require.NoError(t, validateCIMDKeyMaterial("https://app.example.com/client.json", &cimdMetadataDocument{JWKS: good}))
 	})

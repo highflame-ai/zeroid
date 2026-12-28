@@ -64,6 +64,8 @@ type IdentityService struct {
 	// changes it (SetIdentityKeyCopies). Nil leaves the copies as they are;
 	// such a client is still verified against the identity's current key.
 	keyCopies identityKeyCopies
+	// postQuantumOnly refuses keys that are not ML-DSA (SetPostQuantumOnly).
+	postQuantumOnly bool
 }
 
 // identityKeyCopies rewrites the copy of an identity's public key held by the
@@ -184,6 +186,21 @@ func parseAgentPublicKeyPEM(keyPEM string) (crypto.PublicKey, jwa.SignatureAlgor
 		return pub, alg, nil
 	}
 	return nil, none, fmt.Errorf("key type is %s, want ECDSA, RSA or ML-DSA", publicKeyKind(parsed))
+}
+
+// SetPostQuantumOnly makes the service refuse a public key that is not ML-DSA.
+// Set from keys.require_post_quantum.
+func (s *IdentityService) SetPostQuantumOnly(on bool) { s.postQuantumOnly = on }
+
+// checkPublicKeyPEM is validateAgentPublicKeyPEM plus the server's own rule.
+func (s *IdentityService) checkPublicKeyPEM(keyPEM string) error {
+	if err := validateAgentPublicKeyPEM(keyPEM); err != nil || keyPEM == "" || !s.postQuantumOnly {
+		return err
+	}
+	if _, alg, err := parseAgentPublicKeyPEM(keyPEM); err != nil || !isMLDSA(alg) {
+		return fmt.Errorf("%w: public_key_pem: %w", ErrInvalidIdentityField, errMLDSAKeysOnly)
+	}
+	return nil
 }
 
 // validateAgentPublicKeyPEM checks a public_key_pem a caller submits. Empty is
@@ -429,7 +446,7 @@ func (s *IdentityService) RegisterIdentity(ctx context.Context, req RegisterIden
 	if req.Metadata == nil {
 		req.Metadata = json.RawMessage("{}")
 	}
-	if err := validateAgentPublicKeyPEM(req.PublicKeyPEM); err != nil {
+	if err := s.checkPublicKeyPEM(req.PublicKeyPEM); err != nil {
 		return nil, err
 	}
 	if !domain.ValidCapabilityTier(req.CapabilityTier) {
@@ -1136,7 +1153,7 @@ func (s *IdentityService) GetIdentitiesByIDs(ctx context.Context, ids []string, 
 // possession of the current key, is the caller's; this method validates and
 // persists. Returns the updated identity; identity itself is not changed.
 func (s *IdentityService) SetPublicKey(ctx context.Context, identity *domain.Identity, publicKeyPEM string) (*domain.Identity, error) {
-	if err := validateAgentPublicKeyPEM(publicKeyPEM); err != nil {
+	if err := s.checkPublicKeyPEM(publicKeyPEM); err != nil {
 		return nil, err
 	}
 	if err := s.RequireTrustedCredentialWrite(ctx, identity); err != nil {
@@ -1265,7 +1282,7 @@ func (s *IdentityService) UpdateIdentity(ctx context.Context, id, accountID, pro
 	}
 	// Input-only check, so it runs before the row is read. Empty means "leave
 	// the key unchanged" — this path cannot clear an enrolled key.
-	if err := validateAgentPublicKeyPEM(req.PublicKeyPEM); err != nil {
+	if err := s.checkPublicKeyPEM(req.PublicKeyPEM); err != nil {
 		return nil, err
 	}
 	identity, err := s.repo.GetByID(ctx, id, accountID, projectID)

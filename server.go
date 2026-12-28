@@ -35,6 +35,7 @@ import (
 	"github.com/highflame-ai/zeroid/internal/attestation"
 	"github.com/highflame-ai/zeroid/internal/database"
 	"github.com/highflame-ai/zeroid/internal/handler"
+	"github.com/highflame-ai/zeroid/internal/jwtalg"
 	internalMiddleware "github.com/highflame-ai/zeroid/internal/middleware"
 	"github.com/highflame-ai/zeroid/internal/service"
 	"github.com/highflame-ai/zeroid/internal/signing"
@@ -409,6 +410,8 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	// A change of an identity's key rewrites, in the same transaction, the
 	// copy of it held by the OAuth clients that authenticate with that key.
 	identitySvc.SetIdentityKeyCopies(oauthClientRepo)
+	identitySvc.SetPostQuantumOnly(jwksSvc.PostQuantumOnly())
+	oauthClientSvc.SetPostQuantumOnly(jwksSvc.PostQuantumOnly())
 	apiKeySvc := service.NewAPIKeyService(apiKeyRepo, credentialPolicySvc, identitySvc)
 	reservedScopes := &service.ReservedScopes{}
 	apiKeySvc.SetReservedScopes(reservedScopes)
@@ -652,9 +655,13 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	// Postgres-backed ReplayStore impl lives in internal/store/postgres so
 	// pkg/dpop stays bun-free for downstream consumers that bring their own
 	// storage (downstream services).
+	dpopAlgs := dpop.AllowedAlgorithms()
+	if jwksSvc.PostQuantumOnly() {
+		dpopAlgs = jwtalg.AssertionAlgs(true)
+	}
 	dpopVerifier, err := dpop.NewVerifier(dpop.Config{
 		Store: postgres.NewDPoPReplayStore(db),
-	})
+	}, dpop.WithAlgorithms(dpopAlgs...))
 	if err != nil {
 		return nil, fmt.Errorf("dpop verifier init: %w", err)
 	}

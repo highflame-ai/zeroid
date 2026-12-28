@@ -1286,8 +1286,8 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 		key := s.accessTokenKey(ctx)
 		// The third party an exchange-only token is for does not know ML-DSA.
 		if exchangeOnly && isMLDSA(key.Alg) {
-			return nil, nil, oauthBadRequest(oautherror.InvalidRequest,
-				"a post-quantum token cannot be issued for this audience")
+			return nil, nil, oauthBadRequestCause(oautherror.InvalidRequest,
+				"a post-quantum token cannot be issued for this audience", ErrExchangeOnlyResource)
 		}
 		signed, signErr = jwt.Sign(token, key.Option(typ))
 	}
@@ -1329,6 +1329,7 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 		ClientID:            req.ClientID,
 		FederatedClientAuth: req.FederatedClientAuth,
 		ResourceBound:       resourceBound,
+		AccessTokenAlg:      requestedAccessTokenAlg(ctx),
 		AuditRetentionUntil: &auditRetentionUntil,
 		// Persisted for every tenant, whatever its token profile, so a chain
 		// minted today is reachable by per-user revocation (phase 2).
@@ -1981,6 +1982,14 @@ func (s *CredentialService) RotateCredential(ctx context.Context, credID, accoun
 		return nil, nil, fmt.Errorf("%w: it is bound to an audience; request a new token for it", ErrCredentialNotRotatable)
 	case old.PrincipalType == domain.PrincipalUser:
 		return nil, nil, fmt.Errorf("%w: it acts for a person; repeat the grant that issued it", ErrCredentialNotRotatable)
+	}
+
+	if old.AccessTokenAlg != "" {
+		key, ok := s.jwksSvc.SigningKeyFor(old.AccessTokenAlg)
+		if !ok {
+			return nil, nil, fmt.Errorf("%w: it was signed with %s, which this server no longer signs with; request a new token", ErrCredentialNotRotatable, old.AccessTokenAlg)
+		}
+		ctx = withAccessTokenKey(ctx, key)
 	}
 
 	// Issue first: a policy or scope tightened since may refuse the new token,

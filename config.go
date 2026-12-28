@@ -1277,6 +1277,9 @@ func (c *Config) Validate() error {
 	if c.Keys.RequirePostQuantum && (c.AAuth.AgentProvider.Enabled || c.AAuth.PersonServer.Enabled) {
 		return fmt.Errorf("keys.require_post_quantum cannot be used with AAuth, whose tokens have no post-quantum signature")
 	}
+	if c.Keys.RequirePostQuantum && len(c.ServiceTokens.ExchangeOnlyResources) > 0 {
+		return fmt.Errorf("keys.require_post_quantum cannot be used with service_tokens.exchange_only_resources, whose tokens go to third parties that do not verify ML-DSA")
+	}
 	if c.Database.MaxOpenConns <= 0 {
 		return fmt.Errorf("database.max_open_conns must be > 0, got %d", c.Database.MaxOpenConns)
 	}

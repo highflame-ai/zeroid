@@ -399,6 +399,9 @@ func (s *OAuthService) verifyClientAssertion(
 	if err != nil {
 		return err
 	}
+	if keySet, err = s.assertionKeys(keySet); err != nil {
+		return oauthServerError("failed to select the client's keys", err)
+	}
 
 	// WithInferAlgorithmFromKey for the same reason the external-IdP path needs
 	// it: a JWK published without an `alg` member supplies no key to jwx

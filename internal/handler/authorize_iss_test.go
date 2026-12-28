@@ -9,6 +9,7 @@ import (
 
 	"github.com/highflame-ai/zeroid/internal/oautherror"
 	"github.com/highflame-ai/zeroid/internal/signing"
+	"github.com/highflame-ai/zeroid/pkg/dpop"
 )
 
 // TestFailAuthorize_CarriesIss pins RFC 9207 §2 on the error redirect at the
@@ -56,7 +57,7 @@ func TestFailAuthorize_CarriesIss(t *testing.T) {
 // document and on buildASMetadata, the base the OIDC document is built from
 // (serving that one needs a keyset; the integration suite fetches both).
 func TestOAuthMetadata_RegistrationEndpointOverride(t *testing.T) {
-	api := &API{issuer: "https://as.example.test", jwksSvc: signing.NewJWKSService()}
+	api := &API{issuer: "https://as.example.test", jwksSvc: signing.NewJWKSService(), dpopVerifier: &dpop.Verifier{}}
 
 	docs := func() []map[string]any {
 		as, err := api.oauthMetadataOp(context.Background(), nil)

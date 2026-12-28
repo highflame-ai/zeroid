@@ -5,7 +5,7 @@ package jwtalg
 
 import (
 	"encoding/base64"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"slices"
@@ -67,7 +67,10 @@ func check(tokenStr string, algs []string) error {
 	return nil
 }
 
-// headerAlg reads the alg member of a compact JWS's protected header.
+// headerAlg reads the alg member of a compact JWS's protected header. It must
+// read the member jwx verifies with, so it uses encoding/json/v2: v1 also takes
+// "ALG" for "alg", and the last of two. v2 matches names exactly and refuses a
+// repeated one.
 func headerAlg(tokenStr string) (string, error) {
 	header, _, found := strings.Cut(tokenStr, ".")
 	if !found || header == "" {

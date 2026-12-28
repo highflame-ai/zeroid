@@ -73,6 +73,7 @@ type OAuthClientService struct {
 	// SSRF guard on the fetch itself — the two must move together, since an
 	// http loopback URL is useless if the dialer refuses loopback.
 	allowPrivateJWKSEndpoints bool
+	postQuantumOnly           bool
 	// reservedNames and reservedPrefixes are the client ids only operator
 	// seeding may register (ReservedClientIDsConfig), lowercased.
 	reservedNames    map[string]struct{}
@@ -182,6 +183,15 @@ func (s *OAuthClientService) SetAllowPrivateNotificationEndpoints(allow bool) {
 // the same flag relaxes.
 func (s *OAuthClientService) SetAllowPrivateJWKSEndpoints(allow bool) {
 	s.allowPrivateJWKSEndpoints = allow
+}
+
+// SetPostQuantumOnly makes the service refuse an inline jwks without an ML-DSA
+// key, which no client could sign in with. Set from keys.require_post_quantum.
+func (s *OAuthClientService) SetPostQuantumOnly(on bool) { s.postQuantumOnly = on }
+
+// keyRules are the key-material rules for clients registered here.
+func (s *OAuthClientService) keyRules() keyMaterialRules {
+	return keyMaterialRules{allowPrivateEndpoints: s.allowPrivateJWKSEndpoints, postQuantumOnly: s.postQuantumOnly}
 }
 
 // RegisterClientRequest holds all fields for creating an OAuth2 client.
@@ -336,7 +346,7 @@ func (s *OAuthClientService) RegisterClient(ctx context.Context, req RegisterCli
 		if err := validateWorkloadTokenClient(req.Confidential, req.JWKS, req.JWKSURI, req.UsesIdentityKey); err != nil {
 			return nil, "", err
 		}
-	} else if err := validateClientAuthMethod(authMethod, req.JWKS, req.JWKSURI, s.allowPrivateJWKSEndpoints); err != nil {
+	} else if err := validateClientAuthMethod(authMethod, req.JWKS, req.JWKSURI, s.keyRules()); err != nil {
 		return nil, "", err
 	}
 	// A key-based client is CONFIDENTIAL, whichever path registered it
@@ -669,7 +679,7 @@ func (s *OAuthClientService) validateClientUpdate(client *domain.OAuthClient) er
 		client.ClientType = "confidential"
 		return nil
 	}
-	if err := validateClientAuthMethod(client.TokenEndpointAuthMethod, client.JWKS, client.JWKSURI, s.allowPrivateJWKSEndpoints); err != nil {
+	if err := validateClientAuthMethod(client.TokenEndpointAuthMethod, client.JWKS, client.JWKSURI, s.keyRules()); err != nil {
 		return err
 	}
 	if client.TokenEndpointAuthMethod == clientAuthMethodPrivateKeyJWT && client.ClientSecret != "" {
@@ -807,13 +817,13 @@ var registrableClientAuthMethods = map[string]bool{
 // equivalent of a write-only credential. Refusing at registration turns that
 // into an immediate, actionable error instead of a 401 the operator debugs
 // later against a client they believe is correctly configured.
-func validateClientAuthMethod(authMethod string, jwks json.RawMessage, jwksURI string, allowPrivateJWKS bool) error {
+func validateClientAuthMethod(authMethod string, jwks json.RawMessage, jwksURI string, rules keyMaterialRules) error {
 	if !registrableClientAuthMethods[authMethod] {
 		return fmt.Errorf("%w: token_endpoint_auth_method %q is not supported", ErrInvalidClientMetadata, authMethod)
 	}
 	if err := validateKeyMaterial(jwks, jwksURI,
 		authMethod == clientAuthMethodPrivateKeyJWT,
-		keyMaterialRules{allowPrivateEndpoints: allowPrivateJWKS},
+		rules,
 	); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidClientMetadata, err)
 	}
@@ -860,6 +870,10 @@ type keyMaterialRules struct {
 	// controls what they register. A self-published CIMD document has no
 	// operator, so it never gets the hatch.
 	allowPrivateEndpoints bool
+
+	// postQuantumOnly requires an ML-DSA key in an inline set. Others may sit
+	// beside it, for servers that still verify classical signatures.
+	postQuantumOnly bool
 
 	// sameHostAs, when non-empty, requires the jwks_uri host to equal it.
 	//
@@ -949,6 +963,9 @@ func validateKeyMaterial(jwks json.RawMessage, jwksURI string, requireKeys bool,
 		if set.Len() == 0 {
 			return errors.New("jwks contains no keys")
 		}
+		if rules.postQuantumOnly && !hasMLDSAKey(set) {
+			return fmt.Errorf("jwks: %w", errMLDSAKeysOnly)
+		}
 	}
 
 	return nil
@@ -975,7 +992,7 @@ var dcrAllowedGrantTypes = map[string]bool{
 // validateDCRSubmittedFields runs the service-layer defense for grant_types
 // and token_endpoint_auth_method. Returns the normalised auth method (with
 // the default applied for empty input) or an error.
-func validateDCRSubmittedFields(grantTypes []string, authMethod string, jwks json.RawMessage, jwksURI string, allowPrivateJWKS bool) (string, error) {
+func validateDCRSubmittedFields(grantTypes []string, authMethod string, jwks json.RawMessage, jwksURI string, rules keyMaterialRules) (string, error) {
 	for _, gt := range grantTypes {
 		if !dcrAllowedGrantTypes[gt] {
 			return "", fmt.Errorf("grant_type %q is not permitted for dynamically-registered clients", gt)
@@ -1000,7 +1017,7 @@ func validateDCRSubmittedFields(grantTypes []string, authMethod string, jwks jso
 	// contract applies here as on the admin path (exactly one of jwks/jwks_uri,
 	// present, parseable). Shared with RegisterClient so the two registration
 	// surfaces cannot drift.
-	if err := validateClientAuthMethod(authMethod, jwks, jwksURI, allowPrivateJWKS); err != nil {
+	if err := validateClientAuthMethod(authMethod, jwks, jwksURI, rules); err != nil {
 		return "", err
 	}
 	return authMethod, nil
@@ -1068,7 +1085,7 @@ func (s *OAuthClientService) DynamicRegisterClient(ctx context.Context, req Dyna
 	if len(grantTypes) == 0 {
 		grantTypes = []string{"client_credentials"}
 	}
-	authMethod, err := validateDCRSubmittedFields(grantTypes, req.TokenEndpointAuthMethod, req.JWKS, req.JWKSURI, s.allowPrivateJWKSEndpoints)
+	authMethod, err := validateDCRSubmittedFields(grantTypes, req.TokenEndpointAuthMethod, req.JWKS, req.JWKSURI, s.keyRules())
 	if err != nil {
 		return nil, "", "", err
 	}
@@ -1221,7 +1238,7 @@ func (s *OAuthClientService) UpdateDynamicClient(ctx context.Context, clientID s
 	if grantTypes == nil {
 		grantTypes = []string{"client_credentials"}
 	}
-	authMethod, err := validateDCRSubmittedFields(grantTypes, req.TokenEndpointAuthMethod, req.JWKS, req.JWKSURI, s.allowPrivateJWKSEndpoints)
+	authMethod, err := validateDCRSubmittedFields(grantTypes, req.TokenEndpointAuthMethod, req.JWKS, req.JWKSURI, s.keyRules())
 	if err != nil {
 		return nil, err
 	}

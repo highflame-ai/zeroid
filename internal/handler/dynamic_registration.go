@@ -391,7 +391,7 @@ func (a *API) dcrErr(de *dcrError) *DCROutput {
 	if de.status == http.StatusUnauthorized {
 		challenge := middleware.WWWAuthenticate
 		if de.dpop {
-			challenge = middleware.DPoPChallenge
+			challenge = middleware.DPoPChallenge(a.dpopVerifier)
 		}
 		out.WWWAuthenticate = challenge(de.code, de.desc, a.prmURL())
 	}

@@ -49,10 +49,10 @@ keys:
   # the start; an existing one only after its last ES256 token has expired.
   # retire_ec_key: true
   # An ML-DSA-65 key lets a token request ask for a post-quantum access token
-  # (access_token_signed_response_alg=ML-DSA-65). See "Post-quantum access
-  # tokens" in the README.
+  # (access_token_signed_response_alg=ML-DSA-65). See
+  # docs/post-quantum.md.
   # mldsa_private_key_path: ./keys/mldsa_private.pem
-  # Accept and sign with ML-DSA only. See "Post-quantum only" in the README first.
+  # Accept and sign with ML-DSA only. See docs/post-quantum.md first.
   # require_post_quantum: true
 
 token:

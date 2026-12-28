@@ -15,6 +15,7 @@ import (
 	"time"
 
 	chimiddleware "github.com/go-chi/chi/v5/middleware"
+	"github.com/lestrrat-go/jwx/v4/jwa"
 	"github.com/lestrrat-go/jwx/v4/jwt"
 	"github.com/rs/zerolog/log"
 
@@ -1290,7 +1291,7 @@ func (s *OAuthService) jwtBearer(ctx context.Context, req TokenRequest) (*domain
 		return nil, oauthBadRequest(oautherror.InvalidGrant, fmt.Sprintf("no public key registered for identity %s — register a key before using jwt_bearer", identity.ID))
 	}
 
-	agentPubKey, keyAlg, err := parseAgentPublicKeyPEM(identity.PublicKeyPEM)
+	agentPubKey, keyAlg, err := s.assertionKey(identity.PublicKeyPEM)
 	if err != nil {
 		return nil, oauthBadRequestCause(oautherror.InvalidGrant, "registered public key is invalid", err)
 	}
@@ -1485,7 +1486,7 @@ func (s *OAuthService) tokenExchange(ctx context.Context, req TokenRequest) (*do
 	}
 
 	// Fully validate the actor_token against the sub-agent's registered public key.
-	actorPubKey, keyAlg, err := parseAgentPublicKeyPEM(actorIdentity.PublicKeyPEM)
+	actorPubKey, keyAlg, err := s.assertionKey(actorIdentity.PublicKeyPEM)
 	if err != nil {
 		return nil, oauthBadRequestCause(oautherror.InvalidGrant, "actor's registered public key is invalid", err)
 	}
@@ -2429,7 +2430,7 @@ func (s *OAuthService) apiKeyGrant(ctx context.Context, req TokenRequest) (*doma
 		return nil, oauthBadRequest(oautherror.InvalidRequest, "api_key is required for api_key grant")
 	}
 
-	if !s.jwksSvc.HasRSAKeys() && !s.jwksSvc.PostQuantumOnly() {
+	if alg := s.credentialSvc.accessTokenKey(ctx).Alg; alg != jwa.RS256() && !isMLDSA(alg) {
 		return nil, oauthServerError("api_key grant requires RSA keys to be configured", nil)
 	}
 

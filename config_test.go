@@ -1573,6 +1573,21 @@ func TestValidateAAuthEnrollmentOutlivesCredentials(t *testing.T) {
 	}
 }
 
+// Exchange-only tokens go to third parties, which do not verify ML-DSA.
+func TestPostQuantumRefusesExchangeOnly(t *testing.T) {
+	cfg := baseValidConfig(t)
+	cfg.Keys = KeysConfig{RequirePostQuantum: true, MLDSAPrivateKeyPath: "m"}
+	cfg.ServiceTokens = ServiceTokensConfig{
+		AccountID: "platform", ProjectID: "services",
+		ExchangeOnlyResources: map[string][]string{"svc": {"https://api.example/"}},
+	}
+	cfg.ReservedClientIDs.Names = []string{"svc"}
+	err := cfg.Validate()
+	if err == nil || !strings.Contains(err.Error(), "keys.require_post_quantum cannot be used with service_tokens.exchange_only_resources") {
+		t.Fatalf("got %v", err)
+	}
+}
+
 // Each signing option needs what it relies on; the default needs neither.
 func TestValidateSigningKeyOptions(t *testing.T) {
 	for name, tc := range map[string]struct {
