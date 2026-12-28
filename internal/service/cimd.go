@@ -68,6 +68,7 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/highflame-ai/zeroid/domain"
+	"github.com/highflame-ai/zeroid/internal/jwtalg"
 )
 
 // CIMD defaults. Values are drawn from the draft / MCP guidance:
@@ -261,6 +262,7 @@ type CIMDService struct {
 	allowedDomains   map[string]struct{} // lower-cased host set; empty ⇒ any host
 	maxDocumentBytes int64
 	cacheTTL         time.Duration
+	profile          jwtalg.Profile
 
 	mu    sync.Mutex
 	cache map[string]cimdCacheEntry
@@ -306,6 +308,9 @@ type CIMDConfig struct {
 	// HTTPClient is the (SSRF-guarded) client used to fetch documents. Required
 	// in production; nil falls back to a plain timeout-only client (tests).
 	HTTPClient *http.Client
+	// Profile is the server's crypto profile: a document whose inline keys it
+	// does not accept is refused.
+	Profile jwtalg.Profile
 }
 
 // NewCIMDService builds a CIMDService from cfg, applying defaults + clamps.
@@ -347,6 +352,7 @@ func NewCIMDService(cfg CIMDConfig) *CIMDService {
 		allowedDomains:   allowed,
 		maxDocumentBytes: maxBytes,
 		cacheTTL:         ttl,
+		profile:          cfg.Profile,
 		cache:            make(map[string]cimdCacheEntry),
 		maxCacheEntries:  maxCIMDCacheEntries,
 		now:              time.Now,
@@ -545,6 +551,11 @@ func (s *CIMDService) resolveUncached(
 		return nil, err
 	}
 	client, droppedGrants, err := synthesizeCIMDClient(clientID, doc, s.now())
+	if err == nil && HasInlineJWKS(client.JWKS) {
+		if keyErr := validateKeyMaterial(client.JWKS, "", true, keyMaterialRules{profile: s.profile}); keyErr != nil {
+			err = fmt.Errorf("%w: %v", ErrCIMDInvalidDocument, keyErr)
+		}
+	}
 	if err != nil {
 		s.storeResult(clientID, cimdCacheEntry{err: err}, cimdNegativeCacheTTL)
 		return nil, err

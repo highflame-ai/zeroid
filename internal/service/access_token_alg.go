@@ -40,26 +40,24 @@ func requestedAccessTokenAlg(ctx context.Context) string {
 	return ""
 }
 
-// assertionKey parses the public key an agent signs its assertions with, and
-// refuses one the server's crypto profile does not accept: validateAssertionAlg
-// judges what the signer wrote in the header, this judges the key that verifies it.
-func (s *OAuthService) assertionKey(publicKeyPEM string) (crypto.PublicKey, jwa.SignatureAlgorithm, error) {
-	key, alg, err := parseAgentPublicKeyPEM(publicKeyPEM)
-	if err == nil {
-		err = checkKeyAlg(s.jwksSvc.Profile(), alg)
-	}
-	return key, alg, err
-}
-
 // errKeyNotInProfile is the cause of a refusal of a key whose algorithm
 // keys.crypto_profile leaves out.
 var errKeyNotInProfile = errors.New("this server's crypto profile does not accept the key")
 
-func checkKeyAlg(p jwtalg.Profile, alg jwa.SignatureAlgorithm) error {
-	if p.Accepts(alg.String()) {
-		return nil
-	}
+func keyNotInProfile(p jwtalg.Profile) error {
 	return fmt.Errorf("%w: use %s", errKeyNotInProfile, strings.Join(p.Algs(), " or "))
+}
+
+// parseAcceptedKey is parseAgentPublicKeyPEM for a key that is about to verify a
+// signature or be enrolled: it also refuses one that p does not accept, with
+// errKeyNotInProfile. validateAssertionAlg judges what the signer wrote in the
+// header; this judges the key that verifies it.
+func parseAcceptedKey(p jwtalg.Profile, keyPEM string) (crypto.PublicKey, jwa.SignatureAlgorithm, error) {
+	key, alg, err := parseAgentPublicKeyPEM(keyPEM)
+	if err == nil && !p.Accepts(alg.String()) {
+		err = keyNotInProfile(p)
+	}
+	return key, alg, err
 }
 
 // profileKeys returns the keys of an OAuth client's set that p accepts
@@ -82,8 +80,7 @@ func profileKeys(p jwtalg.Profile, set jwk.Set) (jwk.Set, error) {
 }
 
 // validateAssertionAlg gates the alg of a JWT an agent or a client signed with
-// its registered key, before any parsing: ML-DSA only when the server requires
-// post-quantum signatures.
+// its registered key, before any parsing, by the server's crypto profile.
 func (s *OAuthService) validateAssertionAlg(assertion string) error {
 	return jwtalg.ValidateAssertion(assertion, s.jwksSvc.Profile())
 }

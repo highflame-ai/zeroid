@@ -13,6 +13,8 @@ import (
 	"github.com/lestrrat-go/jwx/v4/jwk"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/highflame-ai/zeroid/internal/service"
 )
 
 // keyJWK is the public JWK of an ECDSA or RSA public key, kid set.
@@ -66,11 +68,11 @@ func setOf(t *testing.T, keys ...map[string]any) json.RawMessage {
 
 func TestCheckClientKeySet(t *testing.T) {
 	t.Run("one and two public keys are accepted", func(t *testing.T) {
-		kids, err := checkClientKeySet(setOf(t, p256(t, "a")))
+		kids, err := checkClientKeySet(service.NewOAuthClientService(nil), setOf(t, p256(t, "a")))
 		require.NoError(t, err)
 		assert.Equal(t, []string{"a"}, kids)
 
-		kids, err = checkClientKeySet(setOf(t, p256(t, "a"), p256(t, "b")))
+		kids, err = checkClientKeySet(service.NewOAuthClientService(nil), setOf(t, p256(t, "a"), p256(t, "b")))
 		require.NoError(t, err)
 		assert.ElementsMatch(t, []string{"a", "b"}, kids)
 	})
@@ -91,7 +93,7 @@ func TestCheckClientKeySet(t *testing.T) {
 
 	for name, raw := range refused {
 		t.Run(name+" is refused", func(t *testing.T) {
-			_, err := checkClientKeySet(raw)
+			_, err := checkClientKeySet(service.NewOAuthClientService(nil), raw)
 			assert.True(t, errors.Is(err, ErrClientKeysInvalid), "got %v", err)
 		})
 	}
@@ -112,7 +114,7 @@ func TestCheckClientKeySet_KeyAllowlist(t *testing.T) {
 	}
 	for name, raw := range accepted {
 		t.Run(name+" is accepted", func(t *testing.T) {
-			_, err := checkClientKeySet(raw)
+			_, err := checkClientKeySet(service.NewOAuthClientService(nil), raw)
 			require.NoError(t, err)
 		})
 	}
@@ -129,7 +131,7 @@ func TestCheckClientKeySet_KeyAllowlist(t *testing.T) {
 	}
 	for name, raw := range refused {
 		t.Run(name+" is refused", func(t *testing.T) {
-			_, err := checkClientKeySet(raw)
+			_, err := checkClientKeySet(service.NewOAuthClientService(nil), raw)
 			assert.True(t, errors.Is(err, ErrClientKeysInvalid), "got %v", err)
 		})
 	}

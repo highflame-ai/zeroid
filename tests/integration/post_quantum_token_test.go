@@ -2,10 +2,8 @@ package integration_test
 
 import (
 	"context"
-	"crypto/ecdsa"
 	"crypto/mldsa"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
@@ -17,6 +15,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/lestrrat-go/jwx/v4/jws/jwsbb"
 
 	"github.com/lestrrat-go/jwx/v4/jwa"
 	"github.com/lestrrat-go/jwx/v4/jwt"
@@ -161,17 +161,11 @@ func TestPostQuantumAccessToken(t *testing.T) {
 
 	// Rotation keeps the algorithm the token was asked for with.
 	for alg, want := range map[string]string{"": "RS256", "ML-DSA-65": "ML-DSA-65"} {
-		jti := decodeJWTPayload(t, mint(alg))["jti"].(string)
-		var id string
-		require.NoError(t, testDB.NewSelect().Table("issued_credentials").Column("id").Where("jti = ?", jti).Scan(t.Context(), &id))
+		id := credentialIDOf(t, jtiOf(t, mint(alg)))
 		resp := post(t, adminPath("/credentials/"+id+"/rotate"), nil, adminHeaders())
 		body := decode(t, resp)
-		require.Less(t, resp.StatusCode, 300, "rotate: %v", body)
-		tok, _ := body["access_token"].(string)
-		if tok == "" {
-			tok, _ = body["token"].(map[string]any)["access_token"].(string)
-		}
-		require.Equal(t, want, headerAlgOf(t, tok))
+		require.Equal(t, http.StatusCreated, resp.StatusCode, "rotate: %v", body)
+		require.Equal(t, want, headerAlgOf(t, body["token"].(map[string]any)["access_token"].(string)))
 	}
 
 	require.Equal(t, true, introspect(t, token)["active"])
@@ -200,6 +194,18 @@ func TestPostQuantumAccessToken_NoKey(t *testing.T) {
 	require.NotContains(t, decode(t, get(t, "/.well-known/oauth-authorization-server", nil)), "post_quantum_jwks_uri")
 }
 
+// mldsaAssertion is the JWT an agent with this key and WIMSE URI signs in with.
+func mldsaAssertion(t *testing.T, key *mldsa.PrivateKey, alg jwa.SignatureAlgorithm, uri string) string {
+	t.Helper()
+	now := time.Now()
+	tok, err := jwt.NewBuilder().Issuer(uri).Subject(uri).Audience([]string{testIssuer}).
+		IssuedAt(now).Expiration(now.Add(time.Minute)).Build()
+	require.NoError(t, err)
+	signed, err := jwt.Sign(tok, jwt.WithKey(alg, key))
+	require.NoError(t, err)
+	return string(signed)
+}
+
 // Under the post-quantum profile no classical signature is made or accepted.
 func TestPostQuantumOnly(t *testing.T) {
 	classicalKey := generateKey(t)
@@ -217,15 +223,7 @@ func TestPostQuantumOnly(t *testing.T) {
 	require.NoError(t, err)
 	agent := registerIdentity(t, uid("pqo"), []string{"data:read"},
 		string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})))
-	assertion := func() string {
-		now := time.Now()
-		tok, err := jwt.NewBuilder().Issuer(agent.WIMSEURI).Subject(agent.WIMSEURI).Audience([]string{testIssuer}).
-			IssuedAt(now).Expiration(now.Add(time.Minute)).Build()
-		require.NoError(t, err)
-		signed, err := jwt.Sign(tok, jwt.WithKey(jwa.MLDSA65(), key))
-		require.NoError(t, err)
-		return string(signed)
-	}
+	assertion := func() string { return mldsaAssertion(t, key, jwa.MLDSA65(), agent.WIMSEURI) }
 
 	resp = jwtBearerScope(t, assertion(), "data:read")
 	body = decode(t, resp)
@@ -244,10 +242,8 @@ func TestPostQuantumOnly(t *testing.T) {
 	// The same, with a second member that names an accepted algorithm.
 	forged := strings.SplitN(buildAssertion(t, classicalKey, classicalAgent.WIMSEURI), ".", 3)
 	head := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"ES256","ALG":"ML-DSA-65"}`))
-	digest := sha256.Sum256([]byte(head + "." + forged[1]))
-	r, sig, err := ecdsa.Sign(rand.Reader, classicalKey, digest[:])
+	raw, err := jwsbb.Sign(classicalKey, "ES256", []byte(head+"."+forged[1]), rand.Reader)
 	require.NoError(t, err)
-	raw := append(r.FillBytes(make([]byte, 32)), sig.FillBytes(make([]byte, 32))...)
 	forgedAssertion := head + "." + forged[1] + "." + base64.RawURLEncoding.EncodeToString(raw)
 	resp = jwtBearerScope(t, forgedAssertion, "data:read")
 	require.Equal(t, http.StatusBadRequest, resp.StatusCode, "%v", decode(t, resp))
@@ -327,15 +323,7 @@ func TestCNSA2Profile(t *testing.T) {
 			"public_key_pem": string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})),
 		}, adminHeaders())
 		body := decode(t, resp)
-		return resp.StatusCode, body, func() string {
-			now, uri := time.Now(), body["wimse_uri"].(string)
-			tok, err := jwt.NewBuilder().Issuer(uri).Subject(uri).Audience([]string{testIssuer}).
-				IssuedAt(now).Expiration(now.Add(time.Minute)).Build()
-			require.NoError(t, err)
-			signed, err := jwt.Sign(tok, jwt.WithKey(alg, key))
-			require.NoError(t, err)
-			return string(signed)
-		}
+		return resp.StatusCode, body, func() string { return mldsaAssertion(t, key, alg, body["wimse_uri"].(string)) }
 	}
 	status, body, _ := agentWith(mldsa.MLDSA65(), jwa.MLDSA65())
 	require.Equal(t, http.StatusBadRequest, status, "%v", body)

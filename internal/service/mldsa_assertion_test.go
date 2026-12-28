@@ -39,7 +39,7 @@ func TestClientAssertion_MLDSA(t *testing.T) {
 	require.NoError(t, pub.Set(jwk.AlgorithmKey, jwa.MLDSA65()))
 	raw, err := json.Marshal(map[string]any{"keys": []any{pub}})
 	require.NoError(t, err)
-	require.NoError(t, ValidatePrivateKeyJWTSet(raw))
+	require.NoError(t, NewOAuthClientService(nil).ValidatePrivateKeyJWTSet(raw))
 
 	client := &domain.OAuthClient{ClientID: "pq-client", TokenEndpointAuthMethod: clientAuthMethodPrivateKeyJWT, JWKS: raw}
 	sign := func(alg jwa.SignatureAlgorithm, k crypto.Signer) string {
@@ -91,22 +91,14 @@ func TestPostQuantumOnlyKeys(t *testing.T) {
 	require.NoError(t, keys.LoadMLDSAKey(path))
 	require.Error(t, keys.UseProfile(jwtalg.CNSA2), "an ML-DSA-65 key cannot sign for CNSA 2.0")
 	require.NoError(t, keys.UseProfile(jwtalg.PostQuantum))
-	s := &OAuthService{jwksSvc: keys}
-
-	pemOf := func(pub any) string {
-		der, err := x509.MarshalPKIXPublicKey(pub)
-		require.NoError(t, err)
-		return string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
-	}
-	ecPEM, mldsaPEM := pemOf(&newECKey(t).PublicKey), pemOf(mldsaKey.PublicKey())
-	_, _, err = s.assertionKey(ecPEM)
+	ecPEM, mldsaPEM := pemOf(t, &newECKey(t).PublicKey), pemOf(t, mldsaKey.PublicKey())
+	_, _, err = parseAcceptedKey(keys.Profile(), ecPEM)
 	require.ErrorIs(t, err, errKeyNotInProfile)
-	_, _, err = s.assertionKey(mldsaPEM)
+	_, _, err = parseAcceptedKey(keys.Profile(), mldsaPEM)
 	require.NoError(t, err)
 
 	mldsaJWK, err := jwk.Import[jwk.Key](mldsaKey.PublicKey())
 	require.NoError(t, err)
-	require.NoError(t, mldsaJWK.Set(jwk.AlgorithmKey, jwa.MLDSA65()))
 	ecSet, err := jwk.Parse(inlineJWKS(t, newECKey(t)))
 	require.NoError(t, err)
 	usable, err := profileKeys(jwtalg.PostQuantum, ecSet)
@@ -136,6 +128,24 @@ func TestPostQuantumOnlyKeys(t *testing.T) {
 	clients.SetCryptoProfile(jwtalg.PostQuantum)
 	require.ErrorIs(t, validateClientAuthMethod(clientAuthMethodPrivateKeyJWT, inlineJWKS(t, newECKey(t)), "", clients.keyRules()), ErrInvalidClientMetadata)
 	require.NoError(t, validateClientAuthMethod(clientAuthMethodPrivateKeyJWT, mixed, "", clients.keyRules()))
+	require.ErrorIs(t, clients.ValidatePrivateKeyJWTSet(inlineJWKS(t, newECKey(t))), ErrInvalidClientMetadata)
+	require.NoError(t, clients.ValidatePrivateKeyJWTSet(mixed))
+
+	// So does a client metadata document.
+	for jwks, ok := range map[string]bool{string(inlineJWKS(t, newECKey(t))): false, string(mixed): true} {
+		var url string
+		docs, base, _ := newCIMDTestServer(t, CIMDConfig{Enabled: true, Profile: jwtalg.PostQuantum}, func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(docJSON(url, `,"token_endpoint_auth_method":"private_key_jwt","jwks":`+jwks)))
+		})
+		url = base + "/client.json"
+		_, err := docs.ResolveClient(t.Context(), url)
+		if ok {
+			require.NoError(t, err)
+		} else {
+			require.ErrorIs(t, err, ErrCIMDInvalidDocument)
+			require.ErrorContains(t, err, "crypto profile")
+		}
+	}
 }
 
 // The refusal reaches the client as a 4xx on the on-behalf exchange too.

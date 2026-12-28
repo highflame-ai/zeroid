@@ -9,6 +9,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -51,29 +52,40 @@ const (
 	CNSA2 Profile = "cnsa-2.0"
 )
 
-// ParseProfile reads a configured profile name. Empty is Classical.
-func ParseProfile(name string) (Profile, error) {
-	switch p := Profile(name); p {
-	case "":
-		return Classical, nil
-	case Classical, PostQuantum, PostQuantumCompact, CNSA2:
-		return p, nil
-	}
-	return "", fmt.Errorf("crypto profile %q is not one of %q, %q, %q, %q", name, Classical, PostQuantum, PostQuantumCompact, CNSA2)
+// mldsaAlgs is every ML-DSA algorithm (the values of MLDSA).
+var mldsaAlgs = []string{"ML-DSA-44", "ML-DSA-65", "ML-DSA-87"}
+
+// IsMLDSA reports whether alg is an ML-DSA algorithm, whatever the profile.
+func IsMLDSA(alg string) bool { return slices.Contains(mldsaAlgs, alg) }
+
+// postQuantumOnly holds the profiles that refuse classical signatures, and what
+// each accepts.
+var postQuantumOnly = map[Profile][]string{
+	PostQuantum:        {"ML-DSA-65", "ML-DSA-87"},
+	PostQuantumCompact: mldsaAlgs,
+	CNSA2:              {"ML-DSA-87"},
 }
 
-// Algs lists what an agent or an OAuth client may sign with the key it
-// registered here. Discovery publishes the same list.
-func (p Profile) Algs() []string {
-	switch p {
-	case PostQuantum:
-		return []string{"ML-DSA-65", "ML-DSA-87"}
-	case PostQuantumCompact:
-		return []string{"ML-DSA-44", "ML-DSA-65", "ML-DSA-87"}
-	case CNSA2:
-		return []string{"ML-DSA-87"}
+// ParseProfile reads a configured profile name. Empty is Classical.
+func ParseProfile(name string) (Profile, error) {
+	p := Profile(name)
+	if p == "" || p == Classical {
+		return Classical, nil
 	}
-	return slices.Concat(classical, PostQuantumCompact.Algs())
+	if !p.PostQuantumOnly() {
+		return "", fmt.Errorf("crypto profile %q is not one of %q", name, append(slices.Sorted(maps.Keys(postQuantumOnly)), Classical))
+	}
+	return p, nil
+}
+
+// Algs lists what an agent or an OAuth client may sign with, for an assertion
+// by its registered key and, under a post-quantum-only profile, for a DPoP
+// proof. Discovery publishes the same list.
+func (p Profile) Algs() []string {
+	if algs, ok := postQuantumOnly[p]; ok {
+		return slices.Clone(algs)
+	}
+	return slices.Concat(classical, mldsaAlgs)
 }
 
 // Accepts reports whether alg is one of Algs.
@@ -81,7 +93,8 @@ func (p Profile) Accepts(alg string) bool { return slices.Contains(p.Algs(), alg
 
 // PostQuantumOnly reports whether the profile refuses classical signatures.
 func (p Profile) PostQuantumOnly() bool {
-	return p == PostQuantum || p == PostQuantumCompact || p == CNSA2
+	_, ok := postQuantumOnly[p]
+	return ok
 }
 
 // Validate decodes only the protected header (everything before the first

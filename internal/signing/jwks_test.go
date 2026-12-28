@@ -14,6 +14,8 @@ import (
 
 	"github.com/lestrrat-go/jwx/v4/jwt"
 	"github.com/stretchr/testify/require"
+
+	"github.com/highflame-ai/zeroid/internal/jwtalg"
 )
 
 func writePEM(t *testing.T, name, typ string, der []byte, err error) string {
@@ -108,7 +110,6 @@ func TestMLDSAKeyIsSeparate(t *testing.T) {
 	require.NoError(t, s.LoadMLDSAKey(key(mldsa.MLDSA65())))
 
 	require.Equal(t, "RS256", s.SigningKey().Alg.String())
-	require.True(t, s.HasRSAKeys())
 	require.Equal(t, 1, s.KeySet().Len())
 	require.Equal(t, 2, s.VerificationKeySet().Len())
 	k, ok := s.SigningKeyFor("ML-DSA-65")
@@ -121,6 +122,10 @@ func TestMLDSAKeyIsSeparate(t *testing.T) {
 	require.NoError(t, err)
 	_, err = jwt.Parse(raw, jwt.WithKeySet(s.KeySet()))
 	require.Error(t, err)
+
+	require.NoError(t, s.UseProfile(jwtalg.PostQuantum))
+	require.ErrorContains(t, s.LoadRSAKeys(rsaPriv, rsaPub, "rsa-2"), "does not allow")
+	require.Equal(t, "ML-DSA-65", s.SigningKey().Alg.String(), "a classical key cannot take over")
 
 	require.NoError(t, NewJWKSService().LoadMLDSAKey(key(mldsa.MLDSA44())))
 	require.ErrorContains(t, NewJWKSService().LoadMLDSAKey(rsaPriv), "not ML-DSA")

@@ -140,10 +140,6 @@ func NewIdentityService(
 // rejection; the specific reason follows it.
 const invalidPublicKeyPEM = "invalid public_key_pem: must be a PEM-encoded P-256, P-384, RSA (3072 bits or more) or ML-DSA public key"
 
-func isMLDSA(alg jwa.SignatureAlgorithm) bool {
-	return jwtalg.PostQuantumCompact.Accepts(alg.String()) // every ML-DSA algorithm
-}
-
 // parseAgentPublicKeyPEM parses the public key an identity signs its
 // assertions and key proofs with, and returns the one algorithm that key
 // verifies. The algorithm follows from the key, never from a token's header.
@@ -186,32 +182,21 @@ func parseAgentPublicKeyPEM(keyPEM string) (crypto.PublicKey, jwa.SignatureAlgor
 // keys.crypto_profile.
 func (s *IdentityService) SetCryptoProfile(p jwtalg.Profile) { s.profile = p }
 
-// checkPublicKeyPEM is validateAgentPublicKeyPEM plus the server's own rule.
+// checkPublicKeyPEM checks a public_key_pem a caller submits, the server's
+// crypto profile included. Empty is valid (the field is optional). Every
+// rejection wraps ErrInvalidIdentityField so handlers answer 400, not 500.
 func (s *IdentityService) checkPublicKeyPEM(keyPEM string) error {
-	if err := validateAgentPublicKeyPEM(keyPEM); err != nil || keyPEM == "" {
-		return err
-	}
-	_, alg, err := parseAgentPublicKeyPEM(keyPEM)
-	if err == nil {
-		err = checkKeyAlg(s.profile, alg)
-	}
-	if err != nil {
-		return fmt.Errorf("%w: public_key_pem: %w", ErrInvalidIdentityField, err)
-	}
-	return nil
-}
-
-// validateAgentPublicKeyPEM checks a public_key_pem a caller submits. Empty is
-// valid (the field is optional). Every rejection wraps ErrInvalidIdentityField
-// so handlers answer 400, not 500.
-func validateAgentPublicKeyPEM(keyPEM string) error {
 	if keyPEM == "" {
 		return nil
 	}
 	if block, _ := pem.Decode([]byte(keyPEM)); block != nil && block.Type != "PUBLIC KEY" {
 		return fmt.Errorf("%w: %s: PEM block type is %q, want \"PUBLIC KEY\"", ErrInvalidIdentityField, invalidPublicKeyPEM, block.Type)
 	}
-	if _, _, err := parseAgentPublicKeyPEM(keyPEM); err != nil {
+	_, _, err := parseAcceptedKey(s.profile, keyPEM)
+	if errors.Is(err, errKeyNotInProfile) {
+		return fmt.Errorf("%w: public_key_pem: %w", ErrInvalidIdentityField, err)
+	}
+	if err != nil {
 		return fmt.Errorf("%w: %s: %v", ErrInvalidIdentityField, invalidPublicKeyPEM, err)
 	}
 	return nil
@@ -1144,7 +1129,7 @@ func (s *IdentityService) GetIdentitiesByIDs(ctx context.Context, ids []string, 
 // SetPublicKey replaces the EC actor-assertion public key (the key that
 // verifies the identity's self-signed assertion on the jwt_bearer and
 // token_exchange grants) of identity, as the caller read it, with
-// publicKeyPEM, validated by validateAgentPublicKeyPEM. The write is the store's
+// publicKeyPEM, validated by checkPublicKeyPEM. The write is the store's
 // ReplacePublicKey against the key identity holds, so a key written since the
 // caller's read makes it ErrIdentityChanged. The AFTER UPDATE audit trigger
 // records the caller as modified_by. Authorization, such as proof of

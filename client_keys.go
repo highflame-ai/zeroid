@@ -72,7 +72,7 @@ var (
 // private or symmetric key material is refused, and so is a key without a
 // kid, a repeated kid, a kid equal to the identity's id, or more than
 // MaxIdentityClientKeys keys. The key checks are the ones every client key set
-// gets (service.ValidatePrivateKeyJWTSet).
+// gets (service.OAuthClientService.ValidatePrivateKeyJWTSet).
 //
 // Only a client registered through the admin path (registration source
 // "internal") and linked to an active identity in AccountID is re-keyed. A
@@ -85,7 +85,7 @@ func (s *Server) SetIdentityClientKeys(ctx context.Context, req IdentityClientKe
 	}
 
 	// Checked before anything is looked up or Check runs.
-	kids, err := checkClientKeySet(req.JWKS)
+	kids, err := checkClientKeySet(s.oauthClientSvc, req.JWKS)
 	if err != nil {
 		return nil, err
 	}
@@ -210,12 +210,13 @@ func (s *Server) rekeyableClient(c *domain.OAuthClient) error {
 const maxClientKeyIDLen = 128
 
 // checkClientKeySet applies the key checks every client key set gets
-// (service.ValidatePrivateKeyJWTSet: public EC, RSA or ML-DSA signing keys only), then
+// (ValidatePrivateKeyJWTSet: public signing keys, one of which the crypto profile
+// accepts), then
 // SetIdentityClientKeys' own: a set of 1 to MaxIdentityClientKeys keys, each
 // with a distinct kid of at most maxClientKeyIDLen characters. It returns the
 // kids.
-func checkClientKeySet(raw json.RawMessage) ([]string, error) {
-	if err := service.ValidatePrivateKeyJWTSet(raw); err != nil {
+func checkClientKeySet(clients *service.OAuthClientService, raw json.RawMessage) ([]string, error) {
+	if err := clients.ValidatePrivateKeyJWTSet(raw); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrClientKeysInvalid, err)
 	}
 

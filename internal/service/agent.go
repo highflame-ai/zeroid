@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -425,11 +426,8 @@ func (s *AgentService) SetPublicKey(ctx context.Context, identityID, accountID, 
 	if req.NewPublicKeyPEM == "" {
 		return nil, fmt.Errorf("%w: new_public_key_pem is required", ErrInvalidIdentityField)
 	}
-	newKey, newAlg, err := parseAgentPublicKeyPEM(req.NewPublicKeyPEM)
+	newKey, newAlg, err := parseAcceptedKey(s.jwksSvc.Profile(), req.NewPublicKeyPEM)
 	if err != nil {
-		return nil, fmt.Errorf("%w: new_public_key_pem: %v", ErrInvalidIdentityField, err)
-	}
-	if err := checkKeyAlg(s.jwksSvc.Profile(), newAlg); err != nil {
 		return nil, fmt.Errorf("%w: new_public_key_pem: %w", ErrInvalidIdentityField, err)
 	}
 	if req.NewKeyProof == "" {
@@ -461,12 +459,12 @@ func (s *AgentService) SetPublicKey(ctx context.Context, identityID, accountID, 
 		if req.CurrentKeyProof == "" {
 			return nil, fmt.Errorf("%w: current_key_proof is required to rotate an enrolled key", ErrKeyProofInvalid)
 		}
-		currentKey, currentAlg, err := parseAgentPublicKeyPEM(identity.PublicKeyPEM)
+		currentKey, currentAlg, err := parseAcceptedKey(s.jwksSvc.Profile(), identity.PublicKeyPEM)
+		if errors.Is(err, errKeyNotInProfile) {
+			return nil, fmt.Errorf("%w: current key: %w; an administrator can replace the key", ErrKeyProofInvalid, err)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("stored public key is invalid: %w", err)
-		}
-		if err := checkKeyAlg(s.jwksSvc.Profile(), currentAlg); err != nil {
-			return nil, fmt.Errorf("%w: current key: %w; an administrator can replace the key", ErrKeyProofInvalid, err)
 		}
 		nkt, err := newKeyThumbprint(req.NewPublicKeyPEM)
 		if err != nil {

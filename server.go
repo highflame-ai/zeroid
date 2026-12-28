@@ -481,6 +481,7 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 		MaxDocumentBytes: cfg.CIMD.MaxDocumentBytes,
 		CacheTTL:         time.Duration(cfg.CIMD.CacheTTLSeconds) * time.Second,
 		HTTPClient:       cimdHTTPClient,
+		Profile:          jwksSvc.Profile(),
 	})
 	oauthSvc.SetCIMDService(cimdSvc)
 	if cfg.CIMD.Enabled {

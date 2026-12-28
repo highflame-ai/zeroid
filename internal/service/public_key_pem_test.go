@@ -54,7 +54,7 @@ func badPublicKeyPEMs(t *testing.T) map[string]struct{ pem, reason string } {
 func TestValidateAgentPublicKeyPEM_RejectsAsCallerError(t *testing.T) {
 	for name, tc := range badPublicKeyPEMs(t) {
 		t.Run(name, func(t *testing.T) {
-			err := validateAgentPublicKeyPEM(tc.pem)
+			err := (&IdentityService{}).checkPublicKeyPEM(tc.pem)
 			require.Error(t, err)
 			require.True(t, errors.Is(err, ErrInvalidIdentityField), "must wrap ErrInvalidIdentityField so handlers answer 400, got %v", err)
 			require.Contains(t, err.Error(), invalidPublicKeyPEM)
@@ -82,12 +82,12 @@ func TestParseAgentPublicKeyPEM_AlgorithmFollowsTheKey(t *testing.T) {
 		pkixPEM(t, mldsa65.PublicKey()): jwa.MLDSA65(),
 		pkixPEM(t, mldsa87.PublicKey()): jwa.MLDSA87(),
 	} {
-		require.NoError(t, validateAgentPublicKeyPEM(keyPEM))
+		require.NoError(t, (&IdentityService{}).checkPublicKeyPEM(keyPEM))
 		_, alg, err := parseAgentPublicKeyPEM(keyPEM)
 		require.NoError(t, err)
 		require.Equal(t, want, alg)
 	}
-	require.NoError(t, validateAgentPublicKeyPEM(""), "empty means no key and stays optional")
+	require.NoError(t, (&IdentityService{}).checkPublicKeyPEM(""), "empty means no key and stays optional")
 }
 
 // The register and update paths must reject a bad key before touching the

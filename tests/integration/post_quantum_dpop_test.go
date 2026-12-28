@@ -93,11 +93,7 @@ func TestPostQuantumDPoP(t *testing.T) {
 			require.Equal(t, http.StatusOK, status, "%v", body)
 			require.Equal(t, "DPoP", body["token_type"])
 			token := body["access_token"].(string)
-			pub, err := jwk.Import[jwk.Key](key65.PublicKey())
-			require.NoError(t, err)
-			jkt, err := pub.Thumbprint(crypto.SHA256)
-			require.NoError(t, err)
-			require.Equal(t, map[string]any{"jkt": base64.RawURLEncoding.EncodeToString(jkt)}, introspect(t, token)["cnf"])
+			require.Equal(t, map[string]any{"jkt": dpopKeyThumbprint(t, key65.PublicKey())}, introspect(t, token)["cnf"])
 
 			status, body = mint(dpopProofBy(t, ecKey, jwa.ES256(), "/oauth2/token", ""))
 			if only {
@@ -109,15 +105,14 @@ func TestPostQuantumDPoP(t *testing.T) {
 
 			// The agent route answers 400 about the request once it has
 			// accepted the token.
-			const route = "/agents/self/public-key"
 			call := func(proof string) *http.Response {
-				resp := post(t, route, map[string]any{"new_public_key_pem": "x", "new_key_proof": "x"},
+				resp := post(t, selfKeyPath, map[string]any{"new_public_key_pem": "x", "new_key_proof": "x"},
 					map[string]string{"Authorization": "DPoP " + token, "DPoP": proof})
 				_ = resp.Body.Close()
 				return resp
 			}
-			require.Equal(t, http.StatusBadRequest, call(dpopProofBy(t, key65, jwa.MLDSA65(), route, token)).StatusCode)
-			refused := call(dpopProofBy(t, key87, jwa.MLDSA87(), route, token))
+			require.Equal(t, http.StatusBadRequest, call(dpopProofBy(t, key65, jwa.MLDSA65(), selfKeyPath, token)).StatusCode)
+			refused := call(dpopProofBy(t, key87, jwa.MLDSA87(), selfKeyPath, token))
 			require.Equal(t, http.StatusUnauthorized, refused.StatusCode, "another key")
 			require.Contains(t, refused.Header.Get("WWW-Authenticate"), "ML-DSA-65")
 			require.Equal(t, only, refused.Header.Get("WWW-Authenticate") != "" && !strings.Contains(refused.Header.Get("WWW-Authenticate"), "ES256"))

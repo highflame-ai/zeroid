@@ -861,8 +861,8 @@ func validateWorkloadTokenClient(hasSecret bool, jwks json.RawMessage, jwksURI s
 // ValidatePrivateKeyJWTSet applies the registration-time checks for an inline
 // private_key_jwt key set (validateKeyMaterial) to jwks, so a caller can refuse
 // one before doing anything else. Errors wrap ErrInvalidClientMetadata.
-func ValidatePrivateKeyJWTSet(jwks json.RawMessage) error {
-	if err := validateKeyMaterial(jwks, "", true, keyMaterialRules{}); err != nil {
+func (s *OAuthClientService) ValidatePrivateKeyJWTSet(jwks json.RawMessage) error {
+	if err := validateKeyMaterial(jwks, "", true, s.keyRules()); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidClientMetadata, err)
 	}
 	return nil
@@ -978,7 +978,7 @@ func validateKeyMaterial(jwks json.RawMessage, jwksURI string, requireKeys bool,
 			return err
 		}
 		if usable.Len() == 0 {
-			return fmt.Errorf("jwks: %w: use %s", errKeyNotInProfile, strings.Join(rules.profile.Algs(), " or "))
+			return fmt.Errorf("jwks: %w", keyNotInProfile(rules.profile))
 		}
 	}
 

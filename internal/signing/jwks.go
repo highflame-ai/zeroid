@@ -77,7 +77,7 @@ func (s *JWKSService) SigningKeyFor(alg string) (SigningKey, bool) {
 
 // UseProfile applies the server's crypto profile. Under a post-quantum-only one
 // the loaded ML-DSA key, which the profile must accept, signs every token and
-// is what every key set publishes: load no other key.
+// is what every key set publishes: a classical key is refused from then on.
 func (s *JWKSService) UseProfile(p jwtalg.Profile) error {
 	if p.PostQuantumOnly() {
 		if !s.HasMLDSAKey() || !p.Accepts(s.mldsaKey.Alg.String()) {
@@ -102,7 +102,8 @@ func (s *JWKSService) SigningAlgs() []string {
 	return algs
 }
 
-// LoadMLDSAKey loads an ML-DSA private key (FIPS 204), a PKCS#8 PEM that holds the seed only. Its kid is its RFC 7638 thumbprint.
+// LoadMLDSAKey loads an ML-DSA private key (FIPS 204), a PKCS#8 PEM that holds
+// the seed only. Its kid is its RFC 7638 thumbprint.
 func (s *JWKSService) LoadMLDSAKey(privateKeyPath string) error {
 	privPEM, err := os.ReadFile(privateKeyPath)
 	if err != nil {
@@ -244,11 +245,6 @@ func (s *JWKSService) LoadRSAKeys(privateKeyPath, publicKeyPath, keyID string) e
 	return nil
 }
 
-// HasRSAKeys returns true if RSA keys have been loaded.
-func (s *JWKSService) HasRSAKeys() bool {
-	return s.signingKey.Alg == jwa.RS256()
-}
-
 // KeySet returns the public keys every verifier can read (EC + RSA if loaded).
 // It is what /.well-known/jwks.json publishes. An ML-DSA key is left out: a
 // verifier that does not know its key type may refuse the whole set.
@@ -267,8 +263,11 @@ func (s *JWKSService) HasMLDSAKey() bool {
 	return s.mldsaKey.Key != nil
 }
 
-// publish adds a classical key to both sets.
+// publish adds a classical key to both sets, if the profile allows one.
 func (s *JWKSService) publish(pubKey crypto.PublicKey, keyID string, alg jwa.SignatureAlgorithm) error {
+	if !s.profile.Accepts(alg.String()) {
+		return fmt.Errorf("crypto profile %q does not allow a signing key of %s", s.profile, alg)
+	}
 	if err := addToKeySet(s.keySet, pubKey, keyID, alg, "sig"); err != nil {
 		return err
 	}

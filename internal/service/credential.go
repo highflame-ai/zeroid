@@ -19,6 +19,7 @@ import (
 	"go.opentelemetry.io/otel/metric"
 
 	"github.com/highflame-ai/zeroid/domain"
+	"github.com/highflame-ai/zeroid/internal/jwtalg"
 	"github.com/highflame-ai/zeroid/internal/oautherror"
 	"github.com/highflame-ai/zeroid/internal/signing"
 	"github.com/highflame-ai/zeroid/internal/store/postgres"
@@ -1285,7 +1286,7 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 	} else {
 		key := s.accessTokenKey(ctx)
 		// The third party an exchange-only token is for does not know ML-DSA.
-		if exchangeOnly && isMLDSA(key.Alg) {
+		if exchangeOnly && jwtalg.IsMLDSA(key.Alg.String()) {
 			return nil, nil, oauthBadRequestCause(oautherror.InvalidRequest,
 				"a post-quantum token cannot be issued for this audience", ErrExchangeOnlyResource)
 		}
