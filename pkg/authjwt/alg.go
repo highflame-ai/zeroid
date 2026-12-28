@@ -7,15 +7,16 @@ import (
 	"strings"
 )
 
-// allowedAlgs is the JWT-SVID §3 allow-list. "none" and HMAC variants are
+// allowedAlgs is the JWT-SVID §3 allow-list and ML-DSA-65 (RFC 9964). "none" and HMAC variants are
 // deliberately absent — presenting either MUST be rejected.
 var allowedAlgs = map[string]struct{}{
 	"ES256": {}, "ES384": {}, "ES512": {},
 	"RS256": {}, "RS384": {}, "RS512": {},
 	"PS256": {}, "PS384": {}, "PS512": {},
+	"ML-DSA-65": {},
 }
 
-// validateAlg gates incoming tokens to the JWT-SVID §3 allow-list before any
+// validateAlg gates incoming tokens to allowedAlgs before any
 // signature work runs. Defense-in-depth — a bundle published without per-key
 // alg shouldn't widen what the verifier will accept.
 func validateAlg(tokenStr string) error {
@@ -37,7 +38,7 @@ func validateAlg(tokenStr string) error {
 		return fmt.Errorf("%w: alg header is missing", ErrInvalidToken)
 	}
 	if _, ok := allowedAlgs[hdr.Alg]; !ok {
-		return fmt.Errorf("%w: %q is not in the JWT-SVID allow-list", ErrInvalidToken, hdr.Alg)
+		return fmt.Errorf("%w: %q is not an accepted algorithm", ErrInvalidToken, hdr.Alg)
 	}
 	return nil
 }

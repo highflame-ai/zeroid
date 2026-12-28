@@ -32,8 +32,9 @@ var (
 // allowedAlgorithms restricts which signing algorithms are accepted.
 // Prevents algorithm confusion attacks.
 var allowedAlgorithms = map[jwa.SignatureAlgorithm]struct{}{
-	jwa.RS256(): {},
-	jwa.ES256(): {},
+	jwa.RS256():   {},
+	jwa.ES256():   {},
+	jwa.MLDSA65(): {},
 }
 
 // Verifier validates ZeroID-issued JWTs using a remote JWKS.
@@ -49,6 +50,8 @@ type Verifier struct {
 // VerifierConfig configures a Verifier.
 type VerifierConfig struct {
 	// JWKSURL is the URL of the JWKS endpoint (e.g., "https://auth.example.com/.well-known/jwks.json").
+	// To also accept post-quantum (ML-DSA-65) access tokens, use the server's
+	// /.well-known/jwks-pq.json, which lists every key.
 	// Required.
 	JWKSURL string
 
@@ -117,7 +120,7 @@ func NewVerifier(cfg VerifierConfig) (*Verifier, error) {
 // Verify parses and validates a JWT string, returning the extracted claims.
 // It performs:
 //  1. JWS signature verification against the cached JWKS (auto-matches kid+alg)
-//  2. Algorithm allowlist check (RS256, ES256 only)
+//  2. Algorithm allowlist check (RS256, ES256, ML-DSA-65 only)
 //  3. Standard claim validation (exp, iat, nbf)
 //  4. Issuer verification (if configured)
 //  5. On unknown kid: one-time JWKS refresh + retry (handles key rotation)
