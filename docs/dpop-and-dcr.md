@@ -68,12 +68,12 @@ The resource server calls ZeroID's `POST /oauth2/token/introspect`, sees `cnf.jk
 
 ### How ZeroID validates a proof
 
-Implemented in [`internal/service/dpop.go`](../internal/service/dpop.go). Twelve steps, ordered for security:
+Implemented in [`pkg/dpop/verifier.go`](../pkg/dpop/verifier.go). Twelve steps, ordered for security:
 
 1. Parse the JWS, fail on malformed input.
 2. `typ` header must be `dpop+jwt`.
 3. `alg` must be one of the algorithms the metadata lists in `dpop_signing_alg_values_supported`. Symmetric algs are spec-forbidden.
-4. `jwk` header must be present and must **not** carry private-key material (we type-assert against the private EC, RSA, OKP and AKP key types). An ML-DSA key must name the same algorithm as the `alg` header.
+4. `jwk` header must be present and must **not** carry private-key or symmetric key material. An ML-DSA key must name the same algorithm as the `alg` header.
 5. Verify the JWS signature using the embedded public JWK.
 6. Parse the payload (only after signature is verified).
 7. `htm` matches the request method **exactly** (case-sensitive per RFC 9110 §9.1).
@@ -105,7 +105,7 @@ When absent: standard Bearer behaviour. Existing callers see no change.
 | JTI replay detected | 400 | `invalid_dpop_proof` |
 | **`dpop_jti` table unreachable** | 500 | `server_error` |
 
-The 500 case is deliberate: a database-unreachable signal must never look like an "invalid proof" 4xx, because that would mask outages as client errors. The service returns `ErrDPoPStorageFailure` (in `internal/service/dpop.go`) and the handler maps it explicitly.
+The 500 case is deliberate: a database-unreachable signal must never look like an "invalid proof" 4xx, because that would mask outages as client errors. The service returns `ErrStorageFailure` (in `pkg/dpop/errors.go`) and the handler maps it explicitly.
 
 ### Post-quantum proofs
 
@@ -403,7 +403,7 @@ Validated by `validateDCRClientMetadata`:
   - `authorization_code` — no interactive consent flow exists for self-registered clients.
   - `urn:ietf:params:oauth:grant-type:token-exchange` — DCR clients have no `IdentityID` binding and so cannot legitimately act as a delegation actor. Re-enable once that binding exists.
 - `token_endpoint_auth_method` is `client_secret_post`, `client_secret_basic`, `private_key_jwt`, or empty (defaults to `client_secret_basic` per RFC 7591 §2). `"none"` is explicitly rejected — this server requires client authentication. `private_key_jwt` additionally requires exactly one of `jwks` / `jwks_uri` (RFC 7591 §2 forbids both), and suppresses `client_secret` in the registration response.
-- An inline `jwks`, on any registration path (admin, DCR, operator seeding, CIMD), must hold only public EC, RSA or ML-DSA signing keys: a key carrying private or symmetric members (`d`, `p`, `q`, `dp`, `dq`, `qi`, `oth`, `k`, `priv`) or of any other `kty` is refused, EC keys must be on P-256, P-384 or P-521, RSA moduli must be at least 2048 bits, ML-DSA keys (`kty` `AKP`, RFC 9964) must declare their `alg`, an `alg` must be one the key can produce and the assertion verifier accepts, and a `use` must be `sig`. A set fetched from a `jwks_uri` that carries private or symmetric members, or a key that is not EC or RSA, is refused as a whole, and the keys previously cached from that endpoint are dropped. A fetched body that is not a key set at all (an error page, a truncated read) is an ordinary failed refresh: the cached keys are kept.
+- An inline `jwks`, on any registration path (admin, DCR, operator seeding, CIMD), must hold only public EC, RSA or ML-DSA signing keys: a key carrying private or symmetric members (`d`, `p`, `q`, `dp`, `dq`, `qi`, `oth`, `k`, `priv`) or of any other `kty` is refused, EC keys must be on P-256, P-384 or P-521, RSA moduli must be at least 2048 bits, ML-DSA keys (`kty` `AKP`, RFC 9964) must declare their `alg`, an `alg` must be one the key can produce and the assertion verifier accepts, and a `use` must be `sig`. Under a post-quantum [`keys.crypto_profile`](post-quantum.md#crypto-profiles), the inline set of a `private_key_jwt` client must also hold a key the profile accepts. Other keys may sit beside it, but do not sign the client in. A set fetched from a `jwks_uri` that carries private or symmetric members is refused as a whole, and the keys previously cached from that endpoint are dropped. It may hold public keys of other types, such as Ed25519; those verify nothing. A fetched body that is not a key set at all (an error page, a truncated read) is an ordinary failed refresh: the cached keys are kept.
 - `redirect_uris` is accepted for spec compliance but ignored.
 
 #### On the registration_access_token
@@ -490,7 +490,7 @@ DCR itself is governed by which clients hold `client:register` scope. The one re
 
 | Concern | File |
 |---|---|
-| DPoP validator | [`internal/service/dpop.go`](../internal/service/dpop.go) |
+| DPoP validator | [`pkg/dpop/verifier.go`](../pkg/dpop/verifier.go) |
 | DPoP handler integration | [`internal/handler/oauth.go`](../internal/handler/oauth.go) (search `DPoPProof`) |
 | Request-URL middleware (for DPoP htu) | [`internal/middleware/request_url.go`](../internal/middleware/request_url.go) |
 | DCR handler (POST/GET/PUT/DELETE) | [`internal/handler/dynamic_registration.go`](../internal/handler/dynamic_registration.go) |

@@ -1118,7 +1118,9 @@ bh = base64url( SHA-256( request-body ) )   // no padding
 ### 7.2 Algorithm policy
 
 The DPoP proof `alg` **MUST** be asymmetric: one of `ES256` `ES384` `ES512`
-`EdDSA` `RS256` `RS384` `RS512` `PS256` `PS384` `PS512`. `none` and all HMAC
+`EdDSA` `RS256` `RS384` `RS512` `PS256` `PS384` `PS512` `ML-DSA-44` `ML-DSA-65`
+`ML-DSA-87`. Under a post-quantum `keys.crypto_profile` only the ML-DSA
+algorithms of the profile are accepted. `none` and all HMAC
 algorithms (`HS*`) and any unknown alg **MUST** be rejected **before** any
 cryptographic work, to foreclose algorithm-confusion attacks. (ZeroID's
 *issued-token* DPoP-alg discovery advertises the subset it accepts on the proof
@@ -1342,7 +1344,9 @@ either side — only ZeroID's standard issuer surface:
 
 - **Verifiable tokens.** Every issued token carries `iss` (the ZeroID issuer
   URL), `sub` (the workload's WIMSE URI, Section 3.1), `aud`, `exp`, and a `kid`
-  header, signed RS256 or ES256 (Section 4).
+  header, signed RS256 or ES256 (Section 4). These services do
+  not verify ML-DSA, so a deployment that relies on them keeps the default
+  `keys.crypto_profile`.
 - **JWKS at `/.well-known/jwks.json`.** Keys are published with `use="sig"`
   (RFC 7517 §4.2) **specifically so external WIF validators accept them** — the
   Anthropic, Azure, GCP, and AWS WIF validators reject keys whose `use` is
@@ -1402,7 +1406,10 @@ baseline:
 
 | Field | Value (reference deployment) | Source spec |
 |---|---|---|
-| `dpop_signing_alg_values_supported` | `["ES256","ES384","RS256"]` | RFC 9449 §5.1 |
+| `dpop_signing_alg_values_supported` | every algorithm of Section 7.2, or those of a post-quantum `keys.crypto_profile` | RFC 9449 §5.1 |
+| `token_endpoint_auth_signing_alg_values_supported` | the algorithms a `private_key_jwt` assertion may use, by the same profile | RFC 8414 §2 |
+| `access_token_signing_alg_values_supported` | the algorithms `access_token_signed_response_alg` may ask for, the default first; present only with an ML-DSA key | ZeroID |
+| `post_quantum_jwks_uri` | `<issuer>/.well-known/jwks-pq.json`, every key a token may be signed with; present only with an ML-DSA key | ZeroID |
 | `backchannel_authentication_endpoint` | `<issuer>/oauth2/bc-authorize` | CIBA Core |
 | `backchannel_token_delivery_modes_supported` | `["poll","ping","push"]` | CIBA Core |
 | `backchannel_user_code_parameter_supported` | `false` | CIBA Core |

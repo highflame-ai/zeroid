@@ -23,7 +23,7 @@
       "type": "cryptographic-asset",
       "bom-ref": "alg:ml-dsa-44",
       "name": "ML-DSA-44",
-      "description": "FIPS 204. Opt-in for tokens ZeroID signs. The post-quantum profile leaves it out.",
+      "description": "FIPS 204. Opt-in for tokens ZeroID signs. Accepted by the classical and post-quantum-compact profiles.",
       "evidence": {
         "occurrences": [
           {
@@ -68,7 +68,7 @@
       "type": "cryptographic-asset",
       "bom-ref": "alg:ml-dsa-65",
       "name": "ML-DSA-65",
-      "description": "FIPS 204. Opt-in for tokens ZeroID signs.",
+      "description": "FIPS 204. Opt-in for tokens ZeroID signs. Accepted by every profile but cnsa-2.0.",
       "evidence": {
         "occurrences": [
           {
@@ -113,7 +113,7 @@
       "type": "cryptographic-asset",
       "bom-ref": "alg:ml-dsa-87",
       "name": "ML-DSA-87",
-      "description": "FIPS 204. Opt-in for tokens ZeroID signs; the only signature of the cnsa-2.0 profile.",
+      "description": "FIPS 204. Opt-in for tokens ZeroID signs. Accepted by every profile; the only signature of cnsa-2.0.",
       "evidence": {
         "occurrences": [
           {
@@ -640,6 +640,10 @@
             "additionalContext": "Stored form of refresh tokens"
           },
           {
+            "location": "internal/service/attestation.go",
+            "additionalContext": "Stored form of attestation proofs"
+          },
+          {
             "location": "internal/service/authcode.go",
             "additionalContext": "PKCE S256 and authorization code digests"
           },
@@ -759,7 +763,7 @@
       "type": "cryptographic-asset",
       "bom-ref": "key:issuer-mldsa",
       "name": "Token signing key, ML-DSA",
-      "description": "keys.mldsa_private_key_path, of any ML-DSA parameter set; one the crypto profile accepts. Not set by default.",
+      "description": "keys.mldsa_private_key_path, of any ML-DSA parameter set; one the crypto profile accepts. Not set by default. Signs every token under a post-quantum profile.",
       "evidence": {
         "occurrences": [
           {
@@ -785,7 +789,7 @@
       "type": "cryptographic-asset",
       "bom-ref": "key:issuer-rsa",
       "name": "Token signing key, RSA",
-      "description": "keys.rsa_private_key_path. The default signer.",
+      "description": "keys.rsa_private_key_path. The default signer. Not loaded under a post-quantum keys.crypto_profile.",
       "evidence": {
         "occurrences": [
           {
@@ -811,7 +815,7 @@
       "type": "cryptographic-asset",
       "bom-ref": "key:issuer-ec",
       "name": "Token signing key, P-256",
-      "description": "keys.private_key_path. Signs when no RSA key is set; keys.retire_ec_key stops publishing it.",
+      "description": "keys.private_key_path. Signs when no RSA key is set; keys.retire_ec_key stops publishing it. Not loaded under a post-quantum keys.crypto_profile.",
       "evidence": {
         "occurrences": [
           {
