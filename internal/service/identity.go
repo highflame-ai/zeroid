@@ -138,17 +138,10 @@ func NewIdentityService(
 
 // invalidPublicKeyPEM is the caller-facing prefix for every public_key_pem
 // rejection; the specific reason follows it.
-const invalidPublicKeyPEM = "invalid public_key_pem: must be a PEM-encoded P-256, P-384, RSA (3072 bits or more), ML-DSA-65 or ML-DSA-87 public key"
-
-// mldsaAlgs maps each ML-DSA parameter set (FIPS 204) an agent or client key
-// may use to its JWS algorithm (RFC 9964).
-var mldsaAlgs = map[mldsa.Parameters]jwa.SignatureAlgorithm{
-	mldsa.MLDSA65(): jwa.MLDSA65(),
-	mldsa.MLDSA87(): jwa.MLDSA87(),
-}
+const invalidPublicKeyPEM = "invalid public_key_pem: must be a PEM-encoded P-256, P-384, RSA (3072 bits or more) or ML-DSA public key"
 
 func isMLDSA(alg jwa.SignatureAlgorithm) bool {
-	return alg == jwa.MLDSA65() || alg == jwa.MLDSA87()
+	return jwtalg.PostQuantumCompact.Accepts(alg.String()) // every ML-DSA algorithm
 }
 
 // parseAgentPublicKeyPEM parses the public key an identity signs its
@@ -180,9 +173,9 @@ func parseAgentPublicKeyPEM(keyPEM string) (crypto.PublicKey, jwa.SignatureAlgor
 		}
 		return pub, jwa.RS256(), nil
 	case *mldsa.PublicKey:
-		alg, ok := mldsaAlgs[pub.Parameters()]
+		alg, ok := jwtalg.MLDSA[pub.Parameters()]
 		if !ok {
-			return nil, none, fmt.Errorf("key is %s, want ML-DSA-65 or ML-DSA-87", pub.Parameters())
+			return nil, none, fmt.Errorf("key is %s, which is not supported", pub.Parameters())
 		}
 		return pub, alg, nil
 	}

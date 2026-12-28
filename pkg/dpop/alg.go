@@ -22,6 +22,7 @@ var allowedAlgs = map[string]struct{}{
 	"PS384": {},
 	"PS512": {},
 	// Post-quantum: FIPS 204, RFC 9964.
+	"ML-DSA-44": {},
 	"ML-DSA-65": {},
 	"ML-DSA-87": {},
 }

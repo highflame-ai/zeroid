@@ -52,14 +52,14 @@ func reheader(t *testing.T, proof string, set map[string]any) string {
 
 func TestMLDSAProof(t *testing.T) {
 	k65, k87 := genTestKey(t, "ML-DSA-65"), genTestKey(t, "ML-DSA-87")
-	for _, k := range []testKey{k65, k87} {
+	for _, k := range []testKey{genTestKey(t, "ML-DSA-44"), k65, k87} {
 		if err := validateMLDSA(t, k.signProof(t, validClaims("POST", mldsaURL))); err != nil {
 			t.Errorf("%s: %v", k.algStr, err)
 		}
 	}
 	proof := k65.signProof(t, validClaims("POST", mldsaURL))
 
-	wantCode(t, "ML-DSA-44", validateMLDSA(t, genTestKey(t, "ML-DSA-44").signProof(t, validClaims("POST", mldsaURL))), CodeUnsupportedAlg)
+	wantCode(t, "header names a weaker parameter set", validateMLDSA(t, reheader(t, proof, map[string]any{"alg": "ML-DSA-44"})), CodeInvalidProof)
 	wantCode(t, "header names another parameter set", validateMLDSA(t, reheader(t, proof, map[string]any{"alg": "ML-DSA-87"})), CodeInvalidProof)
 	wantCode(t, "header names ES256", validateMLDSA(t, reheader(t, proof, map[string]any{"alg": "ES256"})), CodeInvalidProof)
 	wantCode(t, "another key", validateMLDSA(t, reheader(t, proof, map[string]any{"jwk": genTestKey(t, "ML-DSA-65").public})), CodeInvalidSignature)
@@ -71,9 +71,10 @@ func TestWithAlgorithms(t *testing.T) {
 	if err := validateMLDSA(t, genTestKey(t, "ML-DSA-65").signProof(t, validClaims("POST", mldsaURL)), only); err != nil {
 		t.Error(err)
 	}
+	wantCode(t, "ML-DSA-44", validateMLDSA(t, genTestKey(t, "ML-DSA-44").signProof(t, validClaims("POST", mldsaURL)), only), CodeUnsupportedAlg)
 	wantCode(t, "ES256", validateMLDSA(t, genTestKey(t, "ES256").signProof(t, validClaims("POST", mldsaURL)), only), CodeUnsupportedAlg)
 
-	for _, algs := range [][]string{nil, {"none"}, {"HS256"}, {"ES256", "ML-DSA-44"}} {
+	for _, algs := range [][]string{nil, {"none"}, {"HS256"}, {"ES256", "ML-DSA-45"}} {
 		if _, err := NewVerifier(Config{Store: NewMemoryStore()}, WithAlgorithms(algs...)); err == nil {
 			t.Errorf("WithAlgorithms(%q) must be refused", algs)
 		}

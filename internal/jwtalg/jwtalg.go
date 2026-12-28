@@ -4,12 +4,15 @@
 package jwtalg
 
 import (
+	"crypto/mldsa"
 	"encoding/base64"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/lestrrat-go/jwx/v4/jwa"
 )
 
 // ErrUnsupportedAlg covers both "alg outside the allow-list" and a malformed
@@ -24,6 +27,13 @@ var classical = []string{
 	"PS256", "PS384", "PS512",
 }
 
+// MLDSA maps each ML-DSA parameter set to its JWS algorithm.
+var MLDSA = map[mldsa.Parameters]jwa.SignatureAlgorithm{
+	mldsa.MLDSA44(): jwa.MLDSA44(),
+	mldsa.MLDSA65(): jwa.MLDSA65(),
+	mldsa.MLDSA87(): jwa.MLDSA87(),
+}
+
 // Profile names the signature algorithms the server uses with the parties that
 // register a key with it, and signs its own tokens with (keys.crypto_profile).
 type Profile string
@@ -32,9 +42,12 @@ const (
 	// Classical accepts every supported algorithm, ML-DSA included. The zero
 	// value means the same.
 	Classical Profile = "classical"
-	// PostQuantum is ML-DSA (FIPS 204, RFC 9964) and nothing else.
+	// PostQuantum is ML-DSA (FIPS 204, RFC 9964) of NIST category 3 or higher.
 	PostQuantum Profile = "post-quantum"
-	// CNSA2 is ML-DSA-87, the only one of them CNSA 2.0 allows.
+	// PostQuantumCompact adds ML-DSA-44 (category 2), for deployments whose
+	// proxies cannot carry the larger signatures.
+	PostQuantumCompact Profile = "post-quantum-compact"
+	// CNSA2 is ML-DSA-87, the only parameter set CNSA 2.0 allows.
 	CNSA2 Profile = "cnsa-2.0"
 )
 
@@ -43,10 +56,10 @@ func ParseProfile(name string) (Profile, error) {
 	switch p := Profile(name); p {
 	case "":
 		return Classical, nil
-	case Classical, PostQuantum, CNSA2:
+	case Classical, PostQuantum, PostQuantumCompact, CNSA2:
 		return p, nil
 	}
-	return "", fmt.Errorf("crypto profile %q is not one of %q, %q, %q", name, Classical, PostQuantum, CNSA2)
+	return "", fmt.Errorf("crypto profile %q is not one of %q, %q, %q, %q", name, Classical, PostQuantum, PostQuantumCompact, CNSA2)
 }
 
 // Algs lists what an agent or an OAuth client may sign with the key it
@@ -55,17 +68,21 @@ func (p Profile) Algs() []string {
 	switch p {
 	case PostQuantum:
 		return []string{"ML-DSA-65", "ML-DSA-87"}
+	case PostQuantumCompact:
+		return []string{"ML-DSA-44", "ML-DSA-65", "ML-DSA-87"}
 	case CNSA2:
 		return []string{"ML-DSA-87"}
 	}
-	return slices.Concat(classical, PostQuantum.Algs())
+	return slices.Concat(classical, PostQuantumCompact.Algs())
 }
 
 // Accepts reports whether alg is one of Algs.
 func (p Profile) Accepts(alg string) bool { return slices.Contains(p.Algs(), alg) }
 
 // PostQuantumOnly reports whether the profile refuses classical signatures.
-func (p Profile) PostQuantumOnly() bool { return p == PostQuantum || p == CNSA2 }
+func (p Profile) PostQuantumOnly() bool {
+	return p == PostQuantum || p == PostQuantumCompact || p == CNSA2
+}
 
 // Validate decodes only the protected header (everything before the first
 // ".") and checks alg against the JWT-SVID allow-list. No signature work runs.

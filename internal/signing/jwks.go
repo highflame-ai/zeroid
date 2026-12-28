@@ -102,8 +102,7 @@ func (s *JWKSService) SigningAlgs() []string {
 	return algs
 }
 
-// LoadMLDSAKey loads an ML-DSA-65 or ML-DSA-87 private key (FIPS 204), a PKCS#8
-// PEM that holds the seed only. Its kid is its RFC 7638 thumbprint.
+// LoadMLDSAKey loads an ML-DSA private key (FIPS 204), a PKCS#8 PEM that holds the seed only. Its kid is its RFC 7638 thumbprint.
 func (s *JWKSService) LoadMLDSAKey(privateKeyPath string) error {
 	privPEM, err := os.ReadFile(privateKeyPath)
 	if err != nil {
@@ -119,16 +118,11 @@ func (s *JWKSService) LoadMLDSAKey(privateKeyPath string) error {
 	}
 	priv, ok := parsed.(*mldsa.PrivateKey)
 	if !ok {
-		return fmt.Errorf("private key is not ML-DSA-65 or ML-DSA-87")
+		return fmt.Errorf("private key is not ML-DSA")
 	}
-	var alg jwa.SignatureAlgorithm
-	switch params := priv.PublicKey().Parameters(); params {
-	case mldsa.MLDSA65():
-		alg = jwa.MLDSA65()
-	case mldsa.MLDSA87():
-		alg = jwa.MLDSA87()
-	default:
-		return fmt.Errorf("private key is %s, not ML-DSA-65 or ML-DSA-87", params)
+	alg, ok := jwtalg.MLDSA[priv.PublicKey().Parameters()]
+	if !ok {
+		return fmt.Errorf("private key is %s, which is not supported", priv.PublicKey().Parameters())
 	}
 	pub, err := jwk.Import[jwk.Key](priv.PublicKey())
 	if err != nil {

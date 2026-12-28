@@ -48,10 +48,12 @@ func TestPostQuantumDPoP(t *testing.T) {
 	require.NoError(t, err)
 	key87, err := mldsa.GenerateKey(mldsa.MLDSA87())
 	require.NoError(t, err)
+	key44, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	require.NoError(t, err)
 	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
 
-	for profile, only := range map[string]bool{"classical": false, "post-quantum": true} {
+	for profile, only := range map[string]bool{"classical": false, "post-quantum": true, "post-quantum-compact": true} {
 		t.Run(profile, func(t *testing.T) {
 			useMLDSAServer(t, profile)
 			agentID := uid("pq-dpop")
@@ -67,12 +69,25 @@ func TestPostQuantumDPoP(t *testing.T) {
 
 			proof65 := dpopProofBy(t, key65, jwa.MLDSA65(), "/oauth2/token", "")
 			proof87 := dpopProofBy(t, key87, jwa.MLDSA87(), "/oauth2/token", "")
-			t.Logf("proof bytes: ML-DSA-65 %d, ML-DSA-87 %d", len(proof65), len(proof87))
+			proof44 := dpopProofBy(t, key44, jwa.MLDSA44(), "/oauth2/token", "")
+			t.Logf("proof bytes: ML-DSA-44 %d, ML-DSA-65 %d, ML-DSA-87 %d", len(proof44), len(proof65), len(proof87))
+			require.Less(t, len(proof44), 6<<10)
 			// The docs tell operators what header size to allow.
 			require.Less(t, len(proof65), 9<<10)
 			require.Less(t, len(proof87), 12<<10)
 
-			status, body := mint(proof87)
+			// Only the strict profile leaves ML-DSA-44 out.
+			status, body := mint(proof44)
+			if profile == "post-quantum" {
+				require.Equal(t, http.StatusBadRequest, status, "%v", body)
+			} else {
+				require.Equal(t, http.StatusOK, status, "%v", body)
+			}
+			if profile == "post-quantum-compact" {
+				require.Equal(t, "ML-DSA-44", headerAlgOf(t, body["access_token"].(string)))
+				t.Logf("ML-DSA-44 access token: %d bytes", len(body["access_token"].(string)))
+			}
+			status, body = mint(proof87)
 			require.Equal(t, http.StatusOK, status, "%v", body)
 			status, body = mint(proof65)
 			require.Equal(t, http.StatusOK, status, "%v", body)
@@ -108,9 +123,12 @@ func TestPostQuantumDPoP(t *testing.T) {
 			require.Equal(t, only, refused.Header.Get("WWW-Authenticate") != "" && !strings.Contains(refused.Header.Get("WWW-Authenticate"), "ES256"))
 
 			algs := decode(t, get(t, "/.well-known/oauth-authorization-server", nil))["dpop_signing_alg_values_supported"]
-			if only {
+			switch profile {
+			case "post-quantum":
 				require.Equal(t, []any{"ML-DSA-65", "ML-DSA-87"}, algs)
-			} else {
+			case "post-quantum-compact":
+				require.Equal(t, []any{"ML-DSA-44", "ML-DSA-65", "ML-DSA-87"}, algs)
+			default:
 				require.Subset(t, algs, []any{"ES256", "ES384", "RS256", "ML-DSA-65", "ML-DSA-87"})
 			}
 		})

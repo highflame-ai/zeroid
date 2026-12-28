@@ -9,6 +9,8 @@ import (
 	"math/big"
 	"slices"
 	"strings"
+
+	"github.com/highflame-ai/zeroid/internal/jwtalg"
 )
 
 // privateJWKMembers are the JWK members that carry private or symmetric key
@@ -141,7 +143,7 @@ func refusePrivateJWKSMaterial(raw []byte) error {
 // validatePublicSigningJWKS is the registration-time check for an inline
 // client JWK Set. Beyond refusing private, symmetric and other kinds of key, each
 // key must be usable by the client-assertion verifier: EC on P-256, P-384 or
-// P-521; RSA with a modulus of at least 2048 bits; ML-DSA-65 or ML-DSA-87, which
+// P-521; RSA with a modulus of at least 2048 bits; ML-DSA, which
 // must declare its `alg` (RFC 9964); an `alg`, when present, that
 // the key can produce and the verifier accepts; and a `use`, when present, of
 // "sig".
@@ -219,7 +221,7 @@ func validatePublicSigningJWKS(raw []byte) error {
 // validateMLDSAJWK checks a public AKP key: alg names its parameter set and is
 // required (RFC 9964), and pub must be a key of that set.
 func validateMLDSAJWK(key map[string]json.RawMessage, alg string) error {
-	for params, want := range mldsaAlgs {
+	for params, want := range jwtalg.MLDSA {
 		if alg != want.String() {
 			continue
 		}
@@ -236,5 +238,5 @@ func validateMLDSAJWK(key map[string]json.RawMessage, alg string) error {
 		}
 		return nil
 	}
-	return fmt.Errorf("jwks AKP key alg %.16q is not accepted; use ML-DSA-65 or ML-DSA-87", alg)
+	return fmt.Errorf("jwks AKP key alg %.16q is not accepted; use ML-DSA-44, ML-DSA-65 or ML-DSA-87", alg)
 }

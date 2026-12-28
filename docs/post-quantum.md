@@ -8,10 +8,10 @@ It is off by default for the tokens ZeroID signs. Nothing changes for existing a
 
 | Signature | Post-quantum option | How it is turned on |
 |---|---|---|
-| Agent assertions, actor tokens and key proofs | ML-DSA-65, ML-DSA-87 | Register an ML-DSA public key for the agent |
-| `private_key_jwt` client sign-in | ML-DSA-65, ML-DSA-87 | Put an ML-DSA key in the client's `jwks` or `jwks_uri` |
-| DPoP proofs | ML-DSA-65, ML-DSA-87 | Sign the proof with an ML-DSA key |
-| Access tokens, delegated ones included | ML-DSA-65 or ML-DSA-87, by the key you configure | Configure a key, then ask per request, or use a post-quantum profile for every token |
+| Agent assertions, actor tokens and key proofs | ML-DSA-44, 65 or 87 | Register an ML-DSA public key for the agent |
+| `private_key_jwt` client sign-in | ML-DSA-44, 65 or 87 | Put an ML-DSA key in the client's `jwks` or `jwks_uri` |
+| DPoP proofs | ML-DSA-44, 65 or 87 | Sign the proof with an ML-DSA key |
+| Access tokens, delegated ones included | ML-DSA-44, 65 or 87, by the key you configure | Configure a key, then ask per request, or use a post-quantum profile for every token |
 
 API keys, client secrets, refresh tokens and authorization codes are not at the same risk. They rely on random values, SHA-256, bcrypt and HMAC-SHA-256, which no known quantum attack breaks in practice.
 
@@ -23,9 +23,10 @@ API keys, client secrets, refresh tokens and authorization codes are not at the 
 |---|---|---|
 | `classical` (default) | RSA or P-256, and ML-DSA when a request asks for it | Every supported algorithm, ML-DSA included |
 | `post-quantum` | ML-DSA only | ML-DSA-65, ML-DSA-87 |
+| `post-quantum-compact` | ML-DSA only | ML-DSA-44, ML-DSA-65, ML-DSA-87 |
 | `cnsa-2.0` | ML-DSA-87 only | ML-DSA-87 |
 
-The last two refuse everything else, and ZeroID does not start if the configured key does not fit the profile. The [metadata](../README.md#api-reference) lists what the server accepts.
+The last three refuse everything else, and ZeroID does not start if the configured key does not fit the profile. The [metadata](../README.md#api-reference) lists what the server accepts.
 
 ## What is not covered
 
@@ -61,16 +62,18 @@ Versions of ZeroID without ML-DSA support refuse agents that have moved to ML-DS
 
 ML-DSA keys and signatures are much larger than the ones they replace. Approximate sizes:
 
-| | Classical | ML-DSA-65 | ML-DSA-87 |
-|---|---|---|---|
-| Access token | 1.5 KB (RS256) | 5.6 KB | 7.5 KB |
-| DPoP proof | 0.5 KB (ES256) | 8 KB | 11 KB |
+| | Classical | ML-DSA-44 | ML-DSA-65 | ML-DSA-87 |
+|---|---|---|---|---|
+| Access token | 1.5 KB (RS256) | 4.4 KB | 5.6 KB | 7.5 KB |
+| DPoP proof | 0.5 KB (ES256) | 6 KB | 8 KB | 11 KB |
 
 Token size depends on its claims. Many proxies limit a header line to 8 KB by default. In nginx, `large_client_header_buffers 4 16k;` is enough for both. Without DPoP, an ML-DSA-65 access token usually fits the default.
 
-## Why ML-DSA-65 and ML-DSA-87
+## Which size to use
 
-They are NIST security categories 3 and 5. ML-DSA-44 (category 2) is refused everywhere. It would make tokens about 1.2 KB smaller, which is not worth a lower floor that is hard to raise later.
+- **ML-DSA-65** (NIST security category 3) is the one to start with.
+- **ML-DSA-87** (category 5) is for deployments that follow CNSA 2.0.
+- **ML-DSA-44** (category 2) is the smallest. Use it where a proxy or gateway cannot take larger headers, DPoP proofs above all. The `post-quantum` profile leaves it out, so that choosing it is a decision.
 
 The registered key decides the algorithm. A token's header cannot select a weaker check than its key allows.
 
@@ -84,7 +87,7 @@ docker build --build-arg GOFIPS140=v1.26.0 .
 
 The Go Cryptographic Module v1.26.0 has an active FIPS 140-3 Level 1 validation that includes ML-DSA: [CMVP certificate 5581](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5581). Build with Go 1.27.5 or later, as the repository's toolchain setting does. A binary built this way refuses to start with FIPS mode turned off.
 
-The certificate is for the module, not for ZeroID, and it applies on the operating environments in the module's security policy. bcrypt is not an approved algorithm. ZeroID uses it for dynamic registration access tokens, and for client secrets stored by earlier versions until they are next used or rotated.
+The certificate is for the module, not for ZeroID, and it applies on the operating environments in the module's security policy. Your proxy and database need validated modules of their own. FIPS mode does not block algorithms that are not approved, and bcrypt is one. ZeroID uses it for dynamic registration access tokens, and for client secrets stored by earlier versions until they are next used or rotated.
 
 ## Cryptographic inventory (CBOM)
 

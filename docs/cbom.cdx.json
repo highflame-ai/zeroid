@@ -21,6 +21,51 @@
   "components": [
     {
       "type": "cryptographic-asset",
+      "bom-ref": "alg:ml-dsa-44",
+      "name": "ML-DSA-44",
+      "description": "FIPS 204. Opt-in for tokens ZeroID signs. The post-quantum profile leaves it out.",
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "internal/signing/jwks.go",
+            "additionalContext": "Signs access tokens, when an ML-DSA-44 key is configured"
+          },
+          {
+            "location": "internal/jwtalg/jwtalg.go",
+            "additionalContext": "Accepted on agent assertions, actor tokens, key proofs and private_key_jwt client assertions"
+          },
+          {
+            "location": "pkg/dpop/alg.go",
+            "additionalContext": "Accepted on DPoP proofs"
+          },
+          {
+            "location": "pkg/authjwt/alg.go",
+            "additionalContext": "Accepted by the verifier library for resource servers"
+          }
+        ]
+      },
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "signature",
+          "parameterSetIdentifier": "44",
+          "cryptoFunctions": [
+            "sign",
+            "verify"
+          ],
+          "nistQuantumSecurityLevel": 2
+        },
+        "oid": "2.16.840.1.101.3.4.3.17"
+      },
+      "properties": [
+        {
+          "name": "zeroid:quantum-status",
+          "value": "post-quantum"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
       "bom-ref": "alg:ml-dsa-65",
       "name": "ML-DSA-65",
       "description": "FIPS 204. Opt-in for tokens ZeroID signs.",
@@ -718,7 +763,7 @@
       "type": "cryptographic-asset",
       "bom-ref": "key:issuer-mldsa",
       "name": "Token signing key, ML-DSA",
-      "description": "keys.mldsa_private_key_path, ML-DSA-65 or ML-DSA-87. Not set by default.",
+      "description": "keys.mldsa_private_key_path, of any ML-DSA parameter set; one the crypto profile accepts. Not set by default.",
       "evidence": {
         "occurrences": [
           {

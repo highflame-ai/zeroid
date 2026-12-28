@@ -957,8 +957,7 @@ type KeysConfig struct {
 	// ES256 token this issuer signed is refused from then on. Set it only
 	// once those tokens have expired. Requires the RSA key. Default false.
 	RetireECKey bool `koanf:"retire_ec_key"`
-	// MLDSAPrivateKeyPath is an ML-DSA-65 or ML-DSA-87 key (FIPS 204), a PKCS#8
-	// PEM holding the seed only. With it set, a token request may ask for a post-quantum
+	// MLDSAPrivateKeyPath is an ML-DSA key (FIPS 204), a PKCS#8 PEM holding the seed only. With it set, a token request may ask for a post-quantum
 	// access token (access_token_signed_response_alg, naming the key's algorithm). Every other
 	// token is signed as before. Empty turns the option off.
 	MLDSAPrivateKeyPath string `koanf:"mldsa_private_key_path"`
@@ -968,6 +967,7 @@ type KeysConfig struct {
 	//   post-quantum: signs every token with the ML-DSA key and accepts only
 	//     ML-DSA-65 and ML-DSA-87 from agents, clients and DPoP proofs. The EC
 	//     and RSA keys are not loaded, so earlier tokens are refused.
+	//   post-quantum-compact: the same, and ML-DSA-44 too.
 	//   cnsa-2.0: the same with ML-DSA-87 only, the key included.
 	// Tokens of external issuers keep their own algorithms under all three. The
 	// last two require MLDSAPrivateKeyPath, and AAuth off.

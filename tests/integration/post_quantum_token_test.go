@@ -27,13 +27,16 @@ import (
 )
 
 // useMLDSAServer points the test helpers at a server on the same database that
-// also has an ML-DSA key and runs under profile. Under cnsa-2.0 that is an
-// ML-DSA-87 key.
+// also has an ML-DSA key and runs under profile. That is an ML-DSA-65
+// key, but ML-DSA-87 for cnsa-2.0 and ML-DSA-44 for post-quantum-compact.
 func useMLDSAServer(t *testing.T, profile string, configure ...func(*zeroid.Config)) {
 	t.Helper()
 	params := mldsa.MLDSA65()
-	if profile == "cnsa-2.0" {
+	switch profile {
+	case "cnsa-2.0":
 		params = mldsa.MLDSA87()
+	case "post-quantum-compact":
+		params = mldsa.MLDSA44()
 	}
 	key, err := mldsa.GenerateKey(params)
 	require.NoError(t, err)

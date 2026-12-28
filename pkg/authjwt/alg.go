@@ -13,7 +13,7 @@ var allowedAlgs = map[string]struct{}{
 	"ES256": {}, "ES384": {}, "ES512": {},
 	"RS256": {}, "RS384": {}, "RS512": {},
 	"PS256": {}, "PS384": {}, "PS512": {},
-	"ML-DSA-65": {}, "ML-DSA-87": {},
+	"ML-DSA-44": {}, "ML-DSA-65": {}, "ML-DSA-87": {},
 }
 
 // validateAlg gates incoming tokens to allowedAlgs before any

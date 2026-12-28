@@ -18,7 +18,7 @@ import (
 // over the substring fallback that would otherwise call it a 404.
 func TestMapErr_InvalidIdentityFieldIs400(t *testing.T) {
 	for _, err := range []error{
-		fmt.Errorf("%w: invalid public_key_pem: must be a PEM-encoded P-256, P-384, RSA (3072 bits or more), ML-DSA-65 or ML-DSA-87 public key: curve is P-521, want P-256 or P-384", service.ErrInvalidIdentityField),
+		fmt.Errorf("%w: invalid public_key_pem: must be a PEM-encoded P-256, P-384, RSA (3072 bits or more) or ML-DSA public key: curve is P-521, want P-256 or P-384", service.ErrInvalidIdentityField),
 		fmt.Errorf("%w: something not found in the key", service.ErrInvalidIdentityField),
 	} {
 		var se huma.StatusError

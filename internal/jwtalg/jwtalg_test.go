@@ -14,7 +14,7 @@ func TestMLDSAOnlyInAssertions(t *testing.T) {
 		"RS256":     {true, true},
 		"ML-DSA-65": {false, true},
 		"ML-DSA-87": {false, true},
-		"ML-DSA-44": {false, false},
+		"ML-DSA-44": {false, true},
 		"none":      {false, false},
 		"HS256":     {false, false},
 		"":          {false, false},
@@ -24,10 +24,11 @@ func TestMLDSAOnlyInAssertions(t *testing.T) {
 			err error
 			ok  bool
 		}{"Validate": {Validate(tok), want.validate}, "ValidateWithMLDSA": {ValidateWithMLDSA(tok), want.assertion},
-			"any assertion":    {ValidateAssertion(tok, Classical), want.assertion},
-			"ML-DSA assertion": {ValidateAssertion(tok, PostQuantum), want.assertion && !want.validate},
-			"CNSA assertion":   {ValidateAssertion(tok, CNSA2), alg == "ML-DSA-87"},
-			"no profile set":   {ValidateAssertion(tok, ""), want.assertion}} {
+			"any assertion":     {ValidateAssertion(tok, Classical), want.assertion},
+			"ML-DSA assertion":  {ValidateAssertion(tok, PostQuantum), alg == "ML-DSA-65" || alg == "ML-DSA-87"},
+			"compact assertion": {ValidateAssertion(tok, PostQuantumCompact), want.assertion && !want.validate},
+			"CNSA assertion":    {ValidateAssertion(tok, CNSA2), alg == "ML-DSA-87"},
+			"no profile set":    {ValidateAssertion(tok, ""), want.assertion}} {
 			if got.ok {
 				require.NoError(t, got.err, "%s %q", name, alg)
 			} else {
@@ -54,7 +55,7 @@ func TestHeaderAlgIsTheOneVerified(t *testing.T) {
 }
 
 func TestParseProfile(t *testing.T) {
-	for name, want := range map[string]Profile{"": Classical, "classical": Classical, "post-quantum": PostQuantum, "cnsa-2.0": CNSA2} {
+	for name, want := range map[string]Profile{"": Classical, "classical": Classical, "post-quantum": PostQuantum, "post-quantum-compact": PostQuantumCompact, "cnsa-2.0": CNSA2} {
 		got, err := ParseProfile(name)
 		require.NoError(t, err)
 		require.Equal(t, want, got)

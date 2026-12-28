@@ -37,8 +37,6 @@ func badPublicKeyPEMs(t *testing.T) map[string]struct{ pem, reason string } {
 	require.NoError(t, err)
 	edPub, _, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
-	mldsa44, err := mldsa.GenerateKey(mldsa.MLDSA44())
-	require.NoError(t, err)
 	p256 := newECKey(t)
 	privDER, err := x509.MarshalECPrivateKey(p256)
 	require.NoError(t, err)
@@ -47,7 +45,6 @@ func badPublicKeyPEMs(t *testing.T) map[string]struct{ pem, reason string } {
 		"rsa2048":   {pkixPEM(t, &rsaKey.PublicKey), "RSA key is 2048 bits, want 3072 to 8192"},
 		"p521":      {pkixPEM(t, &p521.PublicKey), "curve is P-521, want P-256 or P-384"},
 		"ed25519":   {pkixPEM(t, edPub), "key type is Ed25519, want ECDSA, RSA or ML-DSA"},
-		"mldsa44":   {pkixPEM(t, mldsa44.PublicKey()), "key is ML-DSA-44, want ML-DSA-65 or ML-DSA-87"},
 		"garbage":   {"not a pem at all", "no PEM block found"},
 		"private":   {string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: privDER})), `PEM block type is "EC PRIVATE KEY"`},
 		"bad-bytes": {string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: []byte("junk")})), "not a DER-encoded SPKI public key"},

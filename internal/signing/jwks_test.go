@@ -122,6 +122,6 @@ func TestMLDSAKeyIsSeparate(t *testing.T) {
 	_, err = jwt.Parse(raw, jwt.WithKeySet(s.KeySet()))
 	require.Error(t, err)
 
-	require.ErrorContains(t, NewJWKSService().LoadMLDSAKey(key(mldsa.MLDSA44())), "not ML-DSA-65")
-	require.ErrorContains(t, NewJWKSService().LoadMLDSAKey(rsaPriv), "not ML-DSA-65")
+	require.NoError(t, NewJWKSService().LoadMLDSAKey(key(mldsa.MLDSA44())))
+	require.ErrorContains(t, NewJWKSService().LoadMLDSAKey(rsaPriv), "not ML-DSA")
 }

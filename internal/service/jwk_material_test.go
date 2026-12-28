@@ -165,8 +165,8 @@ func refusedClientKeySets(t *testing.T, f jwkFixtures) map[string]struct {
 		"use other than sig":                 {setJSON(t, with(f.ecPub, "use", "enc")), `use must be "sig"`},
 		"kty missing":                        {setJSON(t, map[string]any{"crv": "P-256", "x": f.ecPub["x"], "y": f.ecPub["y"]}), "no kty"},
 		"ML-DSA key with a malformed pub":    {setJSON(t, mldsaPub), "no valid pub"},
-		"ML-DSA key without alg":             {setJSON(t, map[string]any{"kty": "AKP", "pub": "AAAA"}), "use ML-DSA-65 or ML-DSA-87"},
-		"ML-DSA-44":                          {setJSON(t, with(mldsaPub, "alg", "ML-DSA-44")), "use ML-DSA-65 or ML-DSA-87"},
+		"ML-DSA key without alg":             {setJSON(t, map[string]any{"kty": "AKP", "pub": "AAAA"}), "use ML-DSA-44, ML-DSA-65 or ML-DSA-87"},
+		"ML-DSA-65 key named ML-DSA-44":      {setJSON(t, with(mldsaPub, "alg", "ML-DSA-44")), "no valid pub"},
 		"ML-DSA private key (priv)":          {setJSON(t, with(mldsaPub, "priv", "AAAA")), `"priv"`},
 		"kty not a string":                   {setJSON(t, with(f.ecPub, "kty", 7)), "must be a string"},
 	}

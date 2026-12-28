@@ -43,7 +43,7 @@ func requireBadKey400(t *testing.T, resp *http.Response, reason string) {
 	require.Equal(t, http.StatusBadRequest, resp.StatusCode)
 	body := decode(t, resp)
 	detail, _ := body["detail"].(string)
-	assert.Contains(t, detail, "invalid public_key_pem: must be a PEM-encoded P-256, P-384, RSA (3072 bits or more), ML-DSA-65 or ML-DSA-87 public key")
+	assert.Contains(t, detail, "invalid public_key_pem: must be a PEM-encoded P-256, P-384, RSA (3072 bits or more) or ML-DSA public key")
 	assert.Contains(t, detail, reason)
 }
 
