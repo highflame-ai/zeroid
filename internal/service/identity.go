@@ -23,6 +23,7 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/highflame-ai/zeroid/domain"
+	"github.com/highflame-ai/zeroid/internal/jwtalg"
 	"github.com/highflame-ai/zeroid/internal/middleware"
 	"github.com/highflame-ai/zeroid/internal/store/postgres"
 )
@@ -64,8 +65,8 @@ type IdentityService struct {
 	// changes it (SetIdentityKeyCopies). Nil leaves the copies as they are;
 	// such a client is still verified against the identity's current key.
 	keyCopies identityKeyCopies
-	// postQuantumOnly refuses keys that are not ML-DSA (SetPostQuantumOnly).
-	postQuantumOnly bool
+	// profile decides which key algorithms are accepted (SetCryptoProfile).
+	profile jwtalg.Profile
 }
 
 // identityKeyCopies rewrites the copy of an identity's public key held by the
@@ -188,17 +189,21 @@ func parseAgentPublicKeyPEM(keyPEM string) (crypto.PublicKey, jwa.SignatureAlgor
 	return nil, none, fmt.Errorf("key type is %s, want ECDSA, RSA or ML-DSA", publicKeyKind(parsed))
 }
 
-// SetPostQuantumOnly makes the service refuse a public key that is not ML-DSA.
-// Set from keys.require_post_quantum.
-func (s *IdentityService) SetPostQuantumOnly(on bool) { s.postQuantumOnly = on }
+// SetCryptoProfile makes the service refuse a public key outside p. Set from
+// keys.crypto_profile.
+func (s *IdentityService) SetCryptoProfile(p jwtalg.Profile) { s.profile = p }
 
 // checkPublicKeyPEM is validateAgentPublicKeyPEM plus the server's own rule.
 func (s *IdentityService) checkPublicKeyPEM(keyPEM string) error {
-	if err := validateAgentPublicKeyPEM(keyPEM); err != nil || keyPEM == "" || !s.postQuantumOnly {
+	if err := validateAgentPublicKeyPEM(keyPEM); err != nil || keyPEM == "" {
 		return err
 	}
-	if _, alg, err := parseAgentPublicKeyPEM(keyPEM); err != nil || !isMLDSA(alg) {
-		return fmt.Errorf("%w: public_key_pem: %w", ErrInvalidIdentityField, errMLDSAKeysOnly)
+	_, alg, err := parseAgentPublicKeyPEM(keyPEM)
+	if err == nil {
+		err = checkKeyAlg(s.profile, alg)
+	}
+	if err != nil {
+		return fmt.Errorf("%w: public_key_pem: %w", ErrInvalidIdentityField, err)
 	}
 	return nil
 }

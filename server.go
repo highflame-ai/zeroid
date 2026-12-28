@@ -410,8 +410,8 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	// A change of an identity's key rewrites, in the same transaction, the
 	// copy of it held by the OAuth clients that authenticate with that key.
 	identitySvc.SetIdentityKeyCopies(oauthClientRepo)
-	identitySvc.SetPostQuantumOnly(jwksSvc.PostQuantumOnly())
-	oauthClientSvc.SetPostQuantumOnly(jwksSvc.PostQuantumOnly())
+	identitySvc.SetCryptoProfile(jwksSvc.Profile())
+	oauthClientSvc.SetCryptoProfile(jwksSvc.Profile())
 	apiKeySvc := service.NewAPIKeyService(apiKeyRepo, credentialPolicySvc, identitySvc)
 	reservedScopes := &service.ReservedScopes{}
 	apiKeySvc.SetReservedScopes(reservedScopes)
@@ -656,8 +656,8 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	// pkg/dpop stays bun-free for downstream consumers that bring their own
 	// storage (downstream services).
 	dpopAlgs := dpop.AllowedAlgorithms()
-	if jwksSvc.PostQuantumOnly() {
-		dpopAlgs = jwtalg.AssertionAlgs(true)
+	if p := jwksSvc.Profile(); p.PostQuantumOnly() {
+		dpopAlgs = p.Algs()
 	}
 	dpopVerifier, err := dpop.NewVerifier(dpop.Config{
 		Store: postgres.NewDPoPReplayStore(db),
@@ -2911,9 +2911,15 @@ func newJWKSService(cfg KeysConfig) (*signing.JWKSService, error) {
 			return nil, fmt.Errorf("failed to load the ML-DSA key: %w", err)
 		}
 	}
-	if cfg.RequirePostQuantum {
-		svc.SignOnlyWithMLDSA()
-		return svc, nil
+	profile, err := jwtalg.ParseProfile(cfg.CryptoProfile)
+	if err != nil {
+		return nil, err
+	}
+	if err := svc.UseProfile(profile); err != nil {
+		return nil, err
+	}
+	if profile.PostQuantumOnly() {
+		return svc, nil // the EC and RSA keys are not loaded
 	}
 	if !cfg.RetireECKey {
 		if err := svc.LoadECKeys(cfg.PrivateKeyPath, cfg.PublicKeyPath, cfg.KeyID); err != nil {

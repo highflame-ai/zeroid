@@ -23,6 +23,7 @@ import (
 
 	"github.com/highflame-ai/zeroid/domain"
 	"github.com/highflame-ai/zeroid/internal/aauth"
+	"github.com/highflame-ai/zeroid/internal/jwtalg"
 	"github.com/highflame-ai/zeroid/internal/service"
 	"github.com/highflame-ai/zeroid/internal/store/postgres"
 )
@@ -956,17 +957,21 @@ type KeysConfig struct {
 	// ES256 token this issuer signed is refused from then on. Set it only
 	// once those tokens have expired. Requires the RSA key. Default false.
 	RetireECKey bool `koanf:"retire_ec_key"`
-	// MLDSAPrivateKeyPath is an ML-DSA-65 key (FIPS 204), a PKCS#8 PEM holding
-	// the seed only. With it set, a token request may ask for a post-quantum
-	// access token (access_token_signed_response_alg=ML-DSA-65). Every other
+	// MLDSAPrivateKeyPath is an ML-DSA-65 or ML-DSA-87 key (FIPS 204), a PKCS#8
+	// PEM holding the seed only. With it set, a token request may ask for a post-quantum
+	// access token (access_token_signed_response_alg, naming the key's algorithm). Every other
 	// token is signed as before. Empty turns the option off.
 	MLDSAPrivateKeyPath string `koanf:"mldsa_private_key_path"`
-	// RequirePostQuantum signs every token with the ML-DSA key and accepts no
-	// classical signature from an agent, a client or an earlier token of this
-	// server: the EC and RSA keys are not loaded. Tokens of external issuers
-	// and DPoP proofs keep their own algorithms. Requires MLDSAPrivateKeyPath,
-	// and AAuth off. Default false.
-	RequirePostQuantum bool `koanf:"require_post_quantum"`
+	// CryptoProfile selects the signature algorithms the server uses:
+	//   classical (default): signs with the RSA or EC key, and accepts every
+	//     supported algorithm, ML-DSA included.
+	//   post-quantum: signs every token with the ML-DSA key and accepts only
+	//     ML-DSA-65 and ML-DSA-87 from agents, clients and DPoP proofs. The EC
+	//     and RSA keys are not loaded, so earlier tokens are refused.
+	//   cnsa-2.0: the same with ML-DSA-87 only, the key included.
+	// Tokens of external issuers keep their own algorithms under all three. The
+	// last two require MLDSAPrivateKeyPath, and AAuth off.
+	CryptoProfile string `koanf:"crypto_profile"`
 }
 
 // hasRSA reports whether an RSA key pair is configured.
@@ -977,9 +982,13 @@ func (k KeysConfig) hasRSA() bool {
 // validate checks that the configured signing keys exist and agree with the
 // signing options.
 func (k KeysConfig) validate() error {
-	if k.RequirePostQuantum {
+	profile, err := jwtalg.ParseProfile(k.CryptoProfile)
+	if err != nil {
+		return fmt.Errorf("keys.crypto_profile: %w", err)
+	}
+	if profile.PostQuantumOnly() {
 		if k.MLDSAPrivateKeyPath == "" {
-			return fmt.Errorf("keys.require_post_quantum requires keys.mldsa_private_key_path")
+			return fmt.Errorf("keys.crypto_profile %q requires keys.mldsa_private_key_path", profile)
 		}
 		return nil // the EC and RSA key files are not read
 	}
@@ -1274,11 +1283,12 @@ func (c *Config) Validate() error {
 	if err := c.Keys.validate(); err != nil {
 		return err
 	}
-	if c.Keys.RequirePostQuantum && (c.AAuth.AgentProvider.Enabled || c.AAuth.PersonServer.Enabled) {
-		return fmt.Errorf("keys.require_post_quantum cannot be used with AAuth, whose tokens have no post-quantum signature")
+	postQuantumOnly := jwtalg.Profile(c.Keys.CryptoProfile).PostQuantumOnly()
+	if postQuantumOnly && (c.AAuth.AgentProvider.Enabled || c.AAuth.PersonServer.Enabled) {
+		return fmt.Errorf("a post-quantum keys.crypto_profile cannot be used with AAuth, whose tokens have no post-quantum signature")
 	}
-	if c.Keys.RequirePostQuantum && len(c.ServiceTokens.ExchangeOnlyResources) > 0 {
-		return fmt.Errorf("keys.require_post_quantum cannot be used with service_tokens.exchange_only_resources, whose tokens go to third parties that do not verify ML-DSA")
+	if postQuantumOnly && len(c.ServiceTokens.ExchangeOnlyResources) > 0 {
+		return fmt.Errorf("a post-quantum keys.crypto_profile cannot be used with service_tokens.exchange_only_resources, whose tokens go to third parties that do not verify ML-DSA")
 	}
 	if c.Database.MaxOpenConns <= 0 {
 		return fmt.Errorf("database.max_open_conns must be > 0, got %d", c.Database.MaxOpenConns)
@@ -1761,7 +1771,7 @@ func loadDefaults(k *koanf.Koanf) error {
 		"keys.rsa_public_key_path":  "",
 		"keys.rsa_key_id":           "v1",
 		"keys.retire_ec_key":        false,
-		"keys.require_post_quantum": false,
+		"keys.crypto_profile":       "classical",
 
 		// Token — no default for token.issuer or wimse_domain; every
 		// deployment must set them explicitly via ZEROID_ISSUER /
@@ -1885,7 +1895,7 @@ var envMapping = map[string]string{
 	"ZEROID_RSA_KEY_ID":             "keys.rsa_key_id",
 	"ZEROID_RETIRE_EC_KEY":          "keys.retire_ec_key",
 	"ZEROID_MLDSA_PRIVATE_KEY_PATH": "keys.mldsa_private_key_path",
-	"ZEROID_REQUIRE_POST_QUANTUM":   "keys.require_post_quantum",
+	"ZEROID_CRYPTO_PROFILE":         "keys.crypto_profile",
 
 	"ZEROID_SIGNING_CREDS_MAX_TTL_SECONDS":      "signing_credentials.max_ttl_seconds",
 	"ZEROID_SIGNING_CREDS_AUDIT_RETENTION_DAYS": "signing_credentials.audit_retention_days",

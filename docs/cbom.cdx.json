@@ -28,7 +28,7 @@
         "occurrences": [
           {
             "location": "internal/signing/jwks.go",
-            "additionalContext": "Signs access tokens, when a key is configured"
+            "additionalContext": "Signs access tokens, when an ML-DSA-65 key is configured"
           },
           {
             "location": "internal/jwtalg/jwtalg.go",
@@ -68,9 +68,13 @@
       "type": "cryptographic-asset",
       "bom-ref": "alg:ml-dsa-87",
       "name": "ML-DSA-87",
-      "description": "FIPS 204. Verified only: ZeroID does not sign with it.",
+      "description": "FIPS 204. Opt-in for tokens ZeroID signs; the only signature of the cnsa-2.0 profile.",
       "evidence": {
         "occurrences": [
+          {
+            "location": "internal/signing/jwks.go",
+            "additionalContext": "Signs access tokens, when an ML-DSA-87 key is configured"
+          },
           {
             "location": "internal/jwtalg/jwtalg.go",
             "additionalContext": "Accepted on agent assertions, actor tokens, key proofs and private_key_jwt client assertions"
@@ -78,6 +82,10 @@
           {
             "location": "pkg/dpop/alg.go",
             "additionalContext": "Accepted on DPoP proofs"
+          },
+          {
+            "location": "pkg/authjwt/alg.go",
+            "additionalContext": "Accepted by the verifier library for resource servers"
           }
         ]
       },
@@ -87,6 +95,7 @@
           "primitive": "signature",
           "parameterSetIdentifier": "87",
           "cryptoFunctions": [
+            "sign",
             "verify"
           ],
           "nistQuantumSecurityLevel": 5
@@ -709,7 +718,7 @@
       "type": "cryptographic-asset",
       "bom-ref": "key:issuer-mldsa",
       "name": "Token signing key, ML-DSA",
-      "description": "keys.mldsa_private_key_path. Not set by default.",
+      "description": "keys.mldsa_private_key_path, ML-DSA-65 or ML-DSA-87. Not set by default.",
       "evidence": {
         "occurrences": [
           {

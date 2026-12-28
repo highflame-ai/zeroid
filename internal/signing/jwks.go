@@ -9,6 +9,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/lestrrat-go/jwx/v4/jwa"
 	"github.com/lestrrat-go/jwx/v4/jwk"
@@ -16,6 +17,7 @@ import (
 	"github.com/lestrrat-go/jwx/v4/jwt"
 	"github.com/rs/zerolog/log"
 
+	"github.com/highflame-ai/zeroid/internal/jwtalg"
 	"github.com/highflame-ai/zeroid/pkg/dpop"
 )
 
@@ -31,6 +33,7 @@ type JWKSService struct {
 	mldsaKey SigningKey
 	// allKeys is keySet and the ML-DSA key.
 	allKeys jwk.Set
+	profile jwtalg.Profile
 }
 
 // NewJWKSService returns a service with no keys. Load at least one.
@@ -72,30 +75,35 @@ func (s *JWKSService) SigningKeyFor(alg string) (SigningKey, bool) {
 	return SigningKey{}, false
 }
 
-// SignOnlyWithMLDSA makes the loaded ML-DSA key the only one: it signs every
-// token and is what every key set publishes. Load no other key.
-func (s *JWKSService) SignOnlyWithMLDSA() {
-	s.signingKey = s.mldsaKey
-	s.keySet = s.allKeys
+// UseProfile applies the server's crypto profile. Under a post-quantum-only one
+// the loaded ML-DSA key, which the profile must accept, signs every token and
+// is what every key set publishes: load no other key.
+func (s *JWKSService) UseProfile(p jwtalg.Profile) error {
+	if p.PostQuantumOnly() {
+		if !s.HasMLDSAKey() || !p.Accepts(s.mldsaKey.Alg.String()) {
+			return fmt.Errorf("crypto profile %q needs a signing key of %s", p, strings.Join(p.Algs(), " or "))
+		}
+		s.signingKey = s.mldsaKey
+		s.keySet = s.allKeys
+	}
+	s.profile = p
+	return nil
 }
 
-// PostQuantumOnly reports whether the ML-DSA key signs every token, in which
-// case an agent's or client's classical signature is not accepted either.
-func (s *JWKSService) PostQuantumOnly() bool {
-	return s.HasMLDSAKey() && s.signingKey.Alg == s.mldsaKey.Alg
-}
+// Profile is the crypto profile in use.
+func (s *JWKSService) Profile() jwtalg.Profile { return s.profile }
 
 // SigningAlgs lists the algorithms SigningKeyFor accepts, the default first.
 func (s *JWKSService) SigningAlgs() []string {
 	algs := []string{s.signingKey.Alg.String()}
-	if s.HasMLDSAKey() && !s.PostQuantumOnly() {
+	if s.HasMLDSAKey() && !s.profile.PostQuantumOnly() {
 		algs = append(algs, s.mldsaKey.Alg.String())
 	}
 	return algs
 }
 
-// LoadMLDSAKey loads an ML-DSA-65 private key (FIPS 204), a PKCS#8 PEM that
-// holds the seed only. Its kid is its RFC 7638 thumbprint.
+// LoadMLDSAKey loads an ML-DSA-65 or ML-DSA-87 private key (FIPS 204), a PKCS#8
+// PEM that holds the seed only. Its kid is its RFC 7638 thumbprint.
 func (s *JWKSService) LoadMLDSAKey(privateKeyPath string) error {
 	privPEM, err := os.ReadFile(privateKeyPath)
 	if err != nil {
@@ -110,8 +118,17 @@ func (s *JWKSService) LoadMLDSAKey(privateKeyPath string) error {
 		return fmt.Errorf("failed to parse ML-DSA private key: %w", err)
 	}
 	priv, ok := parsed.(*mldsa.PrivateKey)
-	if !ok || priv.PublicKey().Parameters() != mldsa.MLDSA65() {
-		return fmt.Errorf("private key is not ML-DSA-65")
+	if !ok {
+		return fmt.Errorf("private key is not ML-DSA-65 or ML-DSA-87")
+	}
+	var alg jwa.SignatureAlgorithm
+	switch params := priv.PublicKey().Parameters(); params {
+	case mldsa.MLDSA65():
+		alg = jwa.MLDSA65()
+	case mldsa.MLDSA87():
+		alg = jwa.MLDSA87()
+	default:
+		return fmt.Errorf("private key is %s, not ML-DSA-65 or ML-DSA-87", params)
 	}
 	pub, err := jwk.Import[jwk.Key](priv.PublicKey())
 	if err != nil {
@@ -121,11 +138,11 @@ func (s *JWKSService) LoadMLDSAKey(privateKeyPath string) error {
 	if err != nil {
 		return fmt.Errorf("failed to compute ML-DSA key thumbprint: %w", err)
 	}
-	if err := addToKeySet(s.allKeys, priv.PublicKey(), keyID, jwa.MLDSA65(), "sig"); err != nil {
+	if err := addToKeySet(s.allKeys, priv.PublicKey(), keyID, alg, "sig"); err != nil {
 		return fmt.Errorf("failed to add ML-DSA key to JWKS: %w", err)
 	}
-	s.mldsaKey = SigningKey{Alg: jwa.MLDSA65(), Key: priv, KeyID: keyID}
-	log.Info().Str("key_id", keyID).Msg("JWKS service loaded ML-DSA-65 key")
+	s.mldsaKey = SigningKey{Alg: alg, Key: priv, KeyID: keyID}
+	log.Info().Str("key_id", keyID).Stringer("alg", alg).Msg("JWKS service loaded ML-DSA key")
 	return nil
 }
 

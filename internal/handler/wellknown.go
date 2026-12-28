@@ -9,8 +9,6 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/lestrrat-go/jwx/v4/jwk"
-
-	"github.com/highflame-ai/zeroid/internal/jwtalg"
 )
 
 // ── Well-known types ─────────────────────────────────────────────────────────
@@ -242,7 +240,7 @@ func (a *API) oauthMetadataOp(_ context.Context, _ *struct{}) (*OAuthMetadataOut
 // map would let the OIDC-only members leak into the RFC 8414 document.
 func (a *API) buildASMetadata() map[string]any {
 	// The same list gates a client_assertion on every endpoint that takes one.
-	assertionAlgs := jwtalg.AssertionAlgs(a.jwksSvc.PostQuantumOnly())
+	assertionAlgs := a.jwksSvc.Profile().Algs()
 
 	// Evaluate the gate ONCE per request. The predicate is deliberately
 	// dynamic — a deployer may register resolvers after NewServer — so calling

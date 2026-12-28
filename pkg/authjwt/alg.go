@@ -2,18 +2,18 @@ package authjwt
 
 import (
 	"encoding/base64"
-	"encoding/json"
+	"encoding/json/v2"
 	"fmt"
 	"strings"
 )
 
-// allowedAlgs is the JWT-SVID §3 allow-list and ML-DSA-65 (RFC 9964). "none" and HMAC variants are
-// deliberately absent — presenting either MUST be rejected.
+// allowedAlgs is the JWT-SVID §3 allow-list and ML-DSA (RFC 9964). "none"
+// and HMAC variants are deliberately absent — presenting either MUST be rejected.
 var allowedAlgs = map[string]struct{}{
 	"ES256": {}, "ES384": {}, "ES512": {},
 	"RS256": {}, "RS384": {}, "RS512": {},
 	"PS256": {}, "PS384": {}, "PS512": {},
-	"ML-DSA-65": {},
+	"ML-DSA-65": {}, "ML-DSA-87": {},
 }
 
 // validateAlg gates incoming tokens to allowedAlgs before any

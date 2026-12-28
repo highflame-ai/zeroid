@@ -42,7 +42,7 @@ func dpopProofBy(t *testing.T, key crypto.Signer, alg jwa.SignatureAlgorithm, pa
 }
 
 // An ML-DSA proof binds a token, and the bound token works only with a proof
-// by the same key. With require_post_quantum a classical proof is refused.
+// by the same key. Under the post-quantum profile a classical proof is refused.
 func TestPostQuantumDPoP(t *testing.T) {
 	key65, err := mldsa.GenerateKey(mldsa.MLDSA65())
 	require.NoError(t, err)
@@ -51,9 +51,9 @@ func TestPostQuantumDPoP(t *testing.T) {
 	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
 
-	for name, only := range map[string]bool{"default": false, "post-quantum only": true} {
-		t.Run(name, func(t *testing.T) {
-			useMLDSAServer(t, only)
+	for profile, only := range map[string]bool{"classical": false, "post-quantum": true} {
+		t.Run(profile, func(t *testing.T) {
+			useMLDSAServer(t, profile)
 			agentID := uid("pq-dpop")
 			registerIdentity(t, agentID, []string{"data:read"})
 			client := registerOAuthClient(t, agentID, []string{"data:read"})

@@ -11,25 +11,37 @@ It is off by default for the tokens ZeroID signs. Nothing changes for existing a
 | Agent assertions, actor tokens and key proofs | ML-DSA-65, ML-DSA-87 | Register an ML-DSA public key for the agent |
 | `private_key_jwt` client sign-in | ML-DSA-65, ML-DSA-87 | Put an ML-DSA key in the client's `jwks` or `jwks_uri` |
 | DPoP proofs | ML-DSA-65, ML-DSA-87 | Sign the proof with an ML-DSA key |
-| Access tokens, delegated ones included | ML-DSA-65 | Configure a key, then ask per request, or for every token with post-quantum-only mode |
+| Access tokens, delegated ones included | ML-DSA-65 or ML-DSA-87, by the key you configure | Configure a key, then ask per request, or use a post-quantum profile for every token |
 
 API keys, client secrets, refresh tokens and authorization codes are not at the same risk. They rely on random values, SHA-256, bcrypt and HMAC-SHA-256, which no known quantum attack breaks in practice.
 
+## Crypto profiles
+
+`keys.crypto_profile` (`ZEROID_CRYPTO_PROFILE`) selects the signature algorithms for a whole deployment:
+
+| Profile | Tokens ZeroID signs | Accepted from agents, clients and DPoP proofs |
+|---|---|---|
+| `classical` (default) | RSA or P-256, and ML-DSA when a request asks for it | Every supported algorithm, ML-DSA included |
+| `post-quantum` | ML-DSA only | ML-DSA-65, ML-DSA-87 |
+| `cnsa-2.0` | ML-DSA-87 only | ML-DSA-87 |
+
+The last two refuse everything else, and ZeroID does not start if the configured key does not fit the profile. The [metadata](../README.md#api-reference) lists what the server accepts.
+
 ## What is not covered
 
-- **Tokens from other issuers.** Tokens of the identity providers and platforms you register are verified with RSA or elliptic-curve algorithms, because that is what ZeroID accepts from them today. Post-quantum-only mode does not change this. An agent that signs in through one still depends on that issuer's signature.
-- **AAuth.** It has no post-quantum algorithm. AAuth and post-quantum-only mode cannot be enabled together.
-- **Exchange-only resources.** Tokens for `service_tokens.exchange_only_resources` go to third parties, such as a cloud provider, that do not verify ML-DSA. They stay classical, and the setting cannot be used with post-quantum-only mode.
+- **Tokens from other issuers.** Tokens of the identity providers and platforms you register are verified with RSA or elliptic-curve algorithms, because that is what ZeroID accepts from them today. A profile does not change this. An agent that signs in through one still depends on that issuer's signature.
+- **AAuth.** It has no post-quantum algorithm. It cannot be enabled together with a post-quantum profile.
+- **Exchange-only resources.** Tokens for `service_tokens.exchange_only_resources` go to third parties, such as a cloud provider, that do not verify ML-DSA. They stay classical, and the setting cannot be used with a post-quantum profile.
 - **Signing credentials.** The workload keys ZeroID attests are Ed25519.
 - **JWT-SVID.** SPIFFE does not define ML-DSA, so an ML-DSA token is not a JWT-SVID and the SPIFFE bundle leaves the key out.
 - **TLS.** ZeroID serves plain HTTP behind your proxy, so protection against traffic recorded today and decrypted later is your proxy's job. Use TLS 1.3 with the `X25519MLKEM768` key exchange. ZeroID's own outbound connections use Go's TLS defaults, which offer it; the other side must support it too.
-- **CNSA 2.0.** It requires ML-DSA-87. Agents, clients and DPoP proofs can use it, but ZeroID signs tokens with ML-DSA-65 only, so a deployment does not meet CNSA 2.0.
+- **The rest of CNSA 2.0.** The `cnsa-2.0` profile covers signatures. CNSA 2.0 also sets rules for key exchange (ML-KEM-1024), which your proxy decides, and for hashing (SHA-384 or stronger). ZeroID uses SHA-256 where DPoP, PKCE and key thumbprints are defined with it, and to store random secrets. Do not describe a deployment as CNSA 2.0 compliant because of the profile alone.
 
 ## Turn it on
 
 Each step works on its own. Follow this order when agents and services are already running.
 
-1. **Update every service that verifies ZeroID tokens** to a version that accepts ML-DSA-65, such as the current [`pkg/authjwt`](../pkg/authjwt), and point it at `/.well-known/jwks-pq.json`. That document lists every key, so today's tokens still verify. `/.well-known/jwks.json` leaves the ML-DSA key out while the classical keys are in use.
+1. **Update every service that verifies ZeroID tokens** to a version that accepts ML-DSA, such as the current [`pkg/authjwt`](../pkg/authjwt), and point it at `/.well-known/jwks-pq.json`. That document lists every key, so today's tokens still verify. `/.well-known/jwks.json` leaves the ML-DSA key out while the classical keys are in use.
 2. **Raise header limits** on your proxies. See [Sizes](#sizes).
 3. **Create the key** with OpenSSL 3.5 or later, and set `keys.mldsa_private_key_path` (`ZEROID_MLDSA_PRIVATE_KEY_PATH`) on every replica:
 
@@ -37,9 +49,11 @@ Each step works on its own. Follow this order when agents and services are alrea
    openssl genpkey -algorithm ML-DSA-65 -provparam ml-dsa.output_formats=seed-only -out mldsa_private.pem
    ```
 
+   For the `cnsa-2.0` profile, use `ML-DSA-87` here and in the next step.
+
 4. **Ask for a post-quantum token** by adding `access_token_signed_response_alg=ML-DSA-65` to a token request, on any grant. Ask each time, token refreshes included. A server without the key refuses the request. It never signs with something else instead.
 5. **Move agents** to ML-DSA keys by [rotating their key](identity-lifecycle.md). An agent keeps its identity when its key changes.
-6. **Require it.** Once every agent, client and verifier is ready, set `keys.require_post_quantum: true` (`ZEROID_REQUIRE_POST_QUANTUM`). ZeroID then signs every token with ML-DSA. It refuses classical signatures from agents and clients, on DPoP proofs, and on tokens it issued earlier. It also refuses to register an agent key, or an inline client key set, that has no ML-DSA key.
+6. **Require it.** Once every agent, client and verifier is ready, set `keys.crypto_profile` to `post-quantum` or `cnsa-2.0`. ZeroID then signs every token with ML-DSA. It refuses classical signatures from agents and clients, on DPoP proofs, and on tokens it issued earlier. It also refuses to register an agent key, or an inline client key set, that the profile does not accept.
 
 Versions of ZeroID without ML-DSA support refuse agents that have moved to ML-DSA keys, so plan for that before you roll back.
 
@@ -49,7 +63,7 @@ ML-DSA keys and signatures are much larger than the ones they replace. Approxima
 
 | | Classical | ML-DSA-65 | ML-DSA-87 |
 |---|---|---|---|
-| Access token | 1.5 KB (RS256) | 5.6 KB | Not issued |
+| Access token | 1.5 KB (RS256) | 5.6 KB | 7.5 KB |
 | DPoP proof | 0.5 KB (ES256) | 8 KB | 11 KB |
 
 Token size depends on its claims. Many proxies limit a header line to 8 KB by default. In nginx, `large_client_header_buffers 4 16k;` is enough for both. Without DPoP, an ML-DSA-65 access token usually fits the default.

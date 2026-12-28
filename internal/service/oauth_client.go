@@ -22,6 +22,7 @@ import (
 	"golang.org/x/text/unicode/norm"
 
 	"github.com/highflame-ai/zeroid/domain"
+	"github.com/highflame-ai/zeroid/internal/jwtalg"
 	"github.com/highflame-ai/zeroid/internal/store/postgres"
 )
 
@@ -73,7 +74,7 @@ type OAuthClientService struct {
 	// SSRF guard on the fetch itself — the two must move together, since an
 	// http loopback URL is useless if the dialer refuses loopback.
 	allowPrivateJWKSEndpoints bool
-	postQuantumOnly           bool
+	profile                   jwtalg.Profile
 	// reservedNames and reservedPrefixes are the client ids only operator
 	// seeding may register (ReservedClientIDsConfig), lowercased.
 	reservedNames    map[string]struct{}
@@ -185,13 +186,13 @@ func (s *OAuthClientService) SetAllowPrivateJWKSEndpoints(allow bool) {
 	s.allowPrivateJWKSEndpoints = allow
 }
 
-// SetPostQuantumOnly makes the service refuse an inline jwks without an ML-DSA
-// key, which no client could sign in with. Set from keys.require_post_quantum.
-func (s *OAuthClientService) SetPostQuantumOnly(on bool) { s.postQuantumOnly = on }
+// SetCryptoProfile makes the service refuse an inline jwks without a key p
+// accepts, which no client could sign in with. Set from keys.crypto_profile.
+func (s *OAuthClientService) SetCryptoProfile(p jwtalg.Profile) { s.profile = p }
 
 // keyRules are the key-material rules for clients registered here.
 func (s *OAuthClientService) keyRules() keyMaterialRules {
-	return keyMaterialRules{allowPrivateEndpoints: s.allowPrivateJWKSEndpoints, postQuantumOnly: s.postQuantumOnly}
+	return keyMaterialRules{allowPrivateEndpoints: s.allowPrivateJWKSEndpoints, profile: s.profile}
 }
 
 // RegisterClientRequest holds all fields for creating an OAuth2 client.
@@ -871,9 +872,9 @@ type keyMaterialRules struct {
 	// operator, so it never gets the hatch.
 	allowPrivateEndpoints bool
 
-	// postQuantumOnly requires an ML-DSA key in an inline set. Others may sit
-	// beside it, for servers that still verify classical signatures.
-	postQuantumOnly bool
+	// profile requires an inline set to hold a key it accepts. Others may sit
+	// beside it, for servers with another profile.
+	profile jwtalg.Profile
 
 	// sameHostAs, when non-empty, requires the jwks_uri host to equal it.
 	//
@@ -963,8 +964,12 @@ func validateKeyMaterial(jwks json.RawMessage, jwksURI string, requireKeys bool,
 		if set.Len() == 0 {
 			return errors.New("jwks contains no keys")
 		}
-		if rules.postQuantumOnly && !hasMLDSAKey(set) {
-			return fmt.Errorf("jwks: %w", errMLDSAKeysOnly)
+		usable, err := profileKeys(rules.profile, set)
+		if err != nil {
+			return err
+		}
+		if usable.Len() == 0 {
+			return fmt.Errorf("jwks: %w: use %s", errKeyNotInProfile, strings.Join(rules.profile.Algs(), " or "))
 		}
 	}
 

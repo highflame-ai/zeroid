@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/highflame-ai/zeroid/domain"
+	"github.com/highflame-ai/zeroid/internal/jwtalg"
 	"github.com/highflame-ai/zeroid/internal/signing"
 	"github.com/highflame-ai/zeroid/pkg/authjwt"
 )
@@ -77,7 +78,7 @@ func TestClientAssertion_MLDSA(t *testing.T) {
 	}
 }
 
-// Under require_post_quantum the key itself must be ML-DSA, whatever a header
+// Under a post-quantum profile the key itself must be ML-DSA, whatever a header
 // says, and a client's other keys do not count.
 func TestPostQuantumOnlyKeys(t *testing.T) {
 	mldsaKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
@@ -88,7 +89,8 @@ func TestPostQuantumOnlyKeys(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600))
 	keys := signing.NewJWKSService()
 	require.NoError(t, keys.LoadMLDSAKey(path))
-	keys.SignOnlyWithMLDSA()
+	require.Error(t, keys.UseProfile(jwtalg.CNSA2), "an ML-DSA-65 key cannot sign for CNSA 2.0")
+	require.NoError(t, keys.UseProfile(jwtalg.PostQuantum))
 	s := &OAuthService{jwksSvc: keys}
 
 	pemOf := func(pub any) string {
@@ -98,34 +100,40 @@ func TestPostQuantumOnlyKeys(t *testing.T) {
 	}
 	ecPEM, mldsaPEM := pemOf(&newECKey(t).PublicKey), pemOf(mldsaKey.PublicKey())
 	_, _, err = s.assertionKey(ecPEM)
-	require.ErrorIs(t, err, errMLDSAKeysOnly)
+	require.ErrorIs(t, err, errKeyNotInProfile)
 	_, _, err = s.assertionKey(mldsaPEM)
 	require.NoError(t, err)
 
 	mldsaJWK, err := jwk.Import[jwk.Key](mldsaKey.PublicKey())
 	require.NoError(t, err)
+	require.NoError(t, mldsaJWK.Set(jwk.AlgorithmKey, jwa.MLDSA65()))
 	ecSet, err := jwk.Parse(inlineJWKS(t, newECKey(t)))
 	require.NoError(t, err)
-	usable, err := s.assertionKeys(ecSet)
+	usable, err := profileKeys(jwtalg.PostQuantum, ecSet)
 	require.NoError(t, err)
 	require.Zero(t, usable.Len())
 	require.NoError(t, ecSet.AddKey(mldsaJWK))
 	mixed, err := json.Marshal(ecSet)
 	require.NoError(t, err)
-	usable, err = s.assertionKeys(ecSet)
+	usable, err = profileKeys(jwtalg.PostQuantum, ecSet)
 	require.NoError(t, err)
 	require.Equal(t, 1, usable.Len())
 	require.Equal(t, 2, ecSet.Len(), "the shared set is not changed")
+	usable, err = profileKeys(jwtalg.CNSA2, ecSet)
+	require.NoError(t, err)
+	require.Zero(t, usable.Len(), "ML-DSA-65 under CNSA 2.0")
 
 	// Registration refuses what could never sign in.
 	ids := &IdentityService{}
 	require.NoError(t, ids.checkPublicKeyPEM(ecPEM))
-	ids.SetPostQuantumOnly(true)
+	ids.SetCryptoProfile(jwtalg.PostQuantum)
 	require.ErrorIs(t, ids.checkPublicKeyPEM(ecPEM), ErrInvalidIdentityField)
 	require.NoError(t, ids.checkPublicKeyPEM(mldsaPEM))
 	require.NoError(t, ids.checkPublicKeyPEM(""))
+	ids.SetCryptoProfile(jwtalg.CNSA2)
+	require.ErrorIs(t, ids.checkPublicKeyPEM(mldsaPEM), errKeyNotInProfile, "ML-DSA-65")
 	clients := NewOAuthClientService(nil)
-	clients.SetPostQuantumOnly(true)
+	clients.SetCryptoProfile(jwtalg.PostQuantum)
 	require.ErrorIs(t, validateClientAuthMethod(clientAuthMethodPrivateKeyJWT, inlineJWKS(t, newECKey(t)), "", clients.keyRules()), ErrInvalidClientMetadata)
 	require.NoError(t, validateClientAuthMethod(clientAuthMethodPrivateKeyJWT, mixed, "", clients.keyRules()))
 }

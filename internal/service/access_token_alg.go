@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto"
 	"errors"
+	"fmt"
+	"strings"
 
 	"github.com/lestrrat-go/jwx/v4/jwa"
 	"github.com/lestrrat-go/jwx/v4/jwk"
@@ -38,27 +40,38 @@ func requestedAccessTokenAlg(ctx context.Context) string {
 	return ""
 }
 
-// assertionKey parses the public key an agent signs its assertions with. It
-// refuses a classical key when the server requires post-quantum signatures:
-// validateAssertionAlg judges what the signer wrote in the header, this judges
-// the key that verifies it.
+// assertionKey parses the public key an agent signs its assertions with, and
+// refuses one the server's crypto profile does not accept: validateAssertionAlg
+// judges what the signer wrote in the header, this judges the key that verifies it.
 func (s *OAuthService) assertionKey(publicKeyPEM string) (crypto.PublicKey, jwa.SignatureAlgorithm, error) {
 	key, alg, err := parseAgentPublicKeyPEM(publicKeyPEM)
-	if err == nil && s.jwksSvc.PostQuantumOnly() && !isMLDSA(alg) {
-		return nil, alg, errMLDSAKeysOnly
+	if err == nil {
+		err = checkKeyAlg(s.jwksSvc.Profile(), alg)
 	}
 	return key, alg, err
 }
 
-// assertionKeys is assertionKey for the key set of an OAuth client: the keys of
-// set the server accepts signatures by.
-func (s *OAuthService) assertionKeys(set jwk.Set) (jwk.Set, error) {
-	if !s.jwksSvc.PostQuantumOnly() {
+// errKeyNotInProfile is the cause of a refusal of a key whose algorithm
+// keys.crypto_profile leaves out.
+var errKeyNotInProfile = errors.New("this server's crypto profile does not accept the key")
+
+func checkKeyAlg(p jwtalg.Profile, alg jwa.SignatureAlgorithm) error {
+	if p.Accepts(alg.String()) {
+		return nil
+	}
+	return fmt.Errorf("%w: use %s", errKeyNotInProfile, strings.Join(p.Algs(), " or "))
+}
+
+// profileKeys returns the keys of an OAuth client's set that p accepts
+// signatures by. Only a post-quantum-only profile leaves any out.
+func profileKeys(p jwtalg.Profile, set jwk.Set) (jwk.Set, error) {
+	if !p.PostQuantumOnly() {
 		return set, nil
 	}
 	out := jwk.NewSet()
 	for _, key := range set.All() {
-		if key.KeyType() != jwa.AKP() {
+		// An ML-DSA key must name its alg (RFC 9964).
+		if alg, ok := key.Algorithm(); !ok || key.KeyType() != jwa.AKP() || !p.Accepts(alg.String()) {
 			continue
 		}
 		if err := out.AddKey(key); err != nil {
@@ -68,21 +81,9 @@ func (s *OAuthService) assertionKeys(set jwk.Set) (jwk.Set, error) {
 	return out, nil
 }
 
-func hasMLDSAKey(set jwk.Set) bool {
-	for _, key := range set.All() {
-		if key.KeyType() == jwa.AKP() {
-			return true
-		}
-	}
-	return false
-}
-
-// errMLDSAKeysOnly refuses a classical key under keys.require_post_quantum.
-var errMLDSAKeysOnly = errors.New("this server accepts ML-DSA keys only")
-
 // validateAssertionAlg gates the alg of a JWT an agent or a client signed with
 // its registered key, before any parsing: ML-DSA only when the server requires
 // post-quantum signatures.
 func (s *OAuthService) validateAssertionAlg(assertion string) error {
-	return jwtalg.ValidateAssertion(assertion, s.jwksSvc.PostQuantumOnly())
+	return jwtalg.ValidateAssertion(assertion, s.jwksSvc.Profile())
 }

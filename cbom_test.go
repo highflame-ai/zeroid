@@ -45,7 +45,7 @@ func TestCBOMIsCurrent(t *testing.T) {
 		}
 	}
 
-	accepted := slices.Concat(jwtalg.AssertionAlgs(false), dpop.AllowedAlgorithms(), aauth.SupportedAlgs)
+	accepted := slices.Concat(jwtalg.Classical.Algs(), dpop.AllowedAlgorithms(), aauth.SupportedAlgs)
 	for i, alg := range accepted {
 		if alg == "EdDSA" { // the older JOSE name
 			accepted[i] = aauth.AlgEd25519

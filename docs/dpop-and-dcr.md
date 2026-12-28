@@ -109,7 +109,7 @@ The 500 case is deliberate: a database-unreachable signal must never look like a
 
 ### Post-quantum proofs
 
-A proof can be signed with ML-DSA-65 or ML-DSA-87 (FIPS 204; the `jwk` header is an RFC 9964 `AKP` key). No setting is needed, and other algorithms keep working. Under `keys.require_post_quantum`, ZeroID accepts ML-DSA proofs only.
+A proof can be signed with ML-DSA-65 or ML-DSA-87 (FIPS 204; the `jwk` header is an RFC 9964 `AKP` key). No setting is needed, and other algorithms keep working. Under a post-quantum [`keys.crypto_profile`](post-quantum.md#crypto-profiles), ZeroID accepts ML-DSA proofs only.
 
 These proofs are large, because each one carries the public key as well as the signature: about 8 KB for ML-DSA-65 and 11 KB for ML-DSA-87, against about 0.5 KB for ES256. Many proxies limit one header line to 8 KB by default, and an API call also carries the access token. Raise the limit on every proxy in the path before you use them, for example `large_client_header_buffers 4 16k;` in nginx. A resource server that checks proofs with `pkg/dpop` needs a version that supports ML-DSA.
 
@@ -439,7 +439,7 @@ A standards-conformant client walks two documents to find the registration endpo
 1. `/.well-known/oauth-protected-resource` (RFC 9728) — the *resource server's* metadata. Advertises `resource`, `authorization_servers` (pointers to the AS), `bearer_methods_supported: ["header"]`, `dpop_bound_access_tokens_required: false`. This is the document a 401 with `WWW-Authenticate: Bearer resource_metadata="…"` points the client at.
 2. `/.well-known/oauth-authorization-server` (RFC 8414) — the *authorization server's* metadata, fetched after PRM points the client here. Advertises the actual endpoints:
    - `registration_endpoint` — `{issuer}/oauth2/register` by default (the endpoint always exists in this build; every request 401s if the deployer doesn't mint `client:register`-scoped tokens). A deployer that hosts client registration elsewhere can advertise that URL instead with `token.registration_endpoint` — see [Advertising a registration endpoint hosted elsewhere](#advertising-a-registration-endpoint-hosted-elsewhere).
-   - `dpop_signing_alg_values_supported`: every algorithm a proof may use, ML-DSA alone under `keys.require_post_quantum`.
+   - `dpop_signing_alg_values_supported`: every algorithm a proof may use, ML-DSA alone under a post-quantum `keys.crypto_profile`.
 
 The two-hop PRM → AS chain is what an RFC 8414/9728-conformant client walks. Publishing both documents lets stock OAuth clients work without ZeroID-specific shimming.
 

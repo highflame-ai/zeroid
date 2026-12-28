@@ -429,8 +429,8 @@ func (s *AgentService) SetPublicKey(ctx context.Context, identityID, accountID, 
 	if err != nil {
 		return nil, fmt.Errorf("%w: new_public_key_pem: %v", ErrInvalidIdentityField, err)
 	}
-	if s.jwksSvc.PostQuantumOnly() && !isMLDSA(newAlg) {
-		return nil, fmt.Errorf("%w: new_public_key_pem: %w", ErrInvalidIdentityField, errMLDSAKeysOnly)
+	if err := checkKeyAlg(s.jwksSvc.Profile(), newAlg); err != nil {
+		return nil, fmt.Errorf("%w: new_public_key_pem: %w", ErrInvalidIdentityField, err)
 	}
 	if req.NewKeyProof == "" {
 		return nil, fmt.Errorf("%w: new_key_proof is required", ErrKeyProofInvalid)
@@ -465,8 +465,8 @@ func (s *AgentService) SetPublicKey(ctx context.Context, identityID, accountID, 
 		if err != nil {
 			return nil, fmt.Errorf("stored public key is invalid: %w", err)
 		}
-		if s.jwksSvc.PostQuantumOnly() && !isMLDSA(currentAlg) {
-			return nil, fmt.Errorf("%w: the current key is not ML-DSA, so its proof is not accepted; an administrator can replace the key", ErrKeyProofInvalid)
+		if err := checkKeyAlg(s.jwksSvc.Profile(), currentAlg); err != nil {
+			return nil, fmt.Errorf("%w: current key: %w; an administrator can replace the key", ErrKeyProofInvalid, err)
 		}
 		nkt, err := newKeyThumbprint(req.NewPublicKeyPEM)
 		if err != nil {

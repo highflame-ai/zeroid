@@ -27,10 +27,15 @@ import (
 )
 
 // useMLDSAServer points the test helpers at a server on the same database that
-// also has an ML-DSA key, or, with only, no other.
-func useMLDSAServer(t *testing.T, only bool, configure ...func(*zeroid.Config)) {
+// also has an ML-DSA key and runs under profile. Under cnsa-2.0 that is an
+// ML-DSA-87 key.
+func useMLDSAServer(t *testing.T, profile string, configure ...func(*zeroid.Config)) {
 	t.Helper()
-	key, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	params := mldsa.MLDSA65()
+	if profile == "cnsa-2.0" {
+		params = mldsa.MLDSA87()
+	}
+	key, err := mldsa.GenerateKey(params)
 	require.NoError(t, err)
 	der, err := x509.MarshalPKCS8PrivateKey(key)
 	require.NoError(t, err)
@@ -38,7 +43,7 @@ func useMLDSAServer(t *testing.T, only bool, configure ...func(*zeroid.Config)) 
 	require.NoError(t, os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600))
 
 	cfg := newRegistrationEndpointConfig(t, "")
-	cfg.Keys.MLDSAPrivateKeyPath, cfg.Keys.RequirePostQuantum = path, only
+	cfg.Keys.MLDSAPrivateKeyPath, cfg.Keys.CryptoProfile = path, profile
 	cfg.Token.HMACSecret, cfg.Token.AuthCodeIssuer = testHMACSecret, testIssuer
 	cfg.Token.AllowUnauthenticatedTokenInspection = true
 	for _, f := range configure {
@@ -62,7 +67,7 @@ const algParam = "access_token_signed_response_alg"
 // access token does. Every other request, and the standard JWKS, are as they
 // were without the key.
 func TestPostQuantumAccessToken(t *testing.T) {
-	useMLDSAServer(t, false)
+	useMLDSAServer(t, "")
 
 	key := generateKey(t)
 	agent := registerIdentity(t, uid("pq"), []string{"data:read"}, ecPublicKeyPEM(t, key))
@@ -192,7 +197,7 @@ func TestPostQuantumAccessToken_NoKey(t *testing.T) {
 	require.NotContains(t, decode(t, get(t, "/.well-known/oauth-authorization-server", nil)), "post_quantum_jwks_uri")
 }
 
-// With require_post_quantum no classical signature is made or accepted.
+// Under the post-quantum profile no classical signature is made or accepted.
 func TestPostQuantumOnly(t *testing.T) {
 	classicalKey := generateKey(t)
 	classicalAgent := registerIdentity(t, uid("pqo-ec"), []string{"data:read"}, ecPublicKeyPEM(t, classicalKey))
@@ -201,7 +206,7 @@ func TestPostQuantumOnly(t *testing.T) {
 	require.Equal(t, http.StatusOK, resp.StatusCode, "%v", body)
 	earlier := body["access_token"].(string)
 
-	useMLDSAServer(t, true)
+	useMLDSAServer(t, "post-quantum")
 
 	key, err := mldsa.GenerateKey(mldsa.MLDSA65())
 	require.NoError(t, err)
@@ -263,7 +268,7 @@ func TestPostQuantumOnly(t *testing.T) {
 	resp = enrollOwnKey(t, token, map[string]any{"new_public_key_pem": ecPublicKeyPEM(t, classicalKey), "new_key_proof": "x"})
 	body = decode(t, resp)
 	require.Equal(t, http.StatusBadRequest, resp.StatusCode)
-	require.Contains(t, fmt.Sprint(body), "ML-DSA keys only")
+	require.Contains(t, fmt.Sprint(body), "crypto profile")
 
 	resp = post(t, adminPath("/identities"), map[string]any{
 		"external_id": uid("pqo-reg"), "name": "x", "owner_user_id": "u", "trust_level": "unverified",
@@ -271,7 +276,7 @@ func TestPostQuantumOnly(t *testing.T) {
 	}, adminHeaders())
 	body = decode(t, resp)
 	require.Equal(t, http.StatusBadRequest, resp.StatusCode, "%v", body)
-	require.Contains(t, fmt.Sprint(body), "ML-DSA keys only")
+	require.Contains(t, fmt.Sprint(body), "crypto profile")
 
 	keys := fetchJWKSKeys(t)
 	require.Len(t, keys, 1)
@@ -286,7 +291,7 @@ func TestPostQuantumOnly(t *testing.T) {
 // with EC and ML-DSA keys serves it when asked for ML-DSA.
 func TestPostQuantumAPIKeyWithoutRSA(t *testing.T) {
 	apiKey := registerAgent(t, uid("pq-ec")).APIKey
-	useMLDSAServer(t, false, func(cfg *zeroid.Config) {
+	useMLDSAServer(t, "", func(cfg *zeroid.Config) {
 		cfg.Keys.RSAPrivateKeyPath, cfg.Keys.RSAPublicKeyPath = "", ""
 	})
 	ask := func(alg string) *http.Response {
@@ -303,4 +308,54 @@ func TestPostQuantumAPIKeyWithoutRSA(t *testing.T) {
 	resp = ask("")
 	_ = resp.Body.Close()
 	require.Equal(t, http.StatusInternalServerError, resp.StatusCode, "unchanged without the parameter")
+}
+
+// The cnsa-2.0 profile makes and accepts ML-DSA-87 only.
+func TestCNSA2Profile(t *testing.T) {
+	useMLDSAServer(t, "cnsa-2.0")
+	agentWith := func(params mldsa.Parameters, alg jwa.SignatureAlgorithm) (int, map[string]any, func() string) {
+		key, err := mldsa.GenerateKey(params)
+		require.NoError(t, err)
+		der, err := x509.MarshalPKIXPublicKey(key.PublicKey())
+		require.NoError(t, err)
+		resp := post(t, adminPath("/identities"), map[string]any{
+			"external_id": uid("cnsa"), "name": "x", "owner_user_id": "u", "trust_level": "unverified", "identity_type": "agent",
+			"allowed_scopes": []string{"data:read"},
+			"public_key_pem": string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})),
+		}, adminHeaders())
+		body := decode(t, resp)
+		return resp.StatusCode, body, func() string {
+			now, uri := time.Now(), body["wimse_uri"].(string)
+			tok, err := jwt.NewBuilder().Issuer(uri).Subject(uri).Audience([]string{testIssuer}).
+				IssuedAt(now).Expiration(now.Add(time.Minute)).Build()
+			require.NoError(t, err)
+			signed, err := jwt.Sign(tok, jwt.WithKey(alg, key))
+			require.NoError(t, err)
+			return string(signed)
+		}
+	}
+	status, body, _ := agentWith(mldsa.MLDSA65(), jwa.MLDSA65())
+	require.Equal(t, http.StatusBadRequest, status, "%v", body)
+	require.Contains(t, fmt.Sprint(body), "use ML-DSA-87")
+
+	status, body, assertion := agentWith(mldsa.MLDSA87(), jwa.MLDSA87())
+	require.Equal(t, http.StatusCreated, status, "%v", body)
+	resp := jwtBearerScope(t, assertion(), "data:read")
+	body = decode(t, resp)
+	require.Equal(t, http.StatusOK, resp.StatusCode, "%v", body)
+	token := body["access_token"].(string)
+	require.Equal(t, "ML-DSA-87", headerAlgOf(t, token))
+	t.Logf("access token: %d bytes", len(token))
+	require.Equal(t, true, introspect(t, token)["active"])
+
+	v, err := authjwt.NewVerifier(authjwt.VerifierConfig{JWKSURL: testServer.URL + "/.well-known/jwks.json", Issuer: testIssuer})
+	require.NoError(t, err)
+	defer v.Close()
+	_, err = v.Verify(t.Context(), token)
+	require.NoError(t, err)
+
+	meta := decode(t, get(t, "/.well-known/oauth-authorization-server", nil))
+	for _, name := range []string{"access_token_signing_alg_values_supported", "token_endpoint_auth_signing_alg_values_supported", "dpop_signing_alg_values_supported"} {
+		require.Equal(t, []any{"ML-DSA-87"}, meta[name], name)
+	}
 }

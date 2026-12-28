@@ -48,12 +48,12 @@ keys:
   # Stop publishing and trusting the EC key. A new deployment can set this from
   # the start; an existing one only after its last ES256 token has expired.
   # retire_ec_key: true
-  # An ML-DSA-65 key lets a token request ask for a post-quantum access token
-  # (access_token_signed_response_alg=ML-DSA-65). See
-  # docs/post-quantum.md.
+  # An ML-DSA-65 or ML-DSA-87 key lets a token request ask for a post-quantum
+  # access token (access_token_signed_response_alg). See docs/post-quantum.md.
   # mldsa_private_key_path: ./keys/mldsa_private.pem
-  # Accept and sign with ML-DSA only. See docs/post-quantum.md first.
-  # require_post_quantum: true
+  # Signature algorithms: classical (default), post-quantum (ML-DSA only) or
+  # cnsa-2.0 (ML-DSA-87 only). See docs/post-quantum.md first.
+  # crypto_profile: post-quantum
 
 token:
   # Issuer is the canonical URL of this AS — the JWT iss claim, the

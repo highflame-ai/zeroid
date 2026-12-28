@@ -24,18 +24,48 @@ var classical = []string{
 	"PS256", "PS384", "PS512",
 }
 
-// postQuantum is ML-DSA (FIPS 204, RFC 9964).
-var postQuantum = []string{"ML-DSA-65", "ML-DSA-87"}
+// Profile names the signature algorithms the server uses with the parties that
+// register a key with it, and signs its own tokens with (keys.crypto_profile).
+type Profile string
 
-// AssertionAlgs lists what an agent or an OAuth client may sign with the key it
-// registered here: every accepted algorithm, or ML-DSA alone. Discovery
-// publishes the same list.
-func AssertionAlgs(postQuantumOnly bool) []string {
-	if postQuantumOnly {
-		return postQuantum
+const (
+	// Classical accepts every supported algorithm, ML-DSA included. The zero
+	// value means the same.
+	Classical Profile = "classical"
+	// PostQuantum is ML-DSA (FIPS 204, RFC 9964) and nothing else.
+	PostQuantum Profile = "post-quantum"
+	// CNSA2 is ML-DSA-87, the only one of them CNSA 2.0 allows.
+	CNSA2 Profile = "cnsa-2.0"
+)
+
+// ParseProfile reads a configured profile name. Empty is Classical.
+func ParseProfile(name string) (Profile, error) {
+	switch p := Profile(name); p {
+	case "":
+		return Classical, nil
+	case Classical, PostQuantum, CNSA2:
+		return p, nil
 	}
-	return slices.Concat(classical, postQuantum)
+	return "", fmt.Errorf("crypto profile %q is not one of %q, %q, %q", name, Classical, PostQuantum, CNSA2)
 }
+
+// Algs lists what an agent or an OAuth client may sign with the key it
+// registered here. Discovery publishes the same list.
+func (p Profile) Algs() []string {
+	switch p {
+	case PostQuantum:
+		return []string{"ML-DSA-65", "ML-DSA-87"}
+	case CNSA2:
+		return []string{"ML-DSA-87"}
+	}
+	return slices.Concat(classical, PostQuantum.Algs())
+}
+
+// Accepts reports whether alg is one of Algs.
+func (p Profile) Accepts(alg string) bool { return slices.Contains(p.Algs(), alg) }
+
+// PostQuantumOnly reports whether the profile refuses classical signatures.
+func (p Profile) PostQuantumOnly() bool { return p == PostQuantum || p == CNSA2 }
 
 // Validate decodes only the protected header (everything before the first
 // ".") and checks alg against the JWT-SVID allow-list. No signature work runs.
@@ -47,13 +77,13 @@ func Validate(tokenStr string) error {
 // an access token this server signed. Tokens of external issuers go through
 // Validate.
 func ValidateWithMLDSA(tokenStr string) error {
-	return check(tokenStr, AssertionAlgs(false))
+	return check(tokenStr, Classical.Algs())
 }
 
 // ValidateAssertion is Validate for a JWT that an agent or an OAuth client
 // signed with its registered key: an assertion, an actor token or a key proof.
-func ValidateAssertion(tokenStr string, postQuantumOnly bool) error {
-	return check(tokenStr, AssertionAlgs(postQuantumOnly))
+func ValidateAssertion(tokenStr string, p Profile) error {
+	return check(tokenStr, p.Algs())
 }
 
 func check(tokenStr string, algs []string) error {

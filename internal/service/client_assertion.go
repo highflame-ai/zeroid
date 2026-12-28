@@ -399,7 +399,7 @@ func (s *OAuthService) verifyClientAssertion(
 	if err != nil {
 		return err
 	}
-	if keySet, err = s.assertionKeys(keySet); err != nil {
+	if keySet, err = profileKeys(s.jwksSvc.Profile(), keySet); err != nil {
 		return oauthServerError("failed to select the client's keys", err)
 	}
 
