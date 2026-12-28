@@ -128,6 +128,7 @@ func TestPostQuantumOnlyKeys(t *testing.T) {
 	clients.SetCryptoProfile(jwtalg.PostQuantum)
 	require.ErrorIs(t, validateClientAuthMethod(clientAuthMethodPrivateKeyJWT, inlineJWKS(t, newECKey(t)), "", clients.keyRules()), ErrInvalidClientMetadata)
 	require.NoError(t, validateClientAuthMethod(clientAuthMethodPrivateKeyJWT, mixed, "", clients.keyRules()))
+	require.NoError(t, validateClientAuthMethod("client_secret_basic", inlineJWKS(t, newECKey(t)), "", clients.keyRules()), "it signs in with its secret")
 	require.ErrorIs(t, clients.ValidatePrivateKeyJWTSet(inlineJWKS(t, newECKey(t))), ErrInvalidClientMetadata)
 	require.NoError(t, clients.ValidatePrivateKeyJWTSet(mixed))
 
@@ -152,4 +153,14 @@ func TestPostQuantumOnlyKeys(t *testing.T) {
 func TestPostQuantumExchangeOnlyRefusal(t *testing.T) {
 	err := oauthBadRequestCause("invalid_request", "a post-quantum token cannot be issued for this audience", ErrExchangeOnlyResource)
 	require.True(t, issuanceRefusal(err))
+}
+
+// An issuer's algorithm list is checked against the alg the signature is
+// verified with, not against another member that looks like it.
+func TestIssuerAlgListReadsTheVerifiedHeader(t *testing.T) {
+	token := func(header string) string { return base64.RawURLEncoding.EncodeToString([]byte(header)) + ".e30.sig" }
+	require.NoError(t, checkExternalIDTokenAlg(token(`{"alg":"ES256"}`), []string{"ES256"}))
+	for _, header := range []string{`{"alg":"RS256"}`, `{"alg":"RS256","ALG":"ES256"}`, `{"ALG":"ES256","alg":"RS256"}`, `{"alg":"RS256","alg":"ES256"}`} {
+		require.Error(t, checkExternalIDTokenAlg(token(header), []string{"ES256"}), header)
+	}
 }

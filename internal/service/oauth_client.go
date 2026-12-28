@@ -881,7 +881,8 @@ type keyMaterialRules struct {
 	// operator, so it never gets the hatch.
 	allowPrivateEndpoints bool
 
-	// profile requires an inline set to hold a key it accepts. Others may sit
+	// profile requires the inline set of a client that signs in with it
+	// (requireKeys) to hold a key the profile accepts. Others may sit
 	// beside it, for servers with another profile.
 	profile jwtalg.Profile
 
@@ -977,7 +978,9 @@ func validateKeyMaterial(jwks json.RawMessage, jwksURI string, requireKeys bool,
 		if err != nil {
 			return err
 		}
-		if usable.Len() == 0 {
+		// A set the client does not sign in with, such as one kept beside a
+		// secret, is checked if the client ever moves to private_key_jwt.
+		if requireKeys && usable.Len() == 0 {
 			return fmt.Errorf("jwks: %w", keyNotInProfile(rules.profile))
 		}
 	}
@@ -1188,7 +1191,8 @@ func (s *OAuthClientService) DynamicRegisterClient(ctx context.Context, req Dyna
 // Used to authenticate RFC 7592 management requests (GET/PUT/DELETE /oauth2/register/{client_id}).
 //
 // Response time does not tell a client_id that does not exist from a wrong token,
-// except for a client whose token an earlier version stored with bcrypt. Its id is
+// except for a client whose token is stored in the format the server no longer
+// writes: bcrypt by default, SHA-256 once bcryptSecrets is turned on. Its id is
 // random and is not a secret.
 //
 // Errors are distinguished:
