@@ -595,7 +595,7 @@
         "occurrences": [
           {
             "location": "internal/service/authcode.go",
-            "additionalContext": "Signs and verifies stateless authorization codes (HS256) with token.hmac_secret, at least 32 bytes"
+            "additionalContext": "Signs and verifies stateless authorization codes (HS256) with token.hmac_secret, one or more keys of at least 32 bytes"
           },
           {
             "location": "internal/aauth/personserver/person.go",
@@ -841,7 +841,7 @@
       "type": "cryptographic-asset",
       "bom-ref": "key:authcode-hmac",
       "name": "Authorization code secret",
-      "description": "token.hmac_secret.",
+      "description": "token.hmac_secret: a plain secret, or a JWK or JWK Set of symmetric keys.",
       "evidence": {
         "occurrences": [
           {

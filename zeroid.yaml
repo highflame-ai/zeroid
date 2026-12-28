@@ -100,6 +100,10 @@ token:
   # MUST be at least 32 bytes (Validate() rejects shorter secrets — a short
   # secret is forgeable, and a leak forges auth codes). Prefer the env var
   # ZEROID_HMAC_SECRET over committing a secret to YAML.
+  # It may also be a JWK or JWK Set of symmetric keys (kty oct): the first key
+  # signs and every key verifies. To replace a key, add the new one last, roll
+  # out, move it first, roll out, then remove the old one after five minutes. A
+  # plain secret joins a set as its base64url value in "k".
   # hmac_secret: ""
 
   # allow_unauthenticated_token_inspection controls whether the introspection

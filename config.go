@@ -1130,7 +1130,9 @@ type TokenConfig struct {
 	AuditRetentionDays int `koanf:"audit_retention_days"`
 
 	// authorization_code grant configuration.
-	// HMACSecret is the shared secret used to sign and verify auth code JWTs (HS256).
+	// HMACSecret is the shared secret used to sign and verify auth code JWTs
+	// (HS256): a plain string, or a JWK or JWK Set of symmetric keys. In a set the
+	// first key signs and every key verifies.
 	HMACSecret string `koanf:"hmac_secret"`
 	// AuthCodeIssuer is the expected issuer claim in auth code JWTs.
 	// Defaults to Token.Issuer when empty.
@@ -1358,6 +1360,11 @@ func (c *Config) Validate() error {
 	// we enforce a floor. 32 bytes matches the HS256 output size.
 	if c.Token.HMACSecret != "" && len(c.Token.HMACSecret) < 32 {
 		return fmt.Errorf("token.hmac_secret must be at least 32 bytes when set, got %d: it signs stateless auth-code JWTs (HS256) and a short secret is forgeable", len(c.Token.HMACSecret))
+	}
+	if c.Token.HMACSecret != "" {
+		if _, err := service.AuthCodeKeys(c.Token.HMACSecret); err != nil {
+			return fmt.Errorf("token.hmac_secret: %w", err)
+		}
 	}
 
 	// token.audit_retention_days is a day count converted to time.Duration

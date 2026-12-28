@@ -314,6 +314,13 @@ func TestValidateHMACSecret(t *testing.T) {
 			t.Fatalf("32-byte hmac_secret must be allowed: %v", err)
 		}
 	})
+	t.Run("bad_jwk_rejected", func(t *testing.T) {
+		cfg := baseValidConfig(t)
+		cfg.Token.HMACSecret = `{"kty":"oct","k":"dG9vLXNob3J0"}`
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "token.hmac_secret") {
+			t.Fatalf("a short JWK must be rejected, got: %v", err)
+		}
+	})
 }
 
 func TestValidateWIMSEDomain(t *testing.T) {
