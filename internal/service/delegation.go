@@ -595,29 +595,6 @@ func (s *DelegationService) buildGraph(ctx context.Context, creds []*domain.Issu
 	}
 }
 
-// mergeByJTI merges two credential slices into one, de-duping by JTI.
-// Order is preserved from the first slice; new entries from the second
-// slice are appended in their original order.
-func mergeByJTI(a, b []*domain.IssuedCredential) []*domain.IssuedCredential {
-	seen := make(map[string]struct{}, len(a)+len(b))
-	out := make([]*domain.IssuedCredential, 0, len(a)+len(b))
-	for _, c := range a {
-		if _, ok := seen[c.JTI]; ok {
-			continue
-		}
-		seen[c.JTI] = struct{}{}
-		out = append(out, c)
-	}
-	for _, c := range b {
-		if _, ok := seen[c.JTI]; ok {
-			continue
-		}
-		seen[c.JTI] = struct{}{}
-		out = append(out, c)
-	}
-	return out
-}
-
 // identityToNode reduces an Identity to the GraphNode subset.
 func identityToNode(id *domain.Identity) *GraphNode {
 	return &GraphNode{
