@@ -311,8 +311,8 @@ type ClientAuthConfig struct {
 	// localhost. Production MUST keep this false.
 	AllowPrivateJWKSEndpoints bool `koanf:"allow_private_jwks_endpoints"`
 
-	// BcryptClientSecrets keeps storing new and rotated client secrets with
-	// bcrypt, as builds before this one did. By default (false) they are
+	// BcryptClientSecrets keeps storing new and rotated client secrets, and
+	// new dynamic registration access tokens, with bcrypt, as builds before this one did. By default (false) they are
 	// stored as SHA-256, and existing bcrypt hashes move to SHA-256 on their
 	// next successful verify: client secrets are 32 random bytes the server
 	// generates, so a slow KDF adds no protection, and bcrypt costs 60-250 ms
@@ -320,7 +320,8 @@ type ClientAuthConfig struct {
 	//
 	// Rolling back: builds older than this one cannot verify a SHA-256
 	// secret, so rolling back past this release locks out every client that
-	// has authenticated or been created since. Set this to true only if you
+	// has authenticated or been created since, and leaves dynamically
+	// registered clients unable to manage their registration. Set this to true only if you
 	// need that rollback path.
 	BcryptClientSecrets bool `koanf:"bcrypt_client_secrets"`
 

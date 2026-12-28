@@ -79,18 +79,27 @@ type OAuthClientService struct {
 	// seeding may register (ReservedClientIDsConfig), lowercased.
 	reservedNames    map[string]struct{}
 	reservedPrefixes []string
-	// bcryptSecrets keeps writing bcrypt client-secret hashes, as builds
-	// before SHA-256 support did, and skips the upgrade of existing ones. Off
-	// (the zero value) means SHA-256. Verification accepts both formats
-	// either way.
+	// bcryptSecrets keeps writing bcrypt hashes of client secrets and
+	// registration access tokens, as builds before SHA-256 support did, and
+	// skips the upgrade of existing ones. Off (the zero value) means SHA-256.
+	// Verification accepts both formats either way.
 	bcryptSecrets bool
+	// absentTokenHash is checked in place of the registration access token of a
+	// client that does not exist, so that a miss takes as long as a wrong token.
+	// Only a bcrypt hash takes long enough to need it: empty under SHA-256.
+	absentTokenHash string
 }
 
-// SetBcryptClientSecrets keeps bcrypt client-secret storage, for deployments
+// SetBcryptClientSecrets keeps bcrypt storage of client secrets and
+// registration access tokens, for deployments
 // that must stay able to roll back past SHA-256 support. Set from
 // ClientAuth.BcryptClientSecrets.
 func (s *OAuthClientService) SetBcryptClientSecrets(on bool) {
 	s.bcryptSecrets = on
+	s.absentTokenHash = ""
+	if on {
+		s.absentTokenHash, _ = s.hashNewSecret("", dcrBcryptCost) // fails only for an input over 72 bytes
+	}
 }
 
 // hashNewSecret is the stored form of a freshly generated secret: SHA-256, or
@@ -1081,7 +1090,7 @@ func (s *OAuthClientService) DynamicRegisterClient(ctx context.Context, req Dyna
 	if err != nil {
 		return nil, "", "", fmt.Errorf("failed to generate registration_access_token: %w", err)
 	}
-	hashedRegToken, err := bcrypt.GenerateFromPassword([]byte(plainRegToken), dcrBcryptCost)
+	hashedRegToken, err := s.hashNewSecret(plainRegToken, dcrBcryptCost)
 	if err != nil {
 		return nil, "", "", fmt.Errorf("failed to hash registration token: %w", err)
 	}
@@ -1173,25 +1182,14 @@ func (s *OAuthClientService) DynamicRegisterClient(ctx context.Context, req Dyna
 	return client, plainSecret, plainRegToken, nil
 }
 
-// dummyRegistrationTokenHash is a pre-computed bcrypt hash used for constant-time
-// comparison when a client_id is not found, preventing timing-based client_id enumeration.
-// The plaintext is irrelevant — no real token will ever match this.
-var dummyRegistrationTokenHash []byte
-
-func init() {
-	h, err := bcrypt.GenerateFromPassword([]byte("dummy-timing-equaliser"), dcrBcryptCost)
-	if err != nil {
-		panic("failed to generate dummy bcrypt hash for timing equalisation: " + err.Error())
-	}
-	dummyRegistrationTokenHash = h
-}
-
 // VerifyRegistrationToken looks up a dynamically registered client by client_id
-// and verifies the provided registration_access_token against the stored bcrypt hash.
+// and verifies the provided registration_access_token against the stored hash, SHA-256
+// or the bcrypt of earlier versions.
 // Used to authenticate RFC 7592 management requests (GET/PUT/DELETE /oauth2/register/{client_id}).
 //
-// Always runs a bcrypt comparison regardless of whether the client_id exists, so that
-// response time does not leak client_id existence to an attacker.
+// Response time does not tell a client_id that does not exist from a wrong token,
+// except for a client whose token an earlier version stored with bcrypt. Its id is
+// random and is not a secret.
 //
 // Errors are distinguished:
 //   - ErrOAuthClientNotFound: row absent or row is not a dynamic client or hash mismatch.
@@ -1204,16 +1202,16 @@ func (s *OAuthClientService) VerifyRegistrationToken(ctx context.Context, client
 		// sql.ErrNoRows is the genuine not-found; equalise timing and return 401.
 		// Anything else is a DB/infra failure that the handler must propagate as 500.
 		if errors.Is(err, sql.ErrNoRows) {
-			_ = bcrypt.CompareHashAndPassword(dummyRegistrationTokenHash, []byte(regToken))
+			verifyClientSecret(s.absentTokenHash, regToken)
 			return nil, ErrOAuthClientNotFound
 		}
 		return nil, fmt.Errorf("verify registration token: %w", err)
 	}
 	if client.RegistrationSource != "dynamic" {
-		_ = bcrypt.CompareHashAndPassword(dummyRegistrationTokenHash, []byte(regToken))
+		verifyClientSecret(s.absentTokenHash, regToken)
 		return nil, ErrOAuthClientNotFound
 	}
-	if err := bcrypt.CompareHashAndPassword([]byte(client.RegistrationAccessToken), []byte(regToken)); err != nil {
+	if ok, _ := verifyClientSecret(client.RegistrationAccessToken, regToken); !ok {
 		return nil, ErrOAuthClientNotFound
 	}
 	return client, nil

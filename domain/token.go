@@ -198,7 +198,7 @@ type OAuthClient struct {
 	// RegistrationSourceCIMD for an ephemeral client synthesized from a Client ID
 	// Metadata Document. See SelfAsserted.
 	RegistrationSource string `bun:"registration_source" json:"registration_source,omitempty"`
-	// RegistrationAccessToken is a bcrypt hash of the management bearer token
+	// RegistrationAccessToken is a hash of the management bearer token
 	// returned at RFC 7591 registration. NULL for internal clients (the column
 	// is NULL-able in the schema; `nullzero` ensures bun INSERTs NULL when the
 	// field is the Go zero value instead of persisting an empty string that

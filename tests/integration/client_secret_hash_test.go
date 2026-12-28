@@ -62,3 +62,33 @@ func TestLegacyBcryptClientSecretUpgradedOnUse(t *testing.T) {
 	assert.True(t, strings.HasPrefix(storedClientSecret(t, c.ClientID), "sha256$"), "hash not upgraded")
 	assert.Equal(t, http.StatusOK, clientCredentials(t, c.ClientID, c.ClientSecret), "upgraded hash must verify")
 }
+
+// A registration access token is stored as SHA-256, and one that an earlier
+// version stored with bcrypt still manages its client.
+func TestRegistrationTokenHashFormats(t *testing.T) {
+	clientID, token := dcrRegisterWithIAT(t, uid("reg-token"))
+	manage := func(id, tok string) int {
+		resp := get(t, "/oauth2/register/"+id, map[string]string{"Authorization": "Bearer " + tok})
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	check := func(t *testing.T) {
+		assert.Equal(t, http.StatusOK, manage(clientID, token))
+		assert.Equal(t, http.StatusUnauthorized, manage(clientID, token+"0"))
+		assert.Equal(t, http.StatusUnauthorized, manage("no-such-client", token))
+	}
+
+	var stored string
+	require.NoError(t, testDB.NewSelect().TableExpr("oauth_clients").Column("registration_access_token").
+		Where("client_id = ?", clientID).Scan(t.Context(), &stored))
+	require.True(t, strings.HasPrefix(stored, "sha256$"), "stored hash %q", stored)
+	require.NotContains(t, stored, token)
+	check(t)
+
+	legacy, err := bcrypt.GenerateFromPassword([]byte(token), bcrypt.MinCost)
+	require.NoError(t, err)
+	_, err = testDB.NewUpdate().TableExpr("oauth_clients").Set("registration_access_token = ?", string(legacy)).
+		Where("client_id = ?", clientID).Exec(t.Context())
+	require.NoError(t, err)
+	check(t)
+}

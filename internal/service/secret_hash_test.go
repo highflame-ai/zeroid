@@ -60,6 +60,9 @@ func TestHashNewSecretRespectsSetting(t *testing.T) {
 	if strings.HasPrefix(h, sha256SecretPrefix) || bcrypt.CompareHashAndPassword([]byte(h), []byte(secret)) != nil {
 		t.Errorf("bcrypt setting must store bcrypt, got %q", h)
 	}
+	if bcrypt.CompareHashAndPassword([]byte(s.absentTokenHash), nil) != nil {
+		t.Error("bcrypt setting must make a missing client cost a bcrypt comparison")
+	}
 }
 
 func TestShouldUpgradeSecretHash(t *testing.T) {

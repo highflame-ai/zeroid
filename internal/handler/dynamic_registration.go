@@ -514,7 +514,7 @@ func (a *API) validateInitialAccessToken(ctx context.Context, authHeader, proof 
 }
 
 // authorizeDCRManagement verifies the registration_access_token in the
-// Authorization header against the stored bcrypt hash for the path's client_id.
+// Authorization header against the stored hash for the path's client_id.
 func (a *API) authorizeDCRManagement(ctx context.Context, authHeader, clientID string) (*domain.OAuthClient, *dcrError) {
 	// Bearer only: RFC 7592 defines no DPoP-bound registration access token.
 	// The match is still case-insensitive per RFC 9110 §11.1.

@@ -408,9 +408,9 @@ Validated by `validateDCRClientMetadata`:
 
 #### On the registration_access_token
 
-`VerifyRegistrationToken` performs a **constant-time** check: regardless of whether the client_id exists, exactly one bcrypt comparison runs (against the stored hash on a hit, against `dummyRegistrationTokenHash` on a miss). Both hashes use `dcrBcryptCost = 12` so timing is balanced.
+The token is 32 random bytes, stored as SHA-256. Tokens stored by earlier versions are bcrypt hashes and keep working; `client_auth.bcrypt_client_secrets` keeps writing bcrypt, for a deployment that must be able to roll back. The comparison is constant-time, and response time does not tell an unknown client_id from a wrong token. The exception is a client whose token is still a bcrypt hash: a wrong token for it takes longer to refuse than an unknown client_id. That client_id is random and is not a secret.
 
-`RegistrationSource != "dynamic"` short-circuits to "not found" before the bcrypt comparison so an admin-registered (internal) client can never be authenticated via a registration token — even if one is somehow guessed.
+`RegistrationSource != "dynamic"` short-circuits to "not found" before the comparison so an admin-registered (internal) client can never be authenticated via a registration token — even if one is somehow guessed.
 
 #### On the delete path
 

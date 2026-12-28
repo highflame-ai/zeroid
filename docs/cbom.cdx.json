@@ -633,7 +633,7 @@
           },
           {
             "location": "internal/service/secret_hash.go",
-            "additionalContext": "Stored form of client secrets (256 random bits)"
+            "additionalContext": "Stored form of client secrets and dynamic registration access tokens (256 random bits)"
           },
           {
             "location": "internal/service/refresh_token.go",
@@ -716,12 +716,8 @@
       "evidence": {
         "occurrences": [
           {
-            "location": "internal/service/oauth_client.go",
-            "additionalContext": "Stored form of dynamic registration access tokens"
-          },
-          {
             "location": "internal/service/secret_hash.go",
-            "additionalContext": "Client secrets stored by earlier versions, or when SHA-256 storage is turned off"
+            "additionalContext": "Client secrets and dynamic registration access tokens stored by earlier versions, or when SHA-256 storage is turned off"
           }
         ]
       },

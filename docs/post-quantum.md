@@ -87,7 +87,7 @@ docker build --build-arg GOFIPS140=v1.26.0 .
 
 The Go Cryptographic Module v1.26.0 has an active FIPS 140-3 Level 1 validation that includes ML-DSA: [CMVP certificate 5581](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5581). Build with Go 1.27.5 or later, as the repository's toolchain setting does. A binary built this way refuses to start with FIPS mode turned off.
 
-The certificate is for the module, not for ZeroID, and it applies on the operating environments in the module's security policy. Your proxy and database need validated modules of their own. FIPS mode does not block algorithms that are not approved, and bcrypt is one. ZeroID uses it for dynamic registration access tokens, and for client secrets stored by earlier versions until they are next used or rotated.
+The certificate is for the module, not for ZeroID, and it applies on the operating environments in the module's security policy. Your proxy and database need validated modules of their own. FIPS mode does not block algorithms that are not approved, and bcrypt is one. ZeroID stores nothing new with it, unless `client_auth.bcrypt_client_secrets` is set, and uses it only to check values stored by earlier versions: client secrets until they are next used or rotated, and dynamic registration access tokens.
 
 ## Cryptographic inventory (CBOM)
 
