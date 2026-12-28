@@ -1,14 +1,15 @@
 package signing
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/mldsa"
 	"crypto/rsa"
-	"crypto/x509"
-	"encoding/pem"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/lestrrat-go/jwx/v4/jwa"
@@ -102,147 +103,97 @@ func (s *JWKSService) SigningAlgs() []string {
 	return algs
 }
 
-// LoadMLDSAKey loads an ML-DSA private key (FIPS 204), a PKCS#8 PEM that holds
-// the seed only. Its kid is its RFC 7638 thumbprint.
-func (s *JWKSService) LoadMLDSAKey(privateKeyPath string) error {
-	privPEM, err := os.ReadFile(privateKeyPath)
-	if err != nil {
-		return fmt.Errorf("failed to read ML-DSA private key file: %w", err)
-	}
-	block, _ := pem.Decode(privPEM)
-	if block == nil {
-		return fmt.Errorf("failed to decode PEM block from ML-DSA private key")
-	}
-	parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
-	if err != nil {
-		return fmt.Errorf("failed to parse ML-DSA private key: %w", err)
-	}
-	priv, ok := parsed.(*mldsa.PrivateKey)
-	if !ok {
-		return fmt.Errorf("private key is not ML-DSA")
-	}
-	alg, ok := jwtalg.MLDSA[priv.PublicKey().Parameters()]
-	if !ok {
-		return fmt.Errorf("private key is %s, which is not supported", priv.PublicKey().Parameters())
-	}
-	pub, err := jwk.Import[jwk.Key](priv.PublicKey())
-	if err != nil {
-		return fmt.Errorf("failed to create JWK from ML-DSA key: %w", err)
-	}
-	keyID, err := dpop.JKT(pub)
-	if err != nil {
-		return fmt.Errorf("failed to compute ML-DSA key thumbprint: %w", err)
-	}
-	if err := addToKeySet(s.allKeys, priv.PublicKey(), keyID, alg, "sig"); err != nil {
-		return fmt.Errorf("failed to add ML-DSA key to JWKS: %w", err)
-	}
-	s.mldsaKey = SigningKey{Alg: alg, Key: priv, KeyID: keyID}
-	log.Info().Str("key_id", keyID).Stringer("alg", alg).Msg("JWKS service loaded ML-DSA key")
-	return nil
-}
-
 // recommendedRSABits is the RSA modulus size CNSA 1.0 asks for.
 const recommendedRSABits = 3072
 
-// LoadECKeys loads an ECDSA P-256 key pair and adds the public key to the JWKS.
-func (s *JWKSService) LoadECKeys(privateKeyPath, publicKeyPath, keyID string) error {
-	privPEM, err := os.ReadFile(privateKeyPath)
+// ReadKey parses the key in path, a JWK or PEM (jwx's parser for both).
+func ReadKey(path string) (jwk.Key, error) {
+	raw, err := os.ReadFile(path)
 	if err != nil {
-		return fmt.Errorf("failed to read private key file: %w", err)
+		return nil, err
 	}
-	block, _ := pem.Decode(privPEM)
-	if block == nil {
-		return fmt.Errorf("failed to decode PEM block from private key")
-	}
-	privKey, err := x509.ParseECPrivateKey(block.Bytes)
-	if err != nil {
-		return fmt.Errorf("failed to parse EC private key: %w", err)
-	}
-
-	pubPEM, err := os.ReadFile(publicKeyPath)
-	if err != nil {
-		return fmt.Errorf("failed to read public key file: %w", err)
-	}
-	block, _ = pem.Decode(pubPEM)
-	if block == nil {
-		return fmt.Errorf("failed to decode PEM block from public key")
-	}
-	pubInterface, err := x509.ParsePKIXPublicKey(block.Bytes)
-	if err != nil {
-		return fmt.Errorf("failed to parse public key: %w", err)
-	}
-	pubKey, ok := pubInterface.(*ecdsa.PublicKey)
-	if !ok {
-		return fmt.Errorf("public key is not ECDSA")
-	}
-
-	if err := s.publish(pubKey, keyID, jwa.ES256()); err != nil {
-		return fmt.Errorf("failed to add EC key to JWKS: %w", err)
-	}
-
-	log.Info().Str("key_id", keyID).Msg("JWKS service loaded ECDSA P-256 key pair")
-
-	s.signingKey = SigningKey{Alg: jwa.ES256(), Key: privKey, KeyID: keyID}
-	return nil
+	return jwk.ParseKey(raw, jwk.WithX509(!bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{"))))
 }
 
-// LoadRSAKeys loads an RSA key pair and adds the public key to the JWKS.
-// From then on the RSA key signs every new token.
-func (s *JWKSService) LoadRSAKeys(privateKeyPath, publicKeyPath, keyID string) error {
-	privPEM, err := os.ReadFile(privateKeyPath)
+// LoadKey loads a private key, a JWK or PEM, that signs with one of algs, and
+// publishes its public half. publicKeyPath, when set, must hold the same key.
+// keyID defaults to the JWK's kid, else the RFC 7638 thumbprint. A classical key
+// signs every new token from then on; for an ML-DSA key see SigningKeyFor.
+func (s *JWKSService) LoadKey(privateKeyPath, publicKeyPath, keyID string, algs ...jwa.SignatureAlgorithm) error {
+	key, err := ReadKey(privateKeyPath)
 	if err != nil {
-		return fmt.Errorf("failed to read RSA private key file: %w", err)
+		return fmt.Errorf("failed to read the private key: %w", err)
 	}
-	block, _ := pem.Decode(privPEM)
-	if block == nil {
-		return fmt.Errorf("failed to decode PEM block from RSA private key")
-	}
-	privKey, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	priv, err := jwk.Export[crypto.Signer](key)
 	if err != nil {
-		// Fallback to PKCS1 format.
-		privKeyPKCS1, err2 := x509.ParsePKCS1PrivateKey(block.Bytes)
-		if err2 != nil {
-			return fmt.Errorf("failed to parse RSA private key (tried PKCS8 and PKCS1): %w", err)
+		return fmt.Errorf("%s holds no private signing key: %w", privateKeyPath, err)
+	}
+	pub, err := jwk.PublicKeyOf(key)
+	if err != nil {
+		return fmt.Errorf("failed to derive the public key: %w", err)
+	}
+	alg := algOf(priv.Public())
+	if own, named := key.Algorithm(); !slices.Contains(algs, alg) || named && own.String() != alg.String() {
+		return fmt.Errorf("%s: the key does not sign with %v", privateKeyPath, algs)
+	}
+	if publicKeyPath != "" {
+		configured, err := ReadKey(publicKeyPath)
+		if err == nil {
+			configured, err = jwk.PublicKeyOf(configured)
 		}
-		privKey = privKeyPKCS1
-	}
-	rsaPrivKey, ok := privKey.(*rsa.PrivateKey)
-	if !ok {
-		return fmt.Errorf("private key is not RSA")
-	}
-
-	pubPEM, err := os.ReadFile(publicKeyPath)
-	if err != nil {
-		return fmt.Errorf("failed to read RSA public key file: %w", err)
-	}
-	block, _ = pem.Decode(pubPEM)
-	if block == nil {
-		return fmt.Errorf("failed to decode PEM block from RSA public key")
-	}
-	pubInterface, err := x509.ParsePKIXPublicKey(block.Bytes)
-	if err != nil {
-		return fmt.Errorf("failed to parse RSA public key: %w", err)
-	}
-	rsaPubKey, ok := pubInterface.(*rsa.PublicKey)
-	if !ok {
-		return fmt.Errorf("public key is not RSA")
+		if err != nil {
+			return fmt.Errorf("failed to read the public key: %w", err)
+		}
+		if !jwk.Equal(configured, pub) {
+			return fmt.Errorf("%s is not the public key of %s", publicKeyPath, privateKeyPath)
+		}
 	}
 
+	if keyID == "" {
+		keyID, _ = key.KeyID()
+	}
+	if keyID == "" {
+		if keyID, err = dpop.JKT(pub); err != nil {
+			return fmt.Errorf("failed to compute the key thumbprint: %w", err)
+		}
+	}
 	// A warning, not an error: refusing would force a key rotation, which
 	// invalidates live RS256 tokens, on anyone upgrading.
-	if bits := rsaPubKey.N.BitLen(); bits < recommendedRSABits {
-		log.Warn().Int("bits", bits).Int("recommended_bits", recommendedRSABits).
+	if rsaPub, ok := priv.Public().(*rsa.PublicKey); ok && rsaPub.N.BitLen() < recommendedRSABits {
+		log.Warn().Int("bits", rsaPub.N.BitLen()).Int("recommended_bits", recommendedRSABits).
 			Msg("RSA signing key is smaller than recommended")
 	}
 
-	if err := s.publish(rsaPubKey, keyID, jwa.RS256()); err != nil {
-		return fmt.Errorf("failed to add RSA key to JWKS: %w", err)
+	loaded := SigningKey{Alg: alg, Key: priv, KeyID: keyID}
+	if jwtalg.IsMLDSA(alg.String()) {
+		if err := addToKeySet(s.allKeys, priv.Public(), keyID, alg, "sig"); err != nil {
+			return err
+		}
+		s.mldsaKey = loaded
+	} else {
+		if err := s.publish(priv.Public(), keyID, alg); err != nil {
+			return err
+		}
+		s.signingKey = loaded
 	}
-
-	s.signingKey = SigningKey{Alg: jwa.RS256(), Key: rsaPrivKey, KeyID: keyID}
-
-	log.Info().Str("key_id", keyID).Msg("JWKS service loaded RSA key pair for RS256 signing")
+	log.Info().Str("key_id", keyID).Stringer("alg", alg).Msg("JWKS service loaded signing key")
 	return nil
+}
+
+// algOf is the one algorithm this server signs with by a key of pub's type, the
+// zero value if none. It is stated here because jwx signs ES256 with any curve.
+func algOf(pub crypto.PublicKey) jwa.SignatureAlgorithm {
+	switch k := pub.(type) {
+	case *rsa.PublicKey:
+		return jwa.RS256()
+	case *mldsa.PublicKey:
+		return jwtalg.MLDSA[k.Parameters()]
+	case *ecdsa.PublicKey:
+		if k.Curve == elliptic.P256() {
+			return jwa.ES256()
+		}
+	}
+	return jwa.SignatureAlgorithm{}
 }
 
 // KeySet returns the public keys every verifier can read (EC + RSA if loaded).

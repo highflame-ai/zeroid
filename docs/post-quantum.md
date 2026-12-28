@@ -50,6 +50,8 @@ Each step works on its own. Follow this order when agents and services are alrea
    openssl genpkey -algorithm ML-DSA-65 -provparam ml-dsa.output_formats=seed-only -out mldsa_private.pem
    ```
 
+   The file can also be a private JWK (`kty` `AKP`). Its `kid`, when it has one, is the key ID in tokens.
+
    For another size, change the name here and in the next step. The `cnsa-2.0` profile needs `ML-DSA-87`. An `ML-DSA-44` key needs `post-quantum-compact`, or the default profile.
 
 4. **Ask for a post-quantum token** by adding `access_token_signed_response_alg=ML-DSA-65` to a token request, on any grant. Ask each time, token refreshes included. A server without the key refuses the request. It never signs with something else instead.

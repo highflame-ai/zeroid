@@ -21,6 +21,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	chimiddleware "github.com/go-chi/chi/v5/middleware"
 	gojson "github.com/goccy/go-json"
+	"github.com/lestrrat-go/jwx/v4/jwa"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"github.com/uptrace/bun"
@@ -2908,7 +2909,7 @@ func structuredLoggingMiddleware(next http.Handler) http.Handler {
 func newJWKSService(cfg KeysConfig) (*signing.JWKSService, error) {
 	svc := signing.NewJWKSService()
 	if cfg.MLDSAPrivateKeyPath != "" {
-		if err := svc.LoadMLDSAKey(cfg.MLDSAPrivateKeyPath); err != nil {
+		if err := svc.LoadKey(cfg.MLDSAPrivateKeyPath, "", "", jwa.MLDSA44(), jwa.MLDSA65(), jwa.MLDSA87()); err != nil {
 			return nil, fmt.Errorf("failed to load the ML-DSA key: %w", err)
 		}
 	}
@@ -2923,14 +2924,14 @@ func newJWKSService(cfg KeysConfig) (*signing.JWKSService, error) {
 		return svc, nil // the EC and RSA keys are not loaded
 	}
 	if !cfg.RetireECKey {
-		if err := svc.LoadECKeys(cfg.PrivateKeyPath, cfg.PublicKeyPath, cfg.KeyID); err != nil {
+		if err := svc.LoadKey(cfg.PrivateKeyPath, cfg.PublicKeyPath, cfg.KeyID, jwa.ES256()); err != nil {
 			return nil, fmt.Errorf("failed to initialize JWKS service — run 'make setup-keys': %w", err)
 		}
 	}
 	// RSA keys are optional — required for the api_key grant, and once loaded
 	// they sign every new token.
 	if cfg.hasRSA() {
-		if err := svc.LoadRSAKeys(cfg.RSAPrivateKeyPath, cfg.RSAPublicKeyPath, cfg.RSAKeyID); err != nil {
+		if err := svc.LoadKey(cfg.RSAPrivateKeyPath, cfg.RSAPublicKeyPath, cfg.RSAKeyID, jwa.RS256()); err != nil {
 			return nil, fmt.Errorf("failed to load RSA keys for RS256 signing: %w", err)
 		}
 	} else {

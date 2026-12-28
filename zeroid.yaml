@@ -36,6 +36,8 @@ database:
   auto_migrate: true  # Set to false in production — use zeroid.Migrate() or MigrationFiles() instead
 
 keys:
+  # Each key file is a PEM or a JWK. A public key file must match its private key;
+  # a private JWK can serve as both.
   private_key_path: "./keys/private.pem"
   public_key_path: "./keys/public.pem"
   key_id: "zeroid-key-1"
