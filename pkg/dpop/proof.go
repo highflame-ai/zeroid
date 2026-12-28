@@ -146,7 +146,8 @@ func parseAndVerify(raw string, algs []string, normalizeURL func(string) string,
 	if !ok || embedded == nil {
 		return nil, wrap(CodeInvalidProof, "proof header missing jwk", nil)
 	}
-	if isPrivateJWK(embedded) {
+	// The error means a symmetric key, refused next.
+	if private, _ := jwk.IsPrivateKey(embedded); private {
 		// RFC 9449 §4.2: "the jwk header parameter must contain the public key"
 		return nil, wrap(CodeInvalidProof, "proof jwk must be a public key; private material rejected", nil)
 	}
@@ -227,20 +228,6 @@ func parseAndVerify(raw string, algs []string, normalizeURL func(string) string,
 		p.NotBefore = time.Unix(claims.Nbf, 0)
 	}
 	return p, nil
-}
-
-// isPrivateJWK reports whether the JWK carries private-key material. Used to
-// reject proofs whose JOSE header leaks a private key — a buggy-client
-// indicator, never a legitimate proof shape.
-func isPrivateJWK(k jwk.Key) bool {
-	switch k.(type) {
-	case jwk.RSAPrivateKey,
-		jwk.ECDSAPrivateKey,
-		jwk.OKPPrivateKey,
-		jwk.AKPPrivateKey:
-		return true
-	}
-	return false
 }
 
 // algMatchesKey reports whether alg is a compatible signing algorithm for the
