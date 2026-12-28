@@ -1579,8 +1579,12 @@ func TestValidateSigningKeyOptions(t *testing.T) {
 		set     func(*KeysConfig)
 		wantErr string
 	}{
-		"default":            {func(*KeysConfig) {}, ""},
-		"rsa":                {func(k *KeysConfig) { k.RSAPrivateKeyPath, k.RSAPublicKeyPath = "a", "b" }, ""},
+		"default":                    {func(*KeysConfig) {}, ""},
+		"rsa":                        {func(k *KeysConfig) { k.RSAPrivateKeyPath, k.RSAPublicKeyPath = "a", "b" }, ""},
+		"post-quantum without a key": {func(k *KeysConfig) { k.RequirePostQuantum = true }, "keys.require_post_quantum requires"},
+		"post-quantum reads no other key": {func(k *KeysConfig) {
+			*k = KeysConfig{RequirePostQuantum: true, MLDSAPrivateKeyPath: "m"}
+		}, ""},
 		"retire without rsa": {func(k *KeysConfig) { k.RetireECKey = true }, "keys.retire_ec_key requires"},
 		"missing EC key":     {func(k *KeysConfig) { k.PrivateKeyPath = "" }, "keys.private_key_path is required"},
 		"retired needs no EC key": {func(k *KeysConfig) {

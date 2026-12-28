@@ -57,6 +57,18 @@ func ValidateWithMLDSA(tokenStr string) error {
 	return Validate(tokenStr)
 }
 
+// ValidateMLDSAOnly accepts ML-DSA and nothing else.
+func ValidateMLDSAOnly(tokenStr string) error {
+	alg, err := headerAlg(tokenStr)
+	if err != nil {
+		return err
+	}
+	if _, ok := postQuantum[alg]; !ok {
+		return fmt.Errorf("%w: %q is not post-quantum, which this server requires", ErrUnsupportedAlg, alg)
+	}
+	return nil
+}
+
 // headerAlg reads the alg member of a compact JWS's protected header.
 func headerAlg(tokenStr string) (string, error) {
 	header, _, found := strings.Cut(tokenStr, ".")

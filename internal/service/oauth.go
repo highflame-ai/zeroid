@@ -1253,7 +1253,7 @@ func (s *OAuthService) jwtBearer(ctx context.Context, req TokenRequest) (*domain
 	}
 
 	// Reject alg=none / HS* before any further work — JWT-SVID §3.
-	if err := jwtalg.ValidateWithMLDSA(req.Assertion); err != nil {
+	if err := s.validateAssertionAlg(req.Assertion); err != nil {
 		return nil, oauthBadRequestCause(oautherror.InvalidGrant, "assertion JWT uses an unsupported algorithm", err)
 	}
 
@@ -1444,7 +1444,7 @@ func (s *OAuthService) tokenExchange(ctx context.Context, req TokenRequest) (*do
 
 	// Step 2: Verify the actor_token (sub-agent's signed JWT assertion).
 	// Reject alg=none / HS* before any further work — JWT-SVID §3.
-	if err := jwtalg.ValidateWithMLDSA(req.ActorToken); err != nil {
+	if err := s.validateAssertionAlg(req.ActorToken); err != nil {
 		return nil, oauthBadRequestCause(oautherror.InvalidGrant, "actor_token uses an unsupported algorithm", err)
 	}
 	actorPeeked, err := jwt.ParseInsecure([]byte(req.ActorToken))
@@ -2428,7 +2428,7 @@ func (s *OAuthService) apiKeyGrant(ctx context.Context, req TokenRequest) (*doma
 		return nil, oauthBadRequest(oautherror.InvalidRequest, "api_key is required for api_key grant")
 	}
 
-	if !s.jwksSvc.HasRSAKeys() {
+	if !s.jwksSvc.HasRSAKeys() && !s.jwksSvc.PostQuantumOnly() {
 		return nil, oauthServerError("api_key grant requires RSA keys to be configured", nil)
 	}
 

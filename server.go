@@ -289,6 +289,10 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 
 	log.Info().Msg("Initializing ZeroID server")
 
+	if err := checkFIPS(); err != nil {
+		return nil, err
+	}
+
 	// Initialize OpenTelemetry.
 	if err := telemetry.Init(telemetry.Config{
 		Enabled:      cfg.Telemetry.Enabled,
@@ -595,7 +599,7 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	// Created before AgentService so depths can be included in agent list responses.
 	delegationSvc := service.NewDelegationService(credentialRepo, delegationRepo, identityRepo)
 
-	agentSvc := service.NewAgentService(identitySvc, apiKeySvc, apiKeyRepo, postgres.NewDPoPReplayStore(db), cfg.Token.Issuer, delegationSvc)
+	agentSvc := service.NewAgentService(jwksSvc, identitySvc, apiKeySvc, apiKeyRepo, postgres.NewDPoPReplayStore(db), cfg.Token.Issuer, delegationSvc)
 
 	// BackchannelService (CIBA) is constructed after oauthSvc/credentialSvc and
 	// then wired back into oauthSvc.SetBackchannelService — the CIBA grant
@@ -2895,6 +2899,13 @@ func structuredLoggingMiddleware(next http.Handler) http.Handler {
 // newJWKSService loads the issuer's signing keys as cfg asks.
 func newJWKSService(cfg KeysConfig) (*signing.JWKSService, error) {
 	svc := signing.NewJWKSService()
+	if cfg.RequirePostQuantum {
+		if err := svc.LoadMLDSAKey(cfg.MLDSAPrivateKeyPath); err != nil {
+			return nil, fmt.Errorf("failed to load the ML-DSA key: %w", err)
+		}
+		svc.SignOnlyWithMLDSA()
+		return svc, nil
+	}
 	if !cfg.RetireECKey {
 		if err := svc.LoadECKeys(cfg.PrivateKeyPath, cfg.PublicKeyPath, cfg.KeyID); err != nil {
 			return nil, fmt.Errorf("failed to initialize JWKS service — run 'make setup-keys': %w", err)

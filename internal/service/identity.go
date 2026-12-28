@@ -144,6 +144,10 @@ var mldsaAlgs = map[mldsa.Parameters]jwa.SignatureAlgorithm{
 	mldsa.MLDSA87(): jwa.MLDSA87(),
 }
 
+func isMLDSA(alg jwa.SignatureAlgorithm) bool {
+	return alg == jwa.MLDSA65() || alg == jwa.MLDSA87()
+}
+
 // parseAgentPublicKeyPEM parses the public key an identity signs its
 // assertions and key proofs with, and returns the one algorithm that key
 // verifies. The algorithm follows from the key, never from a token's header.

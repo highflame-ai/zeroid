@@ -961,6 +961,12 @@ type KeysConfig struct {
 	// access token (access_token_signed_response_alg=ML-DSA-65). Every other
 	// token is signed as before. Empty turns the option off.
 	MLDSAPrivateKeyPath string `koanf:"mldsa_private_key_path"`
+	// RequirePostQuantum signs every token with the ML-DSA key and accepts no
+	// classical signature from an agent, a client or an earlier token of this
+	// server: the EC and RSA keys are not loaded. Tokens of external issuers
+	// and DPoP proofs keep their own algorithms. Requires MLDSAPrivateKeyPath,
+	// and AAuth off. Default false.
+	RequirePostQuantum bool `koanf:"require_post_quantum"`
 }
 
 // hasRSA reports whether an RSA key pair is configured.
@@ -971,6 +977,12 @@ func (k KeysConfig) hasRSA() bool {
 // validate checks that the configured signing keys exist and agree with the
 // signing options.
 func (k KeysConfig) validate() error {
+	if k.RequirePostQuantum {
+		if k.MLDSAPrivateKeyPath == "" {
+			return fmt.Errorf("keys.require_post_quantum requires keys.mldsa_private_key_path")
+		}
+		return nil // the EC and RSA key files are not read
+	}
 	if k.RetireECKey {
 		if !k.hasRSA() {
 			return fmt.Errorf("keys.retire_ec_key requires keys.rsa_private_key_path and keys.rsa_public_key_path")
@@ -1261,6 +1273,9 @@ func (c *Config) Validate() error {
 
 	if err := c.Keys.validate(); err != nil {
 		return err
+	}
+	if c.Keys.RequirePostQuantum && (c.AAuth.AgentProvider.Enabled || c.AAuth.PersonServer.Enabled) {
+		return fmt.Errorf("keys.require_post_quantum cannot be used with AAuth, whose tokens have no post-quantum signature")
 	}
 	if c.Database.MaxOpenConns <= 0 {
 		return fmt.Errorf("database.max_open_conns must be > 0, got %d", c.Database.MaxOpenConns)
@@ -1743,6 +1758,7 @@ func loadDefaults(k *koanf.Koanf) error {
 		"keys.rsa_public_key_path":  "",
 		"keys.rsa_key_id":           "v1",
 		"keys.retire_ec_key":        false,
+		"keys.require_post_quantum": false,
 
 		// Token — no default for token.issuer or wimse_domain; every
 		// deployment must set them explicitly via ZEROID_ISSUER /
@@ -1866,6 +1882,7 @@ var envMapping = map[string]string{
 	"ZEROID_RSA_KEY_ID":             "keys.rsa_key_id",
 	"ZEROID_RETIRE_EC_KEY":          "keys.retire_ec_key",
 	"ZEROID_MLDSA_PRIVATE_KEY_PATH": "keys.mldsa_private_key_path",
+	"ZEROID_REQUIRE_POST_QUANTUM":   "keys.require_post_quantum",
 
 	"ZEROID_SIGNING_CREDS_MAX_TTL_SECONDS":      "signing_credentials.max_ttl_seconds",
 	"ZEROID_SIGNING_CREDS_AUDIT_RETENTION_DAYS": "signing_credentials.audit_retention_days",

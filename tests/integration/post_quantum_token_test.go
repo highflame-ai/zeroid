@@ -5,13 +5,17 @@ import (
 	"crypto/mldsa"
 	"crypto/x509"
 	"encoding/pem"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/lestrrat-go/jwx/v4/jwa"
 	"github.com/lestrrat-go/jwx/v4/jws"
+	"github.com/lestrrat-go/jwx/v4/jwt"
 	"github.com/stretchr/testify/require"
 
 	zeroid "github.com/highflame-ai/zeroid"
@@ -28,8 +32,8 @@ func tokenAlg(t *testing.T, token string) string {
 }
 
 // useMLDSAServer points the test helpers at a server on the same database that
-// also has an ML-DSA key.
-func useMLDSAServer(t *testing.T) {
+// also has an ML-DSA key, or, with only, no other.
+func useMLDSAServer(t *testing.T, only bool) {
 	t.Helper()
 	require.NoError(t, initFederationKeyMaterial())
 	key, err := mldsa.GenerateKey(mldsa.MLDSA65())
@@ -45,7 +49,7 @@ func useMLDSAServer(t *testing.T) {
 		Keys: zeroid.KeysConfig{
 			PrivateKeyPath: fedKeyPaths.privPath, PublicKeyPath: fedKeyPaths.pubPath, KeyID: "pq-test-ec",
 			RSAPrivateKeyPath: fedKeyPaths.rsaPriv, RSAPublicKeyPath: fedKeyPaths.rsaPub, RSAKeyID: "pq-test-rsa",
-			MLDSAPrivateKeyPath: path,
+			MLDSAPrivateKeyPath: path, RequirePostQuantum: only,
 		},
 		Token: zeroid.TokenConfig{
 			Issuer: testIssuer, DefaultTTL: 3600, MaxTTL: 90 * 24 * 3600,
@@ -72,7 +76,7 @@ const algParam = "access_token_signed_response_alg"
 // access token does. Every other request, and the standard JWKS, are as they
 // were without the key.
 func TestPostQuantumAccessToken(t *testing.T) {
-	useMLDSAServer(t)
+	useMLDSAServer(t, false)
 
 	key := generateKey(t)
 	agent := registerIdentity(t, uid("pq"), []string{"data:read"}, ecPublicKeyPEM(t, key))
@@ -186,4 +190,75 @@ func TestPostQuantumAccessToken_NoKey(t *testing.T) {
 	_ = resp.Body.Close()
 	require.Equal(t, http.StatusNotFound, resp.StatusCode)
 	require.NotContains(t, decode(t, get(t, "/.well-known/oauth-authorization-server", nil)), "post_quantum_jwks_uri")
+}
+
+// With require_post_quantum no classical signature is made or accepted.
+func TestPostQuantumOnly(t *testing.T) {
+	classicalKey := generateKey(t)
+	classicalAgent := registerIdentity(t, uid("pqo-ec"), []string{"data:read"}, ecPublicKeyPEM(t, classicalKey))
+	resp := jwtBearerScope(t, buildAssertion(t, classicalKey, classicalAgent.WIMSEURI), "data:read")
+	body := decode(t, resp)
+	require.Equal(t, http.StatusOK, resp.StatusCode, "%v", body)
+	earlier := body["access_token"].(string)
+
+	useMLDSAServer(t, true)
+
+	key, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	require.NoError(t, err)
+	der, err := x509.MarshalPKIXPublicKey(key.PublicKey())
+	require.NoError(t, err)
+	agent := registerIdentity(t, uid("pqo"), []string{"data:read"},
+		string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})))
+	assertion := func() string {
+		now := time.Now()
+		tok, err := jwt.NewBuilder().Issuer(agent.WIMSEURI).Subject(agent.WIMSEURI).Audience([]string{testIssuer}).
+			IssuedAt(now).Expiration(now.Add(time.Minute)).Build()
+		require.NoError(t, err)
+		signed, err := jwt.Sign(tok, jwt.WithKey(jwa.MLDSA65(), key))
+		require.NoError(t, err)
+		return string(signed)
+	}
+
+	resp = jwtBearerScope(t, assertion(), "data:read")
+	body = decode(t, resp)
+	require.Equal(t, http.StatusOK, resp.StatusCode, "%v", body)
+	token := body["access_token"].(string)
+	require.Equal(t, "ML-DSA-65", tokenAlg(t, token), "without asking")
+	require.Equal(t, true, introspect(t, token)["active"])
+
+	// The api_key grant needs no RSA key here.
+	require.Equal(t, "ML-DSA-65", tokenAlg(t, issueAPIKeyToken(t, uid("pqo-key"))))
+
+	// Classical: an agent's assertion, an actor token, an earlier token, a
+	// request for the old algorithm, and a self-service key.
+	resp = jwtBearerScope(t, buildAssertion(t, classicalKey, classicalAgent.WIMSEURI), "data:read")
+	require.Equal(t, http.StatusBadRequest, resp.StatusCode, "%v", decode(t, resp))
+	exchange := func(subject, actor string) int {
+		resp := post(t, "/oauth2/token", map[string]any{
+			"grant_type":    "urn:ietf:params:oauth:grant-type:token-exchange",
+			"subject_token": subject, "actor_token": actor, "scope": "data:read",
+		}, nil)
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	require.Equal(t, http.StatusOK, exchange(token, assertion()))
+	require.Equal(t, http.StatusBadRequest, exchange(token, buildAssertion(t, classicalKey, classicalAgent.WIMSEURI)))
+	require.Equal(t, http.StatusBadRequest, exchange(earlier, assertion()))
+	require.Equal(t, false, introspect(t, earlier)["active"])
+	resp = post(t, "/oauth2/token", map[string]any{
+		"grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer", "assertion": assertion(), algParam: "RS256",
+	}, nil)
+	require.Equal(t, http.StatusBadRequest, resp.StatusCode, "%v", decode(t, resp))
+	resp = enrollOwnKey(t, token, map[string]any{"new_public_key_pem": ecPublicKeyPEM(t, classicalKey), "new_key_proof": "x"})
+	body = decode(t, resp)
+	require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	require.Contains(t, fmt.Sprint(body), "ML-DSA keys only")
+
+	keys := decode(t, get(t, "/.well-known/jwks.json", nil))["keys"].([]any)
+	require.Len(t, keys, 1)
+	require.Equal(t, "AKP", keys[0].(map[string]any)["kty"])
+	require.Empty(t, decode(t, get(t, "/.well-known/spiffe-trust-bundle.json", nil))["keys"])
+	meta := decode(t, get(t, "/.well-known/oauth-authorization-server", nil))
+	require.Equal(t, []any{"ML-DSA-65"}, meta["access_token_signing_alg_values_supported"])
+	require.Equal(t, []any{"ML-DSA-65", "ML-DSA-87"}, meta["token_endpoint_auth_signing_alg_values_supported"])
 }

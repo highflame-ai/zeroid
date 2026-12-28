@@ -12,6 +12,7 @@ import (
 
 	"github.com/highflame-ai/zeroid/domain"
 	"github.com/highflame-ai/zeroid/internal/middleware"
+	"github.com/highflame-ai/zeroid/internal/signing"
 	"github.com/highflame-ai/zeroid/internal/store/postgres"
 	"github.com/highflame-ai/zeroid/pkg/dpop"
 )
@@ -19,6 +20,7 @@ import (
 // AgentService handles agent registration (atomic identity + API key creation)
 // and self-service actor-key enrollment/rotation.
 type AgentService struct {
+	jwksSvc     *signing.JWKSService
 	identitySvc *IdentityService
 	apiKeySvc   *APIKeyService
 	apiKeyRepo  *postgres.APIKeyRepository
@@ -34,6 +36,7 @@ type AgentService struct {
 // enforcement of actor-key-change proofs; issuer is the token issuer URL used to
 // derive the expected proof audience.
 func NewAgentService(
+	jwksSvc *signing.JWKSService,
 	identitySvc *IdentityService,
 	apiKeySvc *APIKeyService,
 	apiKeyRepo *postgres.APIKeyRepository,
@@ -42,6 +45,7 @@ func NewAgentService(
 	delegationSvc *DelegationService,
 ) *AgentService {
 	return &AgentService{
+		jwksSvc:        jwksSvc,
 		identitySvc:    identitySvc,
 		apiKeySvc:      apiKeySvc,
 		apiKeyRepo:     apiKeyRepo,
@@ -425,6 +429,9 @@ func (s *AgentService) SetPublicKey(ctx context.Context, identityID, accountID, 
 	if err != nil {
 		return nil, fmt.Errorf("%w: new_public_key_pem: %v", ErrInvalidIdentityField, err)
 	}
+	if s.jwksSvc.PostQuantumOnly() && !isMLDSA(newAlg) {
+		return nil, fmt.Errorf("%w: new_public_key_pem: this server accepts ML-DSA keys only", ErrInvalidIdentityField)
+	}
 	if req.NewKeyProof == "" {
 		return nil, fmt.Errorf("%w: new_key_proof is required", ErrKeyProofInvalid)
 	}
@@ -457,6 +464,9 @@ func (s *AgentService) SetPublicKey(ctx context.Context, identityID, accountID, 
 		currentKey, currentAlg, err := parseAgentPublicKeyPEM(identity.PublicKeyPEM)
 		if err != nil {
 			return nil, fmt.Errorf("stored public key is invalid: %w", err)
+		}
+		if s.jwksSvc.PostQuantumOnly() && !isMLDSA(currentAlg) {
+			return nil, fmt.Errorf("%w: the current key is not ML-DSA, so its proof is not accepted; an administrator can replace the key", ErrKeyProofInvalid)
 		}
 		nkt, err := newKeyThumbprint(req.NewPublicKeyPEM)
 		if err != nil {

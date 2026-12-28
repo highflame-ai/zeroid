@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"slices"
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/lestrrat-go/jwx/v4/jwk"
@@ -150,6 +151,12 @@ func (a *API) spiffeTrustBundleOp(_ context.Context, _ *struct{}) (*SPIFFETrustB
 		return nil, fmt.Errorf("unmarshal jwks: %w", err)
 	}
 	if keys, ok := body["keys"].([]any); ok {
+		// JWT-SVID §3 has no ML-DSA, so such a key is not a bundle key.
+		keys = slices.DeleteFunc(keys, func(k any) bool {
+			km, ok := k.(map[string]any)
+			return ok && km["kty"] == "AKP"
+		})
+		body["keys"] = keys
 		for _, k := range keys {
 			if km, ok := k.(map[string]any); ok {
 				km["use"] = "JWT-SVID"
@@ -247,6 +254,11 @@ func (a *API) oauthMetadataOp(_ context.Context, _ *struct{}) (*OAuthMetadataOut
 // and the OIDC document adds members to what it gets back. A shared or cached
 // map would let the OIDC-only members leak into the RFC 8414 document.
 func (a *API) buildASMetadata() map[string]any {
+	assertionAlgs := clientAssertionSigningAlgs
+	if a.jwksSvc.PostQuantumOnly() {
+		assertionAlgs = []string{"ML-DSA-65", "ML-DSA-87"}
+	}
+
 	// Evaluate the gate ONCE per request. The predicate is deliberately
 	// dynamic — a deployer may register resolvers after NewServer — so calling
 	// it twice could emit a document advertising CIMD without the
@@ -318,8 +330,8 @@ func (a *API) buildASMetadata() map[string]any {
 		// advertisement is finally honest. Same set as the token endpoint: one
 		// allow-list (internal/jwtalg) gates every client assertion regardless
 		// of which endpoint receives it.
-		"introspection_endpoint_auth_signing_alg_values_supported": clientAssertionSigningAlgs,
-		"revocation_endpoint_auth_signing_alg_values_supported":    clientAssertionSigningAlgs,
+		"introspection_endpoint_auth_signing_alg_values_supported": assertionAlgs,
+		"revocation_endpoint_auth_signing_alg_values_supported":    assertionAlgs,
 		// RFC 8414 §2 lists this member as REQUIRED, and the VALUE is gated
 		// below: it gains "code" only when the authorization_code flow is
 		// actually servable. When it is not, this stays empty and
@@ -346,7 +358,7 @@ func (a *API) buildASMetadata() map[string]any {
 		// client_assertion with. Kept in step with internal/jwtalg's allow-list,
 		// which is what actually gates the header at verification time; this
 		// member is the advertised subset clients are expected to use.
-		"token_endpoint_auth_signing_alg_values_supported": clientAssertionSigningAlgs,
+		"token_endpoint_auth_signing_alg_values_supported": assertionAlgs,
 
 		// RFC 7591 dynamic client registration. ZeroID's own endpoint unless
 		// the deployer advertises one hosted elsewhere

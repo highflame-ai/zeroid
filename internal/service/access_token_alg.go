@@ -1,6 +1,10 @@
 package service
 
-import "context"
+import (
+	"context"
+
+	"github.com/highflame-ai/zeroid/internal/jwtalg"
+)
 
 type accessTokenAlgKey struct{}
 
@@ -14,4 +18,14 @@ func withAccessTokenAlg(ctx context.Context, alg string) context.Context {
 func accessTokenAlgFrom(ctx context.Context) string {
 	alg, _ := ctx.Value(accessTokenAlgKey{}).(string)
 	return alg
+}
+
+// validateAssertionAlg gates the alg of a JWT an agent or a client signed with
+// its registered key, before any parsing: ML-DSA only when the server requires
+// post-quantum signatures.
+func (s *OAuthService) validateAssertionAlg(assertion string) error {
+	if s.jwksSvc.PostQuantumOnly() {
+		return jwtalg.ValidateMLDSAOnly(assertion)
+	}
+	return jwtalg.ValidateWithMLDSA(assertion)
 }

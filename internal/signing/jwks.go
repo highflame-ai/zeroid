@@ -71,10 +71,23 @@ func (s *JWKSService) SigningKeyFor(alg string) (SigningKey, bool) {
 	return SigningKey{}, false
 }
 
+// SignOnlyWithMLDSA makes the loaded ML-DSA key the only one: it signs every
+// token and is what every key set publishes. Load no other key.
+func (s *JWKSService) SignOnlyWithMLDSA() {
+	s.signingKey = s.mldsaKey
+	s.keySet = s.allKeys
+}
+
+// PostQuantumOnly reports whether the ML-DSA key signs every token, in which
+// case an agent's or client's classical signature is not accepted either.
+func (s *JWKSService) PostQuantumOnly() bool {
+	return s.HasMLDSAKey() && s.signingKey.Alg == s.mldsaKey.Alg
+}
+
 // SigningAlgs lists the algorithms SigningKeyFor accepts, the default first.
 func (s *JWKSService) SigningAlgs() []string {
 	algs := []string{s.signingKey.Alg.String()}
-	if s.HasMLDSAKey() {
+	if s.HasMLDSAKey() && !s.PostQuantumOnly() {
 		algs = append(algs, s.mldsaKey.Alg.String())
 	}
 	return algs

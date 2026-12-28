@@ -3,6 +3,10 @@ LABEL maintainer="Highflame Team"
 
 ENV CGO_ENABLED=0
 ENV GOOS=linux
+# For a FIPS 140-3 build: --build-arg GOFIPS140=v1.26.0. Name the version:
+# "certified" is v1.0.0 on Go 1.27, which has no ML-DSA.
+ARG GOFIPS140=off
+ENV GOFIPS140=${GOFIPS140}
 RUN apk add --no-cache git ca-certificates
 
 WORKDIR /app

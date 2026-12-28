@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lestrrat-go/jwx/v4/jwa"
 	"github.com/lestrrat-go/jwx/v4/jwt"
 	"github.com/rs/zerolog/log"
 
@@ -1275,10 +1276,10 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 	if !ok {
 		return nil, nil, fmt.Errorf("no signing key for the requested algorithm %q", accessTokenAlgFrom(ctx))
 	}
-	// The third party an exchange-only token is for reads the standard JWKS.
-	if exchangeOnly && signingKey.Alg != s.jwksSvc.SigningKey().Alg {
+	// The third party an exchange-only token is for does not know ML-DSA.
+	if exchangeOnly && signingKey.Alg == jwa.MLDSA65() {
 		return nil, nil, oauthBadRequest(oautherror.InvalidRequest,
-			"access_token_signed_response_alg is not available for this audience")
+			"a post-quantum token cannot be issued for this audience")
 	}
 
 	var signed []byte

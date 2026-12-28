@@ -52,6 +52,8 @@ keys:
   # (access_token_signed_response_alg=ML-DSA-65). See "Post-quantum access
   # tokens" in the README.
   # mldsa_private_key_path: ./keys/mldsa_private.pem
+  # Accept and sign with ML-DSA only. See "Post-quantum only" in the README first.
+  # require_post_quantum: true
 
 token:
   # Issuer is the canonical URL of this AS — the JWT iss claim, the
