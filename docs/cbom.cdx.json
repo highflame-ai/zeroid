@@ -1,0 +1,834 @@
+{
+  "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.6",
+  "version": 1,
+  "metadata": {
+    "component": {
+      "type": "application",
+      "bom-ref": "zeroid",
+      "name": "zeroid",
+      "purl": "pkg:golang/github.com/highflame-ai/zeroid",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ]
+    }
+  },
+  "components": [
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "alg:ml-dsa-65",
+      "name": "ML-DSA-65",
+      "description": "FIPS 204. Opt-in for tokens ZeroID signs.",
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "internal/signing/jwks.go",
+            "additionalContext": "Signs access tokens, when a key is configured"
+          },
+          {
+            "location": "internal/jwtalg/jwtalg.go",
+            "additionalContext": "Accepted on agent assertions, actor tokens, key proofs and private_key_jwt client assertions"
+          },
+          {
+            "location": "pkg/dpop/alg.go",
+            "additionalContext": "Accepted on DPoP proofs"
+          },
+          {
+            "location": "pkg/authjwt/alg.go",
+            "additionalContext": "Accepted by the verifier library for resource servers"
+          }
+        ]
+      },
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "signature",
+          "parameterSetIdentifier": "65",
+          "cryptoFunctions": [
+            "sign",
+            "verify"
+          ],
+          "nistQuantumSecurityLevel": 3
+        },
+        "oid": "2.16.840.1.101.3.4.3.18"
+      },
+      "properties": [
+        {
+          "name": "zeroid:quantum-status",
+          "value": "post-quantum"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "alg:ml-dsa-87",
+      "name": "ML-DSA-87",
+      "description": "FIPS 204. Verified only: ZeroID does not sign with it.",
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "internal/jwtalg/jwtalg.go",
+            "additionalContext": "Accepted on agent assertions, actor tokens, key proofs and private_key_jwt client assertions"
+          },
+          {
+            "location": "pkg/dpop/alg.go",
+            "additionalContext": "Accepted on DPoP proofs"
+          }
+        ]
+      },
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "signature",
+          "parameterSetIdentifier": "87",
+          "cryptoFunctions": [
+            "verify"
+          ],
+          "nistQuantumSecurityLevel": 5
+        },
+        "oid": "2.16.840.1.101.3.4.3.19"
+      },
+      "properties": [
+        {
+          "name": "zeroid:quantum-status",
+          "value": "post-quantum"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "alg:rs256",
+      "name": "RS256",
+      "description": "RSASSA-PKCS1-v1_5 with SHA-256.",
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "internal/signing/jwks.go",
+            "additionalContext": "Signs tokens by default (RSA key configured; make setup-keys creates 3072 bits)"
+          },
+          {
+            "location": "internal/jwtalg/jwtalg.go",
+            "additionalContext": "Accepted on agent assertions, actor tokens, key proofs and private_key_jwt client assertions"
+          },
+          {
+            "location": "internal/service/oauth_external_idp.go",
+            "additionalContext": "Accepted on tokens of registered external issuers"
+          },
+          {
+            "location": "pkg/dpop/alg.go",
+            "additionalContext": "Accepted on DPoP proofs"
+          },
+          {
+            "location": "internal/aauth/jwk.go",
+            "additionalContext": "AAuth agent, resource and Person Server signatures"
+          },
+          {
+            "location": "pkg/authjwt/alg.go",
+            "additionalContext": "Accepted by the verifier library for resource servers"
+          }
+        ]
+      },
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "signature",
+          "padding": "pkcs1v15",
+          "cryptoFunctions": [
+            "sign",
+            "verify"
+          ],
+          "nistQuantumSecurityLevel": 0
+        },
+        "oid": "1.2.840.113549.1.1.11"
+      },
+      "properties": [
+        {
+          "name": "zeroid:quantum-status",
+          "value": "quantum-vulnerable"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "alg:rs384",
+      "name": "RS384",
+      "description": "RSASSA-PKCS1-v1_5 with SHA-384.",
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "internal/jwtalg/jwtalg.go",
+            "additionalContext": "Accepted on agent assertions, actor tokens, key proofs and private_key_jwt client assertions"
+          },
+          {
+            "location": "internal/service/oauth_external_idp.go",
+            "additionalContext": "Accepted on tokens of registered external issuers"
+          },
+          {
+            "location": "pkg/dpop/alg.go",
+            "additionalContext": "Accepted on DPoP proofs"
+          }
+        ]
+      },
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "signature",
+          "padding": "pkcs1v15",
+          "cryptoFunctions": [
+            "verify"
+          ],
+          "nistQuantumSecurityLevel": 0
+        },
+        "oid": "1.2.840.113549.1.1.12"
+      },
+      "properties": [
+        {
+          "name": "zeroid:quantum-status",
+          "value": "quantum-vulnerable"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "alg:rs512",
+      "name": "RS512",
+      "description": "RSASSA-PKCS1-v1_5 with SHA-512.",
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "internal/jwtalg/jwtalg.go",
+            "additionalContext": "Accepted on agent assertions, actor tokens, key proofs and private_key_jwt client assertions"
+          },
+          {
+            "location": "internal/service/oauth_external_idp.go",
+            "additionalContext": "Accepted on tokens of registered external issuers"
+          },
+          {
+            "location": "pkg/dpop/alg.go",
+            "additionalContext": "Accepted on DPoP proofs"
+          }
+        ]
+      },
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "signature",
+          "padding": "pkcs1v15",
+          "cryptoFunctions": [
+            "verify"
+          ],
+          "nistQuantumSecurityLevel": 0
+        },
+        "oid": "1.2.840.113549.1.1.13"
+      },
+      "properties": [
+        {
+          "name": "zeroid:quantum-status",
+          "value": "quantum-vulnerable"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "alg:ps256",
+      "name": "PS256",
+      "description": "RSASSA-PSS with SHA-256.",
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "internal/jwtalg/jwtalg.go",
+            "additionalContext": "Accepted on agent assertions, actor tokens, key proofs and private_key_jwt client assertions"
+          },
+          {
+            "location": "internal/service/oauth_external_idp.go",
+            "additionalContext": "Accepted on tokens of registered external issuers"
+          },
+          {
+            "location": "pkg/dpop/alg.go",
+            "additionalContext": "Accepted on DPoP proofs"
+          }
+        ]
+      },
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "signature",
+          "padding": "other",
+          "cryptoFunctions": [
+            "verify"
+          ],
+          "nistQuantumSecurityLevel": 0
+        },
+        "oid": "1.2.840.113549.1.1.10"
+      },
+      "properties": [
+        {
+          "name": "zeroid:quantum-status",
+          "value": "quantum-vulnerable"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "alg:ps384",
+      "name": "PS384",
+      "description": "RSASSA-PSS with SHA-384.",
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "internal/jwtalg/jwtalg.go",
+            "additionalContext": "Accepted on agent assertions, actor tokens, key proofs and private_key_jwt client assertions"
+          },
+          {
+            "location": "internal/service/oauth_external_idp.go",
+            "additionalContext": "Accepted on tokens of registered external issuers"
+          },
+          {
+            "location": "pkg/dpop/alg.go",
+            "additionalContext": "Accepted on DPoP proofs"
+          }
+        ]
+      },
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "signature",
+          "padding": "other",
+          "cryptoFunctions": [
+            "verify"
+          ],
+          "nistQuantumSecurityLevel": 0
+        },
+        "oid": "1.2.840.113549.1.1.10"
+      },
+      "properties": [
+        {
+          "name": "zeroid:quantum-status",
+          "value": "quantum-vulnerable"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "alg:ps512",
+      "name": "PS512",
+      "description": "RSASSA-PSS with SHA-512.",
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "internal/jwtalg/jwtalg.go",
+            "additionalContext": "Accepted on agent assertions, actor tokens, key proofs and private_key_jwt client assertions"
+          },
+          {
+            "location": "internal/service/oauth_external_idp.go",
+            "additionalContext": "Accepted on tokens of registered external issuers"
+          },
+          {
+            "location": "pkg/dpop/alg.go",
+            "additionalContext": "Accepted on DPoP proofs"
+          }
+        ]
+      },
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "signature",
+          "padding": "other",
+          "cryptoFunctions": [
+            "verify"
+          ],
+          "nistQuantumSecurityLevel": 0
+        },
+        "oid": "1.2.840.113549.1.1.10"
+      },
+      "properties": [
+        {
+          "name": "zeroid:quantum-status",
+          "value": "quantum-vulnerable"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "alg:es256",
+      "name": "ES256",
+      "description": "ECDSA P-256 with SHA-256.",
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "internal/signing/jwks.go",
+            "additionalContext": "Signs tokens when no RSA key is configured"
+          },
+          {
+            "location": "internal/jwtalg/jwtalg.go",
+            "additionalContext": "Accepted on agent assertions, actor tokens, key proofs and private_key_jwt client assertions"
+          },
+          {
+            "location": "internal/service/oauth_external_idp.go",
+            "additionalContext": "Accepted on tokens of registered external issuers"
+          },
+          {
+            "location": "pkg/dpop/alg.go",
+            "additionalContext": "Accepted on DPoP proofs"
+          },
+          {
+            "location": "internal/aauth/jwk.go",
+            "additionalContext": "AAuth agent, resource and Person Server signatures"
+          },
+          {
+            "location": "pkg/authjwt/alg.go",
+            "additionalContext": "Accepted by the verifier library for resource servers"
+          }
+        ]
+      },
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "signature",
+          "curve": "P-256",
+          "cryptoFunctions": [
+            "sign",
+            "verify"
+          ],
+          "nistQuantumSecurityLevel": 0
+        },
+        "oid": "1.2.840.10045.4.3.2"
+      },
+      "properties": [
+        {
+          "name": "zeroid:quantum-status",
+          "value": "quantum-vulnerable"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "alg:es384",
+      "name": "ES384",
+      "description": "ECDSA P-384 with SHA-384. Signs AAuth tokens when the AAuth key is P-384.",
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "internal/jwtalg/jwtalg.go",
+            "additionalContext": "Accepted on agent assertions, actor tokens, key proofs and private_key_jwt client assertions"
+          },
+          {
+            "location": "internal/service/oauth_external_idp.go",
+            "additionalContext": "Accepted on tokens of registered external issuers"
+          },
+          {
+            "location": "pkg/dpop/alg.go",
+            "additionalContext": "Accepted on DPoP proofs"
+          },
+          {
+            "location": "internal/aauth/jwk.go",
+            "additionalContext": "AAuth agent, resource and Person Server signatures"
+          }
+        ]
+      },
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "signature",
+          "curve": "P-384",
+          "cryptoFunctions": [
+            "sign",
+            "verify"
+          ],
+          "nistQuantumSecurityLevel": 0
+        },
+        "oid": "1.2.840.10045.4.3.3"
+      },
+      "properties": [
+        {
+          "name": "zeroid:quantum-status",
+          "value": "quantum-vulnerable"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "alg:es512",
+      "name": "ES512",
+      "description": "ECDSA P-521 with SHA-512.",
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "internal/jwtalg/jwtalg.go",
+            "additionalContext": "Accepted on agent assertions, actor tokens, key proofs and private_key_jwt client assertions"
+          },
+          {
+            "location": "internal/service/oauth_external_idp.go",
+            "additionalContext": "Accepted on tokens of registered external issuers"
+          },
+          {
+            "location": "pkg/dpop/alg.go",
+            "additionalContext": "Accepted on DPoP proofs"
+          }
+        ]
+      },
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "signature",
+          "curve": "P-521",
+          "cryptoFunctions": [
+            "verify"
+          ],
+          "nistQuantumSecurityLevel": 0
+        },
+        "oid": "1.2.840.10045.4.3.4"
+      },
+      "properties": [
+        {
+          "name": "zeroid:quantum-status",
+          "value": "quantum-vulnerable"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "alg:ed25519",
+      "name": "Ed25519",
+      "description": "EdDSA. JOSE names it EdDSA or Ed25519.",
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "internal/service/signing_credential.go",
+            "additionalContext": "Public keys of workload signing credentials, which ZeroID attests and publishes"
+          },
+          {
+            "location": "pkg/dpop/alg.go",
+            "additionalContext": "Accepted on DPoP proofs"
+          },
+          {
+            "location": "internal/aauth/jwk.go",
+            "additionalContext": "AAuth agent, resource and Person Server signatures"
+          }
+        ]
+      },
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "signature",
+          "curve": "Ed25519",
+          "cryptoFunctions": [
+            "sign",
+            "verify"
+          ],
+          "nistQuantumSecurityLevel": 0
+        },
+        "oid": "1.3.101.112"
+      },
+      "properties": [
+        {
+          "name": "zeroid:quantum-status",
+          "value": "quantum-vulnerable"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "alg:hmac-sha-256",
+      "name": "HMAC-SHA-256",
+      "description": "",
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "internal/service/authcode.go",
+            "additionalContext": "Signs and verifies stateless authorization codes (HS256) with token.hmac_secret, at least 32 bytes"
+          },
+          {
+            "location": "internal/aauth/personserver/person.go",
+            "additionalContext": "Derives per-resource subject identifiers and interaction codes"
+          }
+        ]
+      },
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "mac",
+          "cryptoFunctions": [
+            "tag"
+          ]
+        },
+        "oid": "1.2.840.113549.2.9"
+      },
+      "properties": [
+        {
+          "name": "zeroid:quantum-status",
+          "value": "not-materially-affected"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "alg:sha-256",
+      "name": "SHA-256",
+      "description": "",
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "internal/service/apikey.go",
+            "additionalContext": "Stored form of API keys (192 random bits)"
+          },
+          {
+            "location": "internal/service/secret_hash.go",
+            "additionalContext": "Stored form of client secrets (256 random bits)"
+          },
+          {
+            "location": "internal/service/refresh_token.go",
+            "additionalContext": "Stored form of refresh tokens"
+          },
+          {
+            "location": "internal/service/authcode.go",
+            "additionalContext": "PKCE S256 and authorization code digests"
+          },
+          {
+            "location": "pkg/dpop/thumbprint.go",
+            "additionalContext": "Key thumbprints (RFC 7638)"
+          },
+          {
+            "location": "pkg/dpop/verifier.go",
+            "additionalContext": "DPoP token and body hashes"
+          },
+          {
+            "location": "internal/aauth/httpsig.go",
+            "additionalContext": "HTTP Content-Digest"
+          }
+        ]
+      },
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "hash",
+          "parameterSetIdentifier": "256",
+          "cryptoFunctions": [
+            "digest"
+          ],
+          "nistQuantumSecurityLevel": 2
+        },
+        "oid": "2.16.840.1.101.3.4.2.1"
+      },
+      "properties": [
+        {
+          "name": "zeroid:quantum-status",
+          "value": "not-materially-affected"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "alg:sha-512",
+      "name": "SHA-512",
+      "description": "",
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "internal/aauth/httpsig.go",
+            "additionalContext": "HTTP Content-Digest"
+          }
+        ]
+      },
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "hash",
+          "parameterSetIdentifier": "512",
+          "cryptoFunctions": [
+            "digest"
+          ],
+          "nistQuantumSecurityLevel": 5
+        },
+        "oid": "2.16.840.1.101.3.4.2.3"
+      },
+      "properties": [
+        {
+          "name": "zeroid:quantum-status",
+          "value": "not-materially-affected"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "alg:bcrypt",
+      "name": "bcrypt",
+      "description": "Not a FIPS-approved algorithm.",
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "internal/service/oauth_client.go",
+            "additionalContext": "Stored form of dynamic registration access tokens"
+          },
+          {
+            "location": "internal/service/secret_hash.go",
+            "additionalContext": "Client secrets stored by earlier versions, or when SHA-256 storage is turned off"
+          }
+        ]
+      },
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "kdf",
+          "cryptoFunctions": [
+            "digest"
+          ]
+        }
+      },
+      "properties": [
+        {
+          "name": "zeroid:quantum-status",
+          "value": "not-materially-affected"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "protocol:tls",
+      "name": "TLS",
+      "description": "ZeroID serves plain HTTP: TLS to clients ends at the deployer's proxy and is outside this inventory. Outbound HTTPS and PostgreSQL connections use Go's crypto/tls and set no key-exchange or cipher restrictions of their own.",
+      "cryptoProperties": {
+        "assetType": "protocol",
+        "protocolProperties": {
+          "type": "tls"
+        }
+      },
+      "properties": [
+        {
+          "name": "zeroid:quantum-status",
+          "value": "depends-on-deployment"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "key:issuer-mldsa",
+      "name": "Token signing key, ML-DSA",
+      "description": "keys.mldsa_private_key_path. Not set by default.",
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "internal/signing/jwks.go"
+          }
+        ]
+      },
+      "cryptoProperties": {
+        "assetType": "related-crypto-material",
+        "relatedCryptoMaterialProperties": {
+          "type": "private-key",
+          "algorithmRef": "alg:ml-dsa-65"
+        }
+      },
+      "properties": [
+        {
+          "name": "zeroid:quantum-status",
+          "value": "post-quantum"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "key:issuer-rsa",
+      "name": "Token signing key, RSA",
+      "description": "keys.rsa_private_key_path. The default signer.",
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "internal/signing/jwks.go"
+          }
+        ]
+      },
+      "cryptoProperties": {
+        "assetType": "related-crypto-material",
+        "relatedCryptoMaterialProperties": {
+          "type": "private-key",
+          "algorithmRef": "alg:rs256"
+        }
+      },
+      "properties": [
+        {
+          "name": "zeroid:quantum-status",
+          "value": "quantum-vulnerable"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "key:issuer-ec",
+      "name": "Token signing key, P-256",
+      "description": "keys.private_key_path. Signs when no RSA key is set; keys.retire_ec_key stops publishing it.",
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "internal/signing/jwks.go"
+          }
+        ]
+      },
+      "cryptoProperties": {
+        "assetType": "related-crypto-material",
+        "relatedCryptoMaterialProperties": {
+          "type": "private-key",
+          "algorithmRef": "alg:es256"
+        }
+      },
+      "properties": [
+        {
+          "name": "zeroid:quantum-status",
+          "value": "quantum-vulnerable"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "key:authcode-hmac",
+      "name": "Authorization code secret",
+      "description": "token.hmac_secret.",
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "internal/service/authcode.go"
+          }
+        ]
+      },
+      "cryptoProperties": {
+        "assetType": "related-crypto-material",
+        "relatedCryptoMaterialProperties": {
+          "type": "shared-secret",
+          "algorithmRef": "alg:hmac-sha-256"
+        }
+      },
+      "properties": [
+        {
+          "name": "zeroid:quantum-status",
+          "value": "not-materially-affected"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:golang/std",
+      "name": "Go standard library",
+      "purl": "pkg:golang/std",
+      "description": "All primitives except bcrypt. Built with GOFIPS140=v1.26.0 they come from the Go Cryptographic Module v1.26.0 (CMVP certificate 5581)."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:golang/github.com/lestrrat-go/jwx/v4",
+      "name": "github.com/lestrrat-go/jwx/v4",
+      "purl": "pkg:golang/github.com/lestrrat-go/jwx/v4",
+      "description": "JWT, JWS and JWK. The version is in go.mod."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:golang/golang.org/x/crypto",
+      "name": "golang.org/x/crypto",
+      "purl": "pkg:golang/golang.org/x/crypto",
+      "description": "bcrypt only. The version is in go.mod."
+    }
+  ]
+}
