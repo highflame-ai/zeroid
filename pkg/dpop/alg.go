@@ -21,6 +21,9 @@ var allowedAlgs = map[string]struct{}{
 	"PS256": {},
 	"PS384": {},
 	"PS512": {},
+	// Post-quantum: FIPS 204, RFC 9964.
+	"ML-DSA-65": {},
+	"ML-DSA-87": {},
 }
 
 // AllowedAlgorithms returns a sorted copy of the alg allow-list. Useful for
@@ -35,9 +38,7 @@ func AllowedAlgorithms() []string {
 	return out
 }
 
-// isAllowedAlg returns true if alg is in the allow-list. Single source of
-// truth for both proof parsing (early-reject) and signature verification
-// (defense-in-depth).
+// isAllowedAlg returns true if alg is in the allow-list.
 func isAllowedAlg(alg string) bool {
 	_, ok := allowedAlgs[alg]
 	return ok

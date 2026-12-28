@@ -4,6 +4,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
@@ -24,7 +25,7 @@ type testKey struct {
 }
 
 // genTestKey returns a freshly-generated keypair for the given alg.
-// Supported algs: ES256, ES384, EdDSA, RS256.
+// Supported algs: ES256, ES384, EdDSA, RS256, ML-DSA-44/65/87.
 func genTestKey(t *testing.T, alg string) testKey {
 	t.Helper()
 	switch alg {
@@ -63,6 +64,19 @@ func genTestKey(t *testing.T, alg string) testKey {
 		pj := mustImport(t, priv)
 		uj := mustImport(t, &pub)
 		return testKey{alg: jwa.RS256(), algStr: alg, private: pj, public: uj}
+	case "ML-DSA-44", "ML-DSA-65", "ML-DSA-87":
+		params := map[string]mldsa.Parameters{
+			"ML-DSA-44": mldsa.MLDSA44(), "ML-DSA-65": mldsa.MLDSA65(), "ML-DSA-87": mldsa.MLDSA87(),
+		}[alg]
+		priv, err := mldsa.GenerateKey(params)
+		if err != nil {
+			t.Fatalf("mldsa.GenerateKey: %v", err)
+		}
+		sigAlg, ok := jwa.LookupSignatureAlgorithm(alg)
+		if !ok {
+			t.Fatalf("jwx does not know %q", alg)
+		}
+		return testKey{alg: sigAlg, algStr: alg, private: mustImport(t, priv), public: mustImport(t, priv.PublicKey())}
 	default:
 		t.Fatalf("genTestKey: unsupported alg %q", alg)
 		return testKey{}

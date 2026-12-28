@@ -46,6 +46,13 @@ func RequireBodyHash() Option {
 	return func(v *Verifier) { v.requireBodyHash = true }
 }
 
+// WithAlgorithms narrows the accepted proof algorithms to algs, for example to
+// ML-DSA alone. Each must be one AllowedAlgorithms lists: the option cannot
+// widen the policy, and NewVerifier refuses anything else.
+func WithAlgorithms(algs ...string) Option {
+	return func(v *Verifier) { v.algs = algs }
+}
+
 // WithURLNormalizer overrides the htu normalization function. Default
 // behavior strips query and fragment per RFC 9449 §4.3, case-folds scheme
 // and host per RFC 3986 §6.2.2, and strips default ports per §3.2.3.

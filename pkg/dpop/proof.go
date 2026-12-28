@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/lestrrat-go/jwx/v4/jwa"
@@ -102,7 +103,7 @@ type proofClaims struct {
 // proofs (4xx) rather than allowed to surface from the downstream store as
 // truncation errors (which a column-bound store would otherwise mis-map to
 // 5xx). Zero disables the check.
-func parseAndVerify(raw string, normalizeURL func(string) string, maxJTILen int) (*Proof, error) {
+func parseAndVerify(raw string, algs []string, normalizeURL func(string) string, maxJTILen int) (*Proof, error) {
 	if raw == "" {
 		return nil, withCause(ErrInvalidProof, errors.New("proof is empty"))
 	}
@@ -135,7 +136,7 @@ func parseAndVerify(raw string, normalizeURL func(string) string, maxJTILen int)
 		return nil, wrap(CodeInvalidProof, "proof header missing alg", nil)
 	}
 	alg := algObj.String()
-	if !isAllowedAlg(alg) {
+	if !slices.Contains(algs, alg) {
 		return nil, wrap(CodeUnsupportedAlg, fmt.Sprintf("alg %q is not in the allow-list", alg), nil)
 	}
 
@@ -235,7 +236,8 @@ func isPrivateJWK(k jwk.Key) bool {
 	switch k.(type) {
 	case jwk.RSAPrivateKey,
 		jwk.ECDSAPrivateKey,
-		jwk.OKPPrivateKey:
+		jwk.OKPPrivateKey,
+		jwk.AKPPrivateKey:
 		return true
 	}
 	return false
@@ -260,6 +262,11 @@ func algMatchesKey(alg string, k jwk.Key) bool {
 	case jwa.OKP():
 		// OKP (Ed25519/Ed448) signs EdDSA.
 		return alg == "EdDSA"
+	case jwa.AKP():
+		// The key names its own parameter set (RFC 9964): an ML-DSA-65 key
+		// signs ML-DSA-65 only.
+		own, ok := k.Algorithm()
+		return ok && own.String() == alg
 	}
 	return false
 }

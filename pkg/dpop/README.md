@@ -67,6 +67,9 @@ Asymmetric signing only:
 - `EdDSA` (Ed25519 / Ed448)
 - `RS256` `RS384` `RS512` (RSA-PKCS1)
 - `PS256` `PS384` `PS512` (RSA-PSS)
+- `ML-DSA-65` `ML-DSA-87` (post-quantum, FIPS 204; the key's own `alg` must match the header). A proof is about 8 KB or 11 KB, so check your proxies' header limits.
+
+`WithAlgorithms` narrows this list, for example to ML-DSA alone. It cannot add to it.
 
 Rejected, unconditionally:
 
