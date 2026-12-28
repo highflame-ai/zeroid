@@ -175,7 +175,7 @@ func TestPostQuantumAccessToken(t *testing.T) {
 	require.Equal(t, false, introspect(t, token)["active"])
 }
 
-// Without the key the parameter is refused, not ignored.
+// Without the key the parameter is refused, not ignored, and both key lists agree.
 func TestPostQuantumAccessToken_NoKey(t *testing.T) {
 	key := generateKey(t)
 	agent := registerIdentity(t, uid("no-pq"), []string{"data:read"}, ecPublicKeyPEM(t, key))
@@ -188,9 +188,8 @@ func TestPostQuantumAccessToken_NoKey(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, resp.StatusCode, "%v", body)
 	require.Equal(t, "invalid_request", body["error"])
 
-	resp = get(t, "/.well-known/jwks-pq.json", nil)
-	_ = resp.Body.Close()
-	require.Equal(t, http.StatusNotFound, resp.StatusCode)
+	// Verifiers can already read the other keys there.
+	require.Equal(t, decode(t, get(t, "/.well-known/jwks.json", nil)), decode(t, get(t, "/.well-known/jwks-pq.json", nil)))
 	require.NotContains(t, decode(t, get(t, "/.well-known/oauth-authorization-server", nil)), "post_quantum_jwks_uri")
 }
 

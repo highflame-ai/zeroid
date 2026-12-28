@@ -42,7 +42,7 @@ The last three refuse everything else, and ZeroID does not start if the configur
 
 Each step works on its own. Follow this order when agents and services are already running.
 
-1. **Update every service that verifies ZeroID tokens** to a version that accepts ML-DSA, such as the current [`pkg/authjwt`](../pkg/authjwt), and point it at `/.well-known/jwks-pq.json`. That document lists every key, so today's tokens still verify. `/.well-known/jwks.json` leaves the ML-DSA key out while the classical keys are in use.
+1. **Update every service that verifies ZeroID tokens** to a version that accepts ML-DSA, such as the current [`pkg/authjwt`](../pkg/authjwt), and point it at `/.well-known/jwks-pq.json`. Every ZeroID server with ML-DSA support publishes that document, with or without an ML-DSA key. It lists every key, so today's tokens still verify. `/.well-known/jwks.json` leaves the ML-DSA key out while the classical keys are in use.
 2. **Raise header limits** on your proxies. See [Sizes](#sizes).
 3. **Create the key** with OpenSSL 3.5 or later, and set `keys.mldsa_private_key_path` (`ZEROID_MLDSA_PRIVATE_KEY_PATH`) on every replica:
 

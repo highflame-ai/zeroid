@@ -54,7 +54,8 @@ type ProtectedResourceMetadataOutput struct {
 // ── Well-known routes ────────────────────────────────────────────────────────
 
 // postQuantumJWKSPath serves every key an access token may be signed with,
-// the ML-DSA key included. The standard JWKS leaves that key out.
+// the ML-DSA key included. The standard JWKS leaves that key out. It is served
+// without an ML-DSA key too, so verifiers can move to it before there is one.
 const postQuantumJWKSPath = "/.well-known/jwks-pq.json"
 
 func (a *API) registerWellKnownRoutes(api huma.API) {
@@ -62,7 +63,7 @@ func (a *API) registerWellKnownRoutes(api huma.API) {
 		OperationID: "jwks-pq",
 		Method:      http.MethodGet,
 		Path:        postQuantumJWKSPath,
-		Summary:     "JSON Web Key Set including the ML-DSA key (RFC 9964)",
+		Summary:     "JSON Web Key Set including any ML-DSA key (RFC 9964)",
 		Tags:        []string{"Discovery"},
 	}, a.postQuantumJWKSOp)
 
@@ -112,9 +113,6 @@ func (a *API) jwksOp(_ context.Context, _ *struct{}) (*JWKSOutput, error) {
 }
 
 func (a *API) postQuantumJWKSOp(_ context.Context, _ *struct{}) (*JWKSOutput, error) {
-	if !a.jwksSvc.HasMLDSAKey() {
-		return nil, huma.Error404NotFound("this server has no ML-DSA key")
-	}
 	return &JWKSOutput{Body: a.jwksSvc.VerificationKeySet()}, nil
 }
 
