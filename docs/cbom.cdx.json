@@ -712,7 +712,7 @@
       "type": "cryptographic-asset",
       "bom-ref": "alg:bcrypt",
       "name": "bcrypt",
-      "description": "Not a FIPS-approved algorithm.",
+      "description": "Not a FIPS-approved algorithm. Checks values stored by earlier versions; new values use SHA-256 by default.",
       "evidence": {
         "occurrences": [
           {

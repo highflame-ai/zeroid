@@ -13,7 +13,7 @@ It is off by default for the tokens ZeroID signs. Nothing changes for existing a
 | DPoP proofs | ML-DSA-44, 65 or 87 | Sign the proof with an ML-DSA key |
 | Access tokens, delegated ones included | ML-DSA-44, 65 or 87, by the key you configure | Configure a key, then ask per request, or use a post-quantum profile for every token |
 
-API keys, client secrets, refresh tokens and authorization codes are not at the same risk. They rely on random values, SHA-256, bcrypt and HMAC-SHA-256, which no known quantum attack breaks in practice.
+API keys, client secrets, refresh tokens, registration access tokens and authorization codes are not at the same risk. They rely on random values, SHA-256 and HMAC-SHA-256, which no known quantum attack breaks in practice. ML-DSA only signs, so it does not replace hashing.
 
 ## Crypto profiles
 
@@ -50,11 +50,11 @@ Each step works on its own. Follow this order when agents and services are alrea
    openssl genpkey -algorithm ML-DSA-65 -provparam ml-dsa.output_formats=seed-only -out mldsa_private.pem
    ```
 
-   For the `cnsa-2.0` profile, use `ML-DSA-87` here and in the next step.
+   For another size, change the name here and in the next step. The `cnsa-2.0` profile needs `ML-DSA-87`. An `ML-DSA-44` key needs `post-quantum-compact`, or the default profile.
 
 4. **Ask for a post-quantum token** by adding `access_token_signed_response_alg=ML-DSA-65` to a token request, on any grant. Ask each time, token refreshes included. A server without the key refuses the request. It never signs with something else instead.
 5. **Move agents** to ML-DSA keys by [rotating their key](identity-lifecycle.md). An agent keeps its identity when its key changes.
-6. **Require it.** Once every agent, client and verifier is ready, set `keys.crypto_profile` to `post-quantum` or `cnsa-2.0`. ZeroID then signs every token with ML-DSA. It refuses classical signatures from agents and clients, on DPoP proofs, and on tokens it issued earlier. It also refuses to register an agent key, or an inline client key set, that the profile does not accept.
+6. **Require it.** Once every agent, client and verifier is ready, set `keys.crypto_profile` to `post-quantum`, `post-quantum-compact` or `cnsa-2.0`. ZeroID then signs every token with ML-DSA. It refuses classical signatures from agents and clients, on DPoP proofs, and on tokens it issued earlier. It also refuses to register an agent key, or an inline client key set, that the profile does not accept.
 
 Versions of ZeroID without ML-DSA support refuse agents that have moved to ML-DSA keys, so plan for that before you roll back.
 
@@ -67,7 +67,7 @@ ML-DSA keys and signatures are much larger than the ones they replace. Approxima
 | Access token | 1.5 KB (RS256) | 4.4 KB | 5.6 KB | 7.5 KB |
 | DPoP proof | 0.5 KB (ES256) | 6 KB | 8 KB | 11 KB |
 
-Token size depends on its claims. Many proxies limit a header line to 8 KB by default. In nginx, `large_client_header_buffers 4 16k;` is enough for both. Without DPoP, an ML-DSA-65 access token usually fits the default.
+Token size depends on its claims. Many proxies limit a header line to 8 KB by default. In nginx, `large_client_header_buffers 4 16k;` is enough for every size. The default usually fits an ML-DSA-65 access token without DPoP, and both headers with ML-DSA-44.
 
 ## Which size to use
 
