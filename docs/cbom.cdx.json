@@ -41,6 +41,10 @@
           {
             "location": "pkg/authjwt/alg.go",
             "additionalContext": "Accepted by the verifier library for resource servers"
+          },
+          {
+            "location": "internal/attestation/oidc.go",
+            "additionalContext": "Accepted on OIDC attestation tokens, by the issuer's published key"
           }
         ]
       },
@@ -86,6 +90,10 @@
           {
             "location": "pkg/authjwt/alg.go",
             "additionalContext": "Accepted by the verifier library for resource servers"
+          },
+          {
+            "location": "internal/attestation/oidc.go",
+            "additionalContext": "Accepted on OIDC attestation tokens, by the issuer's published key"
           }
         ]
       },
@@ -131,6 +139,10 @@
           {
             "location": "pkg/authjwt/alg.go",
             "additionalContext": "Accepted by the verifier library for resource servers"
+          },
+          {
+            "location": "internal/attestation/oidc.go",
+            "additionalContext": "Accepted on OIDC attestation tokens, by the issuer's published key"
           }
         ]
       },
@@ -635,6 +647,10 @@
           {
             "location": "internal/aauth/jwk.go",
             "additionalContext": "AAuth agent, resource and Person Server signatures"
+          },
+          {
+            "location": "internal/attestation/oidc.go",
+            "additionalContext": "Accepted on OIDC attestation tokens, by the issuer's published key"
           }
         ]
       },

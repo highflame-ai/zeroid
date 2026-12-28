@@ -1409,7 +1409,7 @@ baseline:
 | `dpop_signing_alg_values_supported` | every algorithm of Section 7.2, or those of a post-quantum `keys.crypto_profile` | RFC 9449 §5.1 |
 | `token_endpoint_auth_signing_alg_values_supported` | the algorithms a `private_key_jwt` assertion may use, by the same profile | RFC 8414 §2 |
 | `access_token_signing_alg_values_supported` | the algorithms `access_token_signed_response_alg` may ask for, the default first; present only with an ML-DSA key | ZeroID |
-| `post_quantum_jwks_uri` | `<issuer>/.well-known/jwks-pq.json`, every key a token may be signed with; present only with an ML-DSA key | ZeroID |
+| `post_quantum_jwks_uri` | `<issuer>/.well-known/jwks-pq.json`, every key a token may be signed with; the member is present only with an ML-DSA key, the document is always served | ZeroID |
 | `backchannel_authentication_endpoint` | `<issuer>/oauth2/bc-authorize` | CIBA Core |
 | `backchannel_token_delivery_modes_supported` | `["poll","ping","push"]` | CIBA Core |
 | `backchannel_user_code_parameter_supported` | `false` | CIBA Core |
