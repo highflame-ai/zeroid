@@ -819,7 +819,7 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	// the self-service group below (public) and the proof-generation group on the
 	// admin router further down.
 	agentAuthCfg := internalMiddleware.AgentAuthConfig{
-		KeySet: jwksSvc.KeySet(),
+		KeySet: jwksSvc.VerificationKeySet(),
 		Issuer: cfg.Token.Issuer,
 		// RFC 9728 §5.1 breadcrumb on 401s — points cold-start clients at the PRM
 		// document so they can chain resource → PRM → AS metadata.
@@ -2908,6 +2908,11 @@ func newJWKSService(cfg KeysConfig) (*signing.JWKSService, error) {
 		}
 	} else {
 		log.Info().Msg("RSA keys not configured — api_key grant type will be unavailable")
+	}
+	if cfg.MLDSAPrivateKeyPath != "" {
+		if err := svc.LoadMLDSAKey(cfg.MLDSAPrivateKeyPath); err != nil {
+			return nil, fmt.Errorf("failed to load the ML-DSA key: %w", err)
+		}
 	}
 	return svc, nil
 }

@@ -19,6 +19,7 @@ import (
 	"go.opentelemetry.io/otel/metric"
 
 	"github.com/highflame-ai/zeroid/domain"
+	"github.com/highflame-ai/zeroid/internal/oautherror"
 	"github.com/highflame-ai/zeroid/internal/signing"
 	"github.com/highflame-ai/zeroid/internal/store/postgres"
 	"github.com/highflame-ai/zeroid/internal/telemetry"
@@ -1243,7 +1244,7 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 		_ = token.Set("act", actClaim)
 	}
 
-	// Sign with the issuer's current key, the same one for every grant. See
+	// Sign with the issuer's current key, or the one the request asked for. See
 	// accessTokenTyp for typ.
 	typ := accessTokenTyp(identityPolicy)
 	// Checked on the assembled token, after CustomClaims, so the aud a third
@@ -1270,6 +1271,16 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 		_ = token.Set("cnf", map[string]string{"jkt": req.DPoPKeyThumbprint})
 	}
 
+	signingKey, ok := s.jwksSvc.SigningKeyFor(accessTokenAlgFrom(ctx))
+	if !ok {
+		return nil, nil, fmt.Errorf("no signing key for the requested algorithm %q", accessTokenAlgFrom(ctx))
+	}
+	// The third party an exchange-only token is for reads the standard JWKS.
+	if exchangeOnly && signingKey.Alg != s.jwksSvc.SigningKey().Alg {
+		return nil, nil, oauthBadRequest(oautherror.InvalidRequest,
+			"access_token_signed_response_alg is not available for this audience")
+	}
+
 	var signed []byte
 	var signErr error
 	if req.AAuthTokenSigner != nil {
@@ -1282,7 +1293,7 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 		}
 		signed = []byte(aauthToken)
 	} else {
-		signed, signErr = jwt.Sign(token, s.jwksSvc.SigningKey().Option(typ))
+		signed, signErr = jwt.Sign(token, signingKey.Option(typ))
 	}
 	if signErr != nil {
 		return nil, nil, fmt.Errorf("failed to sign JWT: %w", signErr)

@@ -3,8 +3,10 @@ package signing
 import (
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/mldsa"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/pem"
 	"fmt"
 	"os"
@@ -18,15 +20,21 @@ import (
 
 // JWKSService holds the key new tokens are signed with and the JWKS that verifies
 // them. Load the EC key first when both are used: the last key loaded signs, and
-// every loaded key is published.
+// every loaded key is published. An ML-DSA key is the exception: it signs only
+// the access tokens that ask for it (SigningKeyFor), and is published apart
+// (VerificationKeySet).
 type JWKSService struct {
 	signingKey SigningKey
 	keySet     jwk.Set
+	// mldsaKey is the zero value when no ML-DSA key is loaded.
+	mldsaKey SigningKey
+	// allKeys is keySet and the ML-DSA key.
+	allKeys jwk.Set
 }
 
 // NewJWKSService returns a service with no keys. Load at least one.
 func NewJWKSService() *JWKSService {
-	return &JWKSService{keySet: jwk.NewSet()}
+	return &JWKSService{keySet: jwk.NewSet(), allKeys: jwk.NewSet()}
 }
 
 // SigningKey is an issuer key with the alg and kid its tokens carry.
@@ -45,10 +53,67 @@ func (k SigningKey) Option(typ string) jwt.SignOption {
 	return jwt.WithKey(k.Alg, k.Key, jws.WithProtectedHeaders(hdrs))
 }
 
-// SigningKey is the key every new token is signed with: the RSA key when one is
-// loaded, else the EC key.
+// SigningKey is the key a new token is signed with unless it asks for another:
+// the RSA key when one is loaded, else the EC key.
 func (s *JWKSService) SigningKey() SigningKey {
 	return s.signingKey
+}
+
+// SigningKeyFor returns the key that signs with alg: SigningKey for its own
+// algorithm or an empty alg, and the ML-DSA key, when loaded, for its own.
+func (s *JWKSService) SigningKeyFor(alg string) (SigningKey, bool) {
+	switch {
+	case alg == "" || alg == s.signingKey.Alg.String():
+		return s.signingKey, true
+	case s.HasMLDSAKey() && alg == s.mldsaKey.Alg.String():
+		return s.mldsaKey, true
+	}
+	return SigningKey{}, false
+}
+
+// SigningAlgs lists the algorithms SigningKeyFor accepts, the default first.
+func (s *JWKSService) SigningAlgs() []string {
+	algs := []string{s.signingKey.Alg.String()}
+	if s.HasMLDSAKey() {
+		algs = append(algs, s.mldsaKey.Alg.String())
+	}
+	return algs
+}
+
+// LoadMLDSAKey loads an ML-DSA-65 private key (FIPS 204), a PKCS#8 PEM that
+// holds the seed only. Its kid is its RFC 7638 thumbprint.
+func (s *JWKSService) LoadMLDSAKey(privateKeyPath string) error {
+	privPEM, err := os.ReadFile(privateKeyPath)
+	if err != nil {
+		return fmt.Errorf("failed to read ML-DSA private key file: %w", err)
+	}
+	block, _ := pem.Decode(privPEM)
+	if block == nil {
+		return fmt.Errorf("failed to decode PEM block from ML-DSA private key")
+	}
+	parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	if err != nil {
+		return fmt.Errorf("failed to parse ML-DSA private key: %w", err)
+	}
+	priv, ok := parsed.(*mldsa.PrivateKey)
+	if !ok || priv.PublicKey().Parameters() != mldsa.MLDSA65() {
+		return fmt.Errorf("private key is not ML-DSA-65")
+	}
+	pub, err := jwk.Import[jwk.Key](priv.PublicKey())
+	if err != nil {
+		return fmt.Errorf("failed to create JWK from ML-DSA key: %w", err)
+	}
+	sum, err := pub.Thumbprint(crypto.SHA256)
+	if err != nil {
+		return fmt.Errorf("failed to compute ML-DSA key thumbprint: %w", err)
+	}
+	keyID := base64.RawURLEncoding.EncodeToString(sum)
+	if err := addToKeySet(s.allKeys, priv.PublicKey(), keyID, jwa.MLDSA65(), "sig"); err != nil {
+		return fmt.Errorf("failed to add ML-DSA key to JWKS: %w", err)
+	}
+	s.mldsaKey = SigningKey{Alg: jwa.MLDSA65(), Key: priv, KeyID: keyID}
+	log.Info().Str("key_id", keyID).Msg("JWKS service loaded ML-DSA-65 key")
+	return nil
 }
 
 // recommendedRSABits is the RSA modulus size CNSA 1.0 asks for.
@@ -86,7 +151,7 @@ func (s *JWKSService) LoadECKeys(privateKeyPath, publicKeyPath, keyID string) er
 		return fmt.Errorf("public key is not ECDSA")
 	}
 
-	if err := addToKeySet(s.keySet, pubKey, keyID, jwa.ES256(), "sig"); err != nil {
+	if err := s.publish(pubKey, keyID, jwa.ES256()); err != nil {
 		return fmt.Errorf("failed to add EC key to JWKS: %w", err)
 	}
 
@@ -145,7 +210,7 @@ func (s *JWKSService) LoadRSAKeys(privateKeyPath, publicKeyPath, keyID string) e
 			Msg("RSA signing key is smaller than recommended")
 	}
 
-	if err := addToKeySet(s.keySet, rsaPubKey, keyID, jwa.RS256(), "sig"); err != nil {
+	if err := s.publish(rsaPubKey, keyID, jwa.RS256()); err != nil {
 		return fmt.Errorf("failed to add RSA key to JWKS: %w", err)
 	}
 
@@ -160,9 +225,30 @@ func (s *JWKSService) HasRSAKeys() bool {
 	return s.signingKey.Alg == jwa.RS256()
 }
 
-// KeySet returns the JWKS containing all public keys (EC + RSA if loaded).
+// KeySet returns the public keys every verifier can read (EC + RSA if loaded).
+// It is what /.well-known/jwks.json publishes. An ML-DSA key is left out: a
+// verifier that does not know its key type may refuse the whole set.
 func (s *JWKSService) KeySet() jwk.Set {
 	return s.keySet
+}
+
+// VerificationKeySet returns every public key an access token of this server
+// may be signed with: KeySet, and the ML-DSA key if loaded.
+func (s *JWKSService) VerificationKeySet() jwk.Set {
+	return s.allKeys
+}
+
+// HasMLDSAKey returns true if an ML-DSA key has been loaded.
+func (s *JWKSService) HasMLDSAKey() bool {
+	return s != nil && s.mldsaKey.Key != nil
+}
+
+// publish adds a classical key to both sets.
+func (s *JWKSService) publish(pubKey crypto.PublicKey, keyID string, alg jwa.SignatureAlgorithm) error {
+	if err := addToKeySet(s.keySet, pubKey, keyID, alg, "sig"); err != nil {
+		return err
+	}
+	return addToKeySet(s.allKeys, pubKey, keyID, alg, "sig")
 }
 
 // addToKeySet creates a JWK from a public key and adds it to the set. The

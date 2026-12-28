@@ -6,6 +6,8 @@ import (
 	"crypto/mldsa"
 	"encoding/base64"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -15,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/highflame-ai/zeroid/domain"
+	"github.com/highflame-ai/zeroid/pkg/authjwt"
 )
 
 // A private_key_jwt client may register an ML-DSA key of its own. The key
@@ -47,6 +50,18 @@ func TestClientAssertion_MLDSA(t *testing.T) {
 
 	good := sign(jwa.MLDSA65(), key)
 	require.NoError(t, verify(good))
+
+	// The same set published at a jwks_uri.
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(raw)
+	}))
+	t.Cleanup(origin.Close)
+	byURI := clientAssertionSvc(newFakeReplay())
+	byURI.clientJWKS = NewClientJWKSCache(8, authjwt.WithHTTPClient(origin.Client()))
+	require.NoError(t, byURI.verifyClientAssertion(context.Background(),
+		&domain.OAuthClient{ClientID: "pq-client", TokenEndpointAuthMethod: clientAuthMethodPrivateKeyJWT, JWKSURI: origin.URL},
+		"pq-client", good, clientAssertionTypeJWTBearer))
 
 	require.Error(t, verify(sign(jwa.MLDSA87(), other87)), "another parameter set")
 	require.Error(t, verify(sign(jwa.ES256(), newECKey(t))), "an EC key")

@@ -55,7 +55,7 @@ type ProtectedResourceMetadataOutput struct {
 
 // clientAssertionSigningAlgs is the algorithm set a private_key_jwt client may
 // sign its client_assertion with, advertised on every endpoint that accepts one.
-// Kept deliberately in step with jwtalg.ValidateAssertion's allow-list, which is what
+// Kept deliberately in step with jwtalg.ValidateWithMLDSA's allow-list, which is what
 // actually gates the JWS header at verification time — this member is the
 // advertised view of that same set, and the two drifting apart would recreate
 // the advertised-but-unusable gap this whole change exists to close.
@@ -66,7 +66,19 @@ var clientAssertionSigningAlgs = []string{
 	"ML-DSA-65", "ML-DSA-87",
 }
 
+// postQuantumJWKSPath serves every key an access token may be signed with,
+// the ML-DSA key included. The standard JWKS leaves that key out.
+const postQuantumJWKSPath = "/.well-known/jwks-pq.json"
+
 func (a *API) registerWellKnownRoutes(api huma.API) {
+	huma.Register(api, huma.Operation{
+		OperationID: "jwks-pq",
+		Method:      http.MethodGet,
+		Path:        postQuantumJWKSPath,
+		Summary:     "JSON Web Key Set including the ML-DSA key (RFC 9964)",
+		Tags:        []string{"Discovery"},
+	}, a.postQuantumJWKSOp)
+
 	huma.Register(api, huma.Operation{
 		OperationID: "jwks",
 		Method:      http.MethodGet,
@@ -110,6 +122,13 @@ func (a *API) registerWellKnownRoutes(api huma.API) {
 
 func (a *API) jwksOp(_ context.Context, _ *struct{}) (*JWKSOutput, error) {
 	return &JWKSOutput{Body: a.jwksSvc.KeySet()}, nil
+}
+
+func (a *API) postQuantumJWKSOp(_ context.Context, _ *struct{}) (*JWKSOutput, error) {
+	if !a.jwksSvc.HasMLDSAKey() {
+		return nil, huma.Error404NotFound("this server has no ML-DSA key")
+	}
+	return &JWKSOutput{Body: a.jwksSvc.VerificationKeySet()}, nil
 }
 
 // spiffeRefreshHintSeconds is the suggested polling interval for SPIFFE
@@ -388,6 +407,13 @@ func (a *API) buildASMetadata() map[string]any {
 		// the members above: with no servable flow there are no authorization
 		// responses to describe.
 		body["authorization_response_iss_parameter_supported"] = true
+	}
+
+	// Not registered members (RFC 8414 §2 allows others): how a client asks for
+	// a post-quantum access token, and where a verifier finds its key.
+	if a.jwksSvc.HasMLDSAKey() {
+		body["access_token_signing_alg_values_supported"] = a.jwksSvc.SigningAlgs()
+		body["post_quantum_jwks_uri"] = a.issuer + postQuantumJWKSPath
 	}
 
 	// CIMD (draft-ietf-oauth-client-id-metadata-document). Advertise support

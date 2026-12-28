@@ -3,6 +3,7 @@ package signing
 import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -87,4 +88,40 @@ func TestSigningKeyMigration(t *testing.T) {
 	require.NoError(t, err)
 	_, err = jwt.Parse(oldToken, jwt.WithKeySet(retired.KeySet()))
 	require.Error(t, err, "a retired EC key must not verify anything")
+}
+
+// Whatever the load order, an ML-DSA key never becomes the default signer and
+// is never in the standard set.
+func TestMLDSAKeyIsSeparate(t *testing.T) {
+	rsaPriv, rsaPub := rsaFiles(t)
+	key := func(p mldsa.Parameters) string {
+		k, err := mldsa.GenerateKey(p)
+		require.NoError(t, err)
+		der, err := x509.MarshalPKCS8PrivateKey(k)
+		return writePEM(t, "mldsa.pem", "PRIVATE KEY", der, err)
+	}
+
+	s := NewJWKSService()
+	require.NoError(t, s.LoadRSAKeys(rsaPriv, rsaPub, "rsa"))
+	_, ok := s.SigningKeyFor("ML-DSA-65")
+	require.False(t, ok)
+	require.NoError(t, s.LoadMLDSAKey(key(mldsa.MLDSA65())))
+
+	require.Equal(t, "RS256", s.SigningKey().Alg.String())
+	require.True(t, s.HasRSAKeys())
+	require.Equal(t, 1, s.KeySet().Len())
+	require.Equal(t, 2, s.VerificationKeySet().Len())
+	k, ok := s.SigningKeyFor("ML-DSA-65")
+	require.True(t, ok)
+	tok, err := jwt.NewBuilder().Subject("s").Build()
+	require.NoError(t, err)
+	raw, err := jwt.Sign(tok, k.Option("JWT"))
+	require.NoError(t, err)
+	_, err = jwt.Parse(raw, jwt.WithKeySet(s.VerificationKeySet()))
+	require.NoError(t, err)
+	_, err = jwt.Parse(raw, jwt.WithKeySet(s.KeySet()))
+	require.Error(t, err)
+
+	require.ErrorContains(t, NewJWKSService().LoadMLDSAKey(key(mldsa.MLDSA44())), "not ML-DSA-65")
+	require.ErrorContains(t, NewJWKSService().LoadMLDSAKey(rsaPriv), "not ML-DSA-65")
 }

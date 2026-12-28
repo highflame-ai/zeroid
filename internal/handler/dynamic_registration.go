@@ -432,7 +432,7 @@ func (a *API) validateInitialAccessToken(ctx context.Context, authHeader, proof 
 	}
 
 	parsed, err := jwt.Parse([]byte(tokenStr),
-		jwt.WithKeySet(a.jwksSvc.KeySet()),
+		jwt.WithKeySet(a.jwksSvc.VerificationKeySet()),
 		jwt.WithValidate(true),
 		jwt.WithIssuer(a.issuer),
 		jwt.WithAudience(a.issuer),

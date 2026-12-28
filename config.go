@@ -956,6 +956,11 @@ type KeysConfig struct {
 	// ES256 token this issuer signed is refused from then on. Set it only
 	// once those tokens have expired. Requires the RSA key. Default false.
 	RetireECKey bool `koanf:"retire_ec_key"`
+	// MLDSAPrivateKeyPath is an ML-DSA-65 key (FIPS 204), a PKCS#8 PEM holding
+	// the seed only. With it set, a token request may ask for a post-quantum
+	// access token (access_token_signed_response_alg=ML-DSA-65). Every other
+	// token is signed as before. Empty turns the option off.
+	MLDSAPrivateKeyPath string `koanf:"mldsa_private_key_path"`
 }
 
 // hasRSA reports whether an RSA key pair is configured.
@@ -1853,13 +1858,14 @@ var envMapping = map[string]string{
 	"ZEROID_AUTO_MIGRATE": "database.auto_migrate",
 
 	// Keys
-	"ZEROID_PRIVATE_KEY_PATH":     "keys.private_key_path",
-	"ZEROID_PUBLIC_KEY_PATH":      "keys.public_key_path",
-	"ZEROID_KEY_ID":               "keys.key_id",
-	"ZEROID_RSA_PRIVATE_KEY_PATH": "keys.rsa_private_key_path",
-	"ZEROID_RSA_PUBLIC_KEY_PATH":  "keys.rsa_public_key_path",
-	"ZEROID_RSA_KEY_ID":           "keys.rsa_key_id",
-	"ZEROID_RETIRE_EC_KEY":        "keys.retire_ec_key",
+	"ZEROID_PRIVATE_KEY_PATH":       "keys.private_key_path",
+	"ZEROID_PUBLIC_KEY_PATH":        "keys.public_key_path",
+	"ZEROID_KEY_ID":                 "keys.key_id",
+	"ZEROID_RSA_PRIVATE_KEY_PATH":   "keys.rsa_private_key_path",
+	"ZEROID_RSA_PUBLIC_KEY_PATH":    "keys.rsa_public_key_path",
+	"ZEROID_RSA_KEY_ID":             "keys.rsa_key_id",
+	"ZEROID_RETIRE_EC_KEY":          "keys.retire_ec_key",
+	"ZEROID_MLDSA_PRIVATE_KEY_PATH": "keys.mldsa_private_key_path",
 
 	"ZEROID_SIGNING_CREDS_MAX_TTL_SECONDS":      "signing_credentials.max_ttl_seconds",
 	"ZEROID_SIGNING_CREDS_AUDIT_RETENTION_DAYS": "signing_credentials.audit_retention_days",

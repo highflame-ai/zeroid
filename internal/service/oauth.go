@@ -755,9 +755,13 @@ func (s *OAuthService) RegisterGrantAcceptingResource(name string, handler Custo
 // (multi-tenant client_id lookup) and optional for other grants where tenant
 // is derived from the credential material (WIMSE URI, auth code JWT, etc.).
 type TokenRequest struct {
-	GrantType    string
-	ClientID     string
-	ClientSecret string
+	GrantType string
+	// AccessTokenAlg asks for an access token signed with this algorithm.
+	// Empty means the server's default. One the server cannot sign with is
+	// refused, never replaced by the default.
+	AccessTokenAlg string
+	ClientID       string
+	ClientSecret   string
 	// ClientAssertion / ClientAssertionType carry RFC 7523 §2.2 private_key_jwt
 	// CLIENT AUTHENTICATION — distinct from Assertion below, which is the RFC
 	// 7523 §2.1 authorization GRANT. The two are easy to conflate because both
@@ -885,6 +889,14 @@ func (s *OAuthService) Token(ctx context.Context, req TokenRequest) (tok *domain
 	// both mistakes is told about the structural one first.
 	if err := checkResourceAudienceExclusive(req); err != nil {
 		return nil, err
+	}
+	// Refused here, before any grant spends a single-use code or assertion.
+	if req.AccessTokenAlg != "" {
+		if _, ok := s.jwksSvc.SigningKeyFor(req.AccessTokenAlg); !ok {
+			return nil, oauthBadRequest(oautherror.InvalidRequest,
+				fmt.Sprintf("access_token_signed_response_alg %.16q is not supported by this server", req.AccessTokenAlg))
+		}
+		ctx = withAccessTokenAlg(ctx, req.AccessTokenAlg)
 	}
 	validatedResources, err := validateResourceIndicators(req.Resource)
 	if err != nil {
@@ -1241,7 +1253,7 @@ func (s *OAuthService) jwtBearer(ctx context.Context, req TokenRequest) (*domain
 	}
 
 	// Reject alg=none / HS* before any further work — JWT-SVID §3.
-	if err := jwtalg.ValidateAssertion(req.Assertion); err != nil {
+	if err := jwtalg.ValidateWithMLDSA(req.Assertion); err != nil {
 		return nil, oauthBadRequestCause(oautherror.InvalidGrant, "assertion JWT uses an unsupported algorithm", err)
 	}
 
@@ -1432,7 +1444,7 @@ func (s *OAuthService) tokenExchange(ctx context.Context, req TokenRequest) (*do
 
 	// Step 2: Verify the actor_token (sub-agent's signed JWT assertion).
 	// Reject alg=none / HS* before any further work — JWT-SVID §3.
-	if err := jwtalg.ValidateAssertion(req.ActorToken); err != nil {
+	if err := jwtalg.ValidateWithMLDSA(req.ActorToken); err != nil {
 		return nil, oauthBadRequestCause(oautherror.InvalidGrant, "actor_token uses an unsupported algorithm", err)
 	}
 	actorPeeked, err := jwt.ParseInsecure([]byte(req.ActorToken))
@@ -4362,11 +4374,11 @@ func (s *OAuthService) parseToken(tokenStr string, validate bool) (jwt.Token, er
 	// Belt-and-braces. WithKeySet trusts the key's own alg, so this isn't
 	// exploitable today — but if the bundle ever ships a key without alg,
 	// the verifier's fallback widens. Cheaper to gate up-front.
-	if err := jwtalg.Validate(tokenStr); err != nil {
+	if err := jwtalg.ValidateWithMLDSA(tokenStr); err != nil {
 		return nil, err
 	}
 	return jwt.Parse([]byte(tokenStr),
-		jwt.WithKeySet(s.jwksSvc.KeySet()),
+		jwt.WithKeySet(s.jwksSvc.VerificationKeySet()),
 		jwt.WithValidate(validate),
 	)
 }

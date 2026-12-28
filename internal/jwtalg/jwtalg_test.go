@@ -23,7 +23,7 @@ func TestMLDSAOnlyInAssertions(t *testing.T) {
 		for name, got := range map[string]struct {
 			err error
 			ok  bool
-		}{"Validate": {Validate(tok), want.validate}, "ValidateAssertion": {ValidateAssertion(tok), want.assertion}} {
+		}{"Validate": {Validate(tok), want.validate}, "ValidateWithMLDSA": {ValidateWithMLDSA(tok), want.assertion}} {
 			if got.ok {
 				require.NoError(t, got.err, "%s %q", name, alg)
 			} else {

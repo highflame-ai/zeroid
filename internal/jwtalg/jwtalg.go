@@ -23,7 +23,7 @@ var allowed = map[string]struct{}{
 	"PS256": {}, "PS384": {}, "PS512": {},
 }
 
-// postQuantum is what ValidateAssertion accepts beside allowed: ML-DSA
+// postQuantum is what ValidateWithMLDSA accepts beside allowed: ML-DSA
 // (FIPS 204, RFC 9964).
 var postQuantum = map[string]struct{}{
 	"ML-DSA-65": {}, "ML-DSA-87": {},
@@ -42,11 +42,11 @@ func Validate(tokenStr string) error {
 	return nil
 }
 
-// ValidateAssertion is Validate for a JWT that an agent or an OAuth client
-// signs with the key it registered here: an assertion, an actor token or a key
-// proof. Those keys may also be ML-DSA. Tokens this server or an external
-// issuer signs go through Validate.
-func ValidateAssertion(tokenStr string) error {
+// ValidateWithMLDSA is Validate for a JWT whose key may also be ML-DSA: one an
+// agent or an OAuth client signs with the key it registered here (an
+// assertion, an actor token, a key proof), and an access token this server
+// signed. Tokens of external issuers go through Validate.
+func ValidateWithMLDSA(tokenStr string) error {
 	alg, err := headerAlg(tokenStr)
 	if err != nil {
 		return err
