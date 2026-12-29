@@ -49,8 +49,8 @@ func buildDPoPProof(t *testing.T, privKey *ecdsa.PrivateKey, method, htu, jti st
 	return string(signed)
 }
 
-// dpopKeyThumbprint computes the base64url SHA-256 JWK thumbprint (RFC 7638) of an ECDSA public key.
-func dpopKeyThumbprint(t *testing.T, pubKey *ecdsa.PublicKey) string {
+// dpopKeyThumbprint computes the base64url SHA-256 JWK thumbprint (RFC 7638) of a public key.
+func dpopKeyThumbprint(t *testing.T, pubKey any) string {
 	t.Helper()
 	k, err := jwk.Import[jwk.Key](pubKey)
 	require.NoError(t, err)

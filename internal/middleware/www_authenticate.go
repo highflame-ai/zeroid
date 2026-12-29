@@ -50,12 +50,16 @@ func WWWAuthenticate(errorCode, errorDesc, resourceMetadataURL string) string {
 	return SchemeBearer + " " + strings.Join(params, ", ")
 }
 
-// DPoPChallenge is WWWAuthenticate under the DPoP scheme, naming the proof
-// algorithms accepted (RFC 9449 §7.1).
-func DPoPChallenge(errorCode, errorDesc, resourceMetadataURL string) string {
-	params := append(challengeParams(errorCode, errorDesc, resourceMetadataURL),
-		"algs="+httpQuotedString(strings.Join(dpop.AllowedAlgorithms(), " ")))
-	return SchemeDPoP + " " + strings.Join(params, ", ")
+// DPoPChallenge returns WWWAuthenticate under the DPoP scheme, naming the proof
+// algorithms v accepts (RFC 9449 §7.1).
+func DPoPChallenge(v *dpop.Verifier) func(errorCode, errorDesc, resourceMetadataURL string) string {
+	return func(errorCode, errorDesc, resourceMetadataURL string) string {
+		params := challengeParams(errorCode, errorDesc, resourceMetadataURL)
+		if v != nil {
+			params = append(params, "algs="+httpQuotedString(strings.Join(v.Algorithms(), " ")))
+		}
+		return SchemeDPoP + " " + strings.Join(params, ", ")
+	}
 }
 
 func challengeParams(errorCode, errorDesc, resourceMetadataURL string) []string {

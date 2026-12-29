@@ -22,6 +22,7 @@ import (
 	"golang.org/x/text/unicode/norm"
 
 	"github.com/highflame-ai/zeroid/domain"
+	"github.com/highflame-ai/zeroid/internal/jwtalg"
 	"github.com/highflame-ai/zeroid/internal/store/postgres"
 )
 
@@ -73,22 +74,32 @@ type OAuthClientService struct {
 	// SSRF guard on the fetch itself — the two must move together, since an
 	// http loopback URL is useless if the dialer refuses loopback.
 	allowPrivateJWKSEndpoints bool
+	profile                   jwtalg.Profile
 	// reservedNames and reservedPrefixes are the client ids only operator
 	// seeding may register (ReservedClientIDsConfig), lowercased.
 	reservedNames    map[string]struct{}
 	reservedPrefixes []string
-	// bcryptSecrets keeps writing bcrypt client-secret hashes, as builds
-	// before SHA-256 support did, and skips the upgrade of existing ones. Off
-	// (the zero value) means SHA-256. Verification accepts both formats
-	// either way.
+	// bcryptSecrets keeps writing bcrypt hashes of client secrets and
+	// registration access tokens, as builds before SHA-256 support did, and
+	// skips the upgrade of existing ones. Off (the zero value) means SHA-256.
+	// Verification accepts both formats either way.
 	bcryptSecrets bool
+	// absentTokenHash is checked in place of the registration access token of a
+	// client that does not exist, so that a miss takes as long as a wrong token.
+	// Only a bcrypt hash takes long enough to need it: empty under SHA-256.
+	absentTokenHash string
 }
 
-// SetBcryptClientSecrets keeps bcrypt client-secret storage, for deployments
+// SetBcryptClientSecrets keeps bcrypt storage of client secrets and
+// registration access tokens, for deployments
 // that must stay able to roll back past SHA-256 support. Set from
 // ClientAuth.BcryptClientSecrets.
 func (s *OAuthClientService) SetBcryptClientSecrets(on bool) {
 	s.bcryptSecrets = on
+	s.absentTokenHash = ""
+	if on {
+		s.absentTokenHash, _ = s.hashNewSecret("", dcrBcryptCost) // fails only for an input over 72 bytes
+	}
 }
 
 // hashNewSecret is the stored form of a freshly generated secret: SHA-256, or
@@ -182,6 +193,15 @@ func (s *OAuthClientService) SetAllowPrivateNotificationEndpoints(allow bool) {
 // the same flag relaxes.
 func (s *OAuthClientService) SetAllowPrivateJWKSEndpoints(allow bool) {
 	s.allowPrivateJWKSEndpoints = allow
+}
+
+// SetCryptoProfile makes the service refuse an inline jwks without a key p
+// accepts, which no client could sign in with. Set from keys.crypto_profile.
+func (s *OAuthClientService) SetCryptoProfile(p jwtalg.Profile) { s.profile = p }
+
+// keyRules are the key-material rules for clients registered here.
+func (s *OAuthClientService) keyRules() keyMaterialRules {
+	return keyMaterialRules{allowPrivateEndpoints: s.allowPrivateJWKSEndpoints, profile: s.profile}
 }
 
 // RegisterClientRequest holds all fields for creating an OAuth2 client.
@@ -336,7 +356,7 @@ func (s *OAuthClientService) RegisterClient(ctx context.Context, req RegisterCli
 		if err := validateWorkloadTokenClient(req.Confidential, req.JWKS, req.JWKSURI, req.UsesIdentityKey); err != nil {
 			return nil, "", err
 		}
-	} else if err := validateClientAuthMethod(authMethod, req.JWKS, req.JWKSURI, s.allowPrivateJWKSEndpoints); err != nil {
+	} else if err := validateClientAuthMethod(authMethod, req.JWKS, req.JWKSURI, s.keyRules()); err != nil {
 		return nil, "", err
 	}
 	// A key-based client is CONFIDENTIAL, whichever path registered it
@@ -669,7 +689,7 @@ func (s *OAuthClientService) validateClientUpdate(client *domain.OAuthClient) er
 		client.ClientType = "confidential"
 		return nil
 	}
-	if err := validateClientAuthMethod(client.TokenEndpointAuthMethod, client.JWKS, client.JWKSURI, s.allowPrivateJWKSEndpoints); err != nil {
+	if err := validateClientAuthMethod(client.TokenEndpointAuthMethod, client.JWKS, client.JWKSURI, s.keyRules()); err != nil {
 		return err
 	}
 	if client.TokenEndpointAuthMethod == clientAuthMethodPrivateKeyJWT && client.ClientSecret != "" {
@@ -807,13 +827,13 @@ var registrableClientAuthMethods = map[string]bool{
 // equivalent of a write-only credential. Refusing at registration turns that
 // into an immediate, actionable error instead of a 401 the operator debugs
 // later against a client they believe is correctly configured.
-func validateClientAuthMethod(authMethod string, jwks json.RawMessage, jwksURI string, allowPrivateJWKS bool) error {
+func validateClientAuthMethod(authMethod string, jwks json.RawMessage, jwksURI string, rules keyMaterialRules) error {
 	if !registrableClientAuthMethods[authMethod] {
 		return fmt.Errorf("%w: token_endpoint_auth_method %q is not supported", ErrInvalidClientMetadata, authMethod)
 	}
 	if err := validateKeyMaterial(jwks, jwksURI,
 		authMethod == clientAuthMethodPrivateKeyJWT,
-		keyMaterialRules{allowPrivateEndpoints: allowPrivateJWKS},
+		rules,
 	); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidClientMetadata, err)
 	}
@@ -841,8 +861,8 @@ func validateWorkloadTokenClient(hasSecret bool, jwks json.RawMessage, jwksURI s
 // ValidatePrivateKeyJWTSet applies the registration-time checks for an inline
 // private_key_jwt key set (validateKeyMaterial) to jwks, so a caller can refuse
 // one before doing anything else. Errors wrap ErrInvalidClientMetadata.
-func ValidatePrivateKeyJWTSet(jwks json.RawMessage) error {
-	if err := validateKeyMaterial(jwks, "", true, keyMaterialRules{}); err != nil {
+func (s *OAuthClientService) ValidatePrivateKeyJWTSet(jwks json.RawMessage) error {
+	if err := validateKeyMaterial(jwks, "", true, s.keyRules()); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidClientMetadata, err)
 	}
 	return nil
@@ -860,6 +880,11 @@ type keyMaterialRules struct {
 	// controls what they register. A self-published CIMD document has no
 	// operator, so it never gets the hatch.
 	allowPrivateEndpoints bool
+
+	// profile requires the inline set of a client that signs in with it
+	// (requireKeys) to hold a key the profile accepts. Others may sit
+	// beside it, for servers with another profile.
+	profile jwtalg.Profile
 
 	// sameHostAs, when non-empty, requires the jwks_uri host to equal it.
 	//
@@ -949,6 +974,15 @@ func validateKeyMaterial(jwks json.RawMessage, jwksURI string, requireKeys bool,
 		if set.Len() == 0 {
 			return errors.New("jwks contains no keys")
 		}
+		usable, err := profileKeys(rules.profile, set)
+		if err != nil {
+			return err
+		}
+		// A set the client does not sign in with, such as one kept beside a
+		// secret, is checked if the client ever moves to private_key_jwt.
+		if requireKeys && usable.Len() == 0 {
+			return fmt.Errorf("jwks: %w", keyNotInProfile(rules.profile))
+		}
 	}
 
 	return nil
@@ -975,7 +1009,7 @@ var dcrAllowedGrantTypes = map[string]bool{
 // validateDCRSubmittedFields runs the service-layer defense for grant_types
 // and token_endpoint_auth_method. Returns the normalised auth method (with
 // the default applied for empty input) or an error.
-func validateDCRSubmittedFields(grantTypes []string, authMethod string, jwks json.RawMessage, jwksURI string, allowPrivateJWKS bool) (string, error) {
+func validateDCRSubmittedFields(grantTypes []string, authMethod string, jwks json.RawMessage, jwksURI string, rules keyMaterialRules) (string, error) {
 	for _, gt := range grantTypes {
 		if !dcrAllowedGrantTypes[gt] {
 			return "", fmt.Errorf("grant_type %q is not permitted for dynamically-registered clients", gt)
@@ -1000,7 +1034,7 @@ func validateDCRSubmittedFields(grantTypes []string, authMethod string, jwks jso
 	// contract applies here as on the admin path (exactly one of jwks/jwks_uri,
 	// present, parseable). Shared with RegisterClient so the two registration
 	// surfaces cannot drift.
-	if err := validateClientAuthMethod(authMethod, jwks, jwksURI, allowPrivateJWKS); err != nil {
+	if err := validateClientAuthMethod(authMethod, jwks, jwksURI, rules); err != nil {
 		return "", err
 	}
 	return authMethod, nil
@@ -1059,7 +1093,7 @@ func (s *OAuthClientService) DynamicRegisterClient(ctx context.Context, req Dyna
 	if err != nil {
 		return nil, "", "", fmt.Errorf("failed to generate registration_access_token: %w", err)
 	}
-	hashedRegToken, err := bcrypt.GenerateFromPassword([]byte(plainRegToken), dcrBcryptCost)
+	hashedRegToken, err := s.hashNewSecret(plainRegToken, dcrBcryptCost)
 	if err != nil {
 		return nil, "", "", fmt.Errorf("failed to hash registration token: %w", err)
 	}
@@ -1068,7 +1102,7 @@ func (s *OAuthClientService) DynamicRegisterClient(ctx context.Context, req Dyna
 	if len(grantTypes) == 0 {
 		grantTypes = []string{"client_credentials"}
 	}
-	authMethod, err := validateDCRSubmittedFields(grantTypes, req.TokenEndpointAuthMethod, req.JWKS, req.JWKSURI, s.allowPrivateJWKSEndpoints)
+	authMethod, err := validateDCRSubmittedFields(grantTypes, req.TokenEndpointAuthMethod, req.JWKS, req.JWKSURI, s.keyRules())
 	if err != nil {
 		return nil, "", "", err
 	}
@@ -1131,7 +1165,7 @@ func (s *OAuthClientService) DynamicRegisterClient(ctx context.Context, req Dyna
 		// DCR clients don't use CIBA, so 'poll' is the safe baseline.
 		BackchannelTokenDeliveryMode: string(domain.BackchannelNotificationPoll),
 		RegistrationSource:           "dynamic",
-		RegistrationAccessToken:      string(hashedRegToken),
+		RegistrationAccessToken:      hashedRegToken,
 		IsActive:                     true,
 		CreatedAt:                    now,
 		UpdatedAt:                    now,
@@ -1151,25 +1185,15 @@ func (s *OAuthClientService) DynamicRegisterClient(ctx context.Context, req Dyna
 	return client, plainSecret, plainRegToken, nil
 }
 
-// dummyRegistrationTokenHash is a pre-computed bcrypt hash used for constant-time
-// comparison when a client_id is not found, preventing timing-based client_id enumeration.
-// The plaintext is irrelevant — no real token will ever match this.
-var dummyRegistrationTokenHash []byte
-
-func init() {
-	h, err := bcrypt.GenerateFromPassword([]byte("dummy-timing-equaliser"), dcrBcryptCost)
-	if err != nil {
-		panic("failed to generate dummy bcrypt hash for timing equalisation: " + err.Error())
-	}
-	dummyRegistrationTokenHash = h
-}
-
 // VerifyRegistrationToken looks up a dynamically registered client by client_id
-// and verifies the provided registration_access_token against the stored bcrypt hash.
+// and verifies the provided registration_access_token against the stored hash, SHA-256
+// or the bcrypt of earlier versions.
 // Used to authenticate RFC 7592 management requests (GET/PUT/DELETE /oauth2/register/{client_id}).
 //
-// Always runs a bcrypt comparison regardless of whether the client_id exists, so that
-// response time does not leak client_id existence to an attacker.
+// Response time does not tell a client_id that does not exist from a wrong token,
+// except for a client whose token is stored in the format the server no longer
+// writes: bcrypt by default, SHA-256 once bcryptSecrets is turned on. Its id is
+// random and is not a secret.
 //
 // Errors are distinguished:
 //   - ErrOAuthClientNotFound: row absent or row is not a dynamic client or hash mismatch.
@@ -1182,16 +1206,16 @@ func (s *OAuthClientService) VerifyRegistrationToken(ctx context.Context, client
 		// sql.ErrNoRows is the genuine not-found; equalise timing and return 401.
 		// Anything else is a DB/infra failure that the handler must propagate as 500.
 		if errors.Is(err, sql.ErrNoRows) {
-			_ = bcrypt.CompareHashAndPassword(dummyRegistrationTokenHash, []byte(regToken))
+			verifyClientSecret(s.absentTokenHash, regToken)
 			return nil, ErrOAuthClientNotFound
 		}
 		return nil, fmt.Errorf("verify registration token: %w", err)
 	}
 	if client.RegistrationSource != "dynamic" {
-		_ = bcrypt.CompareHashAndPassword(dummyRegistrationTokenHash, []byte(regToken))
+		verifyClientSecret(s.absentTokenHash, regToken)
 		return nil, ErrOAuthClientNotFound
 	}
-	if err := bcrypt.CompareHashAndPassword([]byte(client.RegistrationAccessToken), []byte(regToken)); err != nil {
+	if ok, _ := verifyClientSecret(client.RegistrationAccessToken, regToken); !ok {
 		return nil, ErrOAuthClientNotFound
 	}
 	return client, nil
@@ -1221,7 +1245,7 @@ func (s *OAuthClientService) UpdateDynamicClient(ctx context.Context, clientID s
 	if grantTypes == nil {
 		grantTypes = []string{"client_credentials"}
 	}
-	authMethod, err := validateDCRSubmittedFields(grantTypes, req.TokenEndpointAuthMethod, req.JWKS, req.JWKSURI, s.allowPrivateJWKSEndpoints)
+	authMethod, err := validateDCRSubmittedFields(grantTypes, req.TokenEndpointAuthMethod, req.JWKS, req.JWKSURI, s.keyRules())
 	if err != nil {
 		return nil, err
 	}

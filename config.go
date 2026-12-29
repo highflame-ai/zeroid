@@ -23,6 +23,7 @@ import (
 
 	"github.com/highflame-ai/zeroid/domain"
 	"github.com/highflame-ai/zeroid/internal/aauth"
+	"github.com/highflame-ai/zeroid/internal/jwtalg"
 	"github.com/highflame-ai/zeroid/internal/service"
 	"github.com/highflame-ai/zeroid/internal/store/postgres"
 )
@@ -310,8 +311,8 @@ type ClientAuthConfig struct {
 	// localhost. Production MUST keep this false.
 	AllowPrivateJWKSEndpoints bool `koanf:"allow_private_jwks_endpoints"`
 
-	// BcryptClientSecrets keeps storing new and rotated client secrets with
-	// bcrypt, as builds before this one did. By default (false) they are
+	// BcryptClientSecrets keeps storing new and rotated client secrets, and
+	// new dynamic registration access tokens, with bcrypt, as builds before this one did. By default (false) they are
 	// stored as SHA-256, and existing bcrypt hashes move to SHA-256 on their
 	// next successful verify: client secrets are 32 random bytes the server
 	// generates, so a slow KDF adds no protection, and bcrypt costs 60-250 ms
@@ -319,7 +320,8 @@ type ClientAuthConfig struct {
 	//
 	// Rolling back: builds older than this one cannot verify a SHA-256
 	// secret, so rolling back past this release locks out every client that
-	// has authenticated or been created since. Set this to true only if you
+	// has authenticated or been created since, and leaves dynamically
+	// registered clients unable to manage their registration. Set this to true only if you
 	// need that rollback path.
 	BcryptClientSecrets bool `koanf:"bcrypt_client_secrets"`
 
@@ -945,6 +947,9 @@ type DatabaseConfig struct {
 // issued earlier. Without it the EC key signs (ES256). AAuth tokens have their
 // own keys and are not affected.
 type KeysConfig struct {
+	// Every key file is a PEM or a JWK. A public key file must hold the
+	// public half of its private key; a private JWK can serve as both. A JWK's
+	// own kid takes the place of the key ID configured here.
 	PrivateKeyPath string `koanf:"private_key_path"`
 	PublicKeyPath  string `koanf:"public_key_path"`
 	KeyID          string `koanf:"key_id"`
@@ -956,6 +961,22 @@ type KeysConfig struct {
 	// ES256 token this issuer signed is refused from then on. Set it only
 	// once those tokens have expired. Requires the RSA key. Default false.
 	RetireECKey bool `koanf:"retire_ec_key"`
+	// MLDSAPrivateKeyPath is an ML-DSA key (FIPS 204), a JWK or a PKCS#8
+	// PEM holding the seed only. With it set, a token request may ask for a
+	// post-quantum access token (access_token_signed_response_alg, naming the
+	// key's algorithm). Every other token is signed as before. Empty turns the option off.
+	MLDSAPrivateKeyPath string `koanf:"mldsa_private_key_path"`
+	// CryptoProfile selects the signature algorithms the server uses:
+	//   classical (default): signs with the RSA or EC key, and accepts every
+	//     supported algorithm, ML-DSA included.
+	//   post-quantum: signs every token with the ML-DSA key and accepts only
+	//     ML-DSA-65 and ML-DSA-87 from agents, clients and DPoP proofs. The EC
+	//     and RSA keys are not loaded, so earlier tokens are refused.
+	//   post-quantum-compact: the same, and ML-DSA-44 too.
+	//   cnsa-2.0: the same with ML-DSA-87 only, the key included.
+	// Tokens of external issuers keep their own algorithms under every profile.
+	// All but classical require MLDSAPrivateKeyPath, and AAuth off.
+	CryptoProfile string `koanf:"crypto_profile"`
 }
 
 // hasRSA reports whether an RSA key pair is configured.
@@ -966,6 +987,16 @@ func (k KeysConfig) hasRSA() bool {
 // validate checks that the configured signing keys exist and agree with the
 // signing options.
 func (k KeysConfig) validate() error {
+	profile, err := jwtalg.ParseProfile(k.CryptoProfile)
+	if err != nil {
+		return fmt.Errorf("keys.crypto_profile: %w", err)
+	}
+	if profile.PostQuantumOnly() {
+		if k.MLDSAPrivateKeyPath == "" {
+			return fmt.Errorf("keys.crypto_profile %q requires keys.mldsa_private_key_path", profile)
+		}
+		return nil // the EC and RSA key files are not read
+	}
 	if k.RetireECKey {
 		if !k.hasRSA() {
 			return fmt.Errorf("keys.retire_ec_key requires keys.rsa_private_key_path and keys.rsa_public_key_path")
@@ -1100,7 +1131,9 @@ type TokenConfig struct {
 	AuditRetentionDays int `koanf:"audit_retention_days"`
 
 	// authorization_code grant configuration.
-	// HMACSecret is the shared secret used to sign and verify auth code JWTs (HS256).
+	// HMACSecret is the shared secret used to sign and verify auth code JWTs
+	// (HS256): a plain string, or a JWK or JWK Set of symmetric keys. In a set the
+	// first key signs and every key verifies.
 	HMACSecret string `koanf:"hmac_secret"`
 	// AuthCodeIssuer is the expected issuer claim in auth code JWTs.
 	// Defaults to Token.Issuer when empty.
@@ -1257,6 +1290,13 @@ func (c *Config) Validate() error {
 	if err := c.Keys.validate(); err != nil {
 		return err
 	}
+	postQuantumOnly := jwtalg.Profile(c.Keys.CryptoProfile).PostQuantumOnly()
+	if postQuantumOnly && (c.AAuth.AgentProvider.Enabled || c.AAuth.PersonServer.Enabled) {
+		return fmt.Errorf("a post-quantum keys.crypto_profile cannot be used with AAuth, whose tokens have no post-quantum signature")
+	}
+	if postQuantumOnly && len(c.ServiceTokens.ExchangeOnlyResources) > 0 {
+		return fmt.Errorf("a post-quantum keys.crypto_profile cannot be used with service_tokens.exchange_only_resources, whose tokens go to third parties that do not verify ML-DSA")
+	}
 	if c.Database.MaxOpenConns <= 0 {
 		return fmt.Errorf("database.max_open_conns must be > 0, got %d", c.Database.MaxOpenConns)
 	}
@@ -1319,8 +1359,13 @@ func (c *Config) Validate() error {
 	// (HS256). The authorization_code grant is optional, so the secret is not
 	// globally required — but a weak secret is forgeable, so when one IS set
 	// we enforce a floor. 32 bytes matches the HS256 output size.
-	if c.Token.HMACSecret != "" && len(c.Token.HMACSecret) < 32 {
-		return fmt.Errorf("token.hmac_secret must be at least 32 bytes when set, got %d: it signs stateless auth-code JWTs (HS256) and a short secret is forgeable", len(c.Token.HMACSecret))
+	if secret := c.Token.HMACSecret; secret != "" {
+		if len(secret) < 32 {
+			return fmt.Errorf("token.hmac_secret must be at least 32 bytes when set, got %d: it signs stateless auth-code JWTs (HS256) and a short secret is forgeable", len(secret))
+		}
+		if _, err := service.AuthCodeKeys(secret); err != nil {
+			return fmt.Errorf("token.hmac_secret: %w", err)
+		}
 	}
 
 	// token.audit_retention_days is a day count converted to time.Duration
@@ -1738,6 +1783,7 @@ func loadDefaults(k *koanf.Koanf) error {
 		"keys.rsa_public_key_path":  "",
 		"keys.rsa_key_id":           "v1",
 		"keys.retire_ec_key":        false,
+		"keys.crypto_profile":       "classical",
 
 		// Token — no default for token.issuer or wimse_domain; every
 		// deployment must set them explicitly via ZEROID_ISSUER /
@@ -1853,13 +1899,15 @@ var envMapping = map[string]string{
 	"ZEROID_AUTO_MIGRATE": "database.auto_migrate",
 
 	// Keys
-	"ZEROID_PRIVATE_KEY_PATH":     "keys.private_key_path",
-	"ZEROID_PUBLIC_KEY_PATH":      "keys.public_key_path",
-	"ZEROID_KEY_ID":               "keys.key_id",
-	"ZEROID_RSA_PRIVATE_KEY_PATH": "keys.rsa_private_key_path",
-	"ZEROID_RSA_PUBLIC_KEY_PATH":  "keys.rsa_public_key_path",
-	"ZEROID_RSA_KEY_ID":           "keys.rsa_key_id",
-	"ZEROID_RETIRE_EC_KEY":        "keys.retire_ec_key",
+	"ZEROID_PRIVATE_KEY_PATH":       "keys.private_key_path",
+	"ZEROID_PUBLIC_KEY_PATH":        "keys.public_key_path",
+	"ZEROID_KEY_ID":                 "keys.key_id",
+	"ZEROID_RSA_PRIVATE_KEY_PATH":   "keys.rsa_private_key_path",
+	"ZEROID_RSA_PUBLIC_KEY_PATH":    "keys.rsa_public_key_path",
+	"ZEROID_RSA_KEY_ID":             "keys.rsa_key_id",
+	"ZEROID_RETIRE_EC_KEY":          "keys.retire_ec_key",
+	"ZEROID_MLDSA_PRIVATE_KEY_PATH": "keys.mldsa_private_key_path",
+	"ZEROID_CRYPTO_PROFILE":         "keys.crypto_profile",
 
 	"ZEROID_SIGNING_CREDS_MAX_TTL_SECONDS":      "signing_credentials.max_ttl_seconds",
 	"ZEROID_SIGNING_CREDS_AUDIT_RETENTION_DAYS": "signing_credentials.audit_retention_days",

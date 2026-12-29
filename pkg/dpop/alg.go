@@ -1,5 +1,10 @@
 package dpop
 
+import (
+	"maps"
+	"slices"
+)
+
 // allowedAlgs is the DPoP signing-algorithm allow-list. Asymmetric only —
 // "none" and HMAC variants are deliberately absent.
 //
@@ -21,35 +26,20 @@ var allowedAlgs = map[string]struct{}{
 	"PS256": {},
 	"PS384": {},
 	"PS512": {},
+	// Post-quantum: FIPS 204, RFC 9964.
+	"ML-DSA-44": {},
+	"ML-DSA-65": {},
+	"ML-DSA-87": {},
 }
 
 // AllowedAlgorithms returns a sorted copy of the alg allow-list. Useful for
 // surfacing the policy in error responses / WWW-Authenticate hints.
 func AllowedAlgorithms() []string {
-	out := make([]string, 0, len(allowedAlgs))
-	for a := range allowedAlgs {
-		out = append(out, a)
-	}
-	// Stable order for tests + WWW-Authenticate readability.
-	sortStrings(out)
-	return out
+	return slices.Sorted(maps.Keys(allowedAlgs))
 }
 
-// isAllowedAlg returns true if alg is in the allow-list. Single source of
-// truth for both proof parsing (early-reject) and signature verification
-// (defense-in-depth).
+// isAllowedAlg returns true if alg is in the allow-list.
 func isAllowedAlg(alg string) bool {
 	_, ok := allowedAlgs[alg]
 	return ok
-}
-
-// sortStrings is a tiny in-place insertion sort. We avoid importing sort here
-// to keep this package's import surface minimal — the only allowed sort sites
-// are deterministic test output and AllowedAlgorithms.
-func sortStrings(s []string) {
-	for i := 1; i < len(s); i++ {
-		for j := i; j > 0 && s[j-1] > s[j]; j-- {
-			s[j-1], s[j] = s[j], s[j-1]
-		}
-	}
 }

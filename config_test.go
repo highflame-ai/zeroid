@@ -314,6 +314,13 @@ func TestValidateHMACSecret(t *testing.T) {
 			t.Fatalf("32-byte hmac_secret must be allowed: %v", err)
 		}
 	})
+	t.Run("bad_jwk_rejected", func(t *testing.T) {
+		cfg := baseValidConfig(t)
+		cfg.Token.HMACSecret = `{"kty":"oct","k":"dG9vLXNob3J0"}`
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "token.hmac_secret") {
+			t.Fatalf("a short JWK must be rejected, got: %v", err)
+		}
+	})
 }
 
 func TestValidateWIMSEDomain(t *testing.T) {
@@ -1573,14 +1580,35 @@ func TestValidateAAuthEnrollmentOutlivesCredentials(t *testing.T) {
 	}
 }
 
+// Exchange-only tokens go to third parties, which do not verify ML-DSA.
+func TestPostQuantumRefusesExchangeOnly(t *testing.T) {
+	cfg := baseValidConfig(t)
+	cfg.Keys = KeysConfig{CryptoProfile: "post-quantum", MLDSAPrivateKeyPath: "m"}
+	cfg.ServiceTokens = ServiceTokensConfig{
+		AccountID: "platform", ProjectID: "services",
+		ExchangeOnlyResources: map[string][]string{"svc": {"https://api.example/"}},
+	}
+	cfg.ReservedClientIDs.Names = []string{"svc"}
+	err := cfg.Validate()
+	if err == nil || !strings.Contains(err.Error(), "cannot be used with service_tokens.exchange_only_resources") {
+		t.Fatalf("got %v", err)
+	}
+}
+
 // Each signing option needs what it relies on; the default needs neither.
 func TestValidateSigningKeyOptions(t *testing.T) {
 	for name, tc := range map[string]struct {
 		set     func(*KeysConfig)
 		wantErr string
 	}{
-		"default":            {func(*KeysConfig) {}, ""},
-		"rsa":                {func(k *KeysConfig) { k.RSAPrivateKeyPath, k.RSAPublicKeyPath = "a", "b" }, ""},
+		"default":                    {func(*KeysConfig) {}, ""},
+		"rsa":                        {func(k *KeysConfig) { k.RSAPrivateKeyPath, k.RSAPublicKeyPath = "a", "b" }, ""},
+		"post-quantum without a key": {func(k *KeysConfig) { k.CryptoProfile = "post-quantum" }, "requires keys.mldsa_private_key_path"},
+		"post-quantum reads no other key": {func(k *KeysConfig) {
+			*k = KeysConfig{CryptoProfile: "cnsa-2.0", MLDSAPrivateKeyPath: "m"}
+		}, ""},
+		"named default":      {func(k *KeysConfig) { k.CryptoProfile = "classical" }, ""},
+		"unknown profile":    {func(k *KeysConfig) { k.CryptoProfile = "cnsa" }, "keys.crypto_profile"},
 		"retire without rsa": {func(k *KeysConfig) { k.RetireECKey = true }, "keys.retire_ec_key requires"},
 		"missing EC key":     {func(k *KeysConfig) { k.PrivateKeyPath = "" }, "keys.private_key_path is required"},
 		"retired needs no EC key": {func(k *KeysConfig) {

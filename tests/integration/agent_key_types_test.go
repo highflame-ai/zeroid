@@ -4,6 +4,7 @@ import (
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -20,7 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// An agent enrolled with a P-256 key can move itself to a P-384 or RSA key and
+// An agent enrolled with a P-256 key can move itself to a P-384, RSA or ML-DSA key and
 // use it everywhere: key proofs, the jwt-bearer grant and as the actor of a
 // token exchange. The key fixes the algorithm, so no other one is accepted.
 func TestAgentMovesToAStrongerKey(t *testing.T) {
@@ -29,12 +30,19 @@ func TestAgentMovesToAStrongerKey(t *testing.T) {
 	rsaKey, err := rsa.GenerateKey(rand.Reader, 3072)
 	require.NoError(t, err)
 
+	mldsa65, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	require.NoError(t, err)
+	mldsa87, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	require.NoError(t, err)
+
 	for name, tc := range map[string]struct {
 		key crypto.Signer
 		alg jwa.SignatureAlgorithm
 	}{
-		"P-384":    {p384, jwa.ES384()},
-		"RSA-3072": {rsaKey, jwa.RS256()},
+		"P-384":     {p384, jwa.ES384()},
+		"RSA-3072":  {rsaKey, jwa.RS256()},
+		"ML-DSA-65": {mldsa65, jwa.MLDSA65()},
+		"ML-DSA-87": {mldsa87, jwa.MLDSA87()},
 	} {
 		t.Run(name, func(t *testing.T) {
 			der, err := x509.MarshalPKIXPublicKey(tc.key.Public())

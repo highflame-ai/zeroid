@@ -391,7 +391,7 @@ func (a *API) dcrErr(de *dcrError) *DCROutput {
 	if de.status == http.StatusUnauthorized {
 		challenge := middleware.WWWAuthenticate
 		if de.dpop {
-			challenge = middleware.DPoPChallenge
+			challenge = middleware.DPoPChallenge(a.dpopVerifier)
 		}
 		out.WWWAuthenticate = challenge(de.code, de.desc, a.prmURL())
 	}
@@ -432,7 +432,7 @@ func (a *API) validateInitialAccessToken(ctx context.Context, authHeader, proof 
 	}
 
 	parsed, err := jwt.Parse([]byte(tokenStr),
-		jwt.WithKeySet(a.jwksSvc.KeySet()),
+		jwt.WithKeySet(a.jwksSvc.VerificationKeySet()),
 		jwt.WithValidate(true),
 		jwt.WithIssuer(a.issuer),
 		jwt.WithAudience(a.issuer),
@@ -514,7 +514,7 @@ func (a *API) validateInitialAccessToken(ctx context.Context, authHeader, proof 
 }
 
 // authorizeDCRManagement verifies the registration_access_token in the
-// Authorization header against the stored bcrypt hash for the path's client_id.
+// Authorization header against the stored hash for the path's client_id.
 func (a *API) authorizeDCRManagement(ctx context.Context, authHeader, clientID string) (*domain.OAuthClient, *dcrError) {
 	// Bearer only: RFC 7592 defines no DPoP-bound registration access token.
 	// The match is still case-insensitive per RFC 9110 §11.1.

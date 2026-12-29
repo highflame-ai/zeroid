@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"slices"
@@ -909,8 +910,8 @@ func tokenClaimsAsMap(t jwt.Token) map[string]any {
 }
 
 // decodeJWTHeader base64url-decodes the protected header of a compact JWS
-// without doing any signature work. Mirrors the technique used in
-// internal/jwtalg so we stay independent of the jwx major version.
+// without doing any signature work. Like internal/jwtalg it uses
+// encoding/json/v2, which reads the same members jwx does.
 func decodeJWTHeader(tokenStr string) (jwtHeader, bool) {
 	header, _, found := strings.Cut(tokenStr, ".")
 	if !found || header == "" {
@@ -921,7 +922,7 @@ func decodeJWTHeader(tokenStr string) (jwtHeader, bool) {
 		return jwtHeader{}, false
 	}
 	var hdr jwtHeader
-	if err := json.Unmarshal(raw, &hdr); err != nil {
+	if err := jsonv2.Unmarshal(raw, &hdr); err != nil {
 		return jwtHeader{}, false
 	}
 	return hdr, true

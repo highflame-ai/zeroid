@@ -61,7 +61,7 @@ func verifyActorKeyProof(
 	expectedAud, expectedSub, expectNKT string,
 	replay keyProofReplayGuard,
 ) error {
-	if err := jwtalg.Validate(proofJWS); err != nil {
+	if err := jwtalg.ValidateWithMLDSA(proofJWS); err != nil {
 		return fmt.Errorf("proof uses an unsupported algorithm: %w", err)
 	}
 

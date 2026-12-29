@@ -21,6 +21,7 @@ var (
 	ErrExpiredToken      = errors.New("authjwt: token expired")
 	ErrInvalidIssuer     = errors.New("authjwt: invalid issuer")
 	ErrInvalidAudience   = errors.New("authjwt: invalid audience")
+	ErrInvalidTenant     = errors.New("authjwt: token is for another tenant")
 	ErrUnsupportedAlg    = errors.New("authjwt: unsupported signing algorithm")
 	ErrNoKeySet          = errors.New("authjwt: no JWKS available")
 	ErrInsufficientScope = errors.New("authjwt: insufficient scope")
@@ -32,8 +33,11 @@ var (
 // allowedAlgorithms restricts which signing algorithms are accepted.
 // Prevents algorithm confusion attacks.
 var allowedAlgorithms = map[jwa.SignatureAlgorithm]struct{}{
-	jwa.RS256(): {},
-	jwa.ES256(): {},
+	jwa.RS256():   {},
+	jwa.ES256():   {},
+	jwa.MLDSA44(): {},
+	jwa.MLDSA65(): {},
+	jwa.MLDSA87(): {},
 }
 
 // Verifier validates ZeroID-issued JWTs using a remote JWKS.
@@ -41,6 +45,8 @@ type Verifier struct {
 	jwks          *JWKSClient
 	issuer        string
 	audience      string
+	accountID     string
+	projectID     string
 	introspectURL string
 	httpClient    *http.Client
 	logger        zerolog.Logger
@@ -49,6 +55,8 @@ type Verifier struct {
 // VerifierConfig configures a Verifier.
 type VerifierConfig struct {
 	// JWKSURL is the URL of the JWKS endpoint (e.g., "https://auth.example.com/.well-known/jwks.json").
+	// To also accept post-quantum (ML-DSA) access tokens, use the server's
+	// /.well-known/jwks-pq.json, which lists every key.
 	// Required.
 	JWKSURL string
 
@@ -74,6 +82,16 @@ type VerifierConfig struct {
 	// is server-reserved.
 	Audience string
 
+	// AccountID and ProjectID name the one tenant this service serves. If set,
+	// a token whose account_id or project_id claim differs, or is missing, is
+	// rejected. Every tenant of a ZeroID server shares its issuer and signing
+	// keys, so set these on a single-tenant service: without them a token of
+	// any tenant passes. A service that serves many tenants leaves them empty
+	// and must scope each request by Claims.AccountID and Claims.ProjectID.
+	// ProjectID needs AccountID.
+	AccountID string
+	ProjectID string
+
 	// IntrospectURL is the URL of the token introspection endpoint (RFC 7662).
 	// Required for VerifyRealTime(). Typically "https://auth.example.com/oauth2/token/introspect".
 	// If not set, VerifyRealTime() falls back to local-only validation.
@@ -88,7 +106,8 @@ type VerifierConfig struct {
 
 // NewVerifier creates a Verifier that validates tokens against a remote JWKS.
 //
-// Returns an error only for config-level problems (empty JWKSURL). The initial
+// Returns an error only for config-level problems (empty JWKSURL, ProjectID
+// without AccountID). The initial
 // JWKS fetch is best-effort — if the issuer is briefly unreachable at startup
 // (cross-service race during cluster bootstrap), the verifier still returns
 // successfully and the JWKS will be fetched lazily on the first Verify() call.
@@ -96,6 +115,9 @@ type VerifierConfig struct {
 func NewVerifier(cfg VerifierConfig) (*Verifier, error) {
 	if cfg.JWKSURL == "" {
 		return nil, fmt.Errorf("authjwt: JWKSURL is required")
+	}
+	if cfg.ProjectID != "" && cfg.AccountID == "" {
+		return nil, errors.New("authjwt: ProjectID needs AccountID: two accounts may use the same project ID")
 	}
 
 	opts := append(cfg.JWKSOptions, WithLogger(cfg.Logger))
@@ -108,6 +130,8 @@ func NewVerifier(cfg VerifierConfig) (*Verifier, error) {
 		jwks:          jwks,
 		issuer:        cfg.Issuer,
 		audience:      cfg.Audience,
+		accountID:     cfg.AccountID,
+		projectID:     cfg.ProjectID,
 		introspectURL: cfg.IntrospectURL,
 		httpClient:    http.DefaultClient,
 		logger:        cfg.Logger,
@@ -117,10 +141,11 @@ func NewVerifier(cfg VerifierConfig) (*Verifier, error) {
 // Verify parses and validates a JWT string, returning the extracted claims.
 // It performs:
 //  1. JWS signature verification against the cached JWKS (auto-matches kid+alg)
-//  2. Algorithm allowlist check (RS256, ES256 only)
+//  2. Algorithm allowlist check (RS256, ES256 and ML-DSA only)
 //  3. Standard claim validation (exp, iat, nbf)
 //  4. Issuer verification (if configured)
-//  5. On unknown kid: one-time JWKS refresh + retry (handles key rotation)
+//  5. Tenant verification (if configured)
+//  6. On unknown kid: one-time JWKS refresh + retry (handles key rotation)
 func (v *Verifier) Verify(ctx context.Context, tokenString string) (*Claims, error) {
 	if tokenString == "" {
 		return nil, ErrNoToken
@@ -206,7 +231,11 @@ func (v *Verifier) verify(ctx context.Context, tokenString string) (*Claims, err
 		return nil, err
 	}
 
-	return extractClaims(token), nil
+	claims := extractClaims(token)
+	if (v.accountID != "" && claims.AccountID != v.accountID) || (v.projectID != "" && claims.ProjectID != v.projectID) {
+		return nil, ErrInvalidTenant
+	}
+	return claims, nil
 }
 
 // checkAlgorithm parses the JWS header to verify the algorithm is allowed.

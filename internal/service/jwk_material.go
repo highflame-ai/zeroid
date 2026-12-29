@@ -1,6 +1,7 @@
 package service
 
 import (
+	"crypto/mldsa"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,8 @@ import (
 	"math/big"
 	"slices"
 	"strings"
+
+	"github.com/highflame-ai/zeroid/internal/jwtalg"
 )
 
 // privateJWKMembers are the JWK members that carry private or symmetric key
@@ -120,7 +123,7 @@ func refusePrivateJWK(key map[string]json.RawMessage) (string, error) {
 // registration (a fetched jwks_uri, a stored row that predates the check), and
 // deliberately narrower than validatePublicSigningJWKS: it refuses what is
 // unsafe to hold rather than everything that is unusual. So a client may publish
-// a key this server does not verify with, such as an ML-DSA one, beside the key
+// a key this server does not verify with, such as an Ed25519 one, beside the key
 // it signs with (RFC 7517 §5). Such a key verifies nothing: the algorithm is
 // checked on its own.
 func refusePrivateJWKSMaterial(raw []byte) error {
@@ -138,9 +141,10 @@ func refusePrivateJWKSMaterial(raw []byte) error {
 }
 
 // validatePublicSigningJWKS is the registration-time check for an inline
-// client JWK Set. Beyond refusing private, symmetric and non-EC/RSA keys, each
+// client JWK Set. Beyond refusing private, symmetric and other kinds of key, each
 // key must be usable by the client-assertion verifier: EC on P-256, P-384 or
-// P-521; RSA with a modulus of at least 2048 bits; an `alg`, when present, that
+// P-521; RSA with a modulus of at least 2048 bits; ML-DSA, which
+// must declare its `alg` (RFC 9964); an `alg`, when present, that
 // the key can produce and the verifier accepts; and a `use`, when present, of
 // "sig".
 //
@@ -193,8 +197,13 @@ func validatePublicSigningJWKS(raw []byte) error {
 				return fmt.Errorf("jwks RSA key alg %.16q is not accepted; use RS256/384/512 or PS256/384/512", alg)
 			}
 
+		case "AKP":
+			if err := validateMLDSAJWK(k, alg); err != nil {
+				return err
+			}
+
 		default:
-			return fmt.Errorf("jwks key type %.16q is not accepted; only EC and RSA signing keys are", kty)
+			return fmt.Errorf("jwks key type %.16q is not accepted; only EC, RSA and ML-DSA (AKP) signing keys are", kty)
 		}
 
 		use, hasUse, err := rawJWKString(k, "use")
@@ -207,4 +216,27 @@ func validatePublicSigningJWKS(raw []byte) error {
 	}
 
 	return nil
+}
+
+// validateMLDSAJWK checks a public AKP key: alg names its parameter set and is
+// required (RFC 9964), and pub must be a key of that set.
+func validateMLDSAJWK(key map[string]json.RawMessage, alg string) error {
+	for params, want := range jwtalg.MLDSA {
+		if alg != want.String() {
+			continue
+		}
+		pub, _, err := rawJWKString(key, "pub")
+		if err != nil {
+			return err
+		}
+		raw, err := base64.RawURLEncoding.DecodeString(pub)
+		if err != nil {
+			return fmt.Errorf("jwks %s key has no valid pub", alg)
+		}
+		if _, err := mldsa.NewPublicKey(params, raw); err != nil {
+			return fmt.Errorf("jwks %s key has no valid pub", alg)
+		}
+		return nil
+	}
+	return fmt.Errorf("jwks AKP key alg %.16q is not accepted; use ML-DSA-44, ML-DSA-65 or ML-DSA-87", alg)
 }

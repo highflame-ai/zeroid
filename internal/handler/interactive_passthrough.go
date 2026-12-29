@@ -73,7 +73,7 @@ var reservedPassthroughNames = map[string]bool{
 	"assertion": true, "subject_token": true, "subject_token_type": true,
 	"actor_token": true, "actor_token_type": true, "requested_token_type": true,
 	"api_key": true, "password": true, "username": true, "device_code": true,
-	"user_code": true, "auth_req_id": true,
+	"user_code": true, "auth_req_id": true, "access_token_signed_response_alg": true,
 }
 
 // ValidateInteractiveLoginPassthroughParams checks an embedder's allowlist

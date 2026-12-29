@@ -19,6 +19,8 @@ import (
 	"go.opentelemetry.io/otel/metric"
 
 	"github.com/highflame-ai/zeroid/domain"
+	"github.com/highflame-ai/zeroid/internal/jwtalg"
+	"github.com/highflame-ai/zeroid/internal/oautherror"
 	"github.com/highflame-ai/zeroid/internal/signing"
 	"github.com/highflame-ai/zeroid/internal/store/postgres"
 	"github.com/highflame-ai/zeroid/internal/telemetry"
@@ -1243,7 +1245,7 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 		_ = token.Set("act", actClaim)
 	}
 
-	// Sign with the issuer's current key, the same one for every grant. See
+	// Sign with the issuer's current key, or the one the request asked for. See
 	// accessTokenTyp for typ.
 	typ := accessTokenTyp(identityPolicy)
 	// Checked on the assembled token, after CustomClaims, so the aud a third
@@ -1282,7 +1284,13 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 		}
 		signed = []byte(aauthToken)
 	} else {
-		signed, signErr = jwt.Sign(token, s.jwksSvc.SigningKey().Option(typ))
+		key := s.accessTokenKey(ctx)
+		// The third party an exchange-only token is for does not know ML-DSA.
+		if exchangeOnly && jwtalg.IsMLDSA(key.Alg.String()) {
+			return nil, nil, oauthBadRequestCause(oautherror.InvalidRequest,
+				"a post-quantum token cannot be issued for this audience", ErrExchangeOnlyResource)
+		}
+		signed, signErr = jwt.Sign(token, key.Option(typ))
 	}
 	if signErr != nil {
 		return nil, nil, fmt.Errorf("failed to sign JWT: %w", signErr)
@@ -1322,6 +1330,7 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 		ClientID:            req.ClientID,
 		FederatedClientAuth: req.FederatedClientAuth,
 		ResourceBound:       resourceBound,
+		AccessTokenAlg:      requestedAccessTokenAlg(ctx),
 		AuditRetentionUntil: &auditRetentionUntil,
 		// Persisted for every tenant, whatever its token profile, so a chain
 		// minted today is reachable by per-user revocation (phase 2).
@@ -1974,6 +1983,14 @@ func (s *CredentialService) RotateCredential(ctx context.Context, credID, accoun
 		return nil, nil, fmt.Errorf("%w: it is bound to an audience; request a new token for it", ErrCredentialNotRotatable)
 	case old.PrincipalType == domain.PrincipalUser:
 		return nil, nil, fmt.Errorf("%w: it acts for a person; repeat the grant that issued it", ErrCredentialNotRotatable)
+	}
+
+	if old.AccessTokenAlg != "" {
+		key, ok := s.jwksSvc.SigningKeyFor(old.AccessTokenAlg)
+		if !ok {
+			return nil, nil, fmt.Errorf("%w: it was signed with %s, which this server no longer signs with; request a new token", ErrCredentialNotRotatable, old.AccessTokenAlg)
+		}
+		ctx = withAccessTokenKey(ctx, key)
 	}
 
 	// Issue first: a policy or scope tightened since may refuse the new token,

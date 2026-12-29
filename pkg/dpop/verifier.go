@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -41,6 +42,7 @@ type Verifier struct {
 	clockSkew       time.Duration
 	maxAge          time.Duration
 	maxJTILen       int
+	algs            []string
 	requireBodyHash bool
 	nowFn           func() time.Time
 	urlNormalize    func(string) string
@@ -60,6 +62,7 @@ func NewVerifier(cfg Config, opts ...Option) (*Verifier, error) {
 		clockSkew:    defaultClockSkew,
 		maxAge:       defaultMaxAge,
 		maxJTILen:    defaultMaxJTILen,
+		algs:         AllowedAlgorithms(),
 		nowFn:        time.Now,
 		urlNormalize: normalizeHTU,
 		logger:       zerolog.Nop(),
@@ -67,10 +70,24 @@ func NewVerifier(cfg Config, opts ...Option) (*Verifier, error) {
 	for _, opt := range opts {
 		opt(v)
 	}
+	if len(v.algs) == 0 {
+		return nil, fmt.Errorf("dpop: WithAlgorithms needs at least one algorithm")
+	}
+	for _, alg := range v.algs {
+		if !isAllowedAlg(alg) {
+			return nil, fmt.Errorf("dpop: algorithm %q is not supported", alg)
+		}
+	}
 	if v.clockSkew*2 > v.maxAge {
 		return nil, fmt.Errorf("dpop: clockSkew (%s) must be <= maxAge/2 (%s)", v.clockSkew, v.maxAge/2)
 	}
 	return v, nil
+}
+
+// Algorithms lists the proof algorithms this verifier accepts, for discovery
+// metadata and WWW-Authenticate challenges.
+func (v *Verifier) Algorithms() []string {
+	return slices.Clone(v.algs)
 }
 
 // ValidateRequest is the input to Validate. All fields are required except
@@ -132,7 +149,7 @@ type ValidateResult struct {
 // Code. Storage failures surface as ErrStorageFailure (CodeStorageFailure)
 // and should map to 503; all other failures map to 401 invalid_dpop_proof.
 func (v *Verifier) Validate(ctx context.Context, r ValidateRequest) (*ValidateResult, error) {
-	proof, err := parseAndVerify(r.ProofJWT, v.urlNormalize, v.maxJTILen)
+	proof, err := parseAndVerify(r.ProofJWT, v.algs, v.urlNormalize, v.maxJTILen)
 	if err != nil {
 		return nil, err
 	}

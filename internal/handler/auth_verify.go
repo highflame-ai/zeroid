@@ -181,7 +181,7 @@ func (a *API) authVerifyHandler(w http.ResponseWriter, r *http.Request) {
 			// Logged because only the proxy's operator can fix it.
 			const desc = "the proxy must send X-Forwarded-Method and X-Forwarded-Uri to verify a DPoP-bound token"
 			log.Warn().Msg("auth/verify: " + desc)
-			refuse(middleware.DPoPChallenge, oautherror.InvalidDPoPProof, desc)
+			refuse(middleware.DPoPChallenge(a.dpopVerifier), oautherror.InvalidDPoPProof, desc)
 			return
 		}
 	}
@@ -192,7 +192,7 @@ func (a *API) authVerifyHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if refused != nil {
-		refuse(middleware.DPoPChallenge, refused.Code, refused.Description)
+		refuse(middleware.DPoPChallenge(a.dpopVerifier), refused.Code, refused.Description)
 		return
 	}
 

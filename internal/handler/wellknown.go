@@ -53,19 +53,20 @@ type ProtectedResourceMetadataOutput struct {
 
 // ── Well-known routes ────────────────────────────────────────────────────────
 
-// clientAssertionSigningAlgs is the algorithm set a private_key_jwt client may
-// sign its client_assertion with, advertised on every endpoint that accepts one.
-// Kept deliberately in step with internal/jwtalg's allow-list, which is what
-// actually gates the JWS header at verification time — this member is the
-// advertised view of that same set, and the two drifting apart would recreate
-// the advertised-but-unusable gap this whole change exists to close.
-var clientAssertionSigningAlgs = []string{
-	"ES256", "ES384", "ES512",
-	"RS256", "RS384", "RS512",
-	"PS256", "PS384", "PS512",
-}
+// postQuantumJWKSPath serves every key an access token may be signed with,
+// the ML-DSA key included. The standard JWKS leaves that key out. It is served
+// without an ML-DSA key too, so verifiers can move to it before there is one.
+const postQuantumJWKSPath = "/.well-known/jwks-pq.json"
 
 func (a *API) registerWellKnownRoutes(api huma.API) {
+	huma.Register(api, huma.Operation{
+		OperationID: "jwks-pq",
+		Method:      http.MethodGet,
+		Path:        postQuantumJWKSPath,
+		Summary:     "JSON Web Key Set including any ML-DSA key (RFC 9964)",
+		Tags:        []string{"Discovery"},
+	}, a.postQuantumJWKSOp)
+
 	huma.Register(api, huma.Operation{
 		OperationID: "jwks",
 		Method:      http.MethodGet,
@@ -111,6 +112,10 @@ func (a *API) jwksOp(_ context.Context, _ *struct{}) (*JWKSOutput, error) {
 	return &JWKSOutput{Body: a.jwksSvc.KeySet()}, nil
 }
 
+func (a *API) postQuantumJWKSOp(_ context.Context, _ *struct{}) (*JWKSOutput, error) {
+	return &JWKSOutput{Body: a.jwksSvc.VerificationKeySet()}, nil
+}
+
 // spiffeRefreshHintSeconds is the suggested polling interval for SPIFFE
 // consumers. 5 minutes matches the typical SPIRE trust-bundle refresh cadence.
 const spiffeRefreshHintSeconds = 300
@@ -130,11 +135,16 @@ func (a *API) spiffeTrustBundleOp(_ context.Context, _ *struct{}) (*SPIFFETrustB
 		return nil, fmt.Errorf("unmarshal jwks: %w", err)
 	}
 	if keys, ok := body["keys"].([]any); ok {
+		bundle := []any{} // [] rather than null when no key qualifies
 		for _, k := range keys {
-			if km, ok := k.(map[string]any); ok {
-				km["use"] = "JWT-SVID"
+			km, ok := k.(map[string]any)
+			if !ok || km["kty"] == "AKP" { // JWT-SVID §3 has no ML-DSA
+				continue
 			}
+			km["use"] = "JWT-SVID"
+			bundle = append(bundle, km)
 		}
+		body["keys"] = bundle
 	}
 	body["spiffe_sequence"] = 1
 	body["spiffe_refresh_hint"] = spiffeRefreshHintSeconds
@@ -227,6 +237,9 @@ func (a *API) oauthMetadataOp(_ context.Context, _ *struct{}) (*OAuthMetadataOut
 // and the OIDC document adds members to what it gets back. A shared or cached
 // map would let the OIDC-only members leak into the RFC 8414 document.
 func (a *API) buildASMetadata() map[string]any {
+	// The same list gates a client_assertion on every endpoint that takes one.
+	assertionAlgs := a.jwksSvc.Profile().Algs()
+
 	// Evaluate the gate ONCE per request. The predicate is deliberately
 	// dynamic — a deployer may register resolvers after NewServer — so calling
 	// it twice could emit a document advertising CIMD without the
@@ -298,8 +311,8 @@ func (a *API) buildASMetadata() map[string]any {
 		// advertisement is finally honest. Same set as the token endpoint: one
 		// allow-list (internal/jwtalg) gates every client assertion regardless
 		// of which endpoint receives it.
-		"introspection_endpoint_auth_signing_alg_values_supported": clientAssertionSigningAlgs,
-		"revocation_endpoint_auth_signing_alg_values_supported":    clientAssertionSigningAlgs,
+		"introspection_endpoint_auth_signing_alg_values_supported": assertionAlgs,
+		"revocation_endpoint_auth_signing_alg_values_supported":    assertionAlgs,
 		// RFC 8414 §2 lists this member as REQUIRED, and the VALUE is gated
 		// below: it gains "code" only when the authorization_code flow is
 		// actually servable. When it is not, this stays empty and
@@ -326,7 +339,7 @@ func (a *API) buildASMetadata() map[string]any {
 		// client_assertion with. Kept in step with internal/jwtalg's allow-list,
 		// which is what actually gates the header at verification time; this
 		// member is the advertised subset clients are expected to use.
-		"token_endpoint_auth_signing_alg_values_supported": clientAssertionSigningAlgs,
+		"token_endpoint_auth_signing_alg_values_supported": assertionAlgs,
 
 		// RFC 7591 dynamic client registration. ZeroID's own endpoint unless
 		// the deployer advertises one hosted elsewhere
@@ -337,7 +350,7 @@ func (a *API) buildASMetadata() map[string]any {
 		// RFC 9449 — Demonstrating Proof of Possession (DPoP). Algorithms the
 		// token endpoint will accept on the DPoP header. Symmetric algs are
 		// excluded by spec.
-		"dpop_signing_alg_values_supported": []string{"ES256", "ES384", "RS256"},
+		"dpop_signing_alg_values_supported": a.dpopVerifier.Algorithms(),
 		// RFC 9449 §5.1 — true only under token.require_dpop, where the
 		// token endpoint refuses proof-less issuance.
 		"dpop_bound_access_tokens_required": a.dpopRequired.Load(),
@@ -387,6 +400,13 @@ func (a *API) buildASMetadata() map[string]any {
 		// the members above: with no servable flow there are no authorization
 		// responses to describe.
 		body["authorization_response_iss_parameter_supported"] = true
+	}
+
+	// Not registered members (RFC 8414 §2 allows others): how a client asks for
+	// a post-quantum access token, and where a verifier finds its key.
+	if a.jwksSvc.HasMLDSAKey() {
+		body["access_token_signing_alg_values_supported"] = a.jwksSvc.SigningAlgs()
+		body["post_quantum_jwks_uri"] = a.issuer + postQuantumJWKSPath
 	}
 
 	// CIMD (draft-ietf-oauth-client-id-metadata-document). Advertise support

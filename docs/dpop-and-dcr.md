@@ -21,7 +21,7 @@ DPoP closes the gap by **binding the access token to a key the client holds in p
 
 #### 1. Requesting a DPoP-bound token
 
-The client generates an asymmetric key (ES256 or RS256), then signs a proof JWT whose payload covers the HTTP method (`htm`), the target URI (`htu`), an issued-at timestamp (`iat`), and a fresh JWT ID (`jti`). The proof's protected header carries `typ: "dpop+jwt"` and the **public** JWK.
+The client generates an asymmetric key (ES256 is the usual choice; ML-DSA-65 for a [post-quantum proof](#post-quantum-proofs)), then signs a proof JWT whose payload covers the HTTP method (`htm`), the target URI (`htu`), an issued-at timestamp (`iat`), and a fresh JWT ID (`jti`). The proof's protected header carries `typ: "dpop+jwt"` and the **public** JWK.
 
 ```http
 POST /oauth2/token HTTP/1.1
@@ -68,12 +68,12 @@ The resource server calls ZeroID's `POST /oauth2/token/introspect`, sees `cnf.jk
 
 ### How ZeroID validates a proof
 
-Implemented in [`internal/service/dpop.go`](../internal/service/dpop.go). Twelve steps, ordered for security:
+Implemented in [`pkg/dpop/verifier.go`](../pkg/dpop/verifier.go). Twelve steps, ordered for security:
 
 1. Parse the JWS, fail on malformed input.
 2. `typ` header must be `dpop+jwt`.
-3. `alg` must be one of the allow-listed asymmetric algorithms (`ES256`, `RS256`). Symmetric algs are spec-forbidden.
-4. `jwk` header must be present and must **not** carry private-key material (we type-assert against `jwk.ECDSAPrivateKey` / `jwk.RSAPrivateKey` / `jwk.OKPPrivateKey`).
+3. `alg` must be one of the algorithms the metadata lists in `dpop_signing_alg_values_supported`. Symmetric algs are spec-forbidden.
+4. `jwk` header must be present and must **not** carry private-key or symmetric key material. An ML-DSA key must name the same algorithm as the `alg` header.
 5. Verify the JWS signature using the embedded public JWK.
 6. Parse the payload (only after signature is verified).
 7. `htm` matches the request method **exactly** (case-sensitive per RFC 9110 §9.1).
@@ -105,7 +105,13 @@ When absent: standard Bearer behaviour. Existing callers see no change.
 | JTI replay detected | 400 | `invalid_dpop_proof` |
 | **`dpop_jti` table unreachable** | 500 | `server_error` |
 
-The 500 case is deliberate: a database-unreachable signal must never look like an "invalid proof" 4xx, because that would mask outages as client errors. The service returns `ErrDPoPStorageFailure` (in `internal/service/dpop.go`) and the handler maps it explicitly.
+The 500 case is deliberate: a database-unreachable signal must never look like an "invalid proof" 4xx, because that would mask outages as client errors. The service returns `ErrStorageFailure` (in `pkg/dpop/errors.go`) and the handler maps it explicitly.
+
+### Post-quantum proofs
+
+A proof can be signed with ML-DSA-44, ML-DSA-65 or ML-DSA-87 (FIPS 204; the `jwk` header is an RFC 9964 `AKP` key). No setting is needed, and other algorithms keep working. Under a post-quantum [`keys.crypto_profile`](post-quantum.md#crypto-profiles), ZeroID accepts ML-DSA proofs only.
+
+These proofs are large, because each one carries the public key as well as the signature: about 6 KB for ML-DSA-44, 8 KB for ML-DSA-65 and 11 KB for ML-DSA-87, against about 0.5 KB for ES256. Many proxies limit one header line to 8 KB by default, and an API call also carries the access token. Raise the limit on every proxy in the path before you use them, for example `large_client_header_buffers 4 16k;` in nginx. A resource server that checks proofs with `pkg/dpop` needs a version that supports ML-DSA.
 
 ### Reverse-proxy deployments
 
@@ -215,7 +221,6 @@ An **unbound** refresh token (issued without DPoP) is not retroactively bound �
 
 - **CIBA push mode**: the CIBA push delivery path mints a token server-side with no client proof available; those tokens come out as Bearer regardless. CIBA poll mode is fully DPoP-capable today (the poll's `/oauth2/token` call carries the proof normally).
 - **Resource-server SDKs**: the in-tree SDK helpers do not yet implement client-side proof generation. Tracking issue: future work.
-- **PS256 / EdDSA**: only ES256, ES384 and RS256 are advertised today via `dpop_signing_alg_values_supported`. Adding more is a one-line allow-list change.
 - **Unbound → bound upgrade on rotation**: today an unbound refresh token stays unbound across rotation even if the new request carries a proof. Upgrading on first proof is a small extension once we agree it's the desired UX.
 
 ---
@@ -398,14 +403,14 @@ Validated by `validateDCRClientMetadata`:
   - `authorization_code` — no interactive consent flow exists for self-registered clients.
   - `urn:ietf:params:oauth:grant-type:token-exchange` — DCR clients have no `IdentityID` binding and so cannot legitimately act as a delegation actor. Re-enable once that binding exists.
 - `token_endpoint_auth_method` is `client_secret_post`, `client_secret_basic`, `private_key_jwt`, or empty (defaults to `client_secret_basic` per RFC 7591 §2). `"none"` is explicitly rejected — this server requires client authentication. `private_key_jwt` additionally requires exactly one of `jwks` / `jwks_uri` (RFC 7591 §2 forbids both), and suppresses `client_secret` in the registration response.
-- An inline `jwks`, on any registration path (admin, DCR, operator seeding, CIMD), must hold only public EC or RSA signing keys: a key carrying private or symmetric members (`d`, `p`, `q`, `dp`, `dq`, `qi`, `oth`, `k`) or of any other `kty` is refused, EC keys must be on P-256, P-384 or P-521, RSA moduli must be at least 2048 bits, an `alg` must be one the key can produce and the assertion verifier accepts, and a `use` must be `sig`. A set fetched from a `jwks_uri` that carries private or symmetric members, or a key that is not EC or RSA, is refused as a whole, and the keys previously cached from that endpoint are dropped. A fetched body that is not a key set at all (an error page, a truncated read) is an ordinary failed refresh: the cached keys are kept.
+- An inline `jwks`, on any registration path (admin, DCR, operator seeding, CIMD), must hold only public EC, RSA or ML-DSA signing keys: a key carrying private or symmetric members (`d`, `p`, `q`, `dp`, `dq`, `qi`, `oth`, `k`, `priv`) or of any other `kty` is refused, EC keys must be on P-256, P-384 or P-521, RSA moduli must be at least 2048 bits, ML-DSA keys (`kty` `AKP`, RFC 9964) must declare their `alg`, an `alg` must be one the key can produce and the assertion verifier accepts, and a `use` must be `sig`. Under a post-quantum [`keys.crypto_profile`](post-quantum.md#crypto-profiles), the inline set of a `private_key_jwt` client must also hold a key the profile accepts. Other keys may sit beside it, but do not sign the client in. A set fetched from a `jwks_uri` that carries private or symmetric members is refused as a whole, and the keys previously cached from that endpoint are dropped. It may hold public keys of other types, such as Ed25519; those verify nothing. A fetched body that is not a key set at all (an error page, a truncated read) is an ordinary failed refresh: the cached keys are kept.
 - `redirect_uris` is accepted for spec compliance but ignored.
 
 #### On the registration_access_token
 
-`VerifyRegistrationToken` performs a **constant-time** check: regardless of whether the client_id exists, exactly one bcrypt comparison runs (against the stored hash on a hit, against `dummyRegistrationTokenHash` on a miss). Both hashes use `dcrBcryptCost = 12` so timing is balanced.
+The token is 32 random bytes, stored as SHA-256. Tokens stored by earlier versions are bcrypt hashes and keep working; `client_auth.bcrypt_client_secrets` keeps writing bcrypt, for a deployment that must be able to roll back. The comparison is constant-time, and response time does not tell an unknown client_id from a wrong token. The exception is a client whose token is stored in the format the server no longer writes: a wrong token for it takes longer to refuse than an unknown client_id if it is a bcrypt hash, and less time if it is SHA-256 and the bcrypt setting was turned on later. That client_id is random and is not a secret.
 
-`RegistrationSource != "dynamic"` short-circuits to "not found" before the bcrypt comparison so an admin-registered (internal) client can never be authenticated via a registration token — even if one is somehow guessed.
+`RegistrationSource != "dynamic"` short-circuits to "not found" before the comparison so an admin-registered (internal) client can never be authenticated via a registration token — even if one is somehow guessed.
 
 #### On the delete path
 
@@ -434,7 +439,7 @@ A standards-conformant client walks two documents to find the registration endpo
 1. `/.well-known/oauth-protected-resource` (RFC 9728) — the *resource server's* metadata. Advertises `resource`, `authorization_servers` (pointers to the AS), `bearer_methods_supported: ["header"]`, `dpop_bound_access_tokens_required: false`. This is the document a 401 with `WWW-Authenticate: Bearer resource_metadata="…"` points the client at.
 2. `/.well-known/oauth-authorization-server` (RFC 8414) — the *authorization server's* metadata, fetched after PRM points the client here. Advertises the actual endpoints:
    - `registration_endpoint` — `{issuer}/oauth2/register` by default (the endpoint always exists in this build; every request 401s if the deployer doesn't mint `client:register`-scoped tokens). A deployer that hosts client registration elsewhere can advertise that URL instead with `token.registration_endpoint` — see [Advertising a registration endpoint hosted elsewhere](#advertising-a-registration-endpoint-hosted-elsewhere).
-   - `dpop_signing_alg_values_supported: ["ES256", "ES384", "RS256"]`.
+   - `dpop_signing_alg_values_supported`: every algorithm a proof may use, ML-DSA alone under a post-quantum `keys.crypto_profile`.
 
 The two-hop PRM → AS chain is what an RFC 8414/9728-conformant client walks. Publishing both documents lets stock OAuth clients work without ZeroID-specific shimming.
 
@@ -485,7 +490,7 @@ DCR itself is governed by which clients hold `client:register` scope. The one re
 
 | Concern | File |
 |---|---|
-| DPoP validator | [`internal/service/dpop.go`](../internal/service/dpop.go) |
+| DPoP validator | [`pkg/dpop/verifier.go`](../pkg/dpop/verifier.go) |
 | DPoP handler integration | [`internal/handler/oauth.go`](../internal/handler/oauth.go) (search `DPoPProof`) |
 | Request-URL middleware (for DPoP htu) | [`internal/middleware/request_url.go`](../internal/middleware/request_url.go) |
 | DCR handler (POST/GET/PUT/DELETE) | [`internal/handler/dynamic_registration.go`](../internal/handler/dynamic_registration.go) |
