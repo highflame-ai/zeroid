@@ -172,12 +172,6 @@ func requireOAuthError(t *testing.T, err error, wantCode string, wantStatus int)
 	}
 }
 
-// requireInvalidGrant asserts the error is invalid_grant / 400.
-func requireInvalidGrant(t *testing.T, err error) {
-	t.Helper()
-	requireOAuthError(t, err, "invalid_grant", http.StatusBadRequest)
-}
-
 // requireInvalidClient asserts the error is invalid_client / 401 — the D2b
 // confidential-client-auth fail-closed contract.
 func requireInvalidClient(t *testing.T, err error) {

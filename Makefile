@@ -39,8 +39,8 @@ test-integration: ## Run integration tests only, requires Docker (mirrors the CI
 
 test-all: test test-integration ## Run both suites, the way CI does
 
-lint: ## Run go vet
-	go vet ./...
+lint: ## Run golangci-lint (same config as CI)
+	golangci-lint run
 
 docker-build: ## Build Docker image
 	docker build -t zeroid:latest .

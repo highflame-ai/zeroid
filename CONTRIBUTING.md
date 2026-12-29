@@ -100,7 +100,7 @@ Prefixes: `feat`, `fix`, `docs`, `refactor`, `test`, `chore`, `perf`
 ### PR Checklist
 
 - [ ] `make test` passes
-- [ ] `go vet ./...` clean
+- [ ] `make lint` clean (requires [golangci-lint](https://golangci-lint.run/docs/welcome/install/) v2)
 - [ ] New public types/functions have doc comments
 - [ ] Migration files are sequential and have both `.up.sql` and `.down.sql`
 - [ ] No secrets, keys, or credentials in the diff
