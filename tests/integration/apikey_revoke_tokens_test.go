@@ -75,8 +75,10 @@ func TestRevokeAPIKey_RetryRevokesTheTokens(t *testing.T) {
 	assert.Equal(t, false, introspect(t, token)["active"])
 }
 
-// A token whose insert commits after the walk is caught by the sweep.
-func TestRevokeAPIKey_SweepsATokenInFlight(t *testing.T) {
+// What an issuance in flight inserts after the revocation's walk is revoked
+// too: a token of the key by the sweep, a delegated child at once, because its
+// insert holds a lock the walk waits on.
+func TestRevokeAPIKey_RevokesWhatWasInFlight(t *testing.T) {
 	ctx := context.Background()
 	old := service.RevocationSweepDelay
 	service.RevocationSweepDelay = 200 * time.Millisecond
@@ -84,14 +86,37 @@ func TestRevokeAPIKey_SweepsATokenInFlight(t *testing.T) {
 	repo := postgres.NewCredentialRepository(testDB)
 	svc := service.NewCredentialService(repo, nil, nil, nil, federationIssuer, 900, 3600, 30)
 
-	_, _, cred := raceParent(t)
-	cred.ParentJTI, cred.APIKeyID = "", uuidV4(t)
-	tx, err := testDB.BeginTx(ctx, nil)
-	require.NoError(t, err)
-	require.NoError(t, repo.Create(postgres.WithTx(ctx, tx), cred))
-	n, err := svc.RevokeAllActiveForAPIKey(ctx, cred.APIKeyID, cred.AccountID, "race")
-	require.NoError(t, err)
-	require.Zero(t, n, "the walk missed it")
-	require.NoError(t, tx.Commit())
-	require.Eventually(t, func() bool { return credentialIsRevoked(t, cred.JTI) }, 5*time.Second, 50*time.Millisecond)
+	t.Run("a token of the key", func(t *testing.T) {
+		_, _, cred := raceParent(t)
+		cred.ParentJTI, cred.APIKeyID = "", uuidV4(t)
+		tx, err := testDB.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		require.NoError(t, repo.Create(postgres.WithTx(ctx, tx), cred))
+		n, err := svc.RevokeAllActiveForAPIKey(ctx, cred.APIKeyID, cred.AccountID, "race")
+		require.NoError(t, err)
+		require.Zero(t, n, "the walk missed it")
+		require.NoError(t, tx.Commit())
+		require.Eventually(t, func() bool { return credentialIsRevoked(t, cred.JTI) }, 5*time.Second, 50*time.Millisecond)
+	})
+
+	t.Run("a delegated child", func(t *testing.T) {
+		_, _, parent := raceParent(t)
+		parent.ParentJTI, parent.APIKeyID = "", uuidV4(t)
+		require.NoError(t, repo.Create(ctx, parent))
+		child := *parent
+		child.ID, child.JTI, child.ParentJTI, child.APIKeyID = uuidV4(t), uuidV4(t), parent.JTI, ""
+		tx, err := testDB.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		require.NoError(t, repo.Create(postgres.WithTx(ctx, tx), &child))
+
+		revoked := make(chan int, 1)
+		go func() {
+			rows, _ := repo.RevokeAllActiveForAPIKey(ctx, parent.APIKeyID, parent.AccountID, "race")
+			revoked <- len(rows)
+		}()
+		waitForLockWait(t)
+		require.NoError(t, tx.Commit())
+		assert.Equal(t, 2, <-revoked)
+		assert.True(t, credentialIsRevoked(t, child.JTI))
+	})
 }

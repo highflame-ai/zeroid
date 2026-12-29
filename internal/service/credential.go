@@ -1591,8 +1591,12 @@ func (s *CredentialService) RevokeAllActiveForAPIKey(ctx context.Context, apiKey
 		return 0, err
 	}
 	s.dispatchRevocations(ctx, revoked, reason)
-	s.sweepInFlight(ctx, reason, func(ctx context.Context, _ time.Time) ([]postgres.CredentialRef, error) {
-		return s.repo.LiveForAPIKey(ctx, apiKeyID, accountID)
+	// The sweep walks again rather than looking for live credentials of the
+	// key: one in flight may be a delegated child, which does not name the key.
+	s.sweepLater(reason, func(ctx context.Context) ([]postgres.CredentialRef, error) {
+		late, err := s.repo.RevokeAllActiveForAPIKey(ctx, apiKeyID, accountID, reason)
+		s.dispatchRevocations(ctx, late, reason)
+		return nil, err
 	})
 	return int64(len(revoked)), nil
 }

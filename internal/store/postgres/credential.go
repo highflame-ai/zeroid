@@ -386,13 +386,6 @@ func (r *CredentialRepository) LiveForPrincipalInsertedBefore(ctx context.Contex
 	return r.liveInsertedBefore(ctx, t, "FALSE", "ic.account_id = ? AND ic.principal_iss = ? AND ic.principal_sub = ?", accountID, principalIss, principalSub)
 }
 
-// LiveForAPIKey returns the live credentials issued from a revoked API key,
-// whenever they were inserted: the key can issue none legitimately, so any
-// left were in flight when it was revoked.
-func (r *CredentialRepository) LiveForAPIKey(ctx context.Context, apiKeyID, accountID string) ([]CredentialRef, error) {
-	return r.liveInsertedBefore(ctx, time.Now(), "TRUE", "ic.api_key_id = ? AND ic.account_id = ?", apiKeyID, accountID)
-}
-
 // Now is the database's clock, the one inserted_at is written by.
 func (r *CredentialRepository) Now(ctx context.Context) (time.Time, error) {
 	var t time.Time

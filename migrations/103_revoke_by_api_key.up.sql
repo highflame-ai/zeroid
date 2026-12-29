@@ -32,31 +32,36 @@ CREATE OR REPLACE FUNCTION revoke_credentials_by_api_key(
     expires_at  TIMESTAMPTZ
 ) AS $$
 BEGIN
-    RETURN QUERY
-    WITH RECURSIVE chain(id, jti, depth) AS (
-        SELECT ic.id, ic.jti, 0
-        FROM issued_credentials ic
-        WHERE ic.api_key_id = p_api_key_id
-          AND ic.account_id = p_account_id
-        UNION ALL
-        SELECT ic.id, ic.jti, chain.depth + 1
-        FROM issued_credentials ic
-        JOIN chain ON ic.parent_jti = chain.jti
-        WHERE chain.depth < 50
-          AND ic.account_id = p_account_id
-    )
-    CYCLE jti SET is_cycle TO TRUE DEFAULT FALSE USING cycle_path
-    , revoked AS (
-        UPDATE issued_credentials ic
-        SET is_revoked    = TRUE,
-            revoked_at    = p_revoked_at,
-            revoke_reason = p_reason
-        WHERE ic.id IN (SELECT c.id FROM chain c WHERE NOT c.is_cycle)
-          AND ic.is_revoked = FALSE
-          AND ic.expires_at > p_revoked_at
-        RETURNING ic.jti, ic.identity_id, ic.account_id, ic.project_id, ic.expires_at
-    )
-    SELECT r.jti, r.identity_id, r.account_id, r.project_id, r.expires_at
-    FROM revoked r;
+    -- Twice, as in migration 092: the first pass waits on the lock a delegated
+    -- child's insert holds on its parent, but does not see that child. The
+    -- second takes a fresh snapshot and does. Rows already revoked are skipped.
+    FOR pass IN 1..2 LOOP
+        RETURN QUERY
+        WITH RECURSIVE chain(id, jti, depth) AS (
+            SELECT ic.id, ic.jti, 0
+            FROM issued_credentials ic
+            WHERE ic.api_key_id = p_api_key_id
+              AND ic.account_id = p_account_id
+            UNION ALL
+            SELECT ic.id, ic.jti, chain.depth + 1
+            FROM issued_credentials ic
+            JOIN chain ON ic.parent_jti = chain.jti
+            WHERE chain.depth < 50
+              AND ic.account_id = p_account_id
+        )
+        CYCLE jti SET is_cycle TO TRUE DEFAULT FALSE USING cycle_path
+        , revoked AS (
+            UPDATE issued_credentials ic
+            SET is_revoked    = TRUE,
+                revoked_at    = p_revoked_at,
+                revoke_reason = p_reason
+            WHERE ic.id IN (SELECT c.id FROM chain c WHERE NOT c.is_cycle)
+              AND ic.is_revoked = FALSE
+              AND ic.expires_at > p_revoked_at
+            RETURNING ic.jti, ic.identity_id, ic.account_id, ic.project_id, ic.expires_at
+        )
+        SELECT r.jti, r.identity_id, r.account_id, r.project_id, r.expires_at
+        FROM revoked r;
+    END LOOP;
 END;
 $$ LANGUAGE plpgsql;
