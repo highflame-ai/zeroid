@@ -1,6 +1,6 @@
 # Post-quantum readiness
 
-A large quantum computer could break RSA and elliptic-curve signatures. Someone who had one could forge an agent's identity or a ZeroID token. ZeroID can use **ML-DSA** ([FIPS 204](https://csrc.nist.gov/pubs/fips/204/final)), NIST's post-quantum signature standard, for each signature between an agent, ZeroID and your services on the OAuth endpoints.
+Someone who can break the RSA or elliptic-curve signatures in use today could forge an agent's identity or a ZeroID token. A large quantum computer could do that, and NSA and NIST advise moving to post-quantum algorithms without waiting for one. ZeroID can use **ML-DSA** ([FIPS 204](https://csrc.nist.gov/pubs/fips/204/final)), NIST's post-quantum signature standard, for each signature between an agent, ZeroID and your services on the OAuth endpoints.
 
 It is off by default for the tokens ZeroID signs. Nothing changes for existing agents, clients or verifiers until you turn it on.
 
@@ -12,8 +12,9 @@ It is off by default for the tokens ZeroID signs. Nothing changes for existing a
 | `private_key_jwt` client sign-in | ML-DSA-44, 65 or 87 | Put an ML-DSA key in the client's `jwks` or `jwks_uri` |
 | DPoP proofs | ML-DSA-44, 65 or 87 | Sign the proof with an ML-DSA key |
 | Access tokens, delegated ones included | ML-DSA-44, 65 or 87, by the key you configure | Configure a key, then ask per request, or use a post-quantum profile for every token |
+| WIMSE proof tokens (`/proof/generate`) | ML-DSA-44, 65 or 87, by the key you configure | Use a post-quantum profile. Otherwise they stay classical: a request cannot ask for ML-DSA |
 
-API keys, client secrets, refresh tokens, registration access tokens and authorization codes are not at the same risk. They rely on random values, SHA-256 and HMAC-SHA-256, which no known quantum attack breaks in practice. ML-DSA only signs, so it does not replace hashing.
+API keys, client secrets, refresh tokens, registration access tokens and authorization codes do not use RSA or elliptic curves. They rely on random values, SHA-256 and HMAC-SHA-256, which the move to post-quantum public-key cryptography does not replace. ML-DSA only signs, so it does not replace hashing.
 
 ## Crypto profiles
 
@@ -30,12 +31,12 @@ The last three refuse everything else, and ZeroID does not start if the configur
 
 ## What is not covered
 
-- **Tokens from other issuers.** Tokens of the identity providers and platforms you register are verified with RSA or elliptic-curve algorithms, because that is what ZeroID accepts from them today. A profile does not change this. An agent that signs in through one still depends on that issuer's signature.
+- **Tokens from other issuers.** Tokens of the identity providers and platforms you register are verified with RSA or elliptic-curve algorithms, because that is what ZeroID accepts from them today. A profile does not change this. An agent that signs in through one still depends on that issuer's signature. OIDC attestation tokens are checked by the issuer's published key, which may also be Ed25519 or ML-DSA; a profile does not restrict them either.
 - **AAuth.** It has no post-quantum algorithm. It cannot be enabled together with a post-quantum profile.
 - **Exchange-only resources.** Tokens for `service_tokens.exchange_only_resources` go to third parties, such as a cloud provider, that do not verify ML-DSA. They stay classical, and the setting cannot be used with a post-quantum profile.
 - **Signing credentials.** The workload keys ZeroID attests are Ed25519.
 - **JWT-SVID.** SPIFFE does not define ML-DSA, so an ML-DSA token is not a JWT-SVID and the SPIFFE bundle leaves the key out.
-- **TLS.** ZeroID serves plain HTTP behind your proxy, so protection against traffic recorded today and decrypted later is your proxy's job. Use TLS 1.3 with the `X25519MLKEM768` key exchange. ZeroID's own outbound connections use Go's TLS defaults, which offer it; the other side must support it too.
+- **TLS.** ZeroID serves plain HTTP behind your proxy, so protection against traffic recorded today and decrypted later is your proxy's job. Use TLS 1.3 with the `X25519MLKEM768` key exchange. ZeroID's own outbound HTTPS connections use Go's TLS defaults, which offer it; the other side must support it too. The PostgreSQL connection is not encrypted unless you set `database.ssl_mode` (`DB_SSL_MODE`), which is `disable` by default.
 - **The rest of CNSA 2.0.** The `cnsa-2.0` profile covers signatures. CNSA 2.0 also sets rules for key exchange (ML-KEM-1024), which your proxy decides, and for hashing (SHA-384 or stronger). ZeroID uses SHA-256 where DPoP, PKCE and key thumbprints are defined with it, and to store random secrets. Do not describe a deployment as CNSA 2.0 compliant because of the profile alone.
 
 ## Turn it on
@@ -95,7 +96,7 @@ The certificate is for the module, not for ZeroID, and it applies on the operati
 
 ## Cryptographic inventory (CBOM)
 
-[`cbom.cdx.json`](cbom.cdx.json) lists every algorithm and signing key ZeroID uses, where in the code, and whether a quantum computer threatens it. It is a [CycloneDX 1.6](https://cyclonedx.org/capabilities/cbom/) document that inventory tools can import. A test fails when the server accepts a signature algorithm, or a source file uses a hash, that the file does not list.
+[`cbom.cdx.json`](cbom.cdx.json) lists every algorithm and signing key ZeroID uses, where in the code, and whether it is quantum-vulnerable. It is a [CycloneDX 1.6](https://cyclonedx.org/capabilities/cbom/) document that inventory tools can import. A test fails when the server accepts a signature algorithm, or a source file uses a hash, that the file does not list.
 
 To list what is still vulnerable:
 

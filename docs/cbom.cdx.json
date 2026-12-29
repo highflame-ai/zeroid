@@ -28,7 +28,7 @@
         "occurrences": [
           {
             "location": "internal/signing/jwks.go",
-            "additionalContext": "Signs access tokens, when an ML-DSA-44 key is configured"
+            "additionalContext": "Signs access tokens, when an ML-DSA-44 key is configured, and proof tokens under a post-quantum profile"
           },
           {
             "location": "internal/jwtalg/jwtalg.go",
@@ -77,7 +77,7 @@
         "occurrences": [
           {
             "location": "internal/signing/jwks.go",
-            "additionalContext": "Signs access tokens, when an ML-DSA-65 key is configured"
+            "additionalContext": "Signs access tokens, when an ML-DSA-65 key is configured, and proof tokens under a post-quantum profile"
           },
           {
             "location": "internal/jwtalg/jwtalg.go",
@@ -126,7 +126,7 @@
         "occurrences": [
           {
             "location": "internal/signing/jwks.go",
-            "additionalContext": "Signs access tokens, when an ML-DSA-87 key is configured"
+            "additionalContext": "Signs access tokens, when an ML-DSA-87 key is configured, and proof tokens under a post-quantum profile"
           },
           {
             "location": "internal/jwtalg/jwtalg.go",
@@ -873,7 +873,7 @@
       "type": "cryptographic-asset",
       "bom-ref": "protocol:tls",
       "name": "TLS",
-      "description": "ZeroID serves plain HTTP: TLS to clients ends at the deployer's proxy and is outside this inventory. Outbound HTTPS and PostgreSQL connections use Go's crypto/tls and set no key-exchange or cipher restrictions of their own.",
+      "description": "ZeroID serves plain HTTP: TLS to clients ends at the deployer's proxy and is outside this inventory. Outbound HTTPS uses Go's crypto/tls and sets no key-exchange or cipher restrictions of its own. So does the PostgreSQL connection when database.ssl_mode turns TLS on; the default is disable.",
       "cryptoProperties": {
         "assetType": "protocol",
         "protocolProperties": {
