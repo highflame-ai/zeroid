@@ -1165,7 +1165,7 @@ func (s *OAuthClientService) DynamicRegisterClient(ctx context.Context, req Dyna
 		// DCR clients don't use CIBA, so 'poll' is the safe baseline.
 		BackchannelTokenDeliveryMode: string(domain.BackchannelNotificationPoll),
 		RegistrationSource:           "dynamic",
-		RegistrationAccessToken:      string(hashedRegToken),
+		RegistrationAccessToken:      hashedRegToken,
 		IsActive:                     true,
 		CreatedAt:                    now,
 		UpdatedAt:                    now,
