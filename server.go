@@ -413,7 +413,7 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	identitySvc.SetIdentityKeyCopies(oauthClientRepo)
 	identitySvc.SetCryptoProfile(jwksSvc.Profile())
 	oauthClientSvc.SetCryptoProfile(jwksSvc.Profile())
-	apiKeySvc := service.NewAPIKeyService(apiKeyRepo, credentialPolicySvc, identitySvc)
+	apiKeySvc := service.NewAPIKeyService(apiKeyRepo, credentialPolicySvc, identitySvc, credentialSvc)
 	reservedScopes := &service.ReservedScopes{}
 	apiKeySvc.SetReservedScopes(reservedScopes)
 	credentialSvc.SetReservedScopes(reservedScopes)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -48,14 +49,16 @@ type APIKeyService struct {
 	repo                *postgres.APIKeyRepository
 	credentialPolicySvc *CredentialPolicyService
 	identitySvc         *IdentityService
+	credentialSvc       *CredentialService
 }
 
 // NewAPIKeyService creates a new APIKeyService.
-func NewAPIKeyService(repo *postgres.APIKeyRepository, credentialPolicySvc *CredentialPolicyService, identitySvc *IdentityService) *APIKeyService {
+func NewAPIKeyService(repo *postgres.APIKeyRepository, credentialPolicySvc *CredentialPolicyService, identitySvc *IdentityService, credentialSvc *CredentialService) *APIKeyService {
 	return &APIKeyService{
 		repo:                repo,
 		credentialPolicySvc: credentialPolicySvc,
 		identitySvc:         identitySvc,
+		credentialSvc:       credentialSvc,
 	}
 }
 
@@ -292,24 +295,40 @@ func (s *APIKeyService) GetKey(ctx context.Context, id, accountID, projectID str
 	return s.repo.GetByID(ctx, id, accountID, projectID)
 }
 
-// RevokeKey revokes an API key by ID, scoped to the given tenant. Returns the
-// number of rows affected — zero means either "not in this tenant" or
-// "already revoked". Callers that need to distinguish can probe GetKey first,
-// but the common revoke-by-ID path treats both as a silent no-op to avoid
-// leaking cross-tenant existence.
+// RevokeKey revokes an API key by ID, scoped to the given tenant, and every
+// live token issued from it (and delegated from those). Returns zero when
+// there was nothing to revoke: the key is not in this tenant, or it and its
+// tokens are already revoked. Callers that need to distinguish can probe
+// GetKey first, but the common revoke-by-ID path treats both as a silent no-op
+// to avoid leaking cross-tenant existence.
+//
+// An error from revoking the tokens leaves the key revoked. Calling again
+// retries the tokens, so a key that is already revoked still runs that step.
 func (s *APIKeyService) RevokeKey(ctx context.Context, id, accountID, projectID, revokedBy, reason string) (int64, error) {
 	if revokedBy == "" {
 		revokedBy = middleware.SystemCallerPrefix + "unattributed"
 	}
-	// A key created by a trusted approval-channel caller is revoked only by
-	// one (approval_channel_write.go). A key not found here falls through to
-	// the tenant-scoped revoke, which reports zero rows.
-	if !TrustedApprovalChannelWrite(ctx) {
-		if sk, err := s.repo.GetByID(ctx, id, accountID, projectID); err == nil && sk.ChannelTrusted {
-			return 0, ErrApprovalChannelWriteNotTrusted
-		}
+	sk, err := s.repo.GetByID(ctx, id, accountID, projectID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
 	}
-	return s.repo.Revoke(ctx, id, accountID, projectID, revokedBy, reason)
+	if err != nil {
+		return 0, err
+	}
+	// A key created by a trusted approval-channel caller is revoked only by
+	// one (approval_channel_write.go).
+	if sk.ChannelTrusted && !TrustedApprovalChannelWrite(ctx) {
+		return 0, ErrApprovalChannelWriteNotTrusted
+	}
+	n, err := s.repo.Revoke(ctx, id, accountID, projectID, revokedBy, reason)
+	if err != nil {
+		return 0, err
+	}
+	tokens, err := s.credentialSvc.RevokeAllActiveForAPIKey(ctx, id, accountID, "api_key_revoked")
+	if err != nil {
+		return n, fmt.Errorf("the API key is revoked, but not the tokens issued from it: %w", err)
+	}
+	return max(n, tokens), nil
 }
 
 // revocationActor names who a bulk key revoke is recorded against: the

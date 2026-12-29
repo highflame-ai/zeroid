@@ -1,0 +1,97 @@
+package integration_test
+
+import (
+	"context"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/highflame-ai/zeroid/domain"
+	"github.com/highflame-ai/zeroid/internal/service"
+	"github.com/highflame-ai/zeroid/internal/store/postgres"
+)
+
+// identityKey creates an API key for an identity and returns its id and secret.
+func identityKey(t *testing.T, identityID string) (id, secret string) {
+	t.Helper()
+	resp := post(t, adminPath("/api-keys"), map[string]any{
+		"name": uid("revoke-key"), "identity_id": identityID, "scopes": []string{"data:read"},
+	}, tenantHeaders(testAccountID, testProjectID))
+	body := decode(t, resp)
+	require.Equal(t, http.StatusCreated, resp.StatusCode, "%v", body)
+	return body["id"].(string), body["key"].(string)
+}
+
+func revokeKey(t *testing.T, id string, headers map[string]string) int {
+	t.Helper()
+	resp := post(t, adminPath("/api-keys/"+id+"/revoke"), map[string]any{"reason": "leaked"}, headers)
+	_ = resp.Body.Close()
+	return resp.StatusCode
+}
+
+// Revoking a key ends the tokens issued from it and those delegated from them,
+// and nothing else: not another key's tokens on the same identity, and not a
+// row in another account that names one as its parent.
+func TestRevokeAPIKey_RevokesItsTokens(t *testing.T) {
+	agent := registerIdentity(t, uid("key-revoke"), []string{"data:read"})
+	keyA, secretA := identityKey(t, agent.ID)
+	_, secretB := identityKey(t, agent.ID)
+
+	tokenA, tokenB := mustAPIKeyToken(t, secretA), mustAPIKeyToken(t, secretB)
+	childA := exchangeForSubAgent(t, tokenA, "key-revoke-child")
+	foreign := seedCredentialInAccount(t, uid("other-account"), uniqueJTI(t, "foreign-child"), jtiOf(t, tokenA), "https://idp.example.com", "person")
+
+	require.Equal(t, http.StatusNotFound, revokeKey(t, keyA, tenantHeaders(uid("other-acct"), uid("other-proj"))))
+	assert.Equal(t, true, introspect(t, tokenA)["active"], "another tenant cannot revoke the key's tokens")
+
+	require.Equal(t, http.StatusOK, revokeKey(t, keyA, adminHeaders()))
+
+	for name, token := range map[string]string{"the key's token": tokenA, "its delegated child": childA} {
+		assert.Equal(t, false, introspect(t, token)["active"], name)
+		events := revocationCapture.forJTI(jtiOf(t, token))
+		require.Len(t, events, 1, name)
+		assert.Equal(t, "api_key_revoked", events[0].Reason)
+	}
+	assert.Equal(t, true, introspect(t, tokenB)["active"], "the other key's token")
+	assert.Empty(t, revocationCapture.forJTI(jtiOf(t, tokenB)))
+	assert.False(t, credentialIsRevoked(t, foreign), "the cascade stays in the account")
+
+	assert.Equal(t, http.StatusNotFound, revokeKey(t, keyA, adminHeaders()), "nothing left to revoke")
+}
+
+// A revoke that failed between the key and its tokens left the key revoked.
+// Asking again must still end the tokens.
+func TestRevokeAPIKey_RetryRevokesTheTokens(t *testing.T) {
+	agent := registerIdentity(t, uid("key-revoke-retry"), []string{"data:read"})
+	key, secret := identityKey(t, agent.ID)
+	token := mustAPIKeyToken(t, secret)
+	_, err := testDB.NewRaw("UPDATE service_keys SET state = ? WHERE id = ?", domain.APIKeyStateRevoked, key).Exec(context.Background())
+	require.NoError(t, err)
+
+	require.Equal(t, http.StatusOK, revokeKey(t, key, adminHeaders()))
+	assert.Equal(t, false, introspect(t, token)["active"])
+}
+
+// A token whose insert commits after the walk is caught by the sweep.
+func TestRevokeAPIKey_SweepsATokenInFlight(t *testing.T) {
+	ctx := context.Background()
+	old := service.RevocationSweepDelay
+	service.RevocationSweepDelay = 200 * time.Millisecond
+	t.Cleanup(func() { service.RevocationSweepDelay = old })
+	repo := postgres.NewCredentialRepository(testDB)
+	svc := service.NewCredentialService(repo, nil, nil, nil, federationIssuer, 900, 3600, 30)
+
+	_, _, cred := raceParent(t)
+	cred.ParentJTI, cred.APIKeyID = "", uuidV4(t)
+	tx, err := testDB.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	require.NoError(t, repo.Create(postgres.WithTx(ctx, tx), cred))
+	n, err := svc.RevokeAllActiveForAPIKey(ctx, cred.APIKeyID, cred.AccountID, "race")
+	require.NoError(t, err)
+	require.Zero(t, n, "the walk missed it")
+	require.NoError(t, tx.Commit())
+	require.Eventually(t, func() bool { return credentialIsRevoked(t, cred.JTI) }, 5*time.Second, 50*time.Millisecond)
+}

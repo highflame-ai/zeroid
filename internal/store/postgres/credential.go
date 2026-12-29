@@ -231,6 +231,25 @@ func (r *CredentialRepository) RevokeAllActiveForPrincipal(
 	return rows, nil
 }
 
+// RevokeAllActiveForAPIKey revokes every non-expired, non-revoked credential
+// issued from an API key in accountID, and cascades to every credential
+// delegated from them (revoke_credentials_by_api_key, migration 103). Returns
+// the affected credentials, one entry per revoked JTI.
+func (r *CredentialRepository) RevokeAllActiveForAPIKey(ctx context.Context, apiKeyID, accountID, reason string) ([]RevokedCredential, error) {
+	now := time.Now()
+	var rows []RevokedCredential
+	if err := dbOrTx(ctx, r.db).NewRaw(
+		"SELECT jti, identity_id, account_id, project_id, expires_at FROM revoke_credentials_by_api_key(?, ?, ?, ?)",
+		apiKeyID, accountID, now, reason,
+	).Scan(ctx, &rows); err != nil {
+		return nil, fmt.Errorf("failed to cascade-revoke credentials for API key %s: %w", apiKeyID, err)
+	}
+	for i := range rows {
+		rows[i].RevokedAt = now
+	}
+	return rows, nil
+}
+
 // ListPrincipalIssuersForSubject returns the distinct principal_iss values that
 // live credentials carry for principalSub within accountID.
 //
@@ -365,6 +384,13 @@ func (r *CredentialRepository) LiveForOwnerInsertedBefore(ctx context.Context, o
 
 func (r *CredentialRepository) LiveForPrincipalInsertedBefore(ctx context.Context, accountID, principalIss, principalSub string, t time.Time) ([]CredentialRef, error) {
 	return r.liveInsertedBefore(ctx, t, "FALSE", "ic.account_id = ? AND ic.principal_iss = ? AND ic.principal_sub = ?", accountID, principalIss, principalSub)
+}
+
+// LiveForAPIKey returns the live credentials issued from a revoked API key,
+// whenever they were inserted: the key can issue none legitimately, so any
+// left were in flight when it was revoked.
+func (r *CredentialRepository) LiveForAPIKey(ctx context.Context, apiKeyID, accountID string) ([]CredentialRef, error) {
+	return r.liveInsertedBefore(ctx, time.Now(), "TRUE", "ic.api_key_id = ? AND ic.account_id = ?", apiKeyID, accountID)
 }
 
 // Now is the database's clock, the one inserted_at is written by.
