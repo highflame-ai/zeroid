@@ -131,6 +131,9 @@ func TestOAuthServerMetadata(t *testing.T) {
 	assert.True(t, algSet["ES256"], "DPoP must advertise ES256")
 	assert.True(t, algSet["ES384"], "DPoP must advertise ES384")
 	assert.True(t, algSet["RS256"], "DPoP must advertise RS256")
+	assert.True(t, algSet["ML-DSA-65"], "DPoP must advertise ML-DSA-65")
+	assert.True(t, algSet["ML-DSA-44"], "DPoP must advertise ML-DSA-44")
+	assert.False(t, algSet["none"] || algSet["HS256"])
 }
 
 // TestHealthEndpoint verifies that /health returns 200.

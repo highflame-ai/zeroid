@@ -69,6 +69,7 @@ type TokenInput struct {
 		Subject string `json:"subject,omitempty" deprecated:"true" doc:"DEPRECATED alias for assertion — use assertion (RFC 7523 §2.1)"`
 		APIKey  string `json:"api_key,omitempty" doc:"zid_sk_* API key for api_key grant"`
 		// token_exchange (RFC 8693) fields:
+		AccessTokenAlg   string `json:"access_token_signed_response_alg,omitempty" doc:"Sign the access token with this algorithm, e.g. ML-DSA-65 for a post-quantum signature. Refused when the server has no key for it; see access_token_signing_alg_values_supported in the server metadata. Omit for the default."`
 		SubjectToken     string `json:"subject_token,omitempty" doc:"Subject token being exchanged"`
 		SubjectTokenType string `json:"subject_token_type,omitempty" doc:"RFC 8693 subject token type URI"`
 		ActorToken       string `json:"actor_token,omitempty" doc:"Actor token for NHI delegation"`
@@ -275,6 +276,11 @@ func extractOAuthError(err error) (code, description string, status int) {
 	// shape than the per-grant path.
 	if errors.Is(err, domain.ErrIdentityExpired) {
 		return oautherror.InvalidGrant, "identity_expired", http.StatusBadRequest
+	}
+	// Checked before ErrIdentityNotUsable: a chain past the lineage cap
+	// stops no identity, and saying one is suspended would mislead.
+	if errors.Is(err, service.ErrDelegationChainTooLong) {
+		return oautherror.InvalidGrant, service.ErrDelegationChainTooLong.Error(), http.StatusBadRequest
 	}
 	if errors.Is(err, domain.ErrIdentityNotUsable) {
 		return oautherror.InvalidGrant, "identity is suspended or deactivated", http.StatusBadRequest
@@ -810,6 +816,7 @@ func (a *API) tokenOp(ctx context.Context, input *TokenInput) (*TokenOutput, err
 		ClientSecret:        clientSecret,
 		ClientAssertion:     input.Body.ClientAssertion,
 		ClientAssertionType: input.Body.ClientAssertionType,
+		AccessTokenAlg:      input.Body.AccessTokenAlg,
 		Scope:               input.Body.Scope,
 		AccountID:           input.Body.AccountID,
 		ProjectID:           input.Body.ProjectID,

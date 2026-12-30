@@ -13,7 +13,6 @@ import (
 	"github.com/lestrrat-go/jwx/v4/jwt"
 
 	"github.com/highflame-ai/zeroid/domain"
-	"github.com/highflame-ai/zeroid/internal/jwtalg"
 	"github.com/highflame-ai/zeroid/internal/oautherror"
 	"github.com/highflame-ai/zeroid/pkg/dpop"
 )
@@ -358,7 +357,7 @@ func authenticatedByAssertion(client *domain.OAuthClient) bool {
 //	exp               present, in the future, within maxClientAssertionLifetime
 //	jti               present and single-use (replay-protected)
 //
-// The alg allow-list gate runs BEFORE any parsing (jwtalg.Validate), so alg=none
+// The alg allow-list gate runs BEFORE any parsing (validateAssertionAlg), so alg=none
 // and the HS* family die on the header rather than depending on jwx's key
 // selection to refuse them. This is the same defense-in-depth ordering the
 // external-IdP path uses, and it matters more here: a client registers its own
@@ -388,7 +387,7 @@ func (s *OAuthService) verifyClientAssertion(
 		return oauthUnauthorized("invalid client credentials", nil)
 	}
 
-	if err := jwtalg.Validate(assertion); err != nil {
+	if err := s.validateAssertionAlg(assertion); err != nil {
 		return oauthUnauthorized("client_assertion uses an unsupported algorithm", err)
 	}
 
@@ -400,11 +399,14 @@ func (s *OAuthService) verifyClientAssertion(
 	if err != nil {
 		return err
 	}
+	if keySet, err = profileKeys(s.jwksSvc.Profile(), keySet); err != nil {
+		return oauthServerError("failed to select the client's keys", err)
+	}
 
 	// WithInferAlgorithmFromKey for the same reason the external-IdP path needs
 	// it: a JWK published without an `alg` member supplies no key to jwx
 	// otherwise, and plenty of real key-generation tooling omits it. Safe here
-	// because jwtalg.Validate has already pinned the header alg to the
+	// because validateAssertionAlg has already pinned the header alg to the
 	// asymmetric allow-list, and jwx's infer path independently refuses a header
 	// alg the key type cannot produce.
 	//

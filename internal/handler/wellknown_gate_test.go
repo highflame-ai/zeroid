@@ -2,6 +2,8 @@ package handler
 
 import (
 	"context"
+	"github.com/highflame-ai/zeroid/internal/signing"
+	"github.com/highflame-ai/zeroid/pkg/dpop"
 	"testing"
 )
 
@@ -19,8 +21,10 @@ func TestOAuthMetadata_GateEvaluatedOncePerRequest(t *testing.T) {
 	var calls int
 
 	api := &API{
-		issuer:      "https://as.example.test",
-		cimdEnabled: true,
+		issuer:       "https://as.example.test",
+		cimdEnabled:  true,
+		jwksSvc:      signing.NewJWKSService(""),
+		dpopVerifier: &dpop.Verifier{},
 		authorizationCodeAvailable: func() bool {
 			calls++
 

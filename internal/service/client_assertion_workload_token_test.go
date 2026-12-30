@@ -381,7 +381,7 @@ func TestRegisterClient_WorkloadTokenIsSeedOnly(t *testing.T) {
 	}
 
 	t.Run("dynamic registration refuses it", func(t *testing.T) {
-		_, err := validateDCRSubmittedFields([]string{"client_credentials"}, ClientAuthMethodWorkloadToken, nil, "", false)
+		_, err := validateDCRSubmittedFields([]string{"client_credentials"}, ClientAuthMethodWorkloadToken, nil, "", keyMaterialRules{})
 		require.Error(t, err)
 	})
 }

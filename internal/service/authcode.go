@@ -4,11 +4,14 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/lestrrat-go/jwx/v4/jwa"
+	"github.com/lestrrat-go/jwx/v4/jwk"
 	"github.com/lestrrat-go/jwx/v4/jwt"
 )
 
@@ -53,13 +56,55 @@ type AuthCodeClaims struct {
 	Resources []string // "rsc" — consented resource ceiling (optional)
 }
 
+// AuthCodeKeys reads token.hmac_secret: a plain secret, or a JWK or JWK Set of
+// symmetric keys (kty oct). The first key signs codes and any of them verifies,
+// so a key can be replaced while codes signed with the old one are in flight. An
+// error never quotes the value.
+func AuthCodeKeys(secret string) ([]jwk.Key, error) {
+	if !strings.HasPrefix(strings.TrimSpace(secret), "{") || !json.Valid([]byte(secret)) {
+		if strings.Contains(secret, `"kty"`) {
+			return nil, errors.New("the value looks like a JWK but is not valid JSON")
+		}
+		key, err := jwk.Import[jwk.Key]([]byte(secret))
+		if err != nil {
+			return nil, errors.New("the secret is not usable as a key")
+		}
+		return []jwk.Key{key}, nil
+	}
+	set, err := jwk.Parse([]byte(secret), jwk.WithStrictKeySetParsing(true))
+	if err != nil || set.Len() == 0 {
+		return nil, errors.New("the value is JSON but not a JWK or JWK Set")
+	}
+	var keys []jwk.Key
+	for i, key := range set.All() {
+		raw, err := jwk.Export[[]byte](key)
+		if err != nil || len(raw) < minAuthCodeKeyBytes {
+			return nil, fmt.Errorf("key %d is not a symmetric key (kty oct) of at least %d bytes", i, minAuthCodeKeyBytes)
+		}
+		if alg, ok := key.Algorithm(); ok && alg.String() != jwa.HS256().String() {
+			return nil, fmt.Errorf("key %d has an alg other than HS256", i)
+		}
+		keys = append(keys, key)
+	}
+	return keys, nil
+}
+
+// minAuthCodeKeyBytes is the HS256 output size.
+const minAuthCodeKeyBytes = 32
+
 // decodeAuthCodeJWT verifies and decodes a stateless auth code JWT (HS256).
 // Auth codes are signed with the shared secret and are short-lived (5 min).
+// Every key is tried, whatever kid the code names or lacks.
 func decodeAuthCodeJWT(code, hmacSecret, expectedIssuer string) (*AuthCodeClaims, error) {
-	token, err := jwt.Parse([]byte(code),
-		jwt.WithKey(jwa.HS256(), []byte(hmacSecret)),
-		jwt.WithValidate(true),
-	)
+	keys, err := AuthCodeKeys(hmacSecret)
+	if err != nil {
+		return nil, fmt.Errorf("auth code secret: %w", err)
+	}
+	opts := []jwt.ParseOption{jwt.WithValidate(true)}
+	for _, key := range keys {
+		opts = append(opts, jwt.WithKey(jwa.HS256(), key))
+	}
+	token, err := jwt.Parse([]byte(code), opts...)
 	if err != nil {
 		return nil, fmt.Errorf("auth code validation failed: %w", err)
 	}
@@ -375,7 +420,11 @@ func mintAuthCodeJWT(claims *AuthCodeClaims, hmacSecret, issuer string, now time
 		return "", fmt.Errorf("authcode mint: jwt build failed: %w", err)
 	}
 
-	signed, err := jwt.Sign(tok, jwt.WithKey(jwa.HS256(), []byte(hmacSecret)))
+	keys, err := AuthCodeKeys(hmacSecret)
+	if err != nil {
+		return "", fmt.Errorf("authcode mint: secret: %w", err)
+	}
+	signed, err := jwt.Sign(tok, jwt.WithKey(jwa.HS256(), keys[0]))
 	if err != nil {
 		return "", fmt.Errorf("authcode mint: jwt sign failed: %w", err)
 	}

@@ -21,6 +21,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	chimiddleware "github.com/go-chi/chi/v5/middleware"
 	gojson "github.com/goccy/go-json"
+	"github.com/lestrrat-go/jwx/v4/jwa"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"github.com/uptrace/bun"
@@ -35,6 +36,7 @@ import (
 	"github.com/highflame-ai/zeroid/internal/attestation"
 	"github.com/highflame-ai/zeroid/internal/database"
 	"github.com/highflame-ai/zeroid/internal/handler"
+	"github.com/highflame-ai/zeroid/internal/jwtalg"
 	internalMiddleware "github.com/highflame-ai/zeroid/internal/middleware"
 	"github.com/highflame-ai/zeroid/internal/service"
 	"github.com/highflame-ai/zeroid/internal/signing"
@@ -289,6 +291,10 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 
 	log.Info().Msg("Initializing ZeroID server")
 
+	if err := checkFIPS(); err != nil {
+		return nil, err
+	}
+
 	// Initialize OpenTelemetry.
 	if err := telemetry.Init(telemetry.Config{
 		Enabled:      cfg.Telemetry.Enabled,
@@ -405,7 +411,9 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	// A change of an identity's key rewrites, in the same transaction, the
 	// copy of it held by the OAuth clients that authenticate with that key.
 	identitySvc.SetIdentityKeyCopies(oauthClientRepo)
-	apiKeySvc := service.NewAPIKeyService(apiKeyRepo, credentialPolicySvc, identitySvc)
+	identitySvc.SetCryptoProfile(jwksSvc.Profile())
+	oauthClientSvc.SetCryptoProfile(jwksSvc.Profile())
+	apiKeySvc := service.NewAPIKeyService(apiKeyRepo, credentialPolicySvc, identitySvc, credentialSvc)
 	reservedScopes := &service.ReservedScopes{}
 	apiKeySvc.SetReservedScopes(reservedScopes)
 	credentialSvc.SetReservedScopes(reservedScopes)
@@ -474,6 +482,7 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 		MaxDocumentBytes: cfg.CIMD.MaxDocumentBytes,
 		CacheTTL:         time.Duration(cfg.CIMD.CacheTTLSeconds) * time.Second,
 		HTTPClient:       cimdHTTPClient,
+		Profile:          jwksSvc.Profile(),
 	})
 	oauthSvc.SetCIMDService(cimdSvc)
 	if cfg.CIMD.Enabled {
@@ -595,7 +604,7 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	// Created before AgentService so depths can be included in agent list responses.
 	delegationSvc := service.NewDelegationService(credentialRepo, delegationRepo, identityRepo)
 
-	agentSvc := service.NewAgentService(identitySvc, apiKeySvc, apiKeyRepo, postgres.NewDPoPReplayStore(db), cfg.Token.Issuer, delegationSvc)
+	agentSvc := service.NewAgentService(jwksSvc, identitySvc, apiKeySvc, apiKeyRepo, postgres.NewDPoPReplayStore(db), cfg.Token.Issuer, delegationSvc)
 
 	// BackchannelService (CIBA) is constructed after oauthSvc/credentialSvc and
 	// then wired back into oauthSvc.SetBackchannelService — the CIBA grant
@@ -648,9 +657,13 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	// Postgres-backed ReplayStore impl lives in internal/store/postgres so
 	// pkg/dpop stays bun-free for downstream consumers that bring their own
 	// storage (downstream services).
+	dpopAlgs := dpop.AllowedAlgorithms()
+	if p := jwksSvc.Profile(); p.PostQuantumOnly() {
+		dpopAlgs = p.Algs()
+	}
 	dpopVerifier, err := dpop.NewVerifier(dpop.Config{
 		Store: postgres.NewDPoPReplayStore(db),
-	})
+	}, dpop.WithAlgorithms(dpopAlgs...))
 	if err != nil {
 		return nil, fmt.Errorf("dpop verifier init: %w", err)
 	}
@@ -819,7 +832,7 @@ func NewServer(cfg Config, opts ...ServerOption) (*Server, error) {
 	// the self-service group below (public) and the proof-generation group on the
 	// admin router further down.
 	agentAuthCfg := internalMiddleware.AgentAuthConfig{
-		KeySet: jwksSvc.KeySet(),
+		KeySet: jwksSvc.VerificationKeySet(),
 		Issuer: cfg.Token.Issuer,
 		// RFC 9728 §5.1 breadcrumb on 401s — points cold-start clients at the PRM
 		// document so they can chain resource → PRM → AS metadata.
@@ -2894,16 +2907,28 @@ func structuredLoggingMiddleware(next http.Handler) http.Handler {
 
 // newJWKSService loads the issuer's signing keys as cfg asks.
 func newJWKSService(cfg KeysConfig) (*signing.JWKSService, error) {
-	svc := signing.NewJWKSService()
+	profile, err := jwtalg.ParseProfile(cfg.CryptoProfile)
+	if err != nil {
+		return nil, err
+	}
+	svc := signing.NewJWKSService(profile)
+	if cfg.MLDSAPrivateKeyPath != "" {
+		if err := svc.LoadKey(cfg.MLDSAPrivateKeyPath, "", "", jwa.MLDSA44(), jwa.MLDSA65(), jwa.MLDSA87()); err != nil {
+			return nil, fmt.Errorf("failed to load the ML-DSA key: %w", err)
+		}
+	}
+	if profile.PostQuantumOnly() {
+		return svc, nil // the EC and RSA keys are not loaded
+	}
 	if !cfg.RetireECKey {
-		if err := svc.LoadECKeys(cfg.PrivateKeyPath, cfg.PublicKeyPath, cfg.KeyID); err != nil {
+		if err := svc.LoadKey(cfg.PrivateKeyPath, cfg.PublicKeyPath, cfg.KeyID, jwa.ES256()); err != nil {
 			return nil, fmt.Errorf("failed to initialize JWKS service — run 'make setup-keys': %w", err)
 		}
 	}
 	// RSA keys are optional — required for the api_key grant, and once loaded
 	// they sign every new token.
 	if cfg.hasRSA() {
-		if err := svc.LoadRSAKeys(cfg.RSAPrivateKeyPath, cfg.RSAPublicKeyPath, cfg.RSAKeyID); err != nil {
+		if err := svc.LoadKey(cfg.RSAPrivateKeyPath, cfg.RSAPublicKeyPath, cfg.RSAKeyID, jwa.RS256()); err != nil {
 			return nil, fmt.Errorf("failed to load RSA keys for RS256 signing: %w", err)
 		}
 	} else {

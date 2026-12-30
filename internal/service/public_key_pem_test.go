@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -43,7 +44,7 @@ func badPublicKeyPEMs(t *testing.T) map[string]struct{ pem, reason string } {
 	return map[string]struct{ pem, reason string }{
 		"rsa2048":   {pkixPEM(t, &rsaKey.PublicKey), "RSA key is 2048 bits, want 3072 to 8192"},
 		"p521":      {pkixPEM(t, &p521.PublicKey), "curve is P-521, want P-256 or P-384"},
-		"ed25519":   {pkixPEM(t, edPub), "key type is Ed25519, want ECDSA or RSA"},
+		"ed25519":   {pkixPEM(t, edPub), "key type is Ed25519, want ECDSA, RSA or ML-DSA"},
 		"garbage":   {"not a pem at all", "no PEM block found"},
 		"private":   {string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: privDER})), `PEM block type is "EC PRIVATE KEY"`},
 		"bad-bytes": {string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: []byte("junk")})), "not a DER-encoded SPKI public key"},
@@ -53,7 +54,7 @@ func badPublicKeyPEMs(t *testing.T) map[string]struct{ pem, reason string } {
 func TestValidateAgentPublicKeyPEM_RejectsAsCallerError(t *testing.T) {
 	for name, tc := range badPublicKeyPEMs(t) {
 		t.Run(name, func(t *testing.T) {
-			err := validateAgentPublicKeyPEM(tc.pem)
+			err := (&IdentityService{}).checkPublicKeyPEM(tc.pem)
 			require.Error(t, err)
 			require.True(t, errors.Is(err, ErrInvalidIdentityField), "must wrap ErrInvalidIdentityField so handlers answer 400, got %v", err)
 			require.Contains(t, err.Error(), invalidPublicKeyPEM)
@@ -69,17 +70,24 @@ func TestParseAgentPublicKeyPEM_AlgorithmFollowsTheKey(t *testing.T) {
 	rsaKey, err := rsa.GenerateKey(rand.Reader, domain.MinAgentRSAKeyBits)
 	require.NoError(t, err)
 
+	mldsa65, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	require.NoError(t, err)
+	mldsa87, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	require.NoError(t, err)
+
 	for keyPEM, want := range map[string]jwa.SignatureAlgorithm{
-		spkiPEM(t, newECKey(t)):       jwa.ES256(),
-		pkixPEM(t, &p384.PublicKey):   jwa.ES384(),
-		pkixPEM(t, &rsaKey.PublicKey): jwa.RS256(),
+		spkiPEM(t, newECKey(t)):         jwa.ES256(),
+		pkixPEM(t, &p384.PublicKey):     jwa.ES384(),
+		pkixPEM(t, &rsaKey.PublicKey):   jwa.RS256(),
+		pkixPEM(t, mldsa65.PublicKey()): jwa.MLDSA65(),
+		pkixPEM(t, mldsa87.PublicKey()): jwa.MLDSA87(),
 	} {
-		require.NoError(t, validateAgentPublicKeyPEM(keyPEM))
+		require.NoError(t, (&IdentityService{}).checkPublicKeyPEM(keyPEM))
 		_, alg, err := parseAgentPublicKeyPEM(keyPEM)
 		require.NoError(t, err)
 		require.Equal(t, want, alg)
 	}
-	require.NoError(t, validateAgentPublicKeyPEM(""), "empty means no key and stays optional")
+	require.NoError(t, (&IdentityService{}).checkPublicKeyPEM(""), "empty means no key and stays optional")
 }
 
 // The register and update paths must reject a bad key before touching the

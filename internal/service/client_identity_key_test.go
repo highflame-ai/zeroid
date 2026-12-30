@@ -6,6 +6,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -110,7 +111,10 @@ func TestIdentityKeyClient_StrongerKeys(t *testing.T) {
 	rsaKey, err := rsa.GenerateKey(rand.Reader, domain.MinAgentRSAKeyBits)
 	require.NoError(t, err)
 
-	for alg, key := range map[jwa.SignatureAlgorithm]crypto.Signer{jwa.ES384(): p384, jwa.RS256(): rsaKey} {
+	mldsa65, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	require.NoError(t, err)
+
+	for alg, key := range map[jwa.SignatureAlgorithm]crypto.Signer{jwa.ES384(): p384, jwa.RS256(): rsaKey, jwa.MLDSA65(): mldsa65} {
 		svc := clientAssertionSvc(newFakeReplay())
 		svc.identityKeyLookup = identityWithKey(pemOf(t, key.Public()))
 		tok, err := jwt.ParseInsecure([]byte(mintAssertion(t, newECKey(t), "bound-client", assertionOpts{})))

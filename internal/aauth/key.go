@@ -1,17 +1,17 @@
 package aauth
 
 import (
-	"bytes"
 	"crypto"
 	"errors"
 	"fmt"
-	"os"
 
 	"github.com/lestrrat-go/jwx/v4/jwa"
 	"github.com/lestrrat-go/jwx/v4/jwk"
 	"github.com/lestrrat-go/jwx/v4/jws"
 	"github.com/lestrrat-go/jwx/v4/jws/jwsbb"
 	"github.com/lestrrat-go/jwx/v4/jwt"
+
+	"github.com/highflame-ai/zeroid/internal/signing"
 )
 
 // SigningKey is one AAuth role's signing key: it signs that role's tokens
@@ -49,9 +49,9 @@ func LoadSigningKeys(path, kid string, retiredPaths []string) (*SigningKey, erro
 // is the JWK's alg, else the one SupportedAlgs names for its key type. kid
 // defaults to the JWK's kid, else the key's RFC 7638 thumbprint.
 func LoadSigningKey(path, kid string) (*SigningKey, error) {
-	key, err := readKey(path, "the AAuth signing key")
+	key, err := signing.ReadKey(path)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("reading the AAuth signing key: %w", err)
 	}
 	k, err := signingKeyOf(key, kid)
 	if err != nil {
@@ -92,9 +92,9 @@ func signingKeyOf(key jwk.Key, kid string) (*SigningKey, error) {
 // the kid the key signed with: a key that signed under another kid (a PEM
 // given signing_key_id) is retired as a JWK carrying that kid.
 func (k *SigningKey) AddRetired(path string) error {
-	key, err := readKey(path, "the retired AAuth signing key "+path)
+	key, err := signing.ReadKey(path)
 	if err != nil {
-		return err
+		return fmt.Errorf("reading the retired AAuth signing key %s: %w", path, err)
 	}
 	pub, err := publishedJWK(key, "")
 	if err != nil {
@@ -111,19 +111,6 @@ func (k *SigningKey) AddRetired(path string) error {
 	}
 	k.retired = append(k.retired, pub)
 	return nil
-}
-
-// readKey parses the key in path, a JWK or PEM (jwx's parser for both).
-func readKey(path, what string) (jwk.Key, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("reading %s: %w", what, err)
-	}
-	key, err := jwk.ParseKey(raw, jwk.WithX509(!bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{"))))
-	if err != nil {
-		return nil, fmt.Errorf("parsing %s: %w", what, err)
-	}
-	return key, nil
 }
 
 // publishedJWK is key's public half as published: with its algorithm (the

@@ -1,6 +1,7 @@
 package dpop
 
 import (
+	"slices"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -44,6 +45,14 @@ func WithLogger(l zerolog.Logger) Option {
 // of a proof against a different request body.
 func RequireBodyHash() Option {
 	return func(v *Verifier) { v.requireBodyHash = true }
+}
+
+// WithAlgorithms narrows the accepted proof algorithms to algs, for example to
+// ML-DSA alone. Each must be one AllowedAlgorithms lists: the option cannot
+// widen the policy, and NewVerifier refuses anything else.
+func WithAlgorithms(algs ...string) Option {
+	algs = slices.Clone(algs)
+	return func(v *Verifier) { v.algs = algs }
 }
 
 // WithURLNormalizer overrides the htu normalization function. Default

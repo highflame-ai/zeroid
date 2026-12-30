@@ -36,6 +36,8 @@ database:
   auto_migrate: true  # Set to false in production — use zeroid.Migrate() or MigrationFiles() instead
 
 keys:
+  # Each key file is a PEM or a JWK. A public key file must match its private key;
+  # a private JWK can serve as both, and its own kid replaces the key ID set here.
   private_key_path: "./keys/private.pem"
   public_key_path: "./keys/public.pem"
   key_id: "zeroid-key-1"
@@ -48,6 +50,13 @@ keys:
   # Stop publishing and trusting the EC key. A new deployment can set this from
   # the start; an existing one only after its last ES256 token has expired.
   # retire_ec_key: true
+  # An ML-DSA key lets a token request ask for a post-quantum access token
+  # (access_token_signed_response_alg). See docs/post-quantum.md.
+  # mldsa_private_key_path: ./keys/mldsa_private.pem
+  # Signature algorithms: classical (default), post-quantum (ML-DSA-65 and 87
+  # only), post-quantum-compact (ML-DSA-44 too) or cnsa-2.0 (ML-DSA-87 only).
+  # See docs/post-quantum.md first.
+  # crypto_profile: post-quantum
 
 token:
   # Issuer is the canonical URL of this AS — the JWT iss claim, the
@@ -91,6 +100,10 @@ token:
   # MUST be at least 32 bytes (Validate() rejects shorter secrets — a short
   # secret is forgeable, and a leak forges auth codes). Prefer the env var
   # ZEROID_HMAC_SECRET over committing a secret to YAML.
+  # It may also be a JWK or JWK Set of symmetric keys (kty oct): the first key
+  # signs and every key verifies. To replace a key, add the new one last, roll
+  # out, move it first, roll out, then remove the old one after five minutes. A
+  # plain secret joins a set as its base64url value in "k".
   # hmac_secret: ""
 
   # allow_unauthenticated_token_inspection controls whether the introspection
@@ -304,7 +317,8 @@ client_auth:
   # bytes the server generates, so bcrypt (60-250 ms of CPU per verify) adds
   # no protection. Set true to keep writing bcrypt, as older builds did, only
   # if you need to roll back past this release: older builds cannot verify
-  # SHA-256 secrets. Verification accepts both formats regardless.
+  # SHA-256 secrets. Verification accepts both formats regardless. The setting
+  # also covers new dynamic registration access tokens.
   # Env: ZEROID_CLIENT_AUTH_BCRYPT_CLIENT_SECRETS
   bcrypt_client_secrets: false
   # Bounds how many distinct client jwks_uri endpoints are cached at once.

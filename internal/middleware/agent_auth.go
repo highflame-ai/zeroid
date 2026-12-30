@@ -59,7 +59,7 @@ type AgentAuthConfig struct {
 	//
 	// Widening the algorithm set does NOT widen key trust: jwx resolves the
 	// header's kid against this set only, so a token signed by any other key
-	// is still refused. jwtalg.Validate runs first and rejects alg=none and
+	// is still refused. jwtalg.ValidateWithMLDSA runs first and rejects alg=none and
 	// HS* before the key lookup, so the asymmetric-only guard stands.
 	KeySet jwk.Set
 	// Issuer is the expected iss claim value.
@@ -114,7 +114,7 @@ func AgentAuthMiddleware(cfg AgentAuthConfig) func(http.Handler) http.Handler {
 			// A scheme with no token after it is a malformed request, not a
 			// token-validation failure — there is no token to validate. RFC
 			// 6750 §3.1 invalid_request applies; short-circuiting before
-			// jwtalg.Validate also avoids an unnecessary JWS parse on input
+			// jwtalg.ValidateWithMLDSA also avoids an unnecessary JWS parse on input
 			// that can never succeed.
 			if tokenStr == "" {
 				writeAgentAuthError(w, "invalid_request", "Authorization header carries an empty "+scheme+" token", "Authorization header carries an empty "+scheme+" token", cfg.ResourceMetadataURL)
@@ -132,7 +132,7 @@ func AgentAuthMiddleware(cfg AgentAuthConfig) func(http.Handler) http.Handler {
 			}
 
 			// Reject alg=none / HS* before any further work — JWT-SVID §3.
-			if err := jwtalg.Validate(tokenStr); err != nil {
+			if err := jwtalg.ValidateWithMLDSA(tokenStr); err != nil {
 				log.Warn().Err(err).Str("path", r.URL.Path).Msg("Agent JWT rejected: bad alg")
 				writeAgentAuthError(w, "invalid_token", "invalid or expired token", "invalid or expired token", cfg.ResourceMetadataURL)
 				return
@@ -168,7 +168,7 @@ func AgentAuthMiddleware(cfg AgentAuthConfig) func(http.Handler) http.Handler {
 			}
 			if refused != nil {
 				log.Warn().Str("reason", refused.Description).Str("path", r.URL.Path).Msg("Agent JWT rejected: key binding")
-				writeAgentAuthChallenge(w, DPoPChallenge(refused.Code, refused.Description, cfg.ResourceMetadataURL), refused.Description)
+				writeAgentAuthChallenge(w, DPoPChallenge(cfg.DPoPVerifier)(refused.Code, refused.Description, cfg.ResourceMetadataURL), refused.Description)
 				return
 			}
 
