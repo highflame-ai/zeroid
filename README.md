@@ -993,6 +993,7 @@ check and the write run in one transaction, under a lock on the policy row.
 | GET | `/oauth/clients`, `/oauth/clients/{id}` | List or get OAuth2 clients. With a tenant in context, only clients linked to an identity in that tenant |
 | POST, DELETE | `/oauth/clients/{id}/rotate-secret`, `/oauth/clients/{id}` | Rotate a secret or delete a client, under the same visibility rule: an unlinked client is reached only with no tenant in context |
 | POST | `/api-keys` | Create API key |
+| POST | `/api-keys/{id}/revoke` | Revoke an API key, every live token issued from it, and every token delegated from those. A token issued before migration 102, or by an older replica during that upgrade, does not record its key and lasts until it expires. 404 when there is nothing left to revoke |
 | GET | `/api-keys` | List API keys, newest first. Filters: `identity_id` (alias `application_id`; both must match when both are sent), `identity_type` (`agent`, `application`, `mcp_server` or `service`; shared product keys belong to the product's `service` identity), `created_by` (the user a key is attributed to: its creator, or for a rotated identity key the identity's owner; must not be empty), `product`, `state`, `label`. `page` is at least 1 and `limit` 1-100 (20 when out of range); the response reports the values used |
 | POST | `/credential-policies` | Create credential policy |
 | GET | `/credential-policies/{id}` | Get credential policy |

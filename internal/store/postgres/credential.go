@@ -231,6 +231,25 @@ func (r *CredentialRepository) RevokeAllActiveForPrincipal(
 	return rows, nil
 }
 
+// RevokeAllActiveForAPIKey revokes every non-expired, non-revoked credential
+// issued from an API key in accountID, and cascades to every credential
+// delegated from them (revoke_credentials_by_api_key, migration 103). Returns
+// the affected credentials, one entry per revoked JTI.
+func (r *CredentialRepository) RevokeAllActiveForAPIKey(ctx context.Context, apiKeyID, accountID, reason string) ([]RevokedCredential, error) {
+	now := time.Now()
+	var rows []RevokedCredential
+	if err := dbOrTx(ctx, r.db).NewRaw(
+		"SELECT jti, identity_id, account_id, project_id, expires_at FROM revoke_credentials_by_api_key(?, ?, ?, ?)",
+		apiKeyID, accountID, now, reason,
+	).Scan(ctx, &rows); err != nil {
+		return nil, fmt.Errorf("failed to cascade-revoke credentials for API key %s: %w", apiKeyID, err)
+	}
+	for i := range rows {
+		rows[i].RevokedAt = now
+	}
+	return rows, nil
+}
+
 // ListPrincipalIssuersForSubject returns the distinct principal_iss values that
 // live credentials carry for principalSub within accountID.
 //
