@@ -229,6 +229,10 @@ type IssuedCredential struct {
 	// AccessTokenAlg is the signing algorithm the token request asked for, so
 	// rotation can keep it. Empty when it asked for none.
 	AccessTokenAlg string `bun:"access_token_alg,nullzero" json:"-"`
+	// APIKeyID is the API key an api_key grant issued the token from. Revoking
+	// the key revokes the token. Empty for every other grant and on rows from
+	// before it was recorded.
+	APIKeyID string `bun:"api_key_id,type:uuid,nullzero" json:"-"`
 	// AuditRetentionUntil is the evidence clock, decoupled from ExpiresAt
 	// (the operational clock): how long the row remains queryable so the
 	// delegation graph (parent_jti walks, mission_id aggregates) survives

@@ -1356,6 +1356,7 @@ func (s *CredentialService) IssueCredential(ctx context.Context, req IssueReques
 		FederatedClientAuth: req.FederatedClientAuth,
 		ResourceBound:       resourceBound,
 		AccessTokenAlg:      requestedAccessTokenAlg(ctx),
+		APIKeyID:            req.APIKeyID,
 		AuditRetentionUntil: &auditRetentionUntil,
 		// Persisted for every tenant, whatever its token profile, so a chain
 		// minted today is reachable by per-user revocation (phase 2).
@@ -1600,6 +1601,27 @@ func (s *CredentialService) RevokeAllActiveForOwner(ctx context.Context, ownerUs
 	s.dispatchRevocations(ctx, revoked, reason)
 	s.sweepInFlight(ctx, reason, func(ctx context.Context, t time.Time) ([]postgres.CredentialRef, error) {
 		return s.repo.LiveForOwnerInsertedBefore(ctx, ownerUserID, accountID, t)
+	})
+	return int64(len(revoked)), nil
+}
+
+// RevokeAllActiveForAPIKey revokes every active credential issued from an API
+// key in accountID, cascading to delegated descendants, and returns how many it
+// revoked. The key must already be revoked, so that it issues no more. Fires
+// one RevocationNotifier event per affected JTI. Credentials from before
+// migration 102 do not name their key and are not reached.
+func (s *CredentialService) RevokeAllActiveForAPIKey(ctx context.Context, apiKeyID, accountID, reason string) (int64, error) {
+	revoked, err := s.repo.RevokeAllActiveForAPIKey(ctx, apiKeyID, accountID, reason)
+	if err != nil {
+		return 0, err
+	}
+	s.dispatchRevocations(ctx, revoked, reason)
+	// The sweep walks again rather than looking for live credentials of the
+	// key: one in flight may be a delegated child, which does not name the key.
+	s.sweepLater(reason, func(ctx context.Context) ([]postgres.CredentialRef, error) {
+		late, err := s.repo.RevokeAllActiveForAPIKey(ctx, apiKeyID, accountID, reason)
+		s.dispatchRevocations(ctx, late, reason)
+		return nil, err
 	})
 	return int64(len(revoked)), nil
 }
