@@ -302,8 +302,8 @@ func (s *APIKeyService) GetKey(ctx context.Context, id, accountID, projectID str
 // GetKey first, but the common revoke-by-ID path treats both as a silent no-op
 // to avoid leaking cross-tenant existence.
 //
-// An error from revoking the tokens leaves the key revoked. Calling again
-// retries the tokens, so a key that is already revoked still runs that step.
+// If revoking the tokens fails, the key stays revoked; call again to retry
+// them. A non-zero result means only that something was revoked.
 func (s *APIKeyService) RevokeKey(ctx context.Context, id, accountID, projectID, revokedBy, reason string) (int64, error) {
 	if revokedBy == "" {
 		revokedBy = middleware.SystemCallerPrefix + "unattributed"
@@ -320,6 +320,8 @@ func (s *APIKeyService) RevokeKey(ctx context.Context, id, accountID, projectID,
 	if sk.ChannelTrusted && !TrustedApprovalChannelWrite(ctx) {
 		return 0, ErrApprovalChannelWriteNotTrusted
 	}
+	// A caller that disconnects must not leave the key revoked and its tokens live.
+	ctx = context.WithoutCancel(ctx)
 	n, err := s.repo.Revoke(ctx, id, accountID, projectID, revokedBy, reason)
 	if err != nil {
 		return 0, err

@@ -14,17 +14,6 @@ import (
 	"github.com/highflame-ai/zeroid/internal/store/postgres"
 )
 
-// identityKey creates an API key for an identity and returns its id and secret.
-func identityKey(t *testing.T, identityID string) (id, secret string) {
-	t.Helper()
-	resp := post(t, adminPath("/api-keys"), map[string]any{
-		"name": uid("revoke-key"), "identity_id": identityID, "scopes": []string{"data:read"},
-	}, tenantHeaders(testAccountID, testProjectID))
-	body := decode(t, resp)
-	require.Equal(t, http.StatusCreated, resp.StatusCode, "%v", body)
-	return body["id"].(string), body["key"].(string)
-}
-
 func revokeKey(t *testing.T, id string, headers map[string]string) int {
 	t.Helper()
 	resp := post(t, adminPath("/api-keys/"+id+"/revoke"), map[string]any{"reason": "leaked"}, headers)
@@ -37,8 +26,8 @@ func revokeKey(t *testing.T, id string, headers map[string]string) int {
 // row in another account that names one as its parent.
 func TestRevokeAPIKey_RevokesItsTokens(t *testing.T) {
 	agent := registerIdentity(t, uid("key-revoke"), []string{"data:read"})
-	keyA, secretA := identityKey(t, agent.ID)
-	_, secretB := identityKey(t, agent.ID)
+	keyA, secretA := createIdentityKey(t, agent.ID, "")
+	_, secretB := createIdentityKey(t, agent.ID, "")
 
 	tokenA, tokenB := mustAPIKeyToken(t, secretA), mustAPIKeyToken(t, secretB)
 	childA := exchangeForSubAgent(t, tokenA, "key-revoke-child")
@@ -66,7 +55,7 @@ func TestRevokeAPIKey_RevokesItsTokens(t *testing.T) {
 // Asking again must still end the tokens.
 func TestRevokeAPIKey_RetryRevokesTheTokens(t *testing.T) {
 	agent := registerIdentity(t, uid("key-revoke-retry"), []string{"data:read"})
-	key, secret := identityKey(t, agent.ID)
+	key, secret := createIdentityKey(t, agent.ID, "")
 	token := mustAPIKeyToken(t, secret)
 	_, err := testDB.NewRaw("UPDATE service_keys SET state = ? WHERE id = ?", domain.APIKeyStateRevoked, key).Exec(context.Background())
 	require.NoError(t, err)
@@ -119,4 +108,35 @@ func TestRevokeAPIKey_RevokesWhatWasInFlight(t *testing.T) {
 		assert.Equal(t, 2, <-revoked)
 		assert.True(t, credentialIsRevoked(t, child.JTI))
 	})
+}
+
+// A caller that disconnects once the key is revoked does not stop the
+// revocation of its tokens.
+func TestRevokeAPIKey_FinishesWhenTheCallerDisconnects(t *testing.T) {
+	agent := registerIdentity(t, uid("key-revoke-gone"), []string{"data:read"})
+	key, secret := createIdentityKey(t, agent.ID, "")
+	jti := jtiOf(t, mustAPIKeyToken(t, secret))
+	creds := service.NewCredentialService(postgres.NewCredentialRepository(testDB), nil, nil, nil, federationIssuer, 900, 3600, 30)
+	t.Cleanup(creds.StopSweeps)
+	svc := service.NewAPIKeyService(postgres.NewAPIKeyRepository(testDB), nil, nil, creds)
+
+	// Hold the token's row, so the call is cancelled between the key and the token.
+	tx, err := testDB.BeginTx(context.Background(), nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	_, err = tx.NewRaw("SELECT 1 FROM issued_credentials WHERE jti = ? FOR SHARE", jti).Exec(context.Background())
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := svc.RevokeKey(ctx, key, testAccountID, testProjectID, "", "leaked")
+		done <- err
+	}()
+	waitForLockWait(t)
+	cancel()
+	require.NoError(t, tx.Rollback())
+	require.NoError(t, <-done)
+	assert.True(t, credentialIsRevoked(t, jti))
 }

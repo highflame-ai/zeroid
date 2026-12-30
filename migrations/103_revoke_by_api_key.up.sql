@@ -3,6 +3,11 @@
 -- the account boundary on every step, and returns exactly the rows that were
 -- live and are now revoked.
 --
+-- It starts only from the key's tokens that are live or expired within the last
+-- hour. A token exchanged from an api_key token never outlives it, so older ones
+-- have nothing live below them, and a busy key has a great many (audit rows).
+-- The hour is margin.
+--
 -- LOCK POSTURE: as in migration 073, the index build is not CONCURRENT, so
 -- writes to issued_credentials wait for one scan of the table (the index
 -- itself starts empty). A large installation can apply 102, build the index by
@@ -42,6 +47,7 @@ BEGIN
             FROM issued_credentials ic
             WHERE ic.api_key_id = p_api_key_id
               AND ic.account_id = p_account_id
+              AND ic.expires_at > p_revoked_at - interval '1 hour'
             UNION ALL
             SELECT ic.id, ic.jti, chain.depth + 1
             FROM issued_credentials ic
