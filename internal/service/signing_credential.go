@@ -33,7 +33,7 @@ const (
 )
 
 // SigningCredentialService attests workload-supplied Ed25519 public keys,
-// publishes the verification JWKS, and revokes via CAE. The private key
+// publishes the verification JWKS, and revokes by kid. The private key
 // never reaches ZeroID — only the public half is ever submitted/stored.
 type SigningCredentialService struct {
 	repo            *postgres.SigningCredentialRepository
@@ -229,13 +229,6 @@ func (s *SigningCredentialService) RevokeKID(ctx context.Context, kid, workload,
 	}
 
 	return n > 0, nil
-}
-
-// RevokeWorkload revokes every active key for a workload within a tenant
-// — the CAE entry point (call on a credential_compromise /
-// trust_level_downgrade signal).
-func (s *SigningCredentialService) RevokeWorkload(ctx context.Context, workload, accountID, projectID, reason string) (int64, error) {
-	return s.repo.RevokeWorkload(ctx, workload, accountID, projectID, reason, time.Now())
 }
 
 // mintKID returns a collision-safe, sanitized, informative key id.

@@ -78,29 +78,6 @@ func (r *SigningCredentialRepository) ListVerifiable(ctx context.Context, purpos
 	return creds, nil
 }
 
-// RevokeWorkload revokes every non-revoked credential for a workload
-// within a tenant — the CAE entry point. A revoked key fails
-// verification immediately, regardless of its retention window.
-func (r *SigningCredentialRepository) RevokeWorkload(ctx context.Context, workload, accountID, projectID, reason string, at time.Time) (int64, error) {
-	res, err := r.db.NewUpdate().
-		Model((*domain.SigningCredential)(nil)).
-		Set("revoked = ?", true).
-		Set("revoked_reason = ?", reason).
-		Set("revoked_at = ?", at).
-		Where("workload = ?", workload).
-		Where("account_id = ?", accountID).
-		Where("project_id = ?", projectID).
-		Where("revoked = ?", false).
-		Exec(ctx)
-	if err != nil {
-		return 0, fmt.Errorf("failed to revoke workload signing credentials: %w", err)
-	}
-
-	n, _ := res.RowsAffected()
-
-	return n, nil
-}
-
 // RevokeKID revokes a single credential by kid within a tenant, scoped
 // to its attesting workload (no cross-tenant or cross-workload
 // revocation through this path).

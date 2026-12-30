@@ -74,7 +74,7 @@ func (a *API) registerSigningCredentialRoutes(api huma.API) {
 		OperationID: "revoke-signing-credential",
 		Method:      http.MethodPost,
 		Path:        "/signing-credentials/{kid}/revoke",
-		Summary:     "Revoke an attested signing credential (CAE / manual)",
+		Summary:     "Revoke an attested signing credential",
 		Tags:        []string{"Attestation"},
 	}, a.revokeSigningKeyOp)
 }
