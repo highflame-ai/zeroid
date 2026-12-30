@@ -19,7 +19,7 @@ concurrency:
 env:
   GO_VER: "1.27.5"
   PYTHON_VER: "3.12"
-  NODE_VER: "22"
+  NODE_VER: "26"
   DOCKER_BUILD_RECORD_UPLOAD: false
   GH_SEC_REPORT: false
   TRIVY_SEVERITY: "HIGH,CRITICAL"
