@@ -41,6 +41,19 @@ type TokenClaims struct {
 	ActorClaims  *ActorClaims    `json:"act,omitempty"`
 }
 
+// OAuth Token Status List (draft-ietf-oauth-status-list).
+const (
+	// ClaimStatusList points an access token at its entry in the deployment's
+	// status list: {"idx": <bit position>, "uri": <list URL>}. A resource
+	// server that verifies the token locally reads that bit instead of calling
+	// introspection on every request, which is how a revocation reaches it
+	// before the token expires.
+	ClaimStatusList = "status_list"
+	// JWTTypStatusList is the JOSE typ of a status list token (§4.1). A
+	// verifier rejects a list presented under any other type.
+	JWTTypStatusList = "statuslist+jwt"
+)
+
 // ActorClaims represents the nested "act" claim in delegated tokens (RFC 8693).
 type ActorClaims struct {
 	Subject string `json:"sub"`
