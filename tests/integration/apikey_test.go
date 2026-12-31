@@ -264,3 +264,24 @@ func TestAPIKeyList_ReportsTheLimitItUsed(t *testing.T) {
 	assert.EqualValues(t, 1, body["page"], "a page below 1 is page 1")
 	assert.LessOrEqual(t, len(body["keys"].([]any)), 20)
 }
+
+// service_keys.rate_limit_rps was stored and returned but never read, so the
+// API key model no longer carries it and key responses must not advertise it.
+// The column itself is dropped in a later release once older pods that still
+// query it have been replaced.
+func TestAPIKeyRateLimitRPSNotExposed(t *testing.T) {
+	headers := adminHeaders()
+	headers["X-User-ID"] = "test-user"
+	resp := post(t, adminPath("/api-keys"), map[string]any{
+		"name":    "no-rate-limit-key",
+		"product": uid("no-rate-limit"),
+	}, headers)
+	require.Equal(t, http.StatusCreated, resp.StatusCode)
+	created := decode(t, resp)
+	assert.NotContains(t, created, "rate_limit_rps", "create response must not expose rate_limit_rps")
+
+	keyID := created["id"].(string)
+	fetched := get(t, adminPath("/api-keys/"+keyID), headers)
+	require.Equal(t, http.StatusOK, fetched.StatusCode)
+	assert.NotContains(t, decode(t, fetched), "rate_limit_rps", "get response must not expose rate_limit_rps")
+}
